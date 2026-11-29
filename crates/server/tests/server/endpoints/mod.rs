@@ -15,6 +15,7 @@ mod introspect;
 mod keys;
 mod login;
 mod logout;
+mod problems;
 mod registration;
 mod roles;
 mod second_factor;

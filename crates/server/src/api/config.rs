@@ -5,7 +5,7 @@
 
 use crate::api::rest::endpoints::health::{self, DrainFlag};
 use crate::api::rest::endpoints::{account, admin, authz, login, oidc};
-use crate::error::{refuse_unreadable_json, refuse_unreadable_query};
+use crate::error::{refuse_unknown_route, refuse_unreadable_json, refuse_unreadable_query};
 use crate::middleware::security_headers::protect_answers;
 use actix_web::web;
 use saffui_core::app::App as Product;
@@ -37,6 +37,7 @@ pub fn register_data_plane(
                 // an unknown path included.
                 web::scope("")
                     .wrap(protect_answers(&product))
+                    .default_service(web::to(refuse_unknown_route))
                     .service(oidc::discovery::serve_provider_metadata)
                     .service(oidc::certs::serve_key_set)
                     .service(oidc::token::grant)

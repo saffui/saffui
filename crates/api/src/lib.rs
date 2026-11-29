@@ -16,6 +16,49 @@ pub struct Page<T> {
     pub total: Option<u64>,
 }
 
+/// What the type of every problem starts with, written here and nowhere
+/// else: the type is this base and the code, the same on every deployment.
+pub const PROBLEM_TYPE_BASE: &str = "https://saffui.github.io/problems/";
+
+/// A refusal in the words of RFC 9457, sent as `application/problem+json`.
+/// `title` is the sentence its code always says, `status` the status it is
+/// sent with; `code` and `error_code` name it as the catalog does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    #[serde(rename = "type")]
+    pub problem_type: String,
+    pub title: String,
+    pub status: u16,
+    pub code: String,
+    pub error_code: u32,
+}
+
+impl Problem {
+    /// The problem of a code of the catalog, typed by its code under the base.
+    #[must_use]
+    pub fn new(code: &str, error_code: u32, title: &str, status: u16) -> Self {
+        Self {
+            problem_type: format!("{PROBLEM_TYPE_BASE}{code}"),
+            title: title.to_owned(),
+            status,
+            code: code.to_owned(),
+            error_code,
+        }
+    }
+}
+
+/// A schema of relations refused for its faults: its problem, and each
+/// fault at its line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemWithFaults {
+    #[serde(flatten)]
+    pub problem: Problem,
+    pub faults: Vec<SchemaFaultView>,
+    /// How many faults past those told: absent when every one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faults_not_shown: Option<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealmView {
     pub id: String,
@@ -488,8 +531,29 @@ impl fmt::Debug for CreatedInitialToken {
 mod tests {
     use super::{
         ClientView, CreatedClient, CreatedInitialToken, InitialTokenView, NewClient, NewUser,
-        RotatedSecret,
+        PROBLEM_TYPE_BASE, Problem, RotatedSecret,
     };
+
+    #[test]
+    fn a_problem_is_typed_by_its_code_under_one_absolute_base_and_says_nothing_else() {
+        let problem = Problem::new("realm.not_found", 100, "No such realm.", 404);
+
+        assert_eq!(
+            serde_json::to_value(&problem).expect("a problem"),
+            serde_json::json!({
+                "type": format!("{PROBLEM_TYPE_BASE}realm.not_found"),
+                "title": "No such realm.",
+                "status": 404,
+                "code": "realm.not_found",
+                "error_code": 100,
+            })
+        );
+        // Absolute: a type relative to the host that sent it would differ by deployment.
+        assert!(
+            PROBLEM_TYPE_BASE.starts_with("https://") && PROBLEM_TYPE_BASE.ends_with("/problems/"),
+            "{PROBLEM_TYPE_BASE}"
+        );
+    }
 
     #[test]
     fn a_client_to_create_binds_its_codes_to_a_verifier_unless_told_otherwise() {

@@ -123,7 +123,9 @@ impl OperatorError {
                 ExitCode::from(2)
             }
             Self::Failed(failure) => match failure.code.kind() {
-                ErrorKind::Invalid => ExitCode::from(2),
+                ErrorKind::Invalid | ErrorKind::TooLarge | ErrorKind::MediaTypeUnsupported => {
+                    ExitCode::from(2)
+                }
                 ErrorKind::NotFound => ExitCode::from(5),
                 ErrorKind::Forbidden | ErrorKind::Conflict => ExitCode::from(4),
                 ErrorKind::Unauthenticated | ErrorKind::Unavailable | ErrorKind::Internal => {

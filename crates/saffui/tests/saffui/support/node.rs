@@ -94,6 +94,16 @@ impl Node {
             thread::sleep(Duration::from_millis(20));
         }
     }
+
+    /// How many lines of the journal read so far hold every one of `parts`.
+    pub fn count_journal_lines(&self, parts: &[&str]) -> usize {
+        self.journal
+            .lock()
+            .expect("the journal of the node")
+            .iter()
+            .filter(|line| parts.iter().all(|part| line.contains(part)))
+            .count()
+    }
 }
 
 /// The address a journal line gives after `key`, as in `data=127.0.0.1:8080`.

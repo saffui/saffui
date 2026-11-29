@@ -63,10 +63,13 @@ deny = [
     { crate = "crypto", wrappers = ["crypto", "saffui"], reason = "Only the binary binds the crypto crate to the ports of the core; the crate builds its own software key for its tests." },
     { crate = "store", wrappers = ["saffui"], reason = "Only the binary binds the store to the ports of the core." },
     { crate = "server", wrappers = ["saffui"], reason = "Only the binary mounts the server." },
-    { crate = "api", wrappers = ["saffui", "server"], reason = "The contract of the administration API is shared by the server that answers and the command line that asks, and by nothing else." },
+    { crate = "api", wrappers = ["gen-openapi", "saffui", "server"], reason = "The contract of the administration API is shared by the server that answers and the command line that asks, and read by the tool that writes its description." },
     { crate = "pgcore", wrappers = ["gen-schema", "pgcore", "saffui", "store"], reason = "The database link is shared by the binary, the store and the schema tool." },
     # A page is rendered in one place, and escapes what it shows there.
     { crate = "askama", wrappers = ["server"], reason = "The hosted pages are rendered by the server alone." },
+    # The description of the administration API is derived in one place, by a tool the binary built by itself never builds.
+    { crate = "utoipa", wrappers = ["api", "gen-openapi"], reason = "The schemas of the description are derived from the types of api, under a feature only gen-openapi turns on, which writes the description." },
+    { crate = "utoipa-gen", wrappers = ["gen-openapi", "utoipa"], reason = "The derive of utoipa, which gen-openapi names to hold it at one release. It only runs at compile time." },
     # A call over the network leaves from one place.
     { crate = "ureq", wrappers = ["saffui"], reason = "Only the command line calls a node; a call the product itself makes will have its own builder." },
 ]

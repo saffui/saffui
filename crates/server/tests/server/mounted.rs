@@ -2,10 +2,27 @@
 //! answers nowhere. This reads the sources and compares the two lists.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const VERB_MACROS: [&str; 10] = [
-    "get", "post", "put", "delete", "patch", "head", "options", "trace", "connect", "route",
+const VERB_MACROS: [&str; 11] = [
+    "get", "post", "put", "delete", "patch", "head", "options", "trace", "connect", "query",
+    "route",
+];
+
+/// The attributes that mount a handler otherwise than by one verb macro.
+const OTHER_MACROS: [&str; 2] = ["routes", "scope"];
+
+/// The calls that mount a path by hand, under each name they go by, and the
+/// attribute that can hide a verb macro. A scope is one of them when it adds
+/// a prefix to the paths under it.
+const OTHER_CALLS: [&str; 7] = [
+    "cfg_attr(",
+    "web::resource(",
+    "web::service(",
+    "web::redirect(",
+    "Resource::new(",
+    "Scope::new(",
+    ".route(",
 ];
 
 /// Where handlers live, under the sources of the crate. `api/config.rs` names
@@ -35,6 +52,123 @@ fn every_handler_under_a_verb_macro_is_mounted_in_api_config() {
             "{handler} carries a verb macro and is not mounted in api/config.rs"
         );
     }
+}
+
+/// The scans of the routes read verb macros: a route written another way
+/// would be served and seen by none. The other ways known here are refused.
+#[test]
+fn no_route_is_mounted_in_the_other_ways_known_here() {
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let files = list_source_files(&sources);
+    assert!(
+        files.len() >= 40,
+        "{} files: the scan reads nothing",
+        files.len()
+    );
+
+    for file in files {
+        let source = fs::read_to_string(&file).expect("a source file is readable");
+        assert_eq!(
+            find_other_mountings(&source),
+            Vec::<String>::new(),
+            "{}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn a_mounting_written_otherwise_is_found_outside_the_tests_and_the_comments() {
+    for (written, found) in [
+        ("#[routes]", "#[routes]"),
+        (
+            r#"#[actix_web::scope("/admin/v1")]"#,
+            r#"#[actix_web::scope("/admin/v1")]"#,
+        ),
+        (
+            r#"config.service(web::resource("/x").to(y));"#,
+            r#"config.service(web::resource("/x").to(y));"#,
+        ),
+        (
+            r#"web::service("/x").finish(y)"#,
+            r#"web::service("/x").finish(y)"#,
+        ),
+        (
+            r#"web::redirect("/x", "/y")"#,
+            r#"web::redirect("/x", "/y")"#,
+        ),
+        (r#"Resource::new("/x")"#, r#"Resource::new("/x")"#),
+        (r#"Scope::new("/admin/v1")"#, r#"Scope::new("/admin/v1")"#),
+        (
+            r#"app.route("/x", web::get())"#,
+            r#"app.route("/x", web::get())"#,
+        ),
+        (
+            r#"#[cfg_attr(all(), get("/admin/v1/x"))]"#,
+            r#"#[cfg_attr(all(), get("/admin/v1/x"))]"#,
+        ),
+        // A scope that adds a prefix: the path of a macro under it is not whole.
+        (r#"web::scope("/admin/v1")"#, r#"web::scope("/admin/v1")"#),
+        (r#"scope("/admin/v1")"#, r#"scope("/admin/v1")"#),
+        ("web::scope(PLANE)", "web::scope(PLANE)"),
+        ("web::scope(\n\"/admin/v1\"\n)", "web::scope("),
+        // A comment of several lines hides code, or a guard that is not there.
+        ("/* one */", "/* one */"),
+        ("one(); /*\ntwo();\n*/", "one(); /*"),
+        // A verb macro under another name is read by none of the scans.
+        (
+            "use actix_web::get as fetch;",
+            "use actix_web::get as fetch",
+        ),
+        (
+            "use actix_web::{\nHttpResponse,\nget as fetch,\n};",
+            "use actix_web::{ HttpResponse, get as fetch, }",
+        ),
+        (
+            "pub(crate) use actix_web as web_framework;",
+            "use actix_web as web_framework",
+        ),
+        ("use get as fetch;", "use get as fetch"),
+        (
+            "use self::{post, routes as many};",
+            "use self::{post, routes as many}",
+        ),
+        // An attribute of the tests on one item is not the tests.
+        ("#[cfg(test)]\nuse std::fmt;\n#[routes]", "#[routes]"),
+    ] {
+        assert_eq!(find_other_mountings(written), [found], "{written:?}");
+    }
+    for written in [
+        r#"config.service(web::scope("").service(oidc::certs::serve_key_set));"#,
+        r#"// #[routes] web::resource("/x")"#,
+        r#"one(); // web::scope("/admin/v1") /* and more"#,
+        r#"let accepted = "image/*, */*";"#,
+        "use saffui_core::app::App as Product;\nuse base64::Engine as _;",
+        "use actix_web::{HttpResponse, get, web};\nlet size = length as usize;",
+        "let scope = caller.scope; work.scope(); fn read_scope(text: &str) {}",
+        "#[cfg(test)]\nmod tests {\nApp::new().route(\"/x\", web::get());\n}",
+    ] {
+        assert_eq!(
+            find_other_mountings(written),
+            Vec::<String>::new(),
+            "{written:?}"
+        );
+    }
+}
+
+#[test]
+fn a_comment_at_the_end_of_a_line_is_no_code_and_what_a_text_holds_is() {
+    let lines: Vec<_> = read_code_lines(
+        r#"
+        // gone
+        "/admin", // wrap = "gone"
+        "https://kept",
+        one(); /// gone
+        "#,
+    )
+    .collect();
+
+    assert_eq!(lines, [r#""/admin","#, r#""https://kept","#, "one();"]);
 }
 
 #[test]
@@ -171,12 +305,137 @@ fn find_handler_functions(source: &str) -> Vec<&str> {
     functions
 }
 
-/// The lines of a source text, trimmed, without those that are comments.
-fn read_code_lines(source: &str) -> impl Iterator<Item = &str> {
+/// The text of each verb macro of a source, from its opening to the next one
+/// or to the function it is on, which the formatter may have put lines below.
+pub(super) fn read_verb_macros(source: &str) -> Vec<String> {
+    let mut macros: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in read_code_lines(source) {
+        if is_verb_macro(line) {
+            macros.push(line.to_owned());
+            open = true;
+        } else if line.contains("fn ") {
+            open = false;
+        } else if let Some(text) = macros.last_mut().filter(|_| open) {
+            text.push(' ');
+            text.push_str(line);
+        }
+    }
+    macros
+}
+
+/// What a source, its tests left out, holds that the scans of the verb
+/// macros would not see: a route mounted otherwise, a macro under another
+/// name, a comment of several lines.
+fn find_other_mountings(source: &str) -> Vec<String> {
+    let lines: Vec<_> = read_code_lines(source).collect();
+    let tests = lines
+        .windows(2)
+        .position(|pair| pair[0] == "#[cfg(test)]" && pair[1].starts_with("mod tests"));
+    let lines = &lines[..tests.unwrap_or(lines.len())];
+    let is_other = |line: &&&str| {
+        let attribute = line
+            .strip_prefix("#[")
+            .and_then(|attribute| attribute.split(['(', ']']).next())
+            .and_then(|named| named.rsplit("::").next());
+        attribute.is_some_and(|named| OTHER_MACROS.contains(&named))
+            || OTHER_CALLS.iter().any(|call| line.contains(call))
+            || adds_prefix(line)
+            || find_outside_texts(line, "/*").is_some()
+    };
+    let mut found: Vec<_> = lines
+        .iter()
+        .filter(is_other)
+        .map(|line| (*line).to_owned())
+        .collect();
+    let code = lines.join(" ");
+    found.extend(
+        code.split(';')
+            .filter_map(read_import)
+            .filter(|import| renames_macro(import))
+            .map(str::to_owned),
+    );
+    found
+}
+
+/// Whether a line calls `scope` with anything but the empty prefix.
+fn adds_prefix(line: &str) -> bool {
+    line.match_indices("scope(").any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let named_so = before.is_none_or(|character| {
+            !(character.is_ascii_alphanumeric() || character == '_' || character == '.')
+        });
+        named_so && !line[at..].starts_with(r#"scope("")"#)
+    })
+}
+
+/// The import a statement is, from its `use`.
+fn read_import(statement: &str) -> Option<&str> {
+    let (at, _) = statement.match_indices("use ").find(|(at, _)| {
+        statement[..*at]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !(character.is_ascii_alphanumeric() || character == '_'))
+    })?;
+    Some(&statement[at..])
+}
+
+/// Whether an import gives another name to a verb macro, or to anything of
+/// the framework that holds them.
+fn renames_macro(import: &str) -> bool {
+    let renamed: Vec<_> = import
+        .match_indices(" as ")
+        .filter_map(|(at, _)| {
+            import[..at]
+                .rsplit(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+                .next()
+        })
+        .collect();
+    let macros = [&VERB_MACROS[..], &OTHER_MACROS[..]].concat();
+    renamed.iter().any(|name| macros.contains(name))
+        || (!renamed.is_empty() && import.contains("actix_web"))
+}
+
+/// Every source file under a directory.
+pub(super) fn list_source_files(directory: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory).expect("a source directory is readable") {
+        let path = entry.expect("a directory entry is readable").path();
+        if path.is_dir() {
+            files.extend(list_source_files(&path));
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// The lines of a source text, trimmed, without their comments.
+pub(super) fn read_code_lines(source: &str) -> impl Iterator<Item = &str> {
     source
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with("//"))
+        .map(|line| cut_comment(line).trim())
+        .filter(|line| !line.is_empty())
+}
+
+/// A line up to the comment it ends with: two slashes in a text are no comment.
+fn cut_comment(line: &str) -> &str {
+    find_outside_texts(line, "//").map_or(line, |at| &line[..at])
+}
+
+/// Where a line holds `mark` out of its texts.
+fn find_outside_texts(line: &str, mark: &str) -> Option<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (at, character) in line.char_indices() {
+        if character == '"' && !escaped {
+            quoted = !quoted;
+        } else if !quoted && line[at..].starts_with(mark) {
+            return Some(at);
+        }
+        escaped = character == '\\' && !escaped;
+    }
+    None
 }
 
 fn is_verb_macro(line: &str) -> bool {

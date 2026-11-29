@@ -3,6 +3,7 @@
 //! not make.
 
 mod capabilities;
+mod description;
 mod endpoints;
 mod mounted;
 mod shutdown;

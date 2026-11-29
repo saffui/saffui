@@ -1,22 +1,23 @@
 //! A handler of the administration plane that declares no capability would
-//! have no guard in front of it. This reads the sources: every verb macro
-//! under `endpoints/admin` carries the guard and the capability it requires,
-//! and mounts its handler under the version of the plane and a realm.
+//! have no guard in front of it. This reads the sources: each verb macro it
+//! finds under `endpoints/admin` carries the guard and the capability it
+//! requires, and mounts its handler under the version of the plane and a realm.
 
 use std::fs;
 use std::path::Path;
+
+use super::mounted::read_code_lines;
 
 const VERBS: [&str; 5] = ["#[get(", "#[post(", "#[put(", "#[delete(", "#[patch("];
 const GUARD: &str = "wrap = \"RequireCapability(Capability::";
 
 /// Each verb macro of a source, as written, with the function under it.
 /// The formatter breaks a long macro over several lines: it is read whole.
-fn collect_handlers(source: &str) -> Vec<(String, String)> {
+pub(super) fn collect_handlers(source: &str) -> Vec<(String, String)> {
     let mut handlers = Vec::new();
     let mut written: Option<String> = None;
     let mut closed = false;
-    for line in source.lines() {
-        let line = line.trim();
+    for line in read_code_lines(source) {
         if VERBS.iter().any(|verb| line.starts_with(verb)) {
             closed = line.ends_with(")]");
             written = Some(line.to_owned());
@@ -60,7 +61,7 @@ fn every_handler_of_the_administration_plane_declares_the_capability_it_requires
 }
 
 /// The path a verb macro mounts its handler at: its first string.
-fn read_mounted_path(written: &str) -> Option<&str> {
+pub(super) fn read_mounted_path(written: &str) -> Option<&str> {
     let (_, after) = written.split_once('"')?;
     Some(after.split_once('"')?.0)
 }
@@ -139,13 +140,24 @@ pub async fn leave_open(
 ) -> HttpResponse {
 }
 
+#[get(
+    "/admin/v1/realms/{realm}/unguarded",
+    // wrap = "RequireCapability(Capability::ClientRead)"
+)]
+pub async fn leave_unguarded(caller: Caller) -> HttpResponse {
+}
+
+#[get("/admin/v1/realms/{realm}/said")] // wrap = "RequireCapability(Capability::ClientRead)")]
+pub async fn leave_said(caller: Caller) -> HttpResponse {
+}
+
 pub async fn help_without_a_macro(product: web::Data<Product>) -> HttpResponse {
 }
 "#;
 
     let handlers = collect_handlers(SOURCE);
 
-    assert_eq!(handlers.len(), 3);
+    assert_eq!(handlers.len(), 5);
     assert_eq!(handlers[0].0, "read_realm");
     assert!(handlers[0].1.contains(GUARD));
     assert_eq!(handlers[1].0, "list_clients");
@@ -160,4 +172,10 @@ pub async fn help_without_a_macro(product: web::Data<Product>) -> HttpResponse {
         "a route without a declared capability is seen as open: {:?}",
         handlers[2]
     );
+    for (name, written) in &handlers[3..] {
+        assert!(
+            !written.contains(GUARD),
+            "{name}: a guard in a comment is no guard: {written:?}"
+        );
+    }
 }

@@ -77,7 +77,7 @@ pub fn register_data_plane(
                     .service(admin::user::unlock_user)
                     .service(admin::user::remove_authenticator)
                     .service(admin::user::resume_person_codes)
-                    .service(admin::user::remove_keys)
+                    .service(admin::user::remove_user_security_keys)
                     .service(admin::role::list_roles)
                     .service(admin::role::create_role)
                     .service(admin::role::delete_role)

@@ -1,0 +1,566 @@
+//! One function per route of the administration plane, named as its
+//! handler, which a test of the server compares: its macro says the verb,
+//! the path, the capability the token must hold, the body read, the
+//! parameters of a list, the answer that succeeds and the refusals its use
+//! case alone can give. `main.rs` adds the rest.
+#![expect(dead_code, reason = "each function is read by its macro, never called")]
+
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+
+use api::{
+    AttributesView, ChainReport, ClientSortKey, ClientView, ConsentView, CreatedClient,
+    CreatedInitialToken, GrantTerms, GrantView, GroupSortKey, GroupView, HeldRoleView,
+    InitialTokenSortKey, InitialTokenView, Items, KeyView, ListParameters, MapperView,
+    NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey, NewMapper,
+    NewPolicy, NewRealmSettings, NewRelationSchema, NewRole, NewUser, Page, PolicyView,
+    RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView, RotatedSecret,
+    SortKey, UserSortKey, UserView, WrittenRelationSchema,
+};
+use utoipa::openapi::path::{Parameter, ParameterIn};
+use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
+use utoipa::openapi::{Ref, RefOr, Response};
+use utoipa::{IntoParams, IntoResponses, PartialSchema, ToSchema};
+
+/// The query string of a list ordered by the keys `K`: `sort` names one of
+/// them, alone or with its direction.
+pub(crate) struct SortedListParameters<K>(PhantomData<K>);
+
+impl<K: SortKey> IntoParams for SortedListParameters<K> {
+    fn into_params(parameter_in_provider: impl Fn() -> Option<ParameterIn>) -> Vec<Parameter> {
+        let mut parameters = ListParameters::into_params(parameter_in_provider);
+        for parameter in &mut parameters {
+            if parameter.name == "sort" {
+                let written = K::NAMED.iter().flat_map(|(key, _)| {
+                    [
+                        (*key).to_owned(),
+                        format!("{key}:asc"),
+                        format!("{key}:desc"),
+                    ]
+                });
+                parameter.schema = Some(
+                    ObjectBuilder::new()
+                        .schema_type(Type::String)
+                        .enum_values(Some(written))
+                        .into(),
+                );
+            }
+        }
+        parameters
+    }
+}
+
+/// The query string of a list that runs in one order: any `sort` is refused.
+pub(crate) struct UnsortedListParameters;
+
+impl IntoParams for UnsortedListParameters {
+    fn into_params(parameter_in_provider: impl Fn() -> Option<ParameterIn>) -> Vec<Parameter> {
+        let mut parameters = ListParameters::into_params(parameter_in_provider);
+        parameters.retain(|parameter| parameter.name != "sort");
+        parameters
+    }
+}
+
+/// A refusal an operation declares, under the response of its status.
+fn refuse(status: &str, response: &str) -> BTreeMap<String, RefOr<Response>> {
+    BTreeMap::from([(
+        status.to_owned(),
+        RefOr::Ref(Ref::from_response_name(response)),
+    )])
+}
+
+/// A list or a path that refuses a value it names, past the bodies.
+pub(crate) struct BadRequest;
+
+impl IntoResponses for BadRequest {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        refuse("400", "BadRequest")
+    }
+}
+
+/// What the request names does not exist in the realm.
+pub(crate) struct NotFound;
+
+impl IntoResponses for NotFound {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        refuse("404", "NotFound")
+    }
+}
+
+/// The request contradicts what is kept.
+pub(crate) struct Conflict;
+
+impl IntoResponses for Conflict {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        refuse("409", "Conflict")
+    }
+}
+
+/// How a schema of relations is refused: a problem, which lists the faults
+/// of the schema when they are the reason.
+pub(crate) struct SchemaRefusal;
+
+impl PartialSchema for SchemaRefusal {
+    fn schema() -> RefOr<Schema> {
+        AnyOfBuilder::new()
+            .item(Ref::from_schema_name("ProblemWithFaults"))
+            .item(Ref::from_schema_name("Problem"))
+            .into()
+    }
+}
+
+impl ToSchema for SchemaRefusal {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}",
+    security(("admin_token" = ["realm:read"])),
+    responses((status = 200, description = "The realm.", body = RealmView))
+)]
+fn read_realm() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/clients",
+    params(SortedListParameters<ClientSortKey>),
+    security(("admin_token" = ["client:read"])),
+    responses((status = 200, description = "A page of the clients of the realm.", body = Page<ClientView>))
+)]
+fn list_clients() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/clients",
+    request_body = NewClient,
+    security(("admin_token" = ["client:write"])),
+    responses((status = 201, description = "The client, and its secret shown this once: none for a public application.", body = CreatedClient), Conflict)
+)]
+fn create_client() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/clients/{client_id}",
+    security(("admin_token" = ["client:read"])),
+    responses((status = 200, description = "The client.", body = ClientView), NotFound)
+)]
+fn read_client() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/clients/{client_id}/secret",
+    security(("admin_token" = ["client:write"])),
+    responses((status = 200, description = "The new secret of the client, shown this once.", body = RotatedSecret), NotFound, Conflict)
+)]
+fn rotate_client_secret() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/clients/{client_id}/auth-method",
+    request_body = NewAuthMethod,
+    security(("admin_token" = ["client:write"])),
+    responses((status = 200, description = "The client, as it now proves itself.", body = ClientView), NotFound)
+)]
+fn change_client_auth_method() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/clients/{client_id}/registration",
+    security(("admin_token" = ["client:write"])),
+    responses((status = 204, description = "The registration of a client that registered itself is ended: the client is disabled, and what it holds is taken back."), NotFound)
+)]
+fn end_registration() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/users",
+    params(SortedListParameters<UserSortKey>),
+    security(("admin_token" = ["user:read"])),
+    responses((status = 200, description = "A page of the people of the realm.", body = Page<UserView>))
+)]
+fn list_users() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/users",
+    request_body = NewUser,
+    security(("admin_token" = ["user:write"])),
+    responses((status = 201, description = "The person.", body = UserView), Conflict)
+)]
+fn create_user() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/users/{username}/unlock",
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "The name the brake locked is given back."), NotFound)
+)]
+fn unlock_user() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/users/{person}/authenticator",
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "The authenticator application of the person is taken away."), NotFound)
+)]
+fn remove_authenticator() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/users/{person}/code-attempts",
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "The person may type their codes again."), NotFound)
+)]
+fn resume_person_codes() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/users/{person}/security-keys",
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "Every security key of the person is taken away."), NotFound)
+)]
+fn remove_user_security_keys() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/users/{person}/roles",
+    security(("admin_token" = ["role:read"])),
+    responses((status = 200, description = "Every role the person holds now, by each way: a thousand at most, past which the list is refused.", body = Items<HeldRoleView>), BadRequest, NotFound, Conflict)
+)]
+fn list_user_roles() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/users/{person}/roles/{role}",
+    request_body = GrantTerms,
+    security(("admin_token" = ["role:write"])),
+    responses((status = 200, description = "The grant, as it was kept.", body = GrantView), NotFound)
+)]
+fn grant_user_role() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/users/{person}/roles/{role}",
+    security(("admin_token" = ["role:write"])),
+    responses((status = 204, description = "The grant is taken away."), NotFound)
+)]
+fn revoke_user_role() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/users/{person}/consents",
+    params(UnsortedListParameters),
+    security(("admin_token" = ["user:read"])),
+    responses((status = 200, description = "A page of what the person allowed the clients of the realm.", body = Page<ConsentView>), NotFound)
+)]
+fn list_user_consents() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/users/{person}/consents/{client_id}",
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "The consent is withdrawn: the client loses what it holds for the person."), NotFound)
+)]
+fn withdraw_user_consent() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/users/{person}/attributes",
+    security(("admin_token" = ["user:read"])),
+    responses((status = 200, description = "The attributes of the person the caller reaches.", body = AttributesView), NotFound)
+)]
+fn read_user_attributes() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/users/{person}/attributes",
+    request_body = NewAttributes,
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "The attributes are written in place of those the caller reaches."), NotFound)
+)]
+fn replace_user_attributes() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/roles",
+    params(SortedListParameters<RoleSortKey>),
+    security(("admin_token" = ["role:read"])),
+    responses((status = 200, description = "A page of the roles of the realm and of its clients.", body = Page<RoleView>))
+)]
+fn list_roles() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/roles",
+    request_body = NewRole,
+    security(("admin_token" = ["role:write"])),
+    responses((status = 201, description = "The role.", body = RoleView), NotFound, Conflict)
+)]
+fn create_role() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/roles/{role}",
+    security(("admin_token" = ["role:write"])),
+    responses((status = 204, description = "The role is deleted."), NotFound, Conflict)
+)]
+fn delete_role() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/groups",
+    params(SortedListParameters<GroupSortKey>),
+    security(("admin_token" = ["role:read"])),
+    responses((status = 200, description = "A page of the groups of the realm.", body = Page<GroupView>))
+)]
+fn list_groups() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/groups",
+    request_body = NewGroup,
+    security(("admin_token" = ["role:write"])),
+    responses((status = 201, description = "The group.", body = GroupView), Conflict)
+)]
+fn create_group() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/groups/{group}",
+    security(("admin_token" = ["role:write"])),
+    responses((status = 204, description = "The group is deleted."), NotFound, Conflict)
+)]
+fn delete_group() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/groups/{group}/roles/{role}",
+    request_body = GrantTerms,
+    security(("admin_token" = ["role:write"])),
+    responses((status = 200, description = "The grant, as it was kept.", body = GrantView), NotFound)
+)]
+fn grant_group_role() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/groups/{group}/roles/{role}",
+    security(("admin_token" = ["role:write"])),
+    responses((status = 204, description = "The grant is taken away."), NotFound)
+)]
+fn revoke_group_role() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/groups/{group}/members/{person}",
+    request_body = GrantTerms,
+    security(("admin_token" = ["role:write"])),
+    responses((status = 200, description = "The membership, as it was kept.", body = GrantView), NotFound)
+)]
+fn add_group_member() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/groups/{group}/members/{person}",
+    security(("admin_token" = ["role:write"])),
+    responses((status = 204, description = "The membership is taken away."), NotFound)
+)]
+fn remove_group_member() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/relations/schema",
+    security(("admin_token" = ["policy:read"])),
+    responses(
+        (status = 200, description = "The schema of relations, as it was written.", body = RelationSchemaView),
+        (status = 204, description = "No schema was written."),
+    )
+)]
+fn read_schema() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/relations/schema",
+    request_body = NewRelationSchema,
+    security(("admin_token" = ["policy:write"])),
+    responses(
+        (status = 200, description = "The schema is written, and the relations it no longer allows are removed.", body = WrittenRelationSchema),
+        (status = 400, description = "The request is refused. A schema refused for its faults lists them in `faults`.", body = inline(SchemaRefusal), content_type = "application/problem+json"),
+        Conflict,
+    )
+)]
+fn write_schema() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/relations/{object}/{relation}",
+    params(UnsortedListParameters),
+    security(("admin_token" = ["policy:read"])),
+    responses((status = 200, description = "A page of the subjects the relation of the object names, each written `type:id` or `type:id#member`.", body = Page<String>))
+)]
+fn list_relations() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/relations/{object}/{relation}/{subject}",
+    security(("admin_token" = ["policy:write"])),
+    responses((status = 204, description = "The relation is written."), BadRequest)
+)]
+fn write_relation() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/relations/{object}/{relation}/{subject}",
+    security(("admin_token" = ["policy:write"])),
+    responses((status = 204, description = "The relation is deleted."), NotFound)
+)]
+fn delete_relation() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/relations/types/{type}/guards",
+    params(UnsortedListParameters),
+    security(("admin_token" = ["policy:read"])),
+    responses((status = 200, description = "A page of the clients that guard the type, by their `client_id`.", body = Page<String>))
+)]
+fn list_guards() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/relations/types/{type}/guards/{client}",
+    security(("admin_token" = ["policy:write"])),
+    responses((status = 204, description = "The client guards the type."), BadRequest, NotFound)
+)]
+fn write_guard() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/relations/types/{type}/guards/{client}",
+    security(("admin_token" = ["policy:write"])),
+    responses((status = 204, description = "The client no longer guards the type."), NotFound)
+)]
+fn delete_guard() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/clients/{client}/policies",
+    security(("admin_token" = ["policy:read"])),
+    responses((status = 200, description = "Every policy of the client, two hundred at most.", body = Items<PolicyView>), BadRequest, NotFound)
+)]
+fn list_policies() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/clients/{client}/policies",
+    request_body = NewPolicy,
+    security(("admin_token" = ["policy:write"])),
+    responses((status = 201, description = "The policy.", body = PolicyView), NotFound, Conflict)
+)]
+fn create_policy() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/clients/{client}/policies/{policy}",
+    security(("admin_token" = ["policy:write"])),
+    responses((status = 204, description = "The policy is deleted."), NotFound)
+)]
+fn delete_policy() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/settings",
+    security(("admin_token" = ["realm:read"])),
+    responses((status = 200, description = "How the realm lets clients register themselves.", body = RealmSettingsView))
+)]
+fn read_settings() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/settings/registration",
+    request_body = NewRealmSettings,
+    security(("admin_token" = ["realm:write"])),
+    responses((status = 200, description = "The settings as they now are: a bound left out took its default.", body = RealmSettingsView))
+)]
+fn write_registration_settings() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/initial-access-tokens",
+    params(SortedListParameters<InitialTokenSortKey>),
+    security(("admin_token" = ["realm:write"])),
+    responses((status = 200, description = "A page of the initial access tokens of the realm, never the tokens themselves.", body = Page<InitialTokenView>))
+)]
+fn list_initial_tokens() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/initial-access-tokens",
+    request_body = NewInitialToken,
+    security(("admin_token" = ["realm:write"])),
+    responses((status = 201, description = "The initial access token, shown this once.", body = CreatedInitialToken), Conflict)
+)]
+fn create_initial_token() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/initial-access-tokens/{token}",
+    security(("admin_token" = ["realm:write"])),
+    responses((status = 204, description = "The initial access token is deleted: it registers no more clients."), NotFound)
+)]
+fn delete_initial_token() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/keys",
+    security(("admin_token" = ["key:read"])),
+    responses((status = 200, description = "Every signing key of the realm, twenty at most.", body = Items<KeyView>), BadRequest)
+)]
+fn list_keys() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/keys",
+    request_body = NewKey,
+    security(("admin_token" = ["key:write"])),
+    responses((status = 201, description = "The new key: it replaces the active key of its algorithm.", body = KeyView), Conflict)
+)]
+fn rotate_key() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/keys/{kid}",
+    security(("admin_token" = ["key:write"])),
+    responses((status = 204, description = "The retired key is removed."), NotFound, Conflict)
+)]
+fn remove_key() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/clients/{client}/mappers",
+    security(("admin_token" = ["client:read"])),
+    responses((status = 200, description = "Every mapper of the client, fifty at most.", body = Items<MapperView>), BadRequest, NotFound)
+)]
+fn list_mappers() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/clients/{client}/mappers",
+    request_body = NewMapper,
+    security(("admin_token" = ["client:write"])),
+    responses((status = 201, description = "The mapper.", body = MapperView), NotFound, Conflict)
+)]
+fn add_mapper() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/clients/{client}/mappers/{mapper}",
+    security(("admin_token" = ["client:write"])),
+    responses((status = 204, description = "The mapper is removed."), NotFound)
+)]
+fn remove_mapper() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/audit/verification",
+    security(("admin_token" = ["audit:read"])),
+    responses((status = 200, description = "The verdict on the audit chain of the realm.", body = ChainReport))
+)]
+fn verify_audit_chain() {}

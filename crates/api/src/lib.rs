@@ -9,6 +9,10 @@
 //! what the server writes denies nothing, so that a member added later breaks
 //! no client that reads it with this version. Another route of the plane
 //! does not read its query string.
+//!
+//! Under the feature `openapi`, each type derives its schema for
+//! `openapi.json`, the description `gen-openapi` writes beside this crate:
+//! its members are those serde reads and writes, never a second list.
 
 use std::fmt;
 
@@ -19,17 +23,20 @@ use serde::{Deserialize, Serialize};
 /// `total` is there only when asked for. Pages are read by offset: a row
 /// written or removed between two reads may be served twice, or not at all.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub first: u32,
     pub max: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub total: Option<u64>,
 }
 
 /// A list a bound on writes keeps short: every item, as many at most as the
 /// bound of the list, never cut and never paged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Items<T> {
     pub items: Vec<T>,
 }
@@ -44,14 +51,18 @@ pub struct NoParameters {}
 /// many rows it holds at most, whether the answer counts them all, and in
 /// which order. A parameter this version does not know is refused.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::IntoParams), into_params(parameter_in = Query))]
 #[serde(deny_unknown_fields)]
 pub struct ListParameters {
     /// The offset of the page: 0 when left out, refused past 100000.
+    #[cfg_attr(feature = "openapi", param(default = 0))]
     pub first: Option<u32>,
     /// Rows at most: 100 when left out, lowered to 500 past it, none at 0,
     /// as `max=0&count=true` asks for the total alone.
+    #[cfg_attr(feature = "openapi", param(default = 100))]
     pub max: Option<u32>,
     /// Whether the answer carries `total`.
+    #[cfg_attr(feature = "openapi", param(default = false))]
     pub count: Option<bool>,
     /// `<key>`, `<key>:asc` or `<key>:desc`, one key the list declares.
     pub sort: Option<String>,
@@ -169,6 +180,7 @@ pub const PROBLEM_TYPE_BASE: &str = "https://saffui.github.io/problems/";
 /// `title` is the sentence its code always says, `status` the status it is
 /// sent with; `code` and `error_code` name it as the catalog does.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Problem {
     #[serde(rename = "type")]
     pub problem_type: String,
@@ -195,26 +207,31 @@ impl Problem {
 /// A schema of relations refused for its faults: its problem, and each
 /// fault at its line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ProblemWithFaults {
     #[serde(flatten)]
     pub problem: Problem,
     pub faults: Vec<SchemaFaultView>,
     /// How many faults past those told: absent when every one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub faults_not_shown: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RealmView {
     pub id: String,
     pub tenant_id: String,
     pub name: String,
     pub issuer: String,
     pub enabled: bool,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each is a member of the client the administration API names"
@@ -227,6 +244,7 @@ pub struct ClientView {
     pub redirect_uris: Vec<String>,
     pub post_logout_redirect_uris: Vec<String>,
     /// Where a browser loads it in a frame when a session it served ends.
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub frontchannel_logout_uri: Option<String>,
     /// What it may ask the authorization endpoint to hand back.
     pub response_types: Vec<String>,
@@ -235,24 +253,29 @@ pub struct ClientView {
     pub scopes: Vec<String>,
     pub capabilities: Vec<String>,
     /// The algorithm of its identity tokens. Null: the default of the realm.
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub id_token_signed_response_alg: Option<String>,
     /// How it proves itself, by the name RFC 7591 gives it.
     pub token_endpoint_auth_method: String,
     /// The one algorithm its assertions are signed in. Null: any it may.
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub token_endpoint_auth_signing_alg: Option<String>,
     /// The one algorithm its request objects are read in. Null: none is read.
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub request_object_signing_alg: Option<String>,
     /// Whether each of its requests must be a request object.
     pub require_signed_request_object: bool,
     /// Whether each of its codes is bound to a verifier.
     pub require_pkce: bool,
     pub enabled: bool,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
 }
 
 /// A client to create. A field this version does not know is refused: a
 /// request that asks for more than it gets must not look accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -263,15 +286,19 @@ pub struct NewClient {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = json!([])))]
     pub scopes: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = json!([])))]
     pub capabilities: Vec<String>,
     /// Where people may be sent back. Given, the client is an application
     /// that signs people in, and holds no capability.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = json!([])))]
     pub redirect_uris: Vec<String>,
     /// Where people may be sent after they sign out.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = json!([])))]
     pub post_logout_redirect_uris: Vec<String>,
     /// Where a browser loads it in a frame when a session it served ends,
     /// with `iss` and `sid` added: on the origin of one of its redirect URIs.
@@ -281,12 +308,15 @@ pub struct NewClient {
     /// once. Empty: a code alone. One with `token` puts an access token in
     /// an address the browser holds: it is named here or nowhere.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = json!([])))]
     pub response_types: Vec<String>,
     /// An application that runs where no secret can be kept: it gets none.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = false))]
     pub public: bool,
     /// Whether each person is asked before it gets a code in their name.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = false))]
     pub consent: bool,
     /// The algorithm of its identity tokens, among those the realm signs in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,10 +340,12 @@ pub struct NewClient {
     pub request_object_signing_alg: Option<String>,
     /// Each of its requests must be a request object, signed in that algorithm.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = false))]
     pub require_signed_request_object: bool,
     /// Each of its codes must be bound to a verifier. False is taken for a
     /// confidential client alone, whose people are sent back elsewhere.
     #[serde(default = "require_pkce_unless_told")]
+    #[cfg_attr(feature = "openapi", schema(default = require_pkce_unless_told))]
     pub require_pkce: bool,
 }
 
@@ -324,10 +356,12 @@ fn require_pkce_unless_told() -> bool {
 
 /// A client that was just created, with the one showing of its secret.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CreatedClient {
     pub client: ClientView,
     /// Absent for a public application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(format = Password, nullable = false))]
     pub client_secret: Option<String>,
 }
 
@@ -345,6 +379,7 @@ impl fmt::Debug for CreatedClient {
 /// How a client presents its secret from now on: in the Basic scheme or in
 /// the form, and nothing else.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewAuthMethod {
     pub token_endpoint_auth_method: String,
@@ -352,7 +387,9 @@ pub struct NewAuthMethod {
 
 /// The new secret of a client, shown this once.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RotatedSecret {
+    #[cfg_attr(feature = "openapi", schema(format = Password))]
     pub client_secret: String,
 }
 
@@ -369,19 +406,24 @@ impl fmt::Debug for RotatedSecret {
 /// A person, as an administrator sees them. Nothing about a password is
 /// ever part of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct UserView {
     pub id: String,
     pub username: String,
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub email: Option<String>,
     pub email_verified: bool,
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub display_name: Option<String>,
     pub enabled: bool,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
 }
 
 /// A person to create. The password, when given, is a first password the
 /// administrator hands over: it is hashed on arrival and kept nowhere else.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewUser {
     pub username: String,
@@ -390,6 +432,7 @@ pub struct NewUser {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(format = Password, write_only))]
     pub password: Option<String>,
 }
 
@@ -408,27 +451,35 @@ impl fmt::Debug for NewUser {
 
 /// The verdict on the audit chain of a realm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ChainReport {
     pub intact: bool,
     /// How many events were verified before the end or the break.
     pub events: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub broken_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RoleView {
     pub id: String,
     pub name: String,
     /// The client the role is said to. Null for a role of the realm.
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub client_id: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub description: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewRole {
     pub name: String,
@@ -440,14 +491,18 @@ pub struct NewRole {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GroupView {
     pub id: String,
     pub name: String,
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub description: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewGroup {
     pub name: String,
@@ -458,11 +513,14 @@ pub struct NewGroup {
 /// How long a grant or a membership stands, and why. Instants are written in
 /// RFC 3339. Left out, it starts now and stands until it is taken away.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GrantTerms {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub valid_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub valid_until: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -471,15 +529,21 @@ pub struct GrantTerms {
 /// A grant or a membership as it was kept. A start asked in the past is
 /// the instant it was made.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GrantView {
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub valid_from: String,
+    #[cfg_attr(feature = "openapi", schema(required, format = DateTime))]
     pub valid_until: Option<String>,
     pub granted_by: String,
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub reason: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub granted_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PolicyView {
     pub id: String,
     pub client_id: String,
@@ -491,11 +555,13 @@ pub struct PolicyView {
     /// `all` or `any`.
     pub combine: String,
     pub conditions: serde_json::Value,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
 }
 
 /// A policy to write for a client that guards resources.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewPolicy {
     pub name: String,
@@ -511,23 +577,28 @@ pub struct NewPolicy {
 
 /// A mapper of a client: what its tokens say beyond their scopes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct MapperView {
     pub id: String,
     pub client_id: String,
     pub name: String,
     /// The kind and its settings, as `{"kind": "attribute", "attribute": "department"}`.
     pub definition: serde_json::Value,
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub claim: Option<String>,
     /// Among `access_token`, `id_token` and `userinfo`.
     pub targets: Vec<String>,
     /// The scope a grant must carry for it to apply. An audience without one
     /// applies to every grant; a mapper about the person names one, or says nothing.
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub scope: Option<String>,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
 }
 
 /// A mapper to give a client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewMapper {
     pub name: String,
@@ -541,17 +612,20 @@ pub struct NewMapper {
 
 /// A signing key of a realm: its public half and whether it still signs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KeyView {
     pub kid: String,
     pub alg: String,
     /// `active` signs and verifies, `retired` only verifies.
     pub status: String,
     pub public_jwk: serde_json::Value,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
 }
 
 /// A key to make: it replaces the active key of its algorithm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewKey {
     pub alg: String,
@@ -560,6 +634,7 @@ pub struct NewKey {
 /// The attributes of a person a caller reaches. Those whose name starts with
 /// `policy.` are read with `policy:read`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AttributesView {
     pub attributes: serde_json::Map<String, serde_json::Value>,
 }
@@ -568,19 +643,23 @@ pub struct AttributesView {
 /// reaches. Those whose name starts with `policy.` are written with
 /// `policy:write`, and taken away only by a caller that holds `policy:read` too.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewAttributes {
     pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RelationSchemaView {
     pub source: String,
     pub types: Vec<String>,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub written_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewRelationSchema {
     pub source: String,
@@ -589,6 +668,7 @@ pub struct NewRelationSchema {
 /// A schema of relations just written: its types, and how many relations
 /// went with it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct WrittenRelationSchema {
     pub relations_removed: u64,
     pub types: Vec<String>,
@@ -596,6 +676,7 @@ pub struct WrittenRelationSchema {
 
 /// A fault of a schema of relations, at the line it is on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SchemaFaultView {
     pub line: usize,
     pub message: String,
@@ -603,26 +684,33 @@ pub struct SchemaFaultView {
 
 /// What a person allowed a client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ConsentView {
     pub client_id: String,
     pub scopes: Vec<String>,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub granted_at: String,
 }
 
 /// A role a person holds now, by one way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct HeldRoleView {
     pub role_id: String,
     pub name: String,
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub client_id: Option<String>,
     /// The group it comes through. Null when it was granted to the person.
+    #[cfg_attr(feature = "openapi", schema(required))]
     pub through_group: Option<String>,
     /// When this way ends. Null when it does not.
+    #[cfg_attr(feature = "openapi", schema(required, format = DateTime))]
     pub until: Option<String>,
 }
 
 /// How a realm lets clients register themselves through the protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RealmSettingsView {
     /// `closed`, `initial_token` or `open`.
     pub registration: String,
@@ -635,6 +723,7 @@ pub struct RealmSettingsView {
 
 /// The settings of registration, written whole: a bound left out is its default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewRealmSettings {
     /// `closed`, `initial_token` or `open`.
@@ -651,10 +740,13 @@ pub struct NewRealmSettings {
 
 /// An initial access token as an administrator sees it: never the token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct InitialTokenView {
     pub id: String,
     pub uses_left: u32,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub expires_at: String,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
     pub created_by: String,
 }
@@ -662,6 +754,7 @@ pub struct InitialTokenView {
 /// An initial access token to make: for how many registrations, and for how
 /// many seconds from now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewInitialToken {
     pub uses: u32,
@@ -670,9 +763,11 @@ pub struct NewInitialToken {
 
 /// An initial access token that was just made, with the one showing of it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CreatedInitialToken {
     #[serde(flatten)]
     pub view: InitialTokenView,
+    #[cfg_attr(feature = "openapi", schema(format = Password))]
     pub initial_access_token: String,
 }
 

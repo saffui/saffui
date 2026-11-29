@@ -37,6 +37,7 @@ use crate::authz::roles::{Group, Role};
 use crate::claims::Mapper;
 use crate::clients::Client;
 use crate::clients::registration::InitialAccessToken;
+use crate::clients::store::ListDirection;
 use crate::consent::Consent;
 use crate::directory::Person;
 use crate::keys::SealedSigningKey;
@@ -167,6 +168,8 @@ pub(crate) struct CountedReads {
     pub(crate) data_keys: AtomicUsize,
     /// The private halves of signing keys, one by one.
     pub(crate) private_keys: AtomicUsize,
+    /// A page of any list.
+    pub(crate) pages: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -175,6 +178,8 @@ pub struct MemoryStorage {
     outage: Mutex<Option<StorageUnavailable>>,
     probes: AtomicUsize,
     units_of_work: AtomicUsize,
+    /// The units of work opened as a snapshot, among them.
+    snapshots: AtomicUsize,
     /// The units of work opened and not yet dropped.
     live_units: Arc<AtomicUsize>,
     reads: Arc<CountedReads>,
@@ -295,6 +300,12 @@ impl MemoryStorage {
         self.units_of_work.load(Ordering::Relaxed)
     }
 
+    /// How many units of work were opened as a snapshot.
+    #[must_use]
+    pub fn count_snapshots(&self) -> usize {
+        self.snapshots.load(Ordering::Relaxed)
+    }
+
     /// How many units of work are open now: opened, and not yet dropped.
     #[must_use]
     pub fn count_live_units_of_work(&self) -> usize {
@@ -361,6 +372,12 @@ impl MemoryStorage {
     #[must_use]
     pub fn count_private_key_reads(&self) -> usize {
         self.reads.private_keys.load(Ordering::Relaxed)
+    }
+
+    /// How many statements read a page of a list, whichever list.
+    #[must_use]
+    pub fn count_page_reads(&self) -> usize {
+        self.reads.pages.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -454,6 +471,9 @@ impl MemoryStorage {
     ) -> Result<Box<dyn UnitOfWork>, StorageError> {
         self.check_reachable()?;
         self.units_of_work.fetch_add(1, Ordering::Relaxed);
+        if read_only {
+            self.snapshots.fetch_add(1, Ordering::Relaxed);
+        }
         self.live_units.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(MemoryUnitOfWork {
             scope,
@@ -479,6 +499,15 @@ impl MemoryStorage {
 /// behind a second panic.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs the order of two rows the way a list asked for. A tie broken after
+/// it keeps its own way, as the statement writes it.
+fn orient_ordering(ordering: std::cmp::Ordering, direction: ListDirection) -> std::cmp::Ordering {
+    match direction {
+        ListDirection::Ascending => ordering,
+        ListDirection::Descending => ordering.reverse(),
+    }
 }
 
 #[async_trait]

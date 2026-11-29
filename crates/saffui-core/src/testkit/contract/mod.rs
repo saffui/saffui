@@ -510,6 +510,7 @@ pub async fn check_keys_contract(app: &App) {
 )]
 pub async fn check_clients_contract(app: &App) {
     use crate::authz::capability::Capability;
+    use crate::clients::store::ListDirection::{Ascending, Descending};
     use crate::clients::{AssertionAlgorithm, Client, ClientAuthMethod, KeptProof};
     use crate::oidc::response::ResponseType;
     use crate::ports::crypto::SignatureAlgorithm;
@@ -686,8 +687,8 @@ pub async fn check_clients_contract(app: &App) {
     );
     drop(work);
 
-    // A list runs in the order of the identifiers, cut by its window, and
-    // its count is the size of the realm, not of the page.
+    // A list runs by identifier, either way, cut by its window, and its
+    // count is the size of the realm, not of the page.
     let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
     for client_id in ["ledger", "audit-bot"] {
         let other = Client {
@@ -703,8 +704,11 @@ pub async fn check_clients_contract(app: &App) {
     let named = |clients: Vec<Client>| -> Vec<String> {
         clients.into_iter().map(|client| client.client_id).collect()
     };
+    let by_identifier = crate::clients::store::ClientOrder::ClientId;
     assert_eq!(
-        work.list_clients(window(0, 10)).await.map(named),
+        work.list_clients(window(0, 10), by_identifier(Ascending))
+            .await
+            .map(named),
         Ok(vec![
             "audit-bot".to_owned(),
             "billing".to_owned(),
@@ -712,8 +716,26 @@ pub async fn check_clients_contract(app: &App) {
         ])
     );
     assert_eq!(
-        work.list_clients(window(1, 1)).await.map(named),
+        work.list_clients(window(1, 1), by_identifier(Ascending))
+            .await
+            .map(named),
         Ok(vec!["billing".to_owned()])
+    );
+    assert_eq!(
+        work.list_clients(window(0, 10), by_identifier(Descending))
+            .await
+            .map(named),
+        Ok(vec![
+            "ledger".to_owned(),
+            "billing".to_owned(),
+            "audit-bot".to_owned()
+        ])
+    );
+    assert_eq!(
+        work.list_clients(window(2, 5), by_identifier(Descending))
+            .await
+            .map(named),
+        Ok(vec!["audit-bot".to_owned()])
     );
     assert_eq!(work.count_clients().await, Ok(3));
 
@@ -1075,8 +1097,10 @@ pub async fn check_clients_contract(app: &App) {
 ///
 /// Panics at the first answer the contract does not allow.
 pub async fn check_persons_contract(app: &App) {
+    use crate::clients::store::ListDirection::{Ascending, Descending};
     use crate::clients::store::ListWindow;
     use crate::directory::Person;
+    use crate::directory::store::PersonOrder;
     use crate::testkit::fixtures::create_realm;
 
     let scope = create_realm(app, "contract-persons").await;
@@ -1112,15 +1136,28 @@ pub async fn check_persons_contract(app: &App) {
     );
     assert_eq!(work.read_person_by_username("nobody").await, Ok(None));
     assert_eq!(work.count_persons().await, Ok(3));
-    let listed = work
-        .list_persons(ListWindow { first: 1, max: 5 })
+    let names = |listed: Vec<Person>| -> Vec<String> {
+        listed.into_iter().map(|person| person.username).collect()
+    };
+    assert_eq!(
+        work.list_persons(
+            ListWindow { first: 1, max: 5 },
+            PersonOrder::Username(Ascending)
+        )
         .await
-        .expect("a page");
-    let names: Vec<&str> = listed
-        .iter()
-        .map(|person| person.username.as_str())
-        .collect();
-    assert_eq!(names, ["bob", "carol"]);
+        .map(names),
+        Ok(vec!["bob".to_owned(), "carol".to_owned()])
+    );
+    assert_eq!(
+        work.list_persons(
+            ListWindow { first: 0, max: 2 },
+            PersonOrder::Username(Descending)
+        )
+        .await
+        .map(names),
+        Ok(vec!["carol".to_owned(), "bob".to_owned()]),
+        "by name, the other way"
+    );
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(elsewhere.read_person(ada.id).await, Ok(None));
     elsewhere
@@ -2700,8 +2737,9 @@ pub async fn check_security_keys_contract(app: &App) {
 }
 
 /// What any storage owes to roles and groups: a name is taken once per
-/// realm or per client, they are listed by name byte for byte, a deletion
-/// answers once, and nothing of them is reachable from another realm.
+/// realm or per client, they are listed by name byte for byte either way,
+/// roles of one name by identifier, ascending, a deletion answers once, and
+/// nothing of them is reachable from another realm.
 ///
 /// # Panics
 ///
@@ -2712,6 +2750,8 @@ pub async fn check_security_keys_contract(app: &App) {
 )]
 pub async fn check_roles_contract(app: &App) {
     use crate::authz::roles::{Group, Role};
+    use crate::authz::store::{GroupOrder, RoleOrder};
+    use crate::clients::store::ListDirection::{Ascending, Descending};
     use crate::clients::store::ListWindow;
     use crate::testkit::fixtures::{Application, create_realm, register_application};
 
@@ -2740,18 +2780,21 @@ pub async fn check_roles_contract(app: &App) {
         make_role("admin", Some("portal")),
         make_role("Viewer", None),
     );
-    let finance = Group {
+    let make_group = |name: &str| Group {
         id: identify(),
-        name: "finance".to_owned(),
+        name: name.to_owned(),
         description: None,
         created_at: now,
     };
+    let (audit, finance) = (make_group("audit"), make_group("finance"));
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     for role in [&admin, &portal_admin, &viewer] {
         assert_eq!(work.insert_role(role).await, Ok(true));
     }
-    assert_eq!(work.insert_group(&finance).await, Ok(true));
+    for group in [&finance, &audit] {
+        assert_eq!(work.insert_group(group).await, Ok(true));
+    }
     assert_eq!(
         work.insert_role(&make_role("admin", Some("portal"))).await,
         Ok(false),
@@ -2774,13 +2817,26 @@ pub async fn check_roles_contract(app: &App) {
     let mut ordered = vec![viewer.clone(), admin.clone(), portal_admin.clone()];
     ordered.sort_by(|left, right| (&left.name, left.id).cmp(&(&right.name, right.id)));
     assert_eq!(ordered[0], viewer, "upper case comes first");
+    let every = ListWindow { first: 0, max: 10 };
     assert_eq!(
-        work.list_roles(ListWindow { first: 0, max: 10 }).await,
+        work.list_roles(every, RoleOrder::Name(Ascending)).await,
         Ok(ordered.clone())
     );
     assert_eq!(
-        work.list_roles(ListWindow { first: 1, max: 1 }).await,
+        work.list_roles(ListWindow { first: 1, max: 1 }, RoleOrder::Name(Ascending))
+            .await,
         Ok(vec![ordered[1].clone()])
+    );
+    // The other way by name, and the names that tie still by identifier, ascending.
+    let backwards = vec![ordered[1].clone(), ordered[2].clone(), viewer.clone()];
+    assert_eq!(
+        work.list_roles(every, RoleOrder::Name(Descending)).await,
+        Ok(backwards.clone())
+    );
+    assert_eq!(
+        work.list_roles(ListWindow { first: 1, max: 1 }, RoleOrder::Name(Descending))
+            .await,
+        Ok(vec![backwards[1].clone()])
     );
     assert_eq!(work.count_roles().await, Ok(3));
     assert_eq!(
@@ -2804,10 +2860,22 @@ pub async fn check_roles_contract(app: &App) {
         Ok(vec![finance.clone()])
     );
     assert_eq!(
-        work.list_groups(ListWindow { first: 0, max: 10 }).await,
-        Ok(vec![finance.clone()])
+        work.list_groups(every, GroupOrder::Name(Ascending)).await,
+        Ok(vec![audit.clone(), finance.clone()])
     );
-    assert_eq!(work.count_groups().await, Ok(1));
+    assert_eq!(
+        work.list_groups(every, GroupOrder::Name(Descending)).await,
+        Ok(vec![finance.clone(), audit.clone()])
+    );
+    assert_eq!(
+        work.list_groups(
+            ListWindow { first: 1, max: 5 },
+            GroupOrder::Name(Descending)
+        )
+        .await,
+        Ok(vec![audit.clone()])
+    );
+    assert_eq!(work.count_groups().await, Ok(2));
     drop(work);
 
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
@@ -3173,18 +3241,22 @@ pub async fn check_relations_contract(app: &App) {
     use crate::authz::relations::{
         AdmittedRelation, ObjectRef, RelationAdmission, RelationTuple, StoredSchema, SubjectRef,
     };
+    use crate::clients::store::ListWindow;
     use crate::testkit::fixtures::create_realm;
 
     let scope = create_realm(app, "contract-relations").await;
     let other = create_realm(app, "contract-relations-other").await;
-    let portal = crate::testkit::fixtures::Application {
-        client_id: "portal",
-        redirect_uri: "https://app.example.org/cb",
-        post_logout_redirect_uri: None,
-        public: true,
-        requires_consent: false,
-    };
-    crate::testkit::fixtures::register_application(app, scope, portal).await;
+    for client_id in ["portal", "billing"] {
+        let application = crate::testkit::fixtures::Application {
+            client_id,
+            redirect_uri: "https://app.example.org/cb",
+            post_logout_redirect_uri: None,
+            public: true,
+            requires_consent: false,
+        };
+        crate::testkit::fixtures::register_application(app, scope, application).await;
+    }
+    let every = ListWindow { first: 0, max: 10 };
     let now = app.now();
     let object = |text: &str| {
         let (object_type, object_id) = text.split_once(':').expect("type:id");
@@ -3307,21 +3379,60 @@ pub async fn check_relations_contract(app: &App) {
         Ok(Some("definition second {}".to_owned()))
     );
     assert_eq!(
-        work.list_relation_subjects(&object("document:q3"), "owner", 10)
+        work.list_relation_subjects(&object("document:q3"), "owner", every)
             .await,
         Ok(vec![team.subject.clone(), owner.subject.clone()]),
         "by type, then identifier, then member, byte for byte"
     );
     assert_eq!(
-        work.list_relation_subjects(&object("document:q3"), "owner", 1)
-            .await
-            .map(|subjects| subjects.len()),
+        work.list_relation_subjects(
+            &object("document:q3"),
+            "owner",
+            ListWindow { first: 0, max: 1 }
+        )
+        .await,
+        Ok(vec![team.subject.clone()])
+    );
+    assert_eq!(
+        work.list_relation_subjects(
+            &object("document:q3"),
+            "owner",
+            ListWindow { first: 1, max: 5 }
+        )
+        .await,
+        Ok(vec![owner.subject.clone()]),
+        "the window starts past what it skips"
+    );
+    assert_eq!(
+        work.count_relation_subjects(&object("document:q3"), "owner")
+            .await,
+        Ok(2)
+    );
+    assert_eq!(
+        work.count_relation_subjects(&object("document:q3"), "editor")
+            .await,
+        Ok(0)
+    );
+    assert_eq!(
+        work.list_relation_subjects(&object("document:q4"), "owner", every)
+            .await,
+        Ok(Vec::new())
+    );
+    // The total is that of the object asked of, not of every object of its type.
+    assert_eq!(
+        work.insert_relation(&relate("document:q4", "owner", "user:eve", None), now)
+            .await,
+        Ok(true)
+    );
+    assert_eq!(
+        work.count_relation_subjects(&object("document:q4"), "owner")
+            .await,
         Ok(1)
     );
     assert_eq!(
-        work.list_relation_subjects(&object("document:q4"), "owner", 10)
+        work.count_relation_subjects(&object("document:q3"), "owner")
             .await,
-        Ok(Vec::new())
+        Ok(2)
     );
     drop(work);
 
@@ -3329,9 +3440,15 @@ pub async fn check_relations_contract(app: &App) {
     assert_eq!(elsewhere.read_relation_schema().await, Ok(None));
     assert_eq!(
         elsewhere
-            .list_relation_subjects(&object("document:q3"), "owner", 10)
+            .list_relation_subjects(&object("document:q3"), "owner", every)
             .await,
         Ok(Vec::new())
+    );
+    assert_eq!(
+        elsewhere
+            .count_relation_subjects(&object("document:q3"), "owner")
+            .await,
+        Ok(0)
     );
     assert_eq!(elsewhere.delete_relation(&owner).await, Ok(false));
     drop(elsewhere);
@@ -3359,12 +3476,12 @@ pub async fn check_relations_contract(app: &App) {
         Ok(1)
     );
     assert_eq!(
-        work.list_relation_subjects(&object("document:q3"), "reader", 10)
+        work.list_relation_subjects(&object("document:q3"), "reader", every)
             .await,
         Ok(Vec::new())
     );
     assert_eq!(
-        work.list_relation_subjects(&object("document:q3"), "owner", 10)
+        work.list_relation_subjects(&object("document:q3"), "owner", every)
             .await,
         Ok(vec![team.subject.clone()])
     );
@@ -3391,12 +3508,12 @@ pub async fn check_relations_contract(app: &App) {
         Ok(1)
     );
     assert_eq!(
-        work.list_relation_subjects(&object("document:q3"), "owner", 10)
+        work.list_relation_subjects(&object("document:q3"), "owner", every)
             .await,
         Ok(vec![team.subject.clone()])
     );
     assert_eq!(
-        work.list_relation_subjects(&object("document:q3"), "reader", 10)
+        work.list_relation_subjects(&object("document:q3"), "reader", every)
             .await,
         Ok(vec![reader.subject.clone()]),
         "nor what another realm withdrew"
@@ -3412,7 +3529,7 @@ pub async fn check_relations_contract(app: &App) {
     );
     for relation in ["owner", "reader"] {
         assert_eq!(
-            work.list_relation_subjects(&object("document:q3"), relation, 10)
+            work.list_relation_subjects(&object("document:q3"), relation, every)
                 .await,
             Ok(Vec::new())
         );
@@ -3423,6 +3540,10 @@ pub async fn check_relations_contract(app: &App) {
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     assert_eq!(
         work.insert_relation_guard("document", "portal", now).await,
+        Ok(true)
+    );
+    assert_eq!(
+        work.insert_relation_guard("document", "billing", now).await,
         Ok(true)
     );
     assert_eq!(
@@ -3449,15 +3570,23 @@ pub async fn check_relations_contract(app: &App) {
         "the compiled form, as it was written"
     );
     assert_eq!(
-        work.list_relation_guards("document", 10).await,
+        work.list_relation_guards("document", every).await,
+        Ok(vec!["billing".to_owned(), "portal".to_owned()])
+    );
+    assert_eq!(
+        work.list_relation_guards("document", ListWindow { first: 1, max: 1 })
+            .await,
         Ok(vec!["portal".to_owned()])
     );
+    assert_eq!(work.count_relation_guards("document").await, Ok(2));
+    assert_eq!(work.count_relation_guards("folder").await, Ok(0));
     work.commit().await.expect("a commit");
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(
         elsewhere.read_guarded_schema("document", "portal").await,
         Ok(None)
     );
+    assert_eq!(elsewhere.count_relation_guards("document").await, Ok(0));
     assert_eq!(
         elsewhere.delete_relation_guard("document", "portal").await,
         Ok(false)
@@ -3607,7 +3736,8 @@ async fn check_that_a_schema_sweeps_what_the_product_did_not_keep(app: &App) {
         let document = document.clone();
         async move {
             let mut work = app.storage.begin(scope).await.expect("a unit of work");
-            work.list_relation_subjects(&document, relation, 10)
+            let every = crate::clients::store::ListWindow { first: 0, max: 10 };
+            work.list_relation_subjects(&document, relation, every)
                 .await
                 .expect("the subjects")
                 .into_iter()
@@ -3857,6 +3987,7 @@ pub async fn check_member_groups_contract(app: &App) {
 pub async fn check_consents_contract(app: &App) {
     use time::Duration;
 
+    use crate::clients::store::ListWindow;
     use crate::consent::{Allowance, Consent, ConsentHold, ConsentTerms, ListedConsent};
     use crate::testkit::fixtures::{
         Application, create_person, create_realm, register_application,
@@ -3987,16 +4118,24 @@ pub async fn check_consents_contract(app: &App) {
     work.add_consent(&allow(bob.id, "webapp", &["openid"]))
         .await
         .expect("a consent of bob");
+    let window = |first, max| ListWindow { first, max };
     assert_eq!(
-        work.list_consents(ada.id, 10).await,
+        work.list_consents(ada.id, window(0, 10)).await,
         Ok(vec![listed(&portal), listed(&wider)]),
         "by client, with its name, and only those of the person"
     );
     assert_eq!(
-        work.list_consents(ada.id, 1).await,
+        work.list_consents(ada.id, window(0, 1)).await,
         Ok(vec![listed(&portal)]),
-        "`most` at most"
+        "as many as the window holds"
     );
+    assert_eq!(
+        work.list_consents(ada.id, window(1, 5)).await,
+        Ok(vec![listed(&wider)]),
+        "past what the window skips"
+    );
+    assert_eq!(work.count_consents(ada.id).await, Ok(2));
+    assert_eq!(work.count_consents(bob.id).await, Ok(1));
     work.commit().await.expect("a commit");
 
     for hold in [ConsentHold::Shared, ConsentHold::Exclusive] {
@@ -4019,7 +4158,11 @@ pub async fn check_consents_contract(app: &App) {
         elsewhere.read_consent_terms(ada.id, "webapp").await,
         Ok(None)
     );
-    assert_eq!(elsewhere.list_consents(ada.id, 10).await, Ok(Vec::new()));
+    assert_eq!(
+        elsewhere.list_consents(ada.id, window(0, 10)).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(elsewhere.count_consents(ada.id).await, Ok(0));
     assert_eq!(elsewhere.delete_consent(ada.id, "webapp").await, Ok(false));
     drop(elsewhere);
 
@@ -4027,7 +4170,7 @@ pub async fn check_consents_contract(app: &App) {
     assert_eq!(work.delete_consent(ada.id, "webapp").await, Ok(true));
     assert_eq!(work.delete_consent(ada.id, "webapp").await, Ok(false));
     assert_eq!(
-        work.list_consents(ada.id, 10).await,
+        work.list_consents(ada.id, window(0, 10)).await,
         Ok(vec![listed(&portal)])
     );
     work.commit().await.expect("a commit");
@@ -4431,7 +4574,8 @@ pub async fn check_registration_contract(app: &App) {
     use time::Duration;
 
     use crate::clients::registration::InitialAccessToken;
-    use crate::clients::store::{ListWindow, RegistrationCounts};
+    use crate::clients::store::ListDirection::{Ascending, Descending};
+    use crate::clients::store::{InitialTokenOrder, ListWindow, RegistrationCounts};
     use crate::clients::{Client, ClientAuthMethod, ClientStanding, KeptProof};
     use crate::ports::crypto::SignatureAlgorithm;
     use crate::testkit::fixtures::{Application, create_realm, register_application};
@@ -4490,12 +4634,15 @@ pub async fn check_registration_contract(app: &App) {
         .await
         .expect("another token");
     let window = |first, max| ListWindow { first, max };
+    let newest_first = InitialTokenOrder::CreatedAt(Descending);
     assert_eq!(
-        work.list_initial_access_tokens(window(0, 10)).await,
+        work.list_initial_access_tokens(window(0, 10), newest_first)
+            .await,
         Ok(vec![newer.clone(), older.clone()])
     );
     assert_eq!(
-        work.list_initial_access_tokens(window(1, 1)).await,
+        work.list_initial_access_tokens(window(1, 1), newest_first)
+            .await,
         Ok(vec![older.clone()])
     );
     assert_eq!(work.count_live_initial_access_tokens(now).await, Ok(2));
@@ -4553,7 +4700,7 @@ pub async fn check_registration_contract(app: &App) {
         "its use was still there"
     );
     assert_eq!(
-        work.list_initial_access_tokens(window(1, 1))
+        work.list_initial_access_tokens(window(1, 1), newest_first)
             .await
             .map(|listed| listed
                 .iter()
@@ -4561,6 +4708,11 @@ pub async fn check_registration_contract(app: &App) {
                 .collect::<Vec<_>>()),
         Ok(vec![0]),
         "a spent token stays until it is removed"
+    );
+    assert_eq!(
+        work.count_initial_access_tokens().await,
+        Ok(2),
+        "spent tokens are counted, as they are listed"
     );
     assert_eq!(work.delete_initial_access_token(older.id).await, Ok(true));
     assert_eq!(work.delete_initial_access_token(older.id).await, Ok(false));
@@ -4576,6 +4728,53 @@ pub async fn check_registration_contract(app: &App) {
             .is_err(),
         "a digest is kept once in its realm"
     );
+    drop(work);
+
+    // Either way by the instant they were made, and tokens made at one
+    // instant by identifier, ascending, whichever way the instant runs.
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let at_once = InitialAccessToken {
+        id: mint_id(app).expect("an identifier"),
+        ..newer.clone()
+    };
+    let earliest = InitialAccessToken {
+        id: mint_id(app).expect("an identifier"),
+        created_at: now - Duration::hours(1),
+        ..newer.clone()
+    };
+    for (token, digest) in [(&at_once, [20; 32]), (&earliest, [21; 32])] {
+        work.insert_initial_access_token(token, &digest)
+            .await
+            .expect("a token");
+    }
+    let tied = if newer.id < at_once.id {
+        [newer.id, at_once.id]
+    } else {
+        [at_once.id, newer.id]
+    };
+    let identified = |listed: Vec<InitialAccessToken>| -> Vec<uuid::Uuid> {
+        listed.iter().map(|token| token.id).collect()
+    };
+    let by_instant = InitialTokenOrder::CreatedAt;
+    assert_eq!(
+        work.list_initial_access_tokens(window(0, 10), by_instant(Ascending))
+            .await
+            .map(identified),
+        Ok(vec![earliest.id, tied[0], tied[1]])
+    );
+    assert_eq!(
+        work.list_initial_access_tokens(window(0, 10), by_instant(Descending))
+            .await
+            .map(identified),
+        Ok(vec![tied[0], tied[1], earliest.id])
+    );
+    assert_eq!(
+        work.list_initial_access_tokens(window(1, 1), by_instant(Descending))
+            .await
+            .map(identified),
+        Ok(vec![tied[1]])
+    );
+    assert_eq!(work.count_initial_access_tokens().await, Ok(3));
     drop(work);
 
     // Two clients that registered themselves, the second two days ago, and
@@ -4834,9 +5033,11 @@ pub async fn check_registration_contract(app: &App) {
     let mut work = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(work.read_realm_settings().await, Ok(None));
     assert_eq!(
-        work.list_initial_access_tokens(window(0, 10)).await,
+        work.list_initial_access_tokens(window(0, 10), newest_first)
+            .await,
         Ok(Vec::new())
     );
+    assert_eq!(work.count_initial_access_tokens().await, Ok(0));
     assert_eq!(work.count_live_initial_access_tokens(now).await, Ok(0));
     assert_eq!(
         work.spend_initial_access_token(&[5; 32], now).await,

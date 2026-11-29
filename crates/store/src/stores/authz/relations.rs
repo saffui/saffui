@@ -7,9 +7,11 @@ use saffui_core::authz::relations::{
     SubjectRef,
 };
 use saffui_core::authz::store::RelationStore;
+use saffui_core::clients::store::ListWindow;
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
 
+use crate::stores::read_count;
 use crate::work::PgUnitOfWork;
 
 /// The subject a row names. An empty member is the subject itself.
@@ -307,44 +309,60 @@ impl RelationStore for PgUnitOfWork {
     async fn list_relation_guards(
         &mut self,
         object_type: &str,
-        most: u32,
+        window: ListWindow,
     ) -> Result<Vec<String>, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        let most = i64::from(most);
+        let (max, first) = (i64::from(window.max), i64::from(window.first));
+        // The key ends on the client, compared byte for byte: the order is
+        // total, so a window neither repeats a row nor skips one.
         let rows = self
             .read_raw(
                 "SELECT client_id FROM relation_guards
                  WHERE tenant_id = $1 AND realm_id = $2 AND object_type = $3
                  ORDER BY client_id COLLATE \"C\"
-                 LIMIT $4",
-                &[&tenant, &realm, &object_type, &most],
+                 LIMIT $4 OFFSET $5",
+                &[&tenant, &realm, &object_type, &max, &first],
             )
             .await?;
         Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn count_relation_guards(&mut self, object_type: &str) -> Result<u64, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(
+                "SELECT count(*) FROM relation_guards
+                 WHERE tenant_id = $1 AND realm_id = $2 AND object_type = $3",
+                &[&tenant, &realm, &object_type],
+            )
+            .await?;
+        read_count(&rows, 0)
     }
 
     async fn list_relation_subjects(
         &mut self,
         object: &ObjectRef,
         relation: &str,
-        limit: u32,
+        window: ListWindow,
     ) -> Result<Vec<SubjectRef>, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        let limit = i64::from(limit);
+        let (max, first) = (i64::from(window.max), i64::from(window.first));
+        // The key ends on the three columns of the subject: the order is total.
         let rows = self
             .read_raw(
                 "SELECT subject_type, subject_id, subject_member FROM relation_tuples
                  WHERE tenant_id = $1 AND realm_id = $2 AND object_type = $3 AND object_id = $4
                    AND relation = $5
                  ORDER BY subject_type, subject_id, subject_member
-                 LIMIT $6",
+                 LIMIT $6 OFFSET $7",
                 &[
                     &tenant,
                     &realm,
                     &object.object_type,
                     &object.object_id,
                     &relation,
-                    &limit,
+                    &max,
+                    &first,
                 ],
             )
             .await?;
@@ -361,6 +379,29 @@ impl RelationStore for PgUnitOfWork {
                 }
             })
             .collect())
+    }
+
+    async fn count_relation_subjects(
+        &mut self,
+        object: &ObjectRef,
+        relation: &str,
+    ) -> Result<u64, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(
+                "SELECT count(*) FROM relation_tuples
+                 WHERE tenant_id = $1 AND realm_id = $2 AND object_type = $3 AND object_id = $4
+                   AND relation = $5",
+                &[
+                    &tenant,
+                    &realm,
+                    &object.object_type,
+                    &object.object_id,
+                    &relation,
+                ],
+            )
+            .await?;
+        read_count(&rows, 0)
     }
 }
 

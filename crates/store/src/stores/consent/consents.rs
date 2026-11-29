@@ -1,6 +1,7 @@
 //! Consents.
 
 use async_trait::async_trait;
+use saffui_core::clients::store::ListWindow;
 use saffui_core::consent::store::ConsentStore;
 use saffui_core::consent::{Allowance, Consent, ConsentHold, ConsentTerms, ListedConsent};
 use saffui_core::ports::storage::StorageError;
@@ -10,6 +11,7 @@ use crate::query::criteria::Criteria;
 use crate::query::ident::Column;
 use crate::query::select::Select;
 use crate::schema::consents;
+use crate::stores::read_count;
 use crate::work::PgUnitOfWork;
 
 const CONSENT: &[Column] = &[consents::SCOPES, consents::GRANTED_AT, consents::CLAIMS];
@@ -59,7 +61,8 @@ const ADD_CONSENT: &str = "
     RETURNING scopes, claims";
 
 /// Constant SQL: the name of each client is read with its consent, and the
-/// key of the table gives the order.
+/// key of the table gives the order. The key ends on the client: the order is
+/// total, so a window neither repeats a row nor skips one.
 const LIST_CONSENTS: &str = "
     SELECT consent.client_id, consent.scopes, consent.granted_at, client.name, consent.claims
     FROM consents AS consent
@@ -67,7 +70,12 @@ const LIST_CONSENTS: &str = "
         AND client.realm_id = consent.realm_id AND client.client_id = consent.client_id
     WHERE consent.tenant_id = $1 AND consent.realm_id = $2 AND consent.person_id = $3
     ORDER BY consent.client_id
-    LIMIT $4";
+    LIMIT $4 OFFSET $5";
+
+/// Constant SQL: a consent goes with its client, so each one counted is listed.
+const COUNT_CONSENTS: &str = "
+    SELECT count(*) FROM consents
+    WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3";
 
 #[async_trait]
 impl ConsentStore for PgUnitOfWork {
@@ -160,11 +168,12 @@ impl ConsentStore for PgUnitOfWork {
     async fn list_consents(
         &mut self,
         person: Uuid,
-        most: u32,
+        window: ListWindow,
     ) -> Result<Vec<ListedConsent>, StorageError> {
         let (tenant, realm) = self.scope_keys();
+        let (max, first) = (i64::from(window.max), i64::from(window.first));
         let rows = self
-            .read_raw(LIST_CONSENTS, &[&tenant, &realm, &person, &i64::from(most)])
+            .read_raw(LIST_CONSENTS, &[&tenant, &realm, &person, &max, &first])
             .await?;
         Ok(rows
             .iter()
@@ -179,6 +188,14 @@ impl ConsentStore for PgUnitOfWork {
                 client_name: row.get(3),
             })
             .collect())
+    }
+
+    async fn count_consents(&mut self, person: Uuid) -> Result<u64, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(COUNT_CONSENTS, &[&tenant, &realm, &person])
+            .await?;
+        read_count(&rows, 0)
     }
 
     async fn delete_consent(

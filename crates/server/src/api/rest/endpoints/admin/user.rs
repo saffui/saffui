@@ -1,5 +1,5 @@
 use actix_web::{HttpResponse, delete, get, post, put, web};
-use api::{Attributes, NewUser};
+use api::{AttributesView, ListParameters, NewAttributes, NewUser, NoParameters};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::authz::grants::{self, RoleHolder};
@@ -13,7 +13,10 @@ use saffui_core::login::unlock::unlock_person;
 use saffui_core::secret::Secret;
 
 use super::group::{read_identifiers, read_terms};
-use super::listing::{ListParameters, answer_page};
+use super::listing::{
+    answer_items, answer_page, bound_window, is_counted, read_order, refuse_order,
+    translate_person_order,
+};
 use super::views::{show_consent, show_grant, show_held_role, show_user};
 use crate::error::render_failure;
 use crate::extract::admin::Caller;
@@ -29,15 +32,16 @@ pub async fn list_users(
     parameters: web::Query<ListParameters>,
 ) -> HttpResponse {
     let listed = async {
-        let (window, cut) = parameters.bound()?;
-        let (persons, total) =
-            list_persons(&product, caller.scope, window, parameters.is_counted()).await?;
-        Ok::<_, Failure>((window, cut, persons, total))
+        let window = bound_window(&parameters)?;
+        let order = translate_person_order(read_order(&parameters)?);
+        let counted = is_counted(&parameters);
+        let (persons, total) = list_persons(&product, caller.scope, window, order, counted).await?;
+        Ok::<_, Failure>((window, persons, total))
     }
     .await;
     match listed {
-        Ok((window, cut, persons, total)) => {
-            answer_page(window, cut, persons.iter().map(show_user).collect(), total)
+        Ok((window, persons, total)) => {
+            answer_page(window, persons.iter().map(show_user).collect(), total)
         }
         Err(failure) => render_failure(&failure),
     }
@@ -150,7 +154,8 @@ pub async fn remove_keys(
     }
 }
 
-/// The roles a person holds now, and by which way.
+/// The roles a person holds now, and by which way: every one, a thousand at
+/// most, past which the list is refused, never cut.
 #[get(
     "/admin/v1/realms/{realm}/users/{person}/roles",
     wrap = "RequireCapability(Capability::RoleRead)"
@@ -159,16 +164,14 @@ pub async fn list_user_roles(
     caller: Caller,
     product: web::Data<Product>,
     path: web::Path<(String, String)>,
+    _parameters: web::Query<NoParameters>,
 ) -> HttpResponse {
     let (_realm, person) = path.into_inner();
     let Ok(person) = uuid::Uuid::parse_str(&person) else {
         return render_failure(&Failure::new(ErrorCode::PersonNotFound));
     };
     match grants::list_held_roles(&product, caller.scope, person).await {
-        Ok(held) => {
-            let items: Vec<api::HeldRoleView> = held.iter().map(show_held_role).collect();
-            HttpResponse::Ok().json(serde_json::json!({ "items": items }))
-        }
+        Ok(held) => answer_items(held.iter().map(show_held_role).collect()),
         Err(failure) => render_failure(&failure),
     }
 }
@@ -221,7 +224,7 @@ pub async fn revoke_user_role(
     }
 }
 
-/// What a person allowed the clients of the realm.
+/// What a person allowed the clients of the realm, a page at a time.
 #[get(
     "/admin/v1/realms/{realm}/users/{person}/consents",
     wrap = "RequireCapability(Capability::UserRead)"
@@ -230,15 +233,24 @@ pub async fn list_user_consents(
     caller: Caller,
     product: web::Data<Product>,
     path: web::Path<(String, String)>,
+    parameters: web::Query<ListParameters>,
 ) -> HttpResponse {
     let (_realm, person) = path.into_inner();
     let Ok(person) = uuid::Uuid::parse_str(&person) else {
         return render_failure(&Failure::new(ErrorCode::PersonNotFound));
     };
-    match list_person_consents(&product, &caller, person).await {
-        Ok(listed) => {
-            let items: Vec<api::ConsentView> = listed.iter().map(show_consent).collect();
-            HttpResponse::Ok().json(serde_json::json!({ "items": items }))
+    let listed = async {
+        let window = bound_window(&parameters)?;
+        refuse_order(&parameters)?;
+        let counted = is_counted(&parameters);
+        let (consents, total) =
+            list_person_consents(&product, &caller, person, window, counted).await?;
+        Ok::<_, Failure>((window, consents, total))
+    }
+    .await;
+    match listed {
+        Ok((window, consents, total)) => {
+            answer_page(window, consents.iter().map(show_consent).collect(), total)
         }
         Err(failure) => render_failure(&failure),
     }
@@ -280,7 +292,7 @@ pub async fn read_user_attributes(
         return render_failure(&Failure::new(ErrorCode::PersonNotFound));
     };
     match read_attributes(&product, &caller, person).await {
-        Ok(attributes) => HttpResponse::Ok().json(Attributes { attributes }),
+        Ok(attributes) => HttpResponse::Ok().json(AttributesView { attributes }),
         Err(failure) => render_failure(&failure),
     }
 }
@@ -295,7 +307,7 @@ pub async fn replace_user_attributes(
     caller: Caller,
     product: web::Data<Product>,
     path: web::Path<(String, String)>,
-    wanted: web::Json<Attributes>,
+    wanted: web::Json<NewAttributes>,
 ) -> HttpResponse {
     let (_realm, person) = path.into_inner();
     let Ok(person) = uuid::Uuid::parse_str(&person) else {

@@ -5,7 +5,9 @@
 
 use async_trait::async_trait;
 use saffui_core::clients::registration::InitialAccessToken;
-use saffui_core::clients::store::{ListWindow, RegistrationCounts, RegistrationStore};
+use saffui_core::clients::store::{
+    InitialTokenOrder, ListWindow, RegistrationCounts, RegistrationStore,
+};
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
@@ -17,6 +19,7 @@ use crate::query::insert::Insert;
 use crate::query::list_query::ListQuery;
 use crate::query::select::SortDirection;
 use crate::schema::{client_registrations, initial_access_tokens};
+use crate::stores::{read_count, translate_direction};
 use crate::work::PgUnitOfWork;
 
 /// What a list of initial access tokens reads: nothing of their digests.
@@ -84,12 +87,6 @@ const COUNT_REGISTRATIONS: &str = "
     SELECT count(*), count(*) FILTER (WHERE registered_at >= $3) FROM client_registrations
     WHERE tenant_id = $1 AND realm_id = $2";
 
-/// The count a statement read in `column` of its one row.
-fn read_count(rows: &[Row], column: usize) -> Result<u64, StorageError> {
-    let counted: i64 = rows.first().ok_or(StorageError::Failed)?.get(column);
-    u64::try_from(counted).map_err(|_| StorageError::Failed)
-}
-
 fn read_initial_token(row: &Row) -> Result<InitialAccessToken, StorageError> {
     let uses_left: i32 = row.get(1);
     Ok(InitialAccessToken {
@@ -101,12 +98,17 @@ fn read_initial_token(row: &Row) -> Result<InitialAccessToken, StorageError> {
     })
 }
 
-/// The newest first. The identifier breaks a tie: the order is total, so a
-/// window neither repeats a row nor skips one.
-fn order_initial_tokens(window: ListWindow) -> ListQuery {
-    ListQuery::new(window)
-        .sorted_by(initial_access_tokens::CREATED_AT, SortDirection::Descending)
-        .sorted_by(initial_access_tokens::TOKEN_ID, SortDirection::Ascending)
+/// In the order asked for. The identifier breaks a tie, ascending: the order
+/// is total, so a window neither repeats a row nor skips one.
+fn order_initial_tokens(window: ListWindow, order: InitialTokenOrder) -> ListQuery {
+    match order {
+        InitialTokenOrder::CreatedAt(direction) => ListQuery::new(window)
+            .sorted_by(
+                initial_access_tokens::CREATED_AT,
+                translate_direction(direction),
+            )
+            .sorted_by(initial_access_tokens::TOKEN_ID, SortDirection::Ascending),
+    }
 }
 
 #[async_trait]
@@ -148,14 +150,20 @@ impl RegistrationStore for PgUnitOfWork {
     async fn list_initial_access_tokens(
         &mut self,
         window: ListWindow,
+        order: InitialTokenOrder,
     ) -> Result<Vec<InitialAccessToken>, StorageError> {
-        let ordered = order_initial_tokens(window);
+        let ordered = order_initial_tokens(window, order);
         let page = ordered.select(initial_access_tokens::TABLE, INITIAL_TOKEN);
         self.read_all(&page)
             .await?
             .iter()
             .map(read_initial_token)
             .collect()
+    }
+
+    async fn count_initial_access_tokens(&mut self) -> Result<u64, StorageError> {
+        self.read_total(&ListQuery::count(initial_access_tokens::TABLE))
+            .await
     }
 
     async fn spend_initial_access_token(
@@ -287,5 +295,98 @@ impl RegistrationStore for PgUnitOfWork {
             registered: read_count(&rows, 0)?,
             since: read_count(&rows, 1)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgcore::migrate::EMBEDDED;
+    use pgcore::testkit::TestDatabase;
+    use saffui_core::clients::store::{InitialTokenOrder, ListDirection, ListWindow};
+
+    use super::{INITIAL_TOKEN, order_initial_tokens};
+    use crate::schema::initial_access_tokens;
+
+    /// Twenty thousand tokens of one realm, spent and kept: a page of them,
+    /// in either order and planned for any realm, is read through the index
+    /// of their making, in its order, never by a scan and a sort of the table.
+    #[tokio::test]
+    async fn a_page_of_initial_tokens_is_read_in_the_order_of_their_making_by_its_index() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let owner = database
+            .plan("saffui_owner")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let (tenant, realm) = (
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
+        );
+        let scoped = format!(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '{tenant}', true),
+                    set_config('saffui.realm', '{realm}', true);"
+        );
+        owner
+            .batch_execute(&format!(
+                "{scoped}
+                 INSERT INTO tenants VALUES ('{tenant}', 'acme', now());
+                 INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
+                 INSERT INTO initial_access_tokens
+                 SELECT '{tenant}', '{realm}', gen_random_uuid(), sha256(n::text::bytea), 0,
+                        now() - interval '1 day', now() - n * interval '1 minute', 'operator'
+                 FROM generate_series(1, 20000) n;
+                 COMMIT;
+                 ANALYZE initial_access_tokens;"
+            ))
+            .await
+            .expect("the tokens of a realm");
+
+        for direction in [ListDirection::Descending, ListDirection::Ascending] {
+            let ordered = order_initial_tokens(
+                ListWindow { first: 0, max: 100 },
+                InitialTokenOrder::CreatedAt(direction),
+            );
+            let page = ordered.select(initial_access_tokens::TABLE, INITIAL_TOKEN);
+            owner
+                .batch_execute(&format!(
+                    "{scoped}
+                     SET LOCAL plan_cache_mode = force_generic_plan;
+                     PREPARE page (uuid, uuid, bigint, bigint) AS {}",
+                    page.sql
+                ))
+                .await
+                .expect("a page, planned for any realm");
+            let plan = owner
+                .query(
+                    &format!("EXPLAIN (COSTS OFF) EXECUTE page ('{tenant}', '{realm}', 100, 0)"),
+                    &[],
+                )
+                .await
+                .expect("the plan of the page");
+            // A statement prepared outlives the transaction: it goes before the next.
+            owner
+                .batch_execute("ROLLBACK; DEALLOCATE page")
+                .await
+                .expect("a rollback");
+
+            let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("using initial_access_tokens_by_creation")),
+                "{direction:?}: {plan:#?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.contains("Seq Scan")),
+                "{direction:?}: {plan:#?}"
+            );
+            // In the order of the index: at most the tokens of one instant
+            // are sorted again by identifier, never the whole realm.
+            let sorted_whole = plan.iter().any(|line| {
+                let node = line.trim_start().trim_start_matches("->  ");
+                node.starts_with("Sort") && !node.starts_with("Sort Key")
+            });
+            assert!(!sorted_whole, "{direction:?}: {plan:#?}");
+        }
     }
 }

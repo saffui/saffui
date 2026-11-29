@@ -83,6 +83,7 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(60, "0060_require_pkce"),
     embed!(61, "0061_require_pkce_checked"),
     embed!(62, "0062_challenge_of_codes"),
+    embed!(63, "0063_initial_tokens_by_creation"),
 ];
 
 /// One numbered step of the schema, as SQL text.

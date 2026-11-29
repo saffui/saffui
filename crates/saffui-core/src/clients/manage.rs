@@ -6,7 +6,7 @@ use super::register::{
     ClientChecker, NewClient, check_new_client, keep_client_secret, make_client_secret,
     register_client,
 };
-use super::store::ListWindow;
+use super::store::{ClientOrder, ListWindow};
 use super::{Client, ClientAuthMethod};
 use crate::app::App;
 use crate::audit::EventKind;
@@ -21,8 +21,9 @@ use crate::secret::Secret;
 use crate::tenancy::RealmScope;
 use crate::tenancy::resolve::resolve_realm;
 
-/// Lists the clients of a realm, and counts them when asked. The count is
-/// read by the unit of work that reads the page: both see one state.
+/// Lists the clients of a realm in the order asked for, and counts them when
+/// asked. The count is read by the unit of work that reads the page: both
+/// see one state.
 ///
 /// # Errors
 ///
@@ -31,10 +32,15 @@ pub async fn list_clients(
     app: &App,
     scope: RealmScope,
     window: ListWindow,
+    order: ClientOrder,
     counted: bool,
 ) -> Result<(Vec<Client>, Option<u64>), Failure> {
     let mut work = app.storage.begin_snapshot(scope).await?;
-    let clients = work.list_clients(window).await?;
+    let clients = if window.is_empty() {
+        Vec::new()
+    } else {
+        work.list_clients(window, order).await?
+    };
     let total = if counted {
         Some(work.count_clients().await?)
     } else {

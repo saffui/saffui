@@ -13,6 +13,7 @@ mod headers;
 mod health;
 mod introspect;
 mod keys;
+mod lists;
 mod login;
 mod logout;
 mod problems;

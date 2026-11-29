@@ -1,6 +1,7 @@
 //! A handler of the administration plane that declares no capability would
 //! have no guard in front of it. This reads the sources: every verb macro
-//! under `endpoints/admin` carries the guard and the capability it requires.
+//! under `endpoints/admin` carries the guard and the capability it requires,
+//! and mounts its handler under the version of the plane and a realm.
 
 use std::fs;
 use std::path::Path;
@@ -56,6 +57,66 @@ fn every_handler_of_the_administration_plane_declares_the_capability_it_requires
         seen >= 2,
         "the scan found {seen} handlers: it reads nothing"
     );
+}
+
+/// The path a verb macro mounts its handler at: its first string.
+fn read_mounted_path(written: &str) -> Option<&str> {
+    let (_, after) = written.split_once('"')?;
+    Some(after.split_once('"')?.0)
+}
+
+/// A route of the plane outside its version and its realm would be a
+/// contract nobody wrote: a break to come once the version is declared stable.
+#[test]
+fn every_handler_of_the_administration_plane_is_mounted_under_its_version_and_its_realm() {
+    const PREFIX: &str = "/admin/v1/realms/{realm}";
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/rest/endpoints/admin");
+    let mut seen = 0;
+    for entry in fs::read_dir(&folder).expect("the admin endpoints exist") {
+        let path = entry.expect("a readable entry").path();
+        let source = fs::read_to_string(&path).expect("a readable source");
+        for (name, written) in collect_handlers(&source) {
+            seen += 1;
+            let mounted = read_mounted_path(&written);
+            assert!(
+                mounted.is_some_and(
+                    |mounted| mounted == PREFIX || mounted.starts_with(&format!("{PREFIX}/"))
+                ),
+                "{}: {name} is mounted at {mounted:?}",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        seen >= 2,
+        "the scan found {seen} handlers: it reads nothing"
+    );
+}
+
+#[test]
+fn a_mounted_path_is_read_from_a_macro_written_on_one_line_or_several() {
+    assert_eq!(
+        read_mounted_path(
+            r#"#[get("/admin/v1/realms/{realm}", wrap = "RequireCapability(Capability::RealmRead)")]"#
+        ),
+        Some("/admin/v1/realms/{realm}")
+    );
+    let handlers = collect_handlers(
+        r#"
+#[get(
+    "/admin/v2/realms/{realm}/clients",
+    wrap = "RequireCapability(Capability::ClientRead)"
+)]
+pub async fn list_clients(caller: Caller) -> HttpResponse {
+}
+"#,
+    );
+    assert_eq!(
+        read_mounted_path(&handlers[0].1),
+        Some("/admin/v2/realms/{realm}/clients"),
+        "a route of another version is seen as one"
+    );
+    assert_eq!(read_mounted_path("#[get(realm)]"), None);
 }
 
 #[test]

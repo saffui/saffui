@@ -7,6 +7,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::admin::AdminCaller;
+use super::store::{GroupOrder, RoleOrder};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
@@ -122,7 +123,8 @@ pub async fn create_role(
     Ok(role)
 }
 
-/// Lists the roles of a realm and of its clients, and counts them when asked.
+/// Lists the roles of a realm and of its clients in the order asked for, and
+/// counts them when asked, in one snapshot.
 ///
 /// # Errors
 ///
@@ -131,10 +133,15 @@ pub async fn list_roles(
     app: &App,
     scope: RealmScope,
     window: ListWindow,
+    order: RoleOrder,
     counted: bool,
 ) -> Result<(Vec<Role>, Option<u64>), Failure> {
-    let mut work = app.storage.begin(scope).await?;
-    let roles = work.list_roles(window).await?;
+    let mut work = app.storage.begin_snapshot(scope).await?;
+    let roles = if window.is_empty() {
+        Vec::new()
+    } else {
+        work.list_roles(window, order).await?
+    };
     let total = if counted {
         Some(work.count_roles().await?)
     } else {
@@ -205,7 +212,8 @@ pub async fn create_group(
     Ok(group)
 }
 
-/// Lists the groups of a realm, and counts them when asked.
+/// Lists the groups of a realm in the order asked for, and counts them when
+/// asked, in one snapshot.
 ///
 /// # Errors
 ///
@@ -214,10 +222,15 @@ pub async fn list_groups(
     app: &App,
     scope: RealmScope,
     window: ListWindow,
+    order: GroupOrder,
     counted: bool,
 ) -> Result<(Vec<Group>, Option<u64>), Failure> {
-    let mut work = app.storage.begin(scope).await?;
-    let groups = work.list_groups(window).await?;
+    let mut work = app.storage.begin_snapshot(scope).await?;
+    let groups = if window.is_empty() {
+        Vec::new()
+    } else {
+        work.list_groups(window, order).await?
+    };
     let total = if counted {
         Some(work.count_groups().await?)
     } else {
@@ -257,7 +270,8 @@ mod tests {
     };
     use crate::authz::admin::AdminCaller;
     use crate::authz::capability::Capability;
-    use crate::clients::store::ListWindow;
+    use crate::authz::store::{GroupOrder, RoleOrder};
+    use crate::clients::store::{ListDirection, ListWindow};
     use crate::error::ErrorCode;
     use crate::oidc::scenario::Scenario;
     use crate::testkit::drive::complete;
@@ -359,15 +373,37 @@ mod tests {
             make_role(&scenario, &caller, name, None).expect("a role");
         }
         let window = ListWindow { first: 1, max: 1 };
+        let list = |window, order, counted| {
+            complete(list_roles(
+                &scenario.app,
+                scenario.scope,
+                window,
+                order,
+                counted,
+            ))
+            .expect("a page")
+        };
+        let names = |page: &[super::Role]| -> Vec<String> {
+            page.iter().map(|role| role.name.clone()).collect()
+        };
 
-        let (page, total) =
-            complete(list_roles(&scenario.app, scenario.scope, window, true)).expect("a page");
-        let (_, uncounted) =
-            complete(list_roles(&scenario.app, scenario.scope, window, false)).expect("a page");
+        let snapshots = scenario.storage.count_snapshots();
+        let (page, total) = list(window, RoleOrder::default(), true);
+        assert_eq!(
+            scenario.storage.count_snapshots(),
+            snapshots + 1,
+            "the page and its total, in one snapshot"
+        );
+        let (_, uncounted) = list(window, RoleOrder::default(), false);
+        let (backwards, _) = list(
+            ListWindow { first: 0, max: 10 },
+            RoleOrder::Name(ListDirection::Descending),
+            false,
+        );
 
-        let names: Vec<&str> = page.iter().map(|role| role.name.as_str()).collect();
-        assert_eq!(names, ["reader"]);
+        assert_eq!(names(&page), ["reader"]);
         assert_eq!((total, uncounted), (Some(3), None));
+        assert_eq!(names(&backwards), ["writer", "reader", "auditor"]);
     }
 
     #[test]
@@ -411,8 +447,20 @@ mod tests {
         );
 
         let window = ListWindow { first: 0, max: 10 };
-        let (groups, total) =
-            complete(list_groups(&scenario.app, scenario.scope, window, true)).expect("a page");
+        let snapshots = scenario.storage.count_snapshots();
+        let (groups, total) = complete(list_groups(
+            &scenario.app,
+            scenario.scope,
+            window,
+            GroupOrder::default(),
+            true,
+        ))
+        .expect("a page");
+        assert_eq!(
+            scenario.storage.count_snapshots(),
+            snapshots + 1,
+            "the page and its total, in one snapshot"
+        );
         let names: Vec<&str> = groups.iter().map(|group| group.name.as_str()).collect();
         assert_eq!(names, ["day-shift", "night-shift"]);
         assert_eq!(total, Some(2));

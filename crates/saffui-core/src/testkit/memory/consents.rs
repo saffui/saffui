@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::MemoryUnitOfWork;
+use crate::clients::store::ListWindow;
 use crate::consent::store::ConsentStore;
 use crate::consent::{Allowance, Consent, ConsentHold, ConsentTerms, ListedConsent};
 use crate::ports::storage::StorageError;
@@ -32,6 +33,29 @@ impl MemoryUnitOfWork {
         self.working
             .consents
             .get(&self.key_consent(person, client_id))
+    }
+
+    /// The consents of a person with the names of their clients, by client,
+    /// byte for byte: as a database made under C orders them, as the tests' is.
+    fn read_listed_consents(&self, person: Uuid) -> Vec<ListedConsent> {
+        let realm = self.scope.realm().as_uuid();
+        let clients = self
+            .working
+            .clients
+            .get(&realm)
+            .map_or(&[][..], Vec::as_slice);
+        self.working
+            .consents
+            .iter()
+            .filter(|((of_realm, of_person, _), _)| *of_realm == realm && *of_person == person)
+            .filter_map(|((.., client_id), consent)| {
+                let client = clients.iter().find(|known| known.client_id == *client_id)?;
+                Some(ListedConsent {
+                    consent: consent.clone(),
+                    client_name: client.name.clone(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -96,29 +120,19 @@ impl ConsentStore for MemoryUnitOfWork {
     async fn list_consents(
         &mut self,
         person: Uuid,
-        most: u32,
+        window: ListWindow,
     ) -> Result<Vec<ListedConsent>, StorageError> {
-        let realm = self.scope.realm().as_uuid();
-        let clients = self
-            .working
-            .clients
-            .get(&realm)
-            .cloned()
-            .unwrap_or_default();
+        self.reads.pages.fetch_add(1, Ordering::Relaxed);
         Ok(self
-            .working
-            .consents
-            .iter()
-            .filter(|((of_realm, of_person, _), _)| *of_realm == realm && *of_person == person)
-            .filter_map(|((.., client_id), consent)| {
-                let client = clients.iter().find(|known| known.client_id == *client_id)?;
-                Some(ListedConsent {
-                    consent: consent.clone(),
-                    client_name: client.name.clone(),
-                })
-            })
-            .take(usize::try_from(most).unwrap_or(usize::MAX))
+            .read_listed_consents(person)
+            .into_iter()
+            .skip(usize::try_from(window.first).unwrap_or(usize::MAX))
+            .take(usize::try_from(window.max).unwrap_or(usize::MAX))
             .collect())
+    }
+
+    async fn count_consents(&mut self, person: Uuid) -> Result<u64, StorageError> {
+        u64::try_from(self.read_listed_consents(person).len()).map_err(|_| StorageError::Failed)
     }
 
     async fn delete_consent(

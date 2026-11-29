@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::MemoryUnitOfWork;
+use super::{MemoryUnitOfWork, orient_ordering};
 use crate::authz::grants::{HeldRole, Membership, RoleGrant, RoleHolder};
 use crate::authz::policy::Policy;
 use crate::authz::relations::{
@@ -13,7 +13,7 @@ use crate::authz::relations::{
     SubjectRef,
 };
 use crate::authz::roles::{Group, Role};
-use crate::authz::store::{PolicyStore, RelationStore, RoleStore};
+use crate::authz::store::{GroupOrder, PolicyStore, RelationStore, RoleOrder, RoleStore};
 use crate::clients::store::ListWindow;
 use crate::ports::storage::StorageError;
 
@@ -46,6 +46,24 @@ fn is_of_kinds(tuple: &RelationTuple, kinds: &[AdmittedRelation]) -> bool {
 impl MemoryUnitOfWork {
     fn realm(&self) -> Uuid {
         self.scope.realm().as_uuid()
+    }
+
+    /// The clients that guard a type, in no order.
+    fn read_relation_guards(&self, object_type: &str) -> Vec<String> {
+        read_realm(&self.working.relation_guards, self.realm())
+            .iter()
+            .filter(|(known_type, _)| known_type == object_type)
+            .map(|(_, client)| client.clone())
+            .collect()
+    }
+
+    /// The subjects a relation of an object names, in no order.
+    fn read_relation_subjects(&self, object: &ObjectRef, relation: &str) -> Vec<SubjectRef> {
+        read_realm(&self.working.relations, self.realm())
+            .iter()
+            .filter(|tuple| tuple.object == *object && tuple.relation == relation)
+            .map(|tuple| tuple.subject.clone())
+            .collect()
     }
 }
 
@@ -81,9 +99,17 @@ impl RoleStore for MemoryUnitOfWork {
             .collect())
     }
 
-    async fn list_roles(&mut self, window: ListWindow) -> Result<Vec<Role>, StorageError> {
+    async fn list_roles(
+        &mut self,
+        window: ListWindow,
+        order: RoleOrder,
+    ) -> Result<Vec<Role>, StorageError> {
+        self.reads.pages.fetch_add(1, Ordering::Relaxed);
         let mut roles = read_realm(&self.working.roles, self.realm()).to_vec();
-        roles.sort_by(|left, right| (&left.name, left.id).cmp(&(&right.name, right.id)));
+        let RoleOrder::Name(direction) = order;
+        roles.sort_by(|left, right| {
+            orient_ordering(left.name.cmp(&right.name), direction).then(left.id.cmp(&right.id))
+        });
         Ok(cut_window(roles, window))
     }
 
@@ -136,9 +162,15 @@ impl RoleStore for MemoryUnitOfWork {
             .collect())
     }
 
-    async fn list_groups(&mut self, window: ListWindow) -> Result<Vec<Group>, StorageError> {
+    async fn list_groups(
+        &mut self,
+        window: ListWindow,
+        order: GroupOrder,
+    ) -> Result<Vec<Group>, StorageError> {
+        self.reads.pages.fetch_add(1, Ordering::Relaxed);
         let mut groups = read_realm(&self.working.groups, self.realm()).to_vec();
-        groups.sort_by(|left, right| left.name.cmp(&right.name));
+        let GroupOrder::Name(direction) = order;
+        groups.sort_by(|left, right| orient_ordering(left.name.cmp(&right.name), direction));
         Ok(cut_window(groups, window))
     }
 
@@ -433,32 +465,36 @@ impl RelationStore for MemoryUnitOfWork {
     async fn list_relation_guards(
         &mut self,
         object_type: &str,
-        most: u32,
+        window: ListWindow,
     ) -> Result<Vec<String>, StorageError> {
-        let mut clients: Vec<String> = read_realm(&self.working.relation_guards, self.realm())
-            .iter()
-            .filter(|(known_type, _)| known_type == object_type)
-            .map(|(_, client)| client.clone())
-            .collect();
+        self.reads.pages.fetch_add(1, Ordering::Relaxed);
+        let mut clients = self.read_relation_guards(object_type);
         clients.sort();
-        clients.truncate(usize::try_from(most).unwrap_or(usize::MAX));
-        Ok(clients)
+        Ok(cut_window(clients, window))
+    }
+
+    async fn count_relation_guards(&mut self, object_type: &str) -> Result<u64, StorageError> {
+        count(&self.read_relation_guards(object_type))
     }
 
     async fn list_relation_subjects(
         &mut self,
         object: &ObjectRef,
         relation: &str,
-        limit: u32,
+        window: ListWindow,
     ) -> Result<Vec<SubjectRef>, StorageError> {
-        let mut subjects: Vec<SubjectRef> = read_realm(&self.working.relations, self.realm())
-            .iter()
-            .filter(|tuple| tuple.object == *object && tuple.relation == relation)
-            .map(|tuple| tuple.subject.clone())
-            .collect();
+        self.reads.pages.fetch_add(1, Ordering::Relaxed);
+        let mut subjects = self.read_relation_subjects(object, relation);
         subjects.sort();
-        subjects.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        Ok(subjects)
+        Ok(cut_window(subjects, window))
+    }
+
+    async fn count_relation_subjects(
+        &mut self,
+        object: &ObjectRef,
+        relation: &str,
+    ) -> Result<u64, StorageError> {
+        count(&self.read_relation_subjects(object, relation))
     }
 }
 

@@ -8,7 +8,8 @@ use crate::authz::capability::Capability;
 use crate::ports::storage::StorageError;
 
 /// A window on a list: where it starts and how many rows it holds at most.
-/// Built by [`ListWindow::bound`], which holds the ceilings.
+/// A window read from a request comes from [`ListWindow::bound`] alone, which
+/// holds the ceilings; a reader of the core bounds its own by `bound_by_core`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListWindow {
     pub first: u32,
@@ -20,21 +21,65 @@ impl ListWindow {
     pub const MAX_CEILING: u32 = 500;
     pub const FIRST_CEILING: u32 = 100_000;
 
-    /// Bounds what a caller asked for. A page larger than the ceiling is cut
-    /// to it, and the second value says so. An offset past its ceiling has
-    /// no answer: `None`.
+    /// Bounds what a caller asked for. A page larger than the ceiling is
+    /// lowered to it, as the window answered says. An offset past its
+    /// ceiling has no answer: `None`.
     #[must_use]
-    pub fn bound(first: Option<u32>, max: Option<u32>) -> Option<(Self, bool)> {
+    pub fn bound(first: Option<u32>, max: Option<u32>) -> Option<Self> {
         let first = first.unwrap_or(0);
         if first > Self::FIRST_CEILING {
             return None;
         }
-        let asked = max.unwrap_or(Self::DEFAULT_MAX);
-        let window = Self {
+        Some(Self {
             first,
-            max: asked.min(Self::MAX_CEILING),
-        };
-        Some((window, asked > Self::MAX_CEILING))
+            max: max.unwrap_or(Self::DEFAULT_MAX).min(Self::MAX_CEILING),
+        })
+    }
+
+    /// The first `max` rows of a list, as a reader of the core bounds them
+    /// itself, past the ceiling of a page if it must: never for a request.
+    #[must_use]
+    pub(crate) const fn bound_by_core(max: u32) -> Self {
+        Self { first: 0, max }
+    }
+
+    /// Whether the window holds no row: a page of it is read by no statement.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.max == 0
+    }
+}
+
+/// Which way a list runs. Rows that tie on what it runs by are ordered by
+/// their identifier, ascending, whichever way it runs: the order is total,
+/// so a window neither repeats a row nor skips one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListDirection {
+    Ascending,
+    Descending,
+}
+
+/// How a list of clients runs: unasked, by identifier, ascending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientOrder {
+    ClientId(ListDirection),
+}
+
+impl Default for ClientOrder {
+    fn default() -> Self {
+        Self::ClientId(ListDirection::Ascending)
+    }
+}
+
+/// How a list of initial access tokens runs: unasked, the newest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialTokenOrder {
+    CreatedAt(ListDirection),
+}
+
+impl Default for InitialTokenOrder {
+    fn default() -> Self {
+        Self::CreatedAt(ListDirection::Descending)
     }
 }
 
@@ -81,8 +126,12 @@ pub trait ClientStore {
         client_id: &str,
     ) -> Result<Option<(Client, KeptProof)>, StorageError>;
 
-    /// The clients of the realm in the order of their identifiers, within the window.
-    async fn list_clients(&mut self, window: ListWindow) -> Result<Vec<Client>, StorageError>;
+    /// The clients of the realm in the order asked for, within the window.
+    async fn list_clients(
+        &mut self,
+        window: ListWindow,
+        order: ClientOrder,
+    ) -> Result<Vec<Client>, StorageError>;
 
     /// How many clients the realm has. Asked for, never computed by default.
     async fn count_clients(&mut self) -> Result<u64, StorageError>;
@@ -160,12 +209,17 @@ pub trait RegistrationStore {
         now: OffsetDateTime,
     ) -> Result<u64, StorageError>;
 
-    /// The initial access tokens of the realm, newest first, within the
-    /// window, without their digests.
+    /// The initial access tokens of the realm in the order asked for, within
+    /// the window, without their digests.
     async fn list_initial_access_tokens(
         &mut self,
         window: ListWindow,
+        order: InitialTokenOrder,
     ) -> Result<Vec<InitialAccessToken>, StorageError>;
+
+    /// How many initial access tokens the realm has, spent and expired ones
+    /// included. Nothing is taken.
+    async fn count_initial_access_tokens(&mut self) -> Result<u64, StorageError>;
 
     /// Spends one use of the token of that digest, if it has one left and
     /// has not expired at `now`, in one statement: of two uses of its last
@@ -252,27 +306,41 @@ pub struct RegistrationCounts {
 
 #[cfg(test)]
 mod tests {
-    use super::ListWindow;
+    use super::{ClientOrder, InitialTokenOrder, ListDirection, ListWindow};
 
     #[test]
-    fn a_window_defaults_to_100_rows_and_is_cut_to_500_with_a_word_about_it() {
+    fn a_window_defaults_to_100_rows_and_is_lowered_to_500() {
         assert_eq!(
             ListWindow::bound(None, None),
-            Some((ListWindow { first: 0, max: 100 }, false))
+            Some(ListWindow { first: 0, max: 100 })
         );
         assert_eq!(
             ListWindow::bound(Some(40), Some(500)),
-            Some((
-                ListWindow {
-                    first: 40,
-                    max: 500
-                },
-                false
-            ))
+            Some(ListWindow {
+                first: 40,
+                max: 500
+            })
         );
         assert_eq!(
             ListWindow::bound(None, Some(501)),
-            Some((ListWindow { first: 0, max: 500 }, true))
+            Some(ListWindow { first: 0, max: 500 })
+        );
+        assert_eq!(
+            ListWindow::bound(None, Some(0)),
+            Some(ListWindow { first: 0, max: 0 }),
+            "no row, for a count alone"
+        );
+    }
+
+    #[test]
+    fn clients_run_by_identifier_and_initial_tokens_newest_first_unless_asked_otherwise() {
+        assert_eq!(
+            ClientOrder::default(),
+            ClientOrder::ClientId(ListDirection::Ascending)
+        );
+        assert_eq!(
+            InitialTokenOrder::default(),
+            InitialTokenOrder::CreatedAt(ListDirection::Descending)
         );
     }
 
@@ -280,5 +348,151 @@ mod tests {
     fn an_offset_past_100000_has_no_answer() {
         assert!(ListWindow::bound(Some(100_000), None).is_some());
         assert_eq!(ListWindow::bound(Some(100_001), None), None);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one row of each list, then each list read once"
+    )]
+    fn a_window_of_no_row_reads_no_page_of_any_list_and_counts_it_when_asked() {
+        use crate::authz::capability::Capability;
+        use crate::authz::relations::{
+            ObjectRef, RelationTuple, SubjectRef, list_relation_guards, list_relation_subjects,
+        };
+        use crate::authz::roles::{Group, Role, list_groups, list_roles};
+        use crate::authz::store::{GroupOrder, RoleOrder};
+        use crate::clients::manage::list_clients;
+        use crate::clients::registration::{InitialAccessToken, list_initial_access_tokens};
+        use crate::consent::Consent;
+        use crate::consent::manage::list_person_consents;
+        use crate::directory::list::list_persons;
+        use crate::directory::store::PersonOrder;
+        use crate::ids::mint_id;
+        use crate::oidc::scenario::Scenario;
+        use crate::testkit::drive::complete;
+
+        let scenario = Scenario::start();
+        let operator = scenario.name_operator(&[Capability::RealmWrite]);
+        let (app, scope, now, ada) = (
+            &scenario.app,
+            scenario.scope,
+            scenario.app.now(),
+            scenario.find_ada(),
+        );
+        let object = |object_type: &str, object_id: &str| ObjectRef {
+            object_type: object_type.to_owned(),
+            object_id: object_id.to_owned(),
+        };
+        complete(async {
+            let mut work = app.storage.begin(scope).await.expect("a unit of work");
+            let identify = || mint_id(app).expect("an identifier");
+            let role = Role {
+                id: identify(),
+                client_id: None,
+                name: "admin".to_owned(),
+                description: None,
+                created_at: now,
+            };
+            let group = Group {
+                id: identify(),
+                name: "finance".to_owned(),
+                description: None,
+                created_at: now,
+            };
+            let token = InitialAccessToken {
+                id: identify(),
+                uses_left: 1,
+                expires_at: now,
+                created_at: now,
+                created_by: "operator".to_owned(),
+            };
+            let consent = Consent {
+                person: ada,
+                client_id: "webapp".to_owned(),
+                scopes: vec!["openid".to_owned()],
+                claims: Vec::new(),
+                granted_at: now,
+            };
+            let reader = RelationTuple {
+                object: object("document", "q3"),
+                relation: "reader".to_owned(),
+                subject: SubjectRef {
+                    object: object("user", "ada"),
+                    member: None,
+                },
+            };
+            assert_eq!(work.insert_role(&role).await, Ok(true));
+            assert_eq!(work.insert_group(&group).await, Ok(true));
+            work.insert_initial_access_token(&token, &[1; 32])
+                .await
+                .expect("a token");
+            work.add_consent(&consent).await.expect("a consent");
+            assert_eq!(
+                work.insert_relation_guard("document", "webapp", now).await,
+                Ok(true)
+            );
+            assert_eq!(work.insert_relation(&reader, now).await, Ok(true));
+            work.commit().await.expect("a commit");
+        });
+        let none = ListWindow::bound(None, Some(0)).expect("a window of no row");
+        let pages = scenario.storage.count_page_reads();
+
+        let totals = complete(async {
+            let read = |listed: usize, total| {
+                assert_eq!(listed, 0, "no row");
+                total
+            };
+            [
+                list_clients(app, scope, none, ClientOrder::default(), true)
+                    .await
+                    .map(|(listed, total)| read(listed.len(), total)),
+                list_persons(app, scope, none, PersonOrder::default(), true)
+                    .await
+                    .map(|(listed, total)| read(listed.len(), total)),
+                list_roles(app, scope, none, RoleOrder::default(), true)
+                    .await
+                    .map(|(listed, total)| read(listed.len(), total)),
+                list_groups(app, scope, none, GroupOrder::default(), true)
+                    .await
+                    .map(|(listed, total)| read(listed.len(), total)),
+                list_initial_access_tokens(
+                    app,
+                    &operator,
+                    none,
+                    InitialTokenOrder::default(),
+                    true,
+                )
+                .await
+                .map(|(listed, total)| read(listed.len(), total)),
+                list_person_consents(app, &operator, ada, none, true)
+                    .await
+                    .map(|(listed, total)| read(listed.len(), total)),
+                list_relation_guards(app, scope, "document", none, true)
+                    .await
+                    .map(|(listed, total)| read(listed.len(), total)),
+                list_relation_subjects(app, scope, &object("document", "q3"), "reader", none, true)
+                    .await
+                    .map(|(listed, total)| read(listed.len(), total)),
+            ]
+        });
+
+        // Clients: `webapp`, `billing` and `operator`.
+        let counted = [3, 1, 1, 1, 1, 1, 1, 1].map(|total| Ok(Some(total)));
+        assert_eq!(totals, counted, "each total, read alone");
+        assert_eq!(scenario.storage.count_page_reads(), pages, "and no page");
+        let uncounted = complete(list_roles(app, scope, none, RoleOrder::default(), false));
+        assert_eq!(
+            uncounted.map(|(_, total)| total),
+            Ok(None),
+            "nothing is read for nothing asked"
+        );
+        let one = ListWindow { first: 0, max: 1 };
+        complete(list_roles(app, scope, one, RoleOrder::default(), false)).expect("a page");
+        assert_eq!(
+            scenario.storage.count_page_reads(),
+            pages + 1,
+            "a window of a row reads its page"
+        );
     }
 }

@@ -528,6 +528,12 @@ async fn an_administrator_reads_what_a_person_allowed_and_a_writer_of_people_wit
 
     let listed = call(&product, Method::GET, &listing, Some(&reader), None).await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(
+        (listed.body["first"].clone(), listed.body["max"].clone()),
+        (serde_json::json!(0), serde_json::json!(100)),
+        "a page of the window: {}",
+        listed.body
+    );
     assert_eq!(listed.body["items"][0]["client_id"], "partner");
     assert_eq!(
         listed.body["items"][0]["scopes"],

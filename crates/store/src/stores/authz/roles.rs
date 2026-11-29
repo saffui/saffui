@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use saffui_core::authz::grants::{HeldRole, Membership, RoleGrant, RoleHolder};
 use saffui_core::authz::roles::{Group, Role};
-use saffui_core::authz::store::RoleStore;
+use saffui_core::authz::store::{GroupOrder, RoleOrder, RoleStore};
 use saffui_core::clients::store::ListWindow;
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
@@ -18,6 +18,7 @@ use crate::query::ident::Column;
 use crate::query::list_query::ListQuery;
 use crate::query::select::{Select, SortDirection};
 use crate::schema::{groups, roles};
+use crate::stores::translate_direction;
 use crate::work::PgUnitOfWork;
 
 const ROLE: &[Column] = &[
@@ -51,20 +52,6 @@ fn read_group_row(row: &Row) -> Group {
         name: row.get(1),
         description: row.get(2),
         created_at: row.get(3),
-    }
-}
-
-impl PgUnitOfWork {
-    async fn read_total(
-        &mut self,
-        total: &crate::query::bind::Built<'_>,
-    ) -> Result<u64, StorageError> {
-        let counted: i64 = self
-            .read_one(total)
-            .await?
-            .ok_or(StorageError::Failed)?
-            .get(0);
-        u64::try_from(counted).map_err(|_| StorageError::Failed)
     }
 }
 
@@ -112,11 +99,18 @@ impl RoleStore for PgUnitOfWork {
         Ok(rows.iter().map(read_role_row).collect())
     }
 
-    async fn list_roles(&mut self, window: ListWindow) -> Result<Vec<Role>, StorageError> {
-        // A name is unique per client only: the identifier closes the order.
-        let query = ListQuery::new(window)
-            .sorted_by(roles::NAME, SortDirection::Ascending)
-            .sorted_by(roles::ROLE_ID, SortDirection::Ascending);
+    async fn list_roles(
+        &mut self,
+        window: ListWindow,
+        order: RoleOrder,
+    ) -> Result<Vec<Role>, StorageError> {
+        // A name is unique per client only: the identifier closes the order,
+        // ascending whichever way the name runs.
+        let query = match order {
+            RoleOrder::Name(direction) => ListQuery::new(window)
+                .sorted_by(roles::NAME, translate_direction(direction))
+                .sorted_by(roles::ROLE_ID, SortDirection::Ascending),
+        };
         let page = query.select(roles::TABLE, ROLE);
         Ok(self
             .read_all(&page)
@@ -180,9 +174,17 @@ impl RoleStore for PgUnitOfWork {
         Ok(rows.iter().map(read_group_row).collect())
     }
 
-    async fn list_groups(&mut self, window: ListWindow) -> Result<Vec<Group>, StorageError> {
+    async fn list_groups(
+        &mut self,
+        window: ListWindow,
+        order: GroupOrder,
+    ) -> Result<Vec<Group>, StorageError> {
         // The name is unique in the realm: the order is total.
-        let query = ListQuery::new(window).sorted_by(groups::NAME, SortDirection::Ascending);
+        let query = match order {
+            GroupOrder::Name(direction) => {
+                ListQuery::new(window).sorted_by(groups::NAME, translate_direction(direction))
+            }
+        };
         let page = query.select(groups::TABLE, GROUP);
         Ok(self
             .read_all(&page)

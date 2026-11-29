@@ -1,7 +1,7 @@
 //! The mappers of a client: what its tokens say beyond their scopes.
 
 use actix_web::{HttpResponse, delete, get, post, web};
-use api::NewMapper;
+use api::{NewMapper, NoParameters};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::claims::manage::{self, create_mapper};
@@ -9,11 +9,13 @@ use saffui_core::claims::{self, ClaimTarget, MapperKind};
 use saffui_core::error::{ErrorCode, Failure};
 use uuid::Uuid;
 
+use super::listing::answer_items;
 use super::views::show_mapper;
 use crate::error::render_failure;
 use crate::extract::admin::Caller;
 use crate::middleware::admin_guard::RequireCapability;
 
+/// Every mapper of a client, fifty at most.
 #[get(
     "/admin/v1/realms/{realm}/clients/{client}/mappers",
     wrap = "RequireCapability(Capability::ClientRead)"
@@ -22,13 +24,11 @@ pub async fn list_mappers(
     caller: Caller,
     product: web::Data<Product>,
     path: web::Path<(String, String)>,
+    _parameters: web::Query<NoParameters>,
 ) -> HttpResponse {
     let (_realm, client_id) = path.into_inner();
     match manage::list_mappers(&product, caller.scope, &client_id).await {
-        Ok(mappers) => {
-            let items: Vec<api::MapperView> = mappers.iter().map(show_mapper).collect();
-            HttpResponse::Ok().json(serde_json::json!({ "items": items }))
-        }
+        Ok(mappers) => answer_items(mappers.iter().map(show_mapper).collect()),
         Err(failure) => render_failure(&failure),
     }
 }

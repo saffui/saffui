@@ -139,6 +139,95 @@ fn an_operator_administers_its_realm_and_a_client_it_created_does_not() {
 }
 
 #[test]
+fn an_operator_reads_a_list_in_the_order_it_asks_and_one_that_grows_page_after_page() {
+    let database = database::create_database(EMBEDDED);
+    let secret = bootstrap_with_administrator(&database);
+    let node = node::Node::start(support::saffui_command(), &database);
+    let token = get_token(&node, "operator", &secret);
+    let read_items = |answer: &http::Answer| -> Vec<serde_json::Value> {
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        read_json(&answer.body)["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| panic!("items: {}", answer.body))
+    };
+
+    for client_id in ["zeta", "alpha"] {
+        let wanted = json!({ "client_id": client_id }).to_string();
+        let created = call(
+            &node,
+            "POST",
+            "/admin/v1/realms/acme/clients",
+            Some(&token),
+            &wanted,
+        );
+        assert_eq!(created.status, 201, "{}", created.body);
+    }
+    let sorted = call(
+        &node,
+        "GET",
+        "/admin/v1/realms/acme/clients?sort=client_id:desc",
+        Some(&token),
+        "",
+    );
+    let named: Vec<serde_json::Value> = read_items(&sorted)
+        .iter()
+        .map(|client| client["client_id"].clone())
+        .collect();
+    assert_eq!(named, [json!("zeta"), json!("operator"), json!("alpha")]);
+
+    let schema = json!({
+        "source": "definition user {}\ndefinition document {\n  relation reader: user\n}"
+    })
+    .to_string();
+    let written = call(
+        &node,
+        "PUT",
+        "/admin/v1/realms/acme/relations/schema",
+        Some(&token),
+        &schema,
+    );
+    assert_eq!(written.status, 200, "{}", written.body);
+    for reader in ["ada", "bob", "eve"] {
+        let kept = call(
+            &node,
+            "PUT",
+            &format!("/admin/v1/realms/acme/relations/document:q3/reader/user:{reader}"),
+            Some(&token),
+            "",
+        );
+        assert_eq!(kept.status, 204, "{}", kept.body);
+    }
+    let mut readers = Vec::new();
+    for first in [0, 2] {
+        let page = call(
+            &node,
+            "GET",
+            &format!(
+                "/admin/v1/realms/acme/relations/document:q3/reader?first={first}&max=2&count=true"
+            ),
+            Some(&token),
+            "",
+        );
+        assert_eq!(read_json(&page.body)["total"], 3, "{}", page.body);
+        readers.extend(read_items(&page));
+    }
+    assert_eq!(
+        readers,
+        [json!("user:ada"), json!("user:bob"), json!("user:eve")]
+    );
+    let refused = call(
+        &node,
+        "GET",
+        "/admin/v1/realms/acme/relations/document:q3/reader?page=2",
+        Some(&token),
+        "",
+    );
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(read_json(&refused.body)["code"], "platform.request_invalid");
+}
+
+#[test]
 fn a_refusal_over_the_network_is_a_problem_and_repeats_nothing_that_was_sent() {
     let database = database::create_database(EMBEDDED);
     let secret = bootstrap_with_administrator(&database);

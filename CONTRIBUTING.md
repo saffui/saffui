@@ -42,6 +42,11 @@ against. `scripts/dev-postgres.sh gen-schema` writes
 `crates/store/src/schema/generated.rs` from a database the migrations
 built, and `--check` fails when the committed file differs from it.
 
+Describe a route of the administration plane that you add or change in
+`crates/gen-openapi/src/operations.rs`; then, as after a change to a type
+of `crates/api`, `cargo run -p gen-openapi` writes `crates/api/openapi.json`
+again, and `cargo test` fails while the committed file differs from it.
+
 Run the five commands before you push. `unsafe` code is forbidden and
 clippy's pedantic lints are enabled across the workspace, except in the
 crypto crate, a fork kept as it is: it reaches the C API of OpenSSL where

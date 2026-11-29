@@ -138,7 +138,7 @@ pub async fn resume_person_codes(
     "/admin/v1/realms/{realm}/users/{person}/security-keys",
     wrap = "RequireCapability(Capability::UserWrite)"
 )]
-pub async fn remove_keys(
+pub async fn remove_user_security_keys(
     caller: Caller,
     product: web::Data<Product>,
     path: web::Path<(String, String)>,

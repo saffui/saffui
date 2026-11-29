@@ -1,0 +1,21 @@
+[package]
+name = "gen-openapi"
+description = "A development tool: writes the OpenAPI description of the administration API from the types of the api crate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Never `server` nor `saffui-core`: the description is drawn from the
+# contract alone, and the server's tests compare its routes to it.
+[dependencies]
+api = { workspace = true, features = ["openapi"] }
+serde_json.workspace = true
+utoipa.workspace = true
+# Never called: it holds the derive of utoipa, which asks for any 6.x, at one release.
+utoipa-gen.workspace = true
+
+[lints]
+workspace = true

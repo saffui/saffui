@@ -8,9 +8,15 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The schemas of the description, derived from these types. Only gen-openapi
+# turns it on: the binary built by itself (`-p saffui`) never compiles utoipa.
+openapi = ["dep:utoipa"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+utoipa = { workspace = true, optional = true }
 
 [lints]
 workspace = true

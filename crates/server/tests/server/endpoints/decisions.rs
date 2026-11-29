@@ -201,9 +201,9 @@ async fn a_schema_at_its_bound_is_read_whole_and_one_past_it_is_told_its_fault()
     let answer = put(padded(limit)).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     let answer = put(padded(limit + 1)).await;
-    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
-        answer.body["code"], "platform.request_invalid",
+        answer.body["code"], "platform.request_too_large",
         "a body past what a schema at its bound needs is not read"
     );
 

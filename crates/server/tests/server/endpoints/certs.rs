@@ -1,5 +1,6 @@
 use actix_web::http::StatusCode;
 use actix_web::{App, test, web};
+use api::PROBLEM_TYPE_BASE;
 use saffui_core::tenancy::realm::{NewRealm, provision_first_realm};
 use saffui_core::testkit::memory::MemoryStorage;
 use serde_json::{Value, json};
@@ -49,9 +50,11 @@ async fn an_unknown_realm_has_no_keys_to_show() {
     assert_eq!(
         body,
         json!({
+            "type": format!("{PROBLEM_TYPE_BASE}realm.not_found"),
+            "title": "No such realm.",
+            "status": 404,
             "code": "realm.not_found",
             "error_code": 100,
-            "message": "No such realm.",
         })
     );
 }

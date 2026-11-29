@@ -3,7 +3,6 @@
 //! `type:id` or `type:id#member`.
 
 use actix_web::dev::JsonBody;
-use actix_web::http::StatusCode;
 use actix_web::{HttpRequest, HttpResponse, delete, get, put, web};
 use api::{NewRelationSchema, RelationSchemaView, SchemaFaultView};
 use saffui_core::app::App as Product;
@@ -14,22 +13,10 @@ use saffui_core::authz::relations::{
 };
 use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::instant::write_instant;
-use serde::Serialize;
 
-use crate::error::render_failure;
+use crate::error::{render_failure, render_schema_faults, render_unreadable_json};
 use crate::extract::admin::Caller;
 use crate::middleware::admin_guard::RequireCapability;
-
-#[derive(Serialize)]
-struct FaultsBody {
-    code: &'static str,
-    error_code: u32,
-    message: &'static str,
-    faults: Vec<SchemaFaultView>,
-    /// How many faults past those told: absent when every one is.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    faults_not_shown: Option<usize>,
-}
 
 #[get(
     "/admin/v1/realms/{realm}/relations/schema",
@@ -75,31 +62,25 @@ pub async fn write_schema(
     let read = JsonBody::<NewRelationSchema>::new(&request, &mut payload, None, true)
         .limit(SCHEMA_BODY_LIMIT)
         .await;
-    let Ok(wanted) = read else {
-        return render_failure(&ErrorCode::RequestInvalid.into());
+    let wanted = match read {
+        Ok(wanted) => wanted,
+        Err(unreadable) => return render_unreadable_json(&unreadable, &request),
     };
     match relations::write_relation_schema(&product, &caller, &wanted.source).await {
         Ok((compiled, removed)) => HttpResponse::Ok().json(serde_json::json!({
             "relations_removed": removed,
             "types": compiled.types.keys().collect::<Vec<_>>(),
         })),
-        // The faults are the answer: an administrator reads them to mend the schema.
         Err(SchemaRefusal::Faults(faults)) => {
-            let code = ErrorCode::RelationSchemaInvalid;
-            HttpResponse::build(StatusCode::BAD_REQUEST).json(FaultsBody {
-                code: code.slug(),
-                error_code: code.number(),
-                message: code.message(),
-                faults: faults
-                    .shown
-                    .into_iter()
-                    .map(|fault| SchemaFaultView {
-                        line: fault.line,
-                        message: fault.message,
-                    })
-                    .collect(),
-                faults_not_shown: (faults.not_shown > 0).then_some(faults.not_shown),
-            })
+            let shown = faults
+                .shown
+                .into_iter()
+                .map(|fault| SchemaFaultView {
+                    line: fault.line,
+                    message: fault.message,
+                })
+                .collect();
+            render_schema_faults(shown, faults.not_shown)
         }
         Err(SchemaRefusal::Failed(failure)) => render_failure(&failure),
     }

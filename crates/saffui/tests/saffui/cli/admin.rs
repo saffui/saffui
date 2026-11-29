@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::process::Output;
 use std::thread;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -135,6 +136,104 @@ fn an_operator_administers_its_realm_and_a_client_it_created_does_not() {
     // Realm, its two keys, operator, its token, the client it created, that
     // client's token.
     assert_eq!(report["events"], 7);
+}
+
+#[test]
+fn a_refusal_over_the_network_is_a_problem_and_repeats_nothing_that_was_sent() {
+    let database = database::create_database(EMBEDDED);
+    let secret = bootstrap_with_administrator(&database);
+    let node = node::Node::start(support::saffui_command(), &database);
+    let token = get_token(&node, "operator", &secret);
+    let type_of = |code: &str| format!("{}{code}", api::PROBLEM_TYPE_BASE);
+
+    let anonymous = call(&node, "GET", "/admin/v1/realms/acme", None, "");
+    assert_eq!(anonymous.status, 401);
+    assert_eq!(
+        http::read_header(&anonymous, "content-type"),
+        Some("application/problem+json"),
+        "{}",
+        anonymous.head
+    );
+    let problem = read_json(&anonymous.body);
+    assert_eq!(problem["type"], type_of("auth.admin_authentication_failed"));
+    assert_eq!(problem["status"], 401);
+
+    // A value sent where a list is read: the parser repeats it in its text.
+    let misplaced = "misplaced-value-7f3a9c";
+    let mistaken = json!({ "client_id": "billing", "scopes": misplaced }).to_string();
+    let refused = call(
+        &node,
+        "POST",
+        "/admin/v1/realms/acme/clients",
+        Some(&token),
+        &mistaken,
+    );
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        read_json(&refused.body)["type"],
+        type_of("platform.request_invalid")
+    );
+    assert!(!refused.body.contains(misplaced), "{}", refused.body);
+    let told = node
+        .wait_for_journal_line(&["a JSON body could not be read"], Duration::from_secs(10))
+        .expect("the journal says where the body stopped reading");
+    assert!(
+        told.contains("category=Data") && told.contains("line=1"),
+        "{told}"
+    );
+    assert_eq!(
+        node.wait_for_journal_line(&[misplaced], Duration::ZERO),
+        None,
+        "the journal repeats nothing that was sent"
+    );
+}
+
+#[test]
+fn an_unreadable_body_is_journaled_under_its_realm_and_route_for_an_administrator_alone() {
+    let database = database::create_database(EMBEDDED);
+    let secret = bootstrap_with_administrator(&database);
+    let node = node::Node::start(support::saffui_command(), &database);
+    let token = get_token(&node, "operator", &secret);
+    let unreadable = "a JSON body could not be read";
+
+    // The Basic scheme is there, and not yet proven, when the body is read.
+    let unproven = [("Authorization", "Basic eDp5"), JSON];
+    for body in [r#"{"x":1}"#, "{"].repeat(10) {
+        let answer = http::send_request(
+            node.data,
+            "POST",
+            "/realms/acme/authz/decide",
+            &unproven,
+            body,
+        )
+        .expect("an answer");
+        assert_eq!(answer.status, 400, "{}", answer.body);
+        assert_eq!(read_json(&answer.body)["error"], "invalid_request");
+    }
+    let refused = call(
+        &node,
+        "POST",
+        "/admin/v1/realms/acme/clients",
+        Some(&token),
+        r#"{"x":1}"#,
+    );
+    assert_eq!(refused.status, 400, "{}", refused.body);
+
+    // Once the line of the last request is read, those of the requests before it are too.
+    let told = node
+        .wait_for_journal_line(&[unreadable, r#"realm="acme""#], Duration::from_secs(10))
+        .expect("the journal names the realm of the administrator");
+    for said in [
+        r#"route="/admin/v1/realms/{realm}/clients""#,
+        "category=Data",
+    ] {
+        assert!(told.contains(said), "{said} in {told}");
+    }
+    assert_eq!(
+        node.count_journal_lines(&[unreadable]),
+        1,
+        "a caller nobody admitted wrote to the journal"
+    );
 }
 
 #[test]

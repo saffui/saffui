@@ -1,25 +1,31 @@
-//! The one place a refusal of the core becomes a response. The code of the
-//! catalog is the only source of the status and of the message: the detail
-//! goes to the journal and never leaves.
+//! Where a refusal of the core becomes the body of a response, the hosted
+//! pages aside: a page refuses with a page of its own, or with no body when
+//! it cannot be drawn, when an answer cannot be sent to the client, or when a
+//! logout is posted from another site. The code of the catalog is the only
+//! source of the status and of the title: the detail goes to the journal and
+//! never leaves. A refusal that OAuth or the registration of clients writes
+//! is told in their words; any other refusal of the data plane, a query
+//! string a page cannot read included, is a problem (RFC 9457).
 
+use actix_web::error::{InternalError, JsonPayloadError, QueryPayloadError};
 use actix_web::http::StatusCode;
 use actix_web::http::header::{CACHE_CONTROL, PRAGMA, WWW_AUTHENTICATE};
-use actix_web::{HttpRequest, HttpResponse};
+use actix_web::{HttpMessage, HttpRequest, HttpResponse, HttpResponseBuilder};
+use api::{Problem, ProblemWithFaults, SchemaFaultView};
+use saffui_core::authz::admin::AdminCaller;
 use saffui_core::error::{ErrorCode, ErrorKind, Failure};
 use saffui_core::oidc::errors::{OAuthError, OAuthFailure};
 use saffui_core::oidc::registration::{RegistrationError, RegistrationFailure};
 use serde::Serialize;
 
-#[derive(Serialize)]
-struct ErrorBody {
-    code: &'static str,
-    error_code: u32,
-    message: &'static str,
-}
+/// The media type of a problem (RFC 9457, section 3).
+const PROBLEM_MEDIA_TYPE: &str = "application/problem+json";
 
 fn choose_status(kind: ErrorKind) -> StatusCode {
     match kind {
         ErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        ErrorKind::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        ErrorKind::MediaTypeUnsupported => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         ErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
         ErrorKind::Forbidden => StatusCode::FORBIDDEN,
         ErrorKind::NotFound => StatusCode::NOT_FOUND,
@@ -58,38 +64,116 @@ fn journal_failure(failure: &Failure) {
     }
 }
 
-/// Renders a refusal in the dialect of the administration plane.
-pub(crate) fn render_failure(failure: &Failure) -> HttpResponse {
-    let kind = failure.code.kind();
-    journal_failure(failure);
-    let mut response = HttpResponse::build(choose_status(kind));
-    // A caller that was not authenticated is told which scheme to come back with.
-    if kind == ErrorKind::Unauthenticated {
+/// The problem a code is told in, and the status it is sent with, the one
+/// its `status` says.
+fn describe_problem(code: ErrorCode) -> (StatusCode, Problem) {
+    let status = choose_status(code.kind());
+    let problem = Problem::new(code.slug(), code.number(), code.message(), status.as_u16());
+    (status, problem)
+}
+
+/// Begins the answer of a problem: its status, its media type, and the
+/// scheme a caller that was not authenticated is told to come back with.
+fn begin_problem(code: ErrorCode, status: StatusCode) -> HttpResponseBuilder {
+    let mut response = HttpResponse::build(status);
+    // Before the body is written: `json` keeps a media type already set.
+    response.content_type(PROBLEM_MEDIA_TYPE);
+    if code.kind() == ErrorKind::Unauthenticated {
         response.insert_header((WWW_AUTHENTICATE, "Bearer"));
     }
-    response.json(ErrorBody {
-        code: failure.code.slug(),
-        error_code: failure.code.number(),
-        message: failure.code.message(),
+    response
+}
+
+/// Renders a refusal as a problem.
+pub(crate) fn render_failure(failure: &Failure) -> HttpResponse {
+    journal_failure(failure);
+    let (status, problem) = describe_problem(failure.code);
+    begin_problem(failure.code, status).json(problem)
+}
+
+/// Renders a schema of relations refused for its faults: the faults are the
+/// answer, an administrator reads them to mend the schema.
+pub(crate) fn render_schema_faults(faults: Vec<SchemaFaultView>, not_shown: usize) -> HttpResponse {
+    let code = ErrorCode::RelationSchemaInvalid;
+    let (status, problem) = describe_problem(code);
+    begin_problem(code, status).json(ProblemWithFaults {
+        problem,
+        faults,
+        faults_not_shown: (not_shown > 0).then_some(not_shown),
     })
 }
 
-/// A JSON body that cannot be read, in the dialect of the administration plane.
-pub(crate) fn refuse_unreadable_json(
-    error: actix_web::error::JsonPayloadError,
-    _request: &HttpRequest,
-) -> actix_web::Error {
-    let refusal = render_failure(&saffui_core::error::ErrorCode::RequestInvalid.into());
-    actix_web::error::InternalError::from_response(error, refusal).into()
+/// The code a JSON body that cannot be read is refused with: HTTP has a
+/// status of its own for a body too large and for one in another media type.
+fn choose_json_refusal(error: &JsonPayloadError) -> ErrorCode {
+    match error {
+        JsonPayloadError::OverflowKnownLength { .. } | JsonPayloadError::Overflow { .. } => {
+            ErrorCode::RequestTooLarge
+        }
+        JsonPayloadError::ContentType => ErrorCode::MediaTypeUnsupported,
+        // A variant the framework adds later is a request that is wrong, as any other.
+        _ => ErrorCode::RequestInvalid,
+    }
 }
 
-/// A query string that cannot be read, in the dialect of the administration plane.
+/// Tells the journal where the body of an administrator the guard let
+/// through stopped reading as JSON, under its realm and its route, never
+/// what it said: the text of the error can repeat a value sent. Nothing is
+/// told of another caller: a line anyone can cause would fill the journal.
+fn journal_unreadable_json(error: &JsonPayloadError, request: &HttpRequest) {
+    let extensions = request.extensions();
+    let (JsonPayloadError::Deserialize(cause), Some(caller)) =
+        (error, extensions.get::<AdminCaller>())
+    else {
+        return;
+    };
+    tracing::info!(
+        realm = caller.realm.as_str(),
+        route = request.match_pattern(),
+        category = ?cause.classify(),
+        line = cause.line(),
+        column = cause.column(),
+        "a JSON body could not be read"
+    );
+}
+
+/// Renders a JSON body that cannot be read.
+pub(crate) fn render_unreadable_json(
+    error: &JsonPayloadError,
+    request: &HttpRequest,
+) -> HttpResponse {
+    journal_unreadable_json(error, request);
+    render_failure(&choose_json_refusal(error).into())
+}
+
+/// A JSON body that cannot be read, on the data plane. The error is not
+/// kept behind the answer: its text can repeat what was sent.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the framework hands an error handler its error by value"
+)]
+pub(crate) fn refuse_unreadable_json(
+    error: JsonPayloadError,
+    request: &HttpRequest,
+) -> actix_web::Error {
+    let refusal = render_unreadable_json(&error, request);
+    InternalError::from_response("a JSON body that cannot be read", refusal).into()
+}
+
+/// A query string that cannot be read, on the data plane. The error is not
+/// kept behind the answer: its text can repeat what was sent.
 pub(crate) fn refuse_unreadable_query(
-    error: actix_web::error::QueryPayloadError,
+    _error: QueryPayloadError,
     _request: &HttpRequest,
 ) -> actix_web::Error {
-    let refusal = render_failure(&saffui_core::error::ErrorCode::RequestInvalid.into());
-    actix_web::error::InternalError::from_response(error, refusal).into()
+    let refusal = render_failure(&ErrorCode::RequestInvalid.into());
+    InternalError::from_response("a query string that cannot be read", refusal).into()
+}
+
+/// What the data plane answers for a path it serves nothing at, or a
+/// method it does not serve there.
+pub(crate) async fn refuse_unknown_route() -> HttpResponse {
+    render_failure(&ErrorCode::RouteUnknown.into())
 }
 
 #[derive(Serialize)]
@@ -154,9 +238,41 @@ pub(crate) fn render_registration_failure(failure: &RegistrationFailure) -> Http
 
 #[cfg(test)]
 mod tests {
+    use api::PROBLEM_TYPE_BASE;
     use saffui_core::error::ErrorCode;
 
-    use super::{Journaled, choose_journaling};
+    use super::{Journaled, choose_journaling, describe_problem};
+
+    #[test]
+    fn every_code_of_the_catalog_is_a_problem_typed_by_its_code_under_the_base() {
+        for code in ErrorCode::ALL {
+            let (status, problem) = describe_problem(code);
+
+            assert_eq!(
+                problem.problem_type,
+                format!("{PROBLEM_TYPE_BASE}{}", code.slug()),
+                "{code:?}"
+            );
+            assert_eq!(problem.status, status.as_u16(), "{code:?}");
+            assert_eq!(
+                (
+                    problem.code.as_str(),
+                    problem.error_code,
+                    problem.title.as_str()
+                ),
+                (code.slug(), code.number(), code.message()),
+                "{code:?}"
+            );
+            // Written into the type as it is: nothing in it needs escaping in a URI.
+            assert!(
+                code.slug()
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || b"._".contains(&byte)),
+                "{}",
+                code.slug()
+            );
+        }
+    }
 
     #[test]
     fn a_failure_of_the_service_is_an_error_a_bound_a_client_meets_a_warning() {

@@ -99,9 +99,10 @@ impl From<Failure> for RegistrationFailure {
                 ErrorKind::Forbidden => RegistrationError::AccessDenied,
                 ErrorKind::Unavailable => RegistrationError::TemporarilyUnavailable,
                 ErrorKind::Internal | ErrorKind::Conflict => RegistrationError::ServerError,
-                ErrorKind::Invalid | ErrorKind::NotFound => {
-                    RegistrationError::InvalidClientMetadata
-                }
+                ErrorKind::Invalid
+                | ErrorKind::TooLarge
+                | ErrorKind::MediaTypeUnsupported
+                | ErrorKind::NotFound => RegistrationError::InvalidClientMetadata,
             },
         };
         Self { error, cause }

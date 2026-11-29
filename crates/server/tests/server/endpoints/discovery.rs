@@ -1,5 +1,6 @@
 use actix_web::http::StatusCode;
 use actix_web::{App, test, web};
+use api::PROBLEM_TYPE_BASE;
 use saffui_core::ports::storage::StorageUnavailable;
 use saffui_core::tenancy::realm::{NewRealm, provision_first_realm};
 use saffui_core::testkit::memory::MemoryStorage;
@@ -50,9 +51,11 @@ async fn an_unknown_realm_a_malformed_name_and_a_disabled_realm_answer_the_same_
         .expect("a realm");
     storage.disable_realm("acme");
     let not_found = json!({
+        "type": format!("{PROBLEM_TYPE_BASE}realm.not_found"),
+        "title": "No such realm.",
+        "status": 404,
         "code": "realm.not_found",
         "error_code": 100,
-        "message": "No such realm.",
     });
 
     for realm in ["nobody", "Not%20A%20Name", "acme"] {
@@ -74,9 +77,11 @@ async fn a_storage_that_is_down_answers_503_and_says_nothing_of_the_cause() {
     assert_eq!(
         body,
         json!({
+            "type": format!("{PROBLEM_TYPE_BASE}platform.storage_unavailable"),
+            "title": "The service is temporarily unavailable.",
+            "status": 503,
             "code": "platform.storage_unavailable",
             "error_code": 2,
-            "message": "The service is temporarily unavailable.",
         })
     );
 }

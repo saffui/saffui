@@ -11,6 +11,10 @@ use crate::ports::storage::StorageError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
     Invalid,
+    /// The request is larger than what is read of it.
+    TooLarge,
+    /// The request is in a media type that is not read.
+    MediaTypeUnsupported,
     /// The caller did not prove who it is.
     Unauthenticated,
     /// The caller proved who it is, and is not allowed this.
@@ -34,6 +38,9 @@ pub enum ErrorCode {
     CryptoUnavailable = 5,
     RequestInvalid = 6,
     ListOffsetTooLarge = 7,
+    RequestTooLarge = 8,
+    MediaTypeUnsupported = 9,
+    RouteUnknown = 10,
     RealmNotFound = 100,
     RealmNameInvalid = 101,
     RealmNameTaken = 102,
@@ -130,6 +137,114 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Every code of the catalog, once, for a test that holds a rule of each.
+    #[cfg(feature = "testkit")]
+    pub const ALL: [Self; 103] = [
+        Self::Internal,
+        Self::StorageUnavailable,
+        Self::Conflict,
+        Self::RandomUnavailable,
+        Self::CryptoUnavailable,
+        Self::RequestInvalid,
+        Self::ListOffsetTooLarge,
+        Self::RequestTooLarge,
+        Self::MediaTypeUnsupported,
+        Self::RouteUnknown,
+        Self::RealmNotFound,
+        Self::RealmNameInvalid,
+        Self::RealmNameTaken,
+        Self::UsernameInvalid,
+        Self::UsernameTaken,
+        Self::EmailInvalid,
+        Self::EmailTaken,
+        Self::DisplayNameInvalid,
+        Self::PasswordUnacceptable,
+        Self::ClientAuthenticationFailed,
+        Self::ClientIdentifierInvalid,
+        Self::ClientIdentifierTaken,
+        Self::ClientNameInvalid,
+        Self::ScopeInvalid,
+        Self::ScopeNotAllowed,
+        Self::GrantNotAllowed,
+        Self::GrantTypeUnsupported,
+        Self::ClientNotFound,
+        Self::PersonNotFound,
+        Self::CapabilityUnknown,
+        Self::RedirectUriInvalid,
+        Self::RedirectUriMismatch,
+        Self::TokenInvalid,
+        Self::GrantInvalid,
+        Self::TokenScopeInsufficient,
+        Self::TokenTypeUnsupported,
+        Self::AdminAuthenticationFailed,
+        Self::CapabilityMissing,
+        Self::SignInFailed,
+        Self::HashingBusy,
+        Self::AuthorizationRequestExpired,
+        Self::SignInRequestsTooFrequent,
+        Self::SessionRequired,
+        Self::AuthenticatorAlreadyEnrolled,
+        Self::CodeRejected,
+        Self::SecondFactorProofRequired,
+        Self::AuthenticatorNotFound,
+        Self::KeyRejected,
+        Self::SecurityKeysNotServed,
+        Self::ConsentNotFound,
+        Self::ConsentPageOutdated,
+        Self::SecurityKeyNotFound,
+        Self::TenantNameInvalid,
+        Self::RoleNameInvalid,
+        Self::RoleNameTaken,
+        Self::RoleNotFound,
+        Self::GroupNameInvalid,
+        Self::GroupNameTaken,
+        Self::GroupNotFound,
+        Self::RoleTextInvalid,
+        Self::GrantPeriodInvalid,
+        Self::RoleGrantNotFound,
+        Self::MembershipNotFound,
+        Self::HeldTooMany,
+        Self::RelationSchemaInvalid,
+        Self::RelationInvalid,
+        Self::RelationNotFound,
+        Self::PolicyInvalid,
+        Self::PolicyNameTaken,
+        Self::PolicyNotFound,
+        Self::ResourceTypeTaken,
+        Self::NamedByPolicy,
+        Self::AttributesInvalid,
+        Self::MapperInvalid,
+        Self::MapperNameTaken,
+        Self::MapperNotFound,
+        Self::MapperLimitReached,
+        Self::MapperOverlaps,
+        Self::ClientJwksInvalid,
+        Self::AuthMethodInvalid,
+        Self::ClientHasNoSecret,
+        Self::ClaimsTooLarge,
+        Self::KeyNotFound,
+        Self::KeyStillActive,
+        Self::KeyAlgorithmUnavailable,
+        Self::AlgorithmUnknown,
+        Self::SigningKeyLimitReached,
+        Self::KeyMakingBusy,
+        Self::RealmSettingsInvalid,
+        Self::RegistrationClosed,
+        Self::RegistrationTokenInvalid,
+        Self::ClientMetadataInvalid,
+        Self::SoftwareStatementRefused,
+        Self::RegistrationQuotaReached,
+        Self::RegistrationsTooFrequent,
+        Self::InitialTokenNotFound,
+        Self::RegistrationBudgetSpent,
+        Self::InitialTokenLimitReached,
+        Self::RegistrationNotFound,
+        Self::RegistrationChangesSpent,
+        Self::ResponseTypesInvalid,
+        Self::AnswerPostedToDeployment,
+        Self::RequestObjectInvalid,
+    ];
+
     #[must_use]
     pub fn number(self) -> u32 {
         self as u32
@@ -169,6 +284,7 @@ impl ErrorCode {
             | Self::ConsentPageOutdated
             | Self::ClientHasNoSecret => ErrorKind::Conflict,
             Self::RealmNotFound
+            | Self::RouteUnknown
             | Self::ClientNotFound
             | Self::PersonNotFound
             | Self::AuthenticatorNotFound
@@ -239,6 +355,8 @@ impl ErrorCode {
             | Self::AnswerPostedToDeployment
             | Self::RequestObjectInvalid
             | Self::AuthMethodInvalid => ErrorKind::Invalid,
+            Self::RequestTooLarge => ErrorKind::TooLarge,
+            Self::MediaTypeUnsupported => ErrorKind::MediaTypeUnsupported,
         }
     }
 
@@ -254,6 +372,9 @@ impl ErrorCode {
             Self::CryptoUnavailable => "platform.crypto_unavailable",
             Self::RequestInvalid => "platform.request_invalid",
             Self::ListOffsetTooLarge => "platform.list_offset_too_large",
+            Self::RequestTooLarge => "platform.request_too_large",
+            Self::MediaTypeUnsupported => "platform.media_type_unsupported",
+            Self::RouteUnknown => "platform.route_unknown",
             Self::RealmNotFound => "realm.not_found",
             Self::RealmNameInvalid => "realm.name_invalid",
             Self::RealmNameTaken => "realm.name_taken",
@@ -416,6 +537,9 @@ impl ErrorCode {
             Self::GrantNotAllowed => "The client is not allowed this grant.",
             Self::GrantTypeUnsupported => "This grant type is not supported.",
             Self::ListOffsetTooLarge => "A list starts at 100000 at the latest: narrow it instead.",
+            Self::RequestTooLarge => "The body is larger than this endpoint reads.",
+            Self::MediaTypeUnsupported => "The body is not in a media type this endpoint reads.",
+            Self::RouteUnknown => "Nothing answers this method at this path.",
             Self::ClientNotFound => "No such client.",
             Self::PersonNotFound => "No such person.",
             Self::CapabilityUnknown => "A capability that was asked for does not exist.",
@@ -595,121 +719,18 @@ mod tests {
 
     use super::ErrorCode;
 
-    const ALL: [ErrorCode; 100] = [
-        ErrorCode::Internal,
-        ErrorCode::StorageUnavailable,
-        ErrorCode::Conflict,
-        ErrorCode::RandomUnavailable,
-        ErrorCode::CryptoUnavailable,
-        ErrorCode::RequestInvalid,
-        ErrorCode::ListOffsetTooLarge,
-        ErrorCode::RealmNotFound,
-        ErrorCode::RealmNameInvalid,
-        ErrorCode::RealmNameTaken,
-        ErrorCode::UsernameInvalid,
-        ErrorCode::UsernameTaken,
-        ErrorCode::EmailInvalid,
-        ErrorCode::EmailTaken,
-        ErrorCode::DisplayNameInvalid,
-        ErrorCode::PasswordUnacceptable,
-        ErrorCode::ClientAuthenticationFailed,
-        ErrorCode::ClientIdentifierInvalid,
-        ErrorCode::ClientIdentifierTaken,
-        ErrorCode::ClientNameInvalid,
-        ErrorCode::ScopeInvalid,
-        ErrorCode::ScopeNotAllowed,
-        ErrorCode::GrantNotAllowed,
-        ErrorCode::GrantTypeUnsupported,
-        ErrorCode::ClientNotFound,
-        ErrorCode::PersonNotFound,
-        ErrorCode::CapabilityUnknown,
-        ErrorCode::RedirectUriInvalid,
-        ErrorCode::RedirectUriMismatch,
-        ErrorCode::TokenInvalid,
-        ErrorCode::GrantInvalid,
-        ErrorCode::TokenScopeInsufficient,
-        ErrorCode::TokenTypeUnsupported,
-        ErrorCode::AdminAuthenticationFailed,
-        ErrorCode::CapabilityMissing,
-        ErrorCode::SignInFailed,
-        ErrorCode::HashingBusy,
-        ErrorCode::AuthorizationRequestExpired,
-        ErrorCode::SignInRequestsTooFrequent,
-        ErrorCode::SessionRequired,
-        ErrorCode::AuthenticatorAlreadyEnrolled,
-        ErrorCode::CodeRejected,
-        ErrorCode::SecondFactorProofRequired,
-        ErrorCode::AuthenticatorNotFound,
-        ErrorCode::KeyRejected,
-        ErrorCode::SecurityKeysNotServed,
-        ErrorCode::ConsentNotFound,
-        ErrorCode::ConsentPageOutdated,
-        ErrorCode::SecurityKeyNotFound,
-        ErrorCode::TenantNameInvalid,
-        ErrorCode::RoleNameInvalid,
-        ErrorCode::RoleNameTaken,
-        ErrorCode::RoleNotFound,
-        ErrorCode::GroupNameInvalid,
-        ErrorCode::GroupNameTaken,
-        ErrorCode::GroupNotFound,
-        ErrorCode::RoleTextInvalid,
-        ErrorCode::GrantPeriodInvalid,
-        ErrorCode::RoleGrantNotFound,
-        ErrorCode::MembershipNotFound,
-        ErrorCode::HeldTooMany,
-        ErrorCode::RelationSchemaInvalid,
-        ErrorCode::RelationInvalid,
-        ErrorCode::RelationNotFound,
-        ErrorCode::PolicyInvalid,
-        ErrorCode::PolicyNameTaken,
-        ErrorCode::PolicyNotFound,
-        ErrorCode::ResourceTypeTaken,
-        ErrorCode::NamedByPolicy,
-        ErrorCode::AttributesInvalid,
-        ErrorCode::MapperInvalid,
-        ErrorCode::MapperNameTaken,
-        ErrorCode::MapperNotFound,
-        ErrorCode::MapperLimitReached,
-        ErrorCode::MapperOverlaps,
-        ErrorCode::ClientJwksInvalid,
-        ErrorCode::AuthMethodInvalid,
-        ErrorCode::ClientHasNoSecret,
-        ErrorCode::ClaimsTooLarge,
-        ErrorCode::KeyNotFound,
-        ErrorCode::KeyStillActive,
-        ErrorCode::KeyAlgorithmUnavailable,
-        ErrorCode::AlgorithmUnknown,
-        ErrorCode::SigningKeyLimitReached,
-        ErrorCode::KeyMakingBusy,
-        ErrorCode::RealmSettingsInvalid,
-        ErrorCode::RegistrationClosed,
-        ErrorCode::RegistrationTokenInvalid,
-        ErrorCode::ClientMetadataInvalid,
-        ErrorCode::SoftwareStatementRefused,
-        ErrorCode::RegistrationQuotaReached,
-        ErrorCode::RegistrationsTooFrequent,
-        ErrorCode::InitialTokenNotFound,
-        ErrorCode::RegistrationBudgetSpent,
-        ErrorCode::InitialTokenLimitReached,
-        ErrorCode::RegistrationNotFound,
-        ErrorCode::RegistrationChangesSpent,
-        ErrorCode::ResponseTypesInvalid,
-        ErrorCode::AnswerPostedToDeployment,
-        ErrorCode::RequestObjectInvalid,
-    ];
-
     #[test]
     fn no_two_codes_share_a_number_or_a_slug() {
-        let numbers: HashSet<u32> = ALL.iter().map(|code| code.number()).collect();
-        let slugs: HashSet<&str> = ALL.iter().map(|code| code.slug()).collect();
+        let numbers: HashSet<u32> = ErrorCode::ALL.iter().map(|code| code.number()).collect();
+        let slugs: HashSet<&str> = ErrorCode::ALL.iter().map(|code| code.slug()).collect();
 
-        assert_eq!(numbers.len(), ALL.len());
-        assert_eq!(slugs.len(), ALL.len());
+        assert_eq!(numbers.len(), ErrorCode::ALL.len());
+        assert_eq!(slugs.len(), ErrorCode::ALL.len());
     }
 
     #[test]
     fn a_slug_starts_with_the_domain_its_number_range_belongs_to() {
-        for code in ALL {
+        for code in ErrorCode::ALL {
             let domain = match code.number() {
                 0..100 => "platform.",
                 100..200 => "realm.",
@@ -722,6 +743,143 @@ mod tests {
                 other => panic!("no domain is written for {other}"),
             };
             assert!(code.slug().starts_with(domain), "{}", code.slug());
+        }
+    }
+
+    /// Writes `position`, where each code stands in [`ErrorCode::ALL`]: one
+    /// arm per code, named once, and no catch-all. Each arm checks its place
+    /// as `cargo test` builds the tests, never under `cargo check` or clippy:
+    /// a code `ALL` lacks, or holds elsewhere, stops the build.
+    macro_rules! write_position {
+        ($($code:ident => $at:literal,)*) => {
+            fn position(code: ErrorCode) -> usize {
+                const fn place(code: ErrorCode, at: usize) -> usize {
+                    assert!(
+                        ErrorCode::ALL[at] as u32 == code as u32,
+                        "ALL holds another code there"
+                    );
+                    at
+                }
+                match code {
+                    $(ErrorCode::$code => const { place(ErrorCode::$code, $at) },)*
+                }
+            }
+        };
+    }
+
+    write_position! {
+        Internal => 0,
+        StorageUnavailable => 1,
+        Conflict => 2,
+        RandomUnavailable => 3,
+        CryptoUnavailable => 4,
+        RequestInvalid => 5,
+        ListOffsetTooLarge => 6,
+        RequestTooLarge => 7,
+        MediaTypeUnsupported => 8,
+        RouteUnknown => 9,
+        RealmNotFound => 10,
+        RealmNameInvalid => 11,
+        RealmNameTaken => 12,
+        UsernameInvalid => 13,
+        UsernameTaken => 14,
+        EmailInvalid => 15,
+        EmailTaken => 16,
+        DisplayNameInvalid => 17,
+        PasswordUnacceptable => 18,
+        ClientAuthenticationFailed => 19,
+        ClientIdentifierInvalid => 20,
+        ClientIdentifierTaken => 21,
+        ClientNameInvalid => 22,
+        ScopeInvalid => 23,
+        ScopeNotAllowed => 24,
+        GrantNotAllowed => 25,
+        GrantTypeUnsupported => 26,
+        ClientNotFound => 27,
+        PersonNotFound => 28,
+        CapabilityUnknown => 29,
+        RedirectUriInvalid => 30,
+        RedirectUriMismatch => 31,
+        TokenInvalid => 32,
+        GrantInvalid => 33,
+        TokenScopeInsufficient => 34,
+        TokenTypeUnsupported => 35,
+        AdminAuthenticationFailed => 36,
+        CapabilityMissing => 37,
+        SignInFailed => 38,
+        HashingBusy => 39,
+        AuthorizationRequestExpired => 40,
+        SignInRequestsTooFrequent => 41,
+        SessionRequired => 42,
+        AuthenticatorAlreadyEnrolled => 43,
+        CodeRejected => 44,
+        SecondFactorProofRequired => 45,
+        AuthenticatorNotFound => 46,
+        KeyRejected => 47,
+        SecurityKeysNotServed => 48,
+        ConsentNotFound => 49,
+        ConsentPageOutdated => 50,
+        SecurityKeyNotFound => 51,
+        TenantNameInvalid => 52,
+        RoleNameInvalid => 53,
+        RoleNameTaken => 54,
+        RoleNotFound => 55,
+        GroupNameInvalid => 56,
+        GroupNameTaken => 57,
+        GroupNotFound => 58,
+        RoleTextInvalid => 59,
+        GrantPeriodInvalid => 60,
+        RoleGrantNotFound => 61,
+        MembershipNotFound => 62,
+        HeldTooMany => 63,
+        RelationSchemaInvalid => 64,
+        RelationInvalid => 65,
+        RelationNotFound => 66,
+        PolicyInvalid => 67,
+        PolicyNameTaken => 68,
+        PolicyNotFound => 69,
+        ResourceTypeTaken => 70,
+        NamedByPolicy => 71,
+        AttributesInvalid => 72,
+        MapperInvalid => 73,
+        MapperNameTaken => 74,
+        MapperNotFound => 75,
+        MapperLimitReached => 76,
+        MapperOverlaps => 77,
+        ClientJwksInvalid => 78,
+        AuthMethodInvalid => 79,
+        ClientHasNoSecret => 80,
+        ClaimsTooLarge => 81,
+        KeyNotFound => 82,
+        KeyStillActive => 83,
+        KeyAlgorithmUnavailable => 84,
+        AlgorithmUnknown => 85,
+        SigningKeyLimitReached => 86,
+        KeyMakingBusy => 87,
+        RealmSettingsInvalid => 88,
+        RegistrationClosed => 89,
+        RegistrationTokenInvalid => 90,
+        ClientMetadataInvalid => 91,
+        SoftwareStatementRefused => 92,
+        RegistrationQuotaReached => 93,
+        RegistrationsTooFrequent => 94,
+        InitialTokenNotFound => 95,
+        RegistrationBudgetSpent => 96,
+        InitialTokenLimitReached => 97,
+        RegistrationNotFound => 98,
+        RegistrationChangesSpent => 99,
+        ResponseTypesInvalid => 100,
+        AnswerPostedToDeployment => 101,
+        RequestObjectInvalid => 102,
+    }
+
+    /// Calls `position` for each code of `ALL`, which finds a code written
+    /// twice and keeps `position` in use: unused, its checks would rest on
+    /// the compiler building dead code.
+    #[test]
+    fn all_holds_every_code_of_the_catalog_once() {
+        for (at, code) in ErrorCode::ALL.into_iter().enumerate() {
+            assert_eq!(position(code), at, "{code:?} is in ALL twice");
         }
     }
 }

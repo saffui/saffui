@@ -3,8 +3,20 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::Person;
-use crate::clients::store::ListWindow;
+use crate::clients::store::{ListDirection, ListWindow};
 use crate::ports::storage::StorageError;
+
+/// How a list of people runs: unasked, by username, ascending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersonOrder {
+    Username(ListDirection),
+}
+
+impl Default for PersonOrder {
+    fn default() -> Self {
+        Self::Username(ListDirection::Ascending)
+    }
+}
 
 #[async_trait]
 pub trait PersonStore {
@@ -18,8 +30,12 @@ pub trait PersonStore {
         username: &str,
     ) -> Result<Option<Person>, StorageError>;
 
-    /// The people of the realm in the order of their usernames, within the window.
-    async fn list_persons(&mut self, window: ListWindow) -> Result<Vec<Person>, StorageError>;
+    /// The people of the realm in the order asked for, within the window.
+    async fn list_persons(
+        &mut self,
+        window: ListWindow,
+        order: PersonOrder,
+    ) -> Result<Vec<Person>, StorageError>;
 
     async fn count_persons(&mut self) -> Result<u64, StorageError>;
 

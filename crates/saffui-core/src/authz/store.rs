@@ -9,8 +9,33 @@ use super::relations::{
     SubjectRef,
 };
 use super::roles::{Group, Role};
-use crate::clients::store::ListWindow;
+use crate::clients::store::{ListDirection, ListWindow};
 use crate::ports::storage::StorageError;
+
+/// How a list of roles runs: unasked, by name, ascending. A name is unique
+/// per client only: roles of one name run by identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleOrder {
+    Name(ListDirection),
+}
+
+impl Default for RoleOrder {
+    fn default() -> Self {
+        Self::Name(ListDirection::Ascending)
+    }
+}
+
+/// How a list of groups runs: unasked, by name, ascending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupOrder {
+    Name(ListDirection),
+}
+
+impl Default for GroupOrder {
+    fn default() -> Self {
+        Self::Name(ListDirection::Ascending)
+    }
+}
 
 #[async_trait]
 pub trait RoleStore {
@@ -23,8 +48,13 @@ pub trait RoleStore {
     /// The roles of these identifiers the realm has, in one read.
     async fn read_roles(&mut self, ids: &[Uuid]) -> Result<Vec<Role>, StorageError>;
 
-    /// The roles of the realm and of its clients by name, within the window.
-    async fn list_roles(&mut self, window: ListWindow) -> Result<Vec<Role>, StorageError>;
+    /// The roles of the realm and of its clients in the order asked for,
+    /// within the window.
+    async fn list_roles(
+        &mut self,
+        window: ListWindow,
+        order: RoleOrder,
+    ) -> Result<Vec<Role>, StorageError>;
 
     async fn count_roles(&mut self) -> Result<u64, StorageError>;
 
@@ -40,8 +70,12 @@ pub trait RoleStore {
     /// The groups of these identifiers the realm has, in one read.
     async fn read_groups(&mut self, ids: &[Uuid]) -> Result<Vec<Group>, StorageError>;
 
-    /// The groups of the realm by name, within the window.
-    async fn list_groups(&mut self, window: ListWindow) -> Result<Vec<Group>, StorageError>;
+    /// The groups of the realm in the order asked for, within the window.
+    async fn list_groups(
+        &mut self,
+        window: ListWindow,
+        order: GroupOrder,
+    ) -> Result<Vec<Group>, StorageError>;
 
     async fn count_groups(&mut self) -> Result<u64, StorageError>;
 
@@ -154,21 +188,30 @@ pub trait RelationStore {
         client_id: &str,
     ) -> Result<bool, StorageError>;
 
-    /// The clients that guard a type, by identifier, `most` at most.
+    /// The clients that guard a type, by identifier, byte for byte, within
+    /// the window.
     async fn list_relation_guards(
         &mut self,
         object_type: &str,
-        most: u32,
+        window: ListWindow,
     ) -> Result<Vec<String>, StorageError>;
 
-    /// The subjects a relation of an object names, at most `limit` of them,
-    /// in the order of their names.
+    async fn count_relation_guards(&mut self, object_type: &str) -> Result<u64, StorageError>;
+
+    /// The subjects a relation of an object names, by type, identifier and
+    /// member, byte for byte, within the window.
     async fn list_relation_subjects(
         &mut self,
         object: &ObjectRef,
         relation: &str,
-        limit: u32,
+        window: ListWindow,
     ) -> Result<Vec<SubjectRef>, StorageError>;
+
+    async fn count_relation_subjects(
+        &mut self,
+        object: &ObjectRef,
+        relation: &str,
+    ) -> Result<u64, StorageError>;
 }
 
 #[async_trait]

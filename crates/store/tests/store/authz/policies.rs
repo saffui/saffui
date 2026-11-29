@@ -20,6 +20,7 @@ use saffui_core::authz::relations::{
 use saffui_core::authz::roles::{
     NewGroup, NewRole, create_group, create_role, delete_group, delete_role,
 };
+use saffui_core::clients::store::ListWindow;
 use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::ports::storage::StorageError;
 use saffui_core::tenancy::RealmScope;
@@ -31,6 +32,9 @@ use crate::support::locks::{ON_A_ROW, race_two_writers, wait_for_waiter};
 use crate::support::{self, connect};
 
 const READERS: &str = "definition user {}\ndefinition document {\n  relation reader: user\n}";
+
+/// A window wider than the readers of any of these tests.
+const EVERY_READER: ListWindow = ListWindow { first: 0, max: 10 };
 
 /// `document:q3#reader@user:{user}`.
 fn read_by(user: &str) -> RelationTuple {
@@ -306,9 +310,16 @@ async fn a_realm_without_its_row_refuses_every_writer_and_keeps_nothing() {
     );
     let written = write_policy(&app, &caller, "invoice", json!([{ "role": approver }]));
     assert_eq!(written.await, Err(ErrorCode::Internal));
-    let (readers, _) = list_relation_subjects(&app, scope, &read_by("ada").object, "reader")
-        .await
-        .expect("the readers");
+    let (readers, _) = list_relation_subjects(
+        &app,
+        scope,
+        &read_by("ada").object,
+        "reader",
+        EVERY_READER,
+        false,
+    )
+    .await
+    .expect("the readers");
     assert!(readers.is_empty(), "no relation was kept: {readers:?}");
     let policies = list_policies(&app, scope, "operator")
         .await
@@ -551,9 +562,16 @@ async fn a_relation_written_while_the_schema_narrows_is_checked_against_the_narr
         Err(ErrorCode::RelationInvalid),
         "checked against the schema that replaced the one it would have read"
     );
-    let (readers, _) = list_relation_subjects(&app, scope, &object("document", "q3"), "reader")
-        .await
-        .expect("the readers");
+    let (readers, _) = list_relation_subjects(
+        &app,
+        scope,
+        &object("document", "q3"),
+        "reader",
+        EVERY_READER,
+        false,
+    )
+    .await
+    .expect("the readers");
     assert!(
         readers.is_empty(),
         "nothing the schema refuses was kept: {readers:?}"
@@ -708,9 +726,16 @@ async fn a_writer_of_relations_gives_way_soon_behind_a_writer_of_definitions() {
         .await
         .expect("it goes on once the first ends")
         .expect("the task");
-    let (readers, _) = list_relation_subjects(&app, scope, &read_by("ada").object, "reader")
-        .await
-        .expect("the readers");
+    let (readers, _) = list_relation_subjects(
+        &app,
+        scope,
+        &read_by("ada").object,
+        "reader",
+        EVERY_READER,
+        false,
+    )
+    .await
+    .expect("the readers");
     assert!(readers.is_empty(), "the refused relation was not kept");
 }
 

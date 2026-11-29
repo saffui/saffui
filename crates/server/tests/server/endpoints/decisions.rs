@@ -292,8 +292,11 @@ async fn relations_are_written_listed_and_deleted_as_the_schema_admits_them() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"], json!(["team:core#member", "user:ada"]));
-    assert_eq!(body["cut"], false);
+    assert_eq!(
+        body,
+        json!({ "items": ["team:core#member", "user:ada"], "first": 0, "max": 100 }),
+        "a page of the window, and no word of a cut"
+    );
     let (status, _) = started
         .admin(Method::DELETE, &relation("user:ada"), None)
         .await;
@@ -464,9 +467,14 @@ async fn an_administrator_names_the_clients_that_guard_a_type() {
         .admin(Method::PUT, &format!("{guards}/nobody"), None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = started.admin(Method::GET, guards, None).await;
+    let (status, body) = started
+        .admin(Method::GET, &format!("{guards}?count=true"), None)
+        .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"], json!(["billing"]));
+    assert_eq!(
+        body,
+        json!({ "items": ["billing"], "first": 0, "max": 100, "total": 1 })
+    );
     let (status, _) = started
         .admin(Method::DELETE, &format!("{guards}/billing"), None)
         .await;

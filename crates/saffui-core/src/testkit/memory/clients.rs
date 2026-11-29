@@ -5,10 +5,12 @@ use time::OffsetDateTime;
 
 use uuid::Uuid;
 
-use super::{HeldRegistration, MemoryUnitOfWork};
+use super::{HeldRegistration, MemoryUnitOfWork, orient_ordering};
 use crate::authz::capability::Capability;
 use crate::clients::registration::InitialAccessToken;
-use crate::clients::store::{ClientStore, ListWindow, RegistrationCounts, RegistrationStore};
+use crate::clients::store::{
+    ClientOrder, ClientStore, InitialTokenOrder, ListWindow, RegistrationCounts, RegistrationStore,
+};
 use crate::clients::{AssertionAlgorithm, Client, ClientAuthMethod, ClientStanding, KeptProof};
 use crate::ports::storage::StorageError;
 
@@ -333,14 +335,22 @@ impl ClientStore for MemoryUnitOfWork {
         Ok(Some((client, proof)))
     }
 
-    async fn list_clients(&mut self, window: ListWindow) -> Result<Vec<Client>, StorageError> {
+    async fn list_clients(
+        &mut self,
+        window: ListWindow,
+        order: ClientOrder,
+    ) -> Result<Vec<Client>, StorageError> {
+        self.reads.pages.fetch_add(1, Ordering::Relaxed);
         let mut clients = self
             .working
             .clients
             .get(&self.scope.realm().as_uuid())
             .cloned()
             .unwrap_or_default();
-        clients.sort_by(|left, right| left.client_id.cmp(&right.client_id));
+        let ClientOrder::ClientId(direction) = order;
+        clients.sort_by(|left, right| {
+            orient_ordering(left.client_id.cmp(&right.client_id), direction)
+        });
         Ok(clients
             .into_iter()
             .skip(usize::try_from(window.first).unwrap_or(usize::MAX))
@@ -455,17 +465,18 @@ impl RegistrationStore for MemoryUnitOfWork {
     async fn list_initial_access_tokens(
         &mut self,
         window: ListWindow,
+        order: InitialTokenOrder,
     ) -> Result<Vec<InitialAccessToken>, StorageError> {
+        self.reads.pages.fetch_add(1, Ordering::Relaxed);
         let mut tokens: Vec<InitialAccessToken> = self
             .working
             .initial_tokens
             .get(&self.scope.realm().as_uuid())
             .map(|tokens| tokens.iter().map(|(token, _)| token.clone()).collect())
             .unwrap_or_default();
+        let InitialTokenOrder::CreatedAt(direction) = order;
         tokens.sort_by(|one, other| {
-            other
-                .created_at
-                .cmp(&one.created_at)
+            orient_ordering(one.created_at.cmp(&other.created_at), direction)
                 .then(one.id.cmp(&other.id))
         });
         Ok(tokens
@@ -473,6 +484,15 @@ impl RegistrationStore for MemoryUnitOfWork {
             .skip(usize::try_from(window.first).unwrap_or(usize::MAX))
             .take(usize::try_from(window.max).unwrap_or(usize::MAX))
             .collect())
+    }
+
+    async fn count_initial_access_tokens(&mut self) -> Result<u64, StorageError> {
+        let tokens = self
+            .working
+            .initial_tokens
+            .get(&self.scope.realm().as_uuid())
+            .map_or(0, Vec::len);
+        u64::try_from(tokens).map_err(|_| StorageError::Failed)
     }
 
     async fn spend_initial_access_token(

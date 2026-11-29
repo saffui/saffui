@@ -1,6 +1,6 @@
 use actix_web::http::header::{CACHE_CONTROL, PRAGMA};
 use actix_web::{HttpResponse, delete, get, post, put, web};
-use api::{CreatedClient, NewAuthMethod, NewClient, RotatedSecret};
+use api::{CreatedClient, ListParameters, NewAuthMethod, NewClient, RotatedSecret};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::clients::manage;
@@ -11,7 +11,7 @@ use saffui_core::oidc::registration::end_registration_as_administrator;
 use saffui_core::oidc::response::ResponseType;
 use saffui_core::ports::crypto::SignatureAlgorithm;
 
-use super::listing::{ListParameters, answer_page};
+use super::listing::{answer_page, bound_window, is_counted, read_order, translate_client_order};
 use super::views::show_client;
 use crate::error::render_failure;
 use crate::extract::admin::Caller;
@@ -27,19 +27,18 @@ pub async fn list_clients(
     parameters: web::Query<ListParameters>,
 ) -> HttpResponse {
     let listed = async {
-        let (window, cut) = parameters.bound()?;
+        let window = bound_window(&parameters)?;
+        let order = translate_client_order(read_order(&parameters)?);
+        let counted = is_counted(&parameters);
         let (clients, total) =
-            manage::list_clients(&product, caller.scope, window, parameters.is_counted()).await?;
-        Ok::<_, Failure>((window, cut, clients, total))
+            manage::list_clients(&product, caller.scope, window, order, counted).await?;
+        Ok::<_, Failure>((window, clients, total))
     }
     .await;
     match listed {
-        Ok((window, cut, clients, total)) => answer_page(
-            window,
-            cut,
-            clients.iter().map(show_client).collect(),
-            total,
-        ),
+        Ok((window, clients, total)) => {
+            answer_page(window, clients.iter().map(show_client).collect(), total)
+        }
         Err(failure) => render_failure(&failure),
     }
 }

@@ -41,6 +41,7 @@ pub enum ErrorCode {
     RequestTooLarge = 8,
     MediaTypeUnsupported = 9,
     RouteUnknown = 10,
+    ListSortUnknown = 11,
     RealmNotFound = 100,
     RealmNameInvalid = 101,
     RealmNameTaken = 102,
@@ -139,7 +140,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 103] = [
+    pub const ALL: [Self; 104] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -243,6 +244,7 @@ impl ErrorCode {
         Self::ResponseTypesInvalid,
         Self::AnswerPostedToDeployment,
         Self::RequestObjectInvalid,
+        Self::ListSortUnknown,
     ];
 
     #[must_use]
@@ -333,6 +335,7 @@ impl ErrorCode {
             | Self::ScopeNotAllowed
             | Self::GrantTypeUnsupported
             | Self::ListOffsetTooLarge
+            | Self::ListSortUnknown
             | Self::CapabilityUnknown
             | Self::UsernameInvalid
             | Self::EmailInvalid
@@ -375,6 +378,7 @@ impl ErrorCode {
             Self::RequestTooLarge => "platform.request_too_large",
             Self::MediaTypeUnsupported => "platform.media_type_unsupported",
             Self::RouteUnknown => "platform.route_unknown",
+            Self::ListSortUnknown => "platform.list_sort_unknown",
             Self::RealmNotFound => "realm.not_found",
             Self::RealmNameInvalid => "realm.name_invalid",
             Self::RealmNameTaken => "realm.name_taken",
@@ -540,6 +544,9 @@ impl ErrorCode {
             Self::RequestTooLarge => "The body is larger than this endpoint reads.",
             Self::MediaTypeUnsupported => "The body is not in a media type this endpoint reads.",
             Self::RouteUnknown => "Nothing answers this method at this path.",
+            Self::ListSortUnknown => {
+                "A list is sorted by one of its keys, alone or followed by :asc or :desc."
+            }
             Self::ClientNotFound => "No such client.",
             Self::PersonNotFound => "No such person.",
             Self::CapabilityUnknown => "A capability that was asked for does not exist.",
@@ -871,6 +878,7 @@ mod tests {
         ResponseTypesInvalid => 100,
         AnswerPostedToDeployment => 101,
         RequestObjectInvalid => 102,
+        ListSortUnknown => 103,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

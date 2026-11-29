@@ -4,10 +4,10 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{KeptCode, MemoryUnitOfWork, ServedLine};
+use super::{KeptCode, MemoryUnitOfWork, ServedLine, orient_ordering};
 use crate::clients::store::ListWindow;
 use crate::directory::Person;
-use crate::directory::store::PersonStore;
+use crate::directory::store::{PersonOrder, PersonStore};
 use crate::login::session::{AuthenticationMethod, ReadSession, Session, SessionState};
 use crate::login::store::{
     AuthenticatorStore, KnownBrowser, KnownBrowserStore, SecurityKey, SecurityKeyStore,
@@ -99,9 +99,16 @@ impl PersonStore for MemoryUnitOfWork {
             .cloned())
     }
 
-    async fn list_persons(&mut self, window: ListWindow) -> Result<Vec<Person>, StorageError> {
+    async fn list_persons(
+        &mut self,
+        window: ListWindow,
+        order: PersonOrder,
+    ) -> Result<Vec<Person>, StorageError> {
+        self.reads.pages.fetch_add(1, Ordering::Relaxed);
         let mut persons = self.persons_of_the_realm().to_vec();
-        persons.sort_by(|left, right| left.username.cmp(&right.username));
+        let PersonOrder::Username(direction) = order;
+        persons
+            .sort_by(|left, right| orient_ordering(left.username.cmp(&right.username), direction));
         Ok(persons
             .into_iter()
             .skip(usize::try_from(window.first).unwrap_or(usize::MAX))

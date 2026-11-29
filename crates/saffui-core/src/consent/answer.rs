@@ -360,6 +360,7 @@ mod tests {
     use super::{ClientOrigin, ConsentDecision, ConsentPrompt, answer_consent, describe_consent};
     use crate::authz::capability::Capability;
     use crate::clients::register::NewClient;
+    use crate::clients::store::ListWindow;
     use crate::consent::Consent;
     use crate::consent::manage::{
         list_my_consents, list_person_consents, withdraw_my_consent, withdraw_person_consent,
@@ -1042,14 +1043,31 @@ mod tests {
         let reader = scenario.name_operator(&[Capability::UserRead, Capability::UserWrite]);
         let ada = scenario.find_ada();
 
-        let consents = complete(list_person_consents(&scenario.app, &reader, ada)).expect("a list");
+        let window = ListWindow { first: 0, max: 10 };
+        let snapshots = scenario.storage.count_snapshots();
+        let (consents, total) = complete(list_person_consents(
+            &scenario.app,
+            &reader,
+            ada,
+            window,
+            true,
+        ))
+        .expect("a list");
+        assert_eq!(
+            scenario.storage.count_snapshots(),
+            snapshots + 1,
+            "the page and its total, in one snapshot"
+        );
         assert_eq!(consents.len(), 1);
         assert_eq!(consents[0].consent.client_id, "partner");
+        assert_eq!(total, Some(1));
         assert_eq!(
             complete(list_person_consents(
                 &scenario.app,
                 &reader,
-                Uuid::from_u128(5)
+                Uuid::from_u128(5),
+                window,
+                false,
             ))
             .map_err(|failure| failure.code),
             Err(ErrorCode::PersonNotFound)

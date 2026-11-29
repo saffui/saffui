@@ -18,6 +18,7 @@ use super::roles::describe_actor;
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
+use crate::clients::store::ListWindow;
 use crate::error::{ErrorCode, Failure};
 
 /// An object: its type, and its identifier within the type.
@@ -177,8 +178,12 @@ pub fn read_subject(text: &str) -> Option<SubjectRef> {
     })
 }
 
-/// Lists the subjects a relation of an object names, at most as many as a
-/// walk reads, and says whether there were more.
+/// Lists the subjects a relation of an object names, within the window, and
+/// counts them when asked, in one snapshot. Page after page, the first
+/// 100 500 are reached, past the [`check::MAX_FANOUT`] a walk reads: a walk
+/// reads no subject of a relation of more, and the way through it is
+/// undecided ([`check::WalkLimit::Fanout`]), as is the decision unless another
+/// way settles it.
 ///
 /// # Errors
 ///
@@ -188,15 +193,22 @@ pub async fn list_relation_subjects(
     scope: crate::tenancy::RealmScope,
     object: &ObjectRef,
     relation: &str,
-) -> Result<(Vec<SubjectRef>, bool), Failure> {
-    let mut work = app.storage.begin(scope).await?;
-    let ceiling = u32::try_from(check::MAX_FANOUT).unwrap_or(u32::MAX);
-    let mut subjects = work
-        .list_relation_subjects(object, relation, ceiling.saturating_add(1))
-        .await?;
-    let cut = subjects.len() > check::MAX_FANOUT;
-    subjects.truncate(check::MAX_FANOUT);
-    Ok((subjects, cut))
+    window: ListWindow,
+    counted: bool,
+) -> Result<(Vec<SubjectRef>, Option<u64>), Failure> {
+    let mut work = app.storage.begin_snapshot(scope).await?;
+    let subjects = if window.is_empty() {
+        Vec::new()
+    } else {
+        work.list_relation_subjects(object, relation, window)
+            .await?
+    };
+    let total = if counted {
+        Some(work.count_relation_subjects(object, relation).await?)
+    } else {
+        None
+    };
+    Ok((subjects, total))
 }
 
 /// Why a schema was not written.
@@ -363,9 +375,6 @@ pub async fn write_relation(
     }
 }
 
-/// How many clients guard one type at most, as an administrator lists them.
-pub const MAX_GUARDS_LISTED: u32 = 100;
-
 /// Makes a client of the realm a guard of a type of the schema: the point of
 /// decision answers it, and it alone with the others that guard the type,
 /// by the relations of the type. Made twice, it is made once.
@@ -430,7 +439,8 @@ pub async fn delete_relation_guard(
     Ok(())
 }
 
-/// Lists the clients that guard a type.
+/// Lists the clients that guard a type, within the window, and counts them
+/// when asked, in one snapshot.
 ///
 /// # Errors
 ///
@@ -439,11 +449,21 @@ pub async fn list_relation_guards(
     app: &App,
     scope: crate::tenancy::RealmScope,
     object_type: &str,
-) -> Result<Vec<String>, Failure> {
-    let mut work = app.storage.begin(scope).await?;
-    Ok(work
-        .list_relation_guards(object_type, MAX_GUARDS_LISTED)
-        .await?)
+    window: ListWindow,
+    counted: bool,
+) -> Result<(Vec<String>, Option<u64>), Failure> {
+    let mut work = app.storage.begin_snapshot(scope).await?;
+    let guards = if window.is_empty() {
+        Vec::new()
+    } else {
+        work.list_relation_guards(object_type, window).await?
+    };
+    let total = if counted {
+        Some(work.count_relation_guards(object_type).await?)
+    } else {
+        None
+    };
+    Ok((guards, total))
 }
 
 /// Removes a relation.
@@ -470,8 +490,12 @@ pub async fn delete_relation(
 mod tests {
     use super::{read_object, read_subject, write_relation_schema};
     use crate::authz::capability::Capability;
+    use crate::clients::store::ListWindow;
     use crate::oidc::scenario::Scenario;
     use crate::testkit::drive::complete;
+
+    /// A window wider than any list of these tests.
+    const EVERYTHING: ListWindow = ListWindow { first: 0, max: 500 };
 
     #[test]
     fn a_schema_that_no_longer_admits_a_subject_takes_its_relations_and_a_later_one_wakes_none() {
@@ -506,6 +530,8 @@ mod tests {
                 scenario.scope,
                 &object("document", "q3"),
                 "reader",
+                EVERYTHING,
+                false,
             ))
             .expect("a list")
             .0
@@ -569,6 +595,8 @@ mod tests {
                 scenario.scope,
                 &object(object_text),
                 relation,
+                EVERYTHING,
+                false,
             ))
             .expect("a list")
             .0
@@ -679,6 +707,8 @@ mod tests {
                 scenario.scope,
                 &object,
                 relation,
+                EVERYTHING,
+                false,
             ))
             .expect("a list")
             .0
@@ -762,6 +792,8 @@ mod tests {
                 scenario.scope,
                 &object,
                 "reader",
+                EVERYTHING,
+                false,
             ))
             .expect("a list")
             .0
@@ -797,13 +829,21 @@ mod tests {
             guard("Document", "billing"),
             Err(ErrorCode::RelationInvalid)
         );
+        let snapshots = scenario.storage.count_snapshots();
         assert_eq!(
             complete(list_relation_guards(
                 &scenario.app,
                 scenario.scope,
-                "document"
+                "document",
+                EVERYTHING,
+                true,
             )),
-            Ok(vec!["billing".to_owned()])
+            Ok((vec!["billing".to_owned()], Some(1)))
+        );
+        assert_eq!(
+            scenario.storage.count_snapshots(),
+            snapshots + 1,
+            "the page and its total, in one snapshot"
         );
         let made = scenario
             .storage
@@ -826,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_past_its_ceiling_says_it_was_cut() {
+    fn a_list_past_what_a_walk_reads_is_read_whole_page_after_page_and_counted() {
         use super::check::MAX_FANOUT;
         use super::{ObjectRef, RelationTuple, SubjectRef, list_relation_subjects};
 
@@ -834,6 +874,10 @@ mod tests {
         let object = |object_type: &str, object_id: &str| ObjectRef {
             object_type: object_type.to_owned(),
             object_id: object_id.to_owned(),
+        };
+        let reader = |index: usize| SubjectRef {
+            object: object("user", &format!("person-{index}")),
+            member: None,
         };
         complete(async {
             let mut work = scenario
@@ -846,10 +890,7 @@ mod tests {
                 let tuple = RelationTuple {
                     object: object("document", "q3"),
                     relation: "reader".to_owned(),
-                    subject: SubjectRef {
-                        object: object("user", &format!("person-{index}")),
-                        member: None,
-                    },
+                    subject: reader(index),
                 };
                 work.insert_relation(&tuple, scenario.app.now())
                     .await
@@ -858,15 +899,39 @@ mod tests {
             work.commit().await.expect("a commit");
         });
 
-        let (subjects, cut) = complete(list_relation_subjects(
-            &scenario.app,
-            scenario.scope,
-            &object("document", "q3"),
-            "reader",
-        ))
-        .expect("a list");
-        assert!(cut);
-        assert_eq!(subjects.len(), MAX_FANOUT);
+        let mut read = Vec::new();
+        let snapshots = scenario.storage.count_snapshots();
+        loop {
+            let window = ListWindow {
+                first: u32::try_from(read.len()).expect("an offset"),
+                max: ListWindow::MAX_CEILING,
+            };
+            let (page, total) = complete(list_relation_subjects(
+                &scenario.app,
+                scenario.scope,
+                &object("document", "q3"),
+                "reader",
+                window,
+                true,
+            ))
+            .expect("a page");
+            assert_eq!(total, u64::try_from(MAX_FANOUT + 1).ok());
+            if page.is_empty() {
+                break;
+            }
+            read.extend(page);
+        }
+        let mut every: Vec<SubjectRef> = (0..=MAX_FANOUT).map(reader).collect();
+        every.sort();
+        assert_eq!(
+            scenario.storage.count_snapshots(),
+            snapshots + 4,
+            "each page and its total, in one snapshot"
+        );
+        assert_eq!(
+            read, every,
+            "each subject once, in order, past the bound of a walk"
+        );
     }
 
     #[test]

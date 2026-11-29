@@ -3,7 +3,7 @@
 
 use actix_web::http::header::{CACHE_CONTROL, PRAGMA};
 use actix_web::{HttpResponse, delete, get, post, put, web};
-use api::{CreatedInitialToken, InitialTokenView, NewInitialToken, NewRealmSettings};
+use api::{CreatedInitialToken, ListParameters, NewInitialToken, NewRealmSettings};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::clients::registration::{
@@ -15,7 +15,9 @@ use saffui_core::tenancy::settings::{
 };
 use uuid::Uuid;
 
-use super::listing::{ListParameters, answer_page};
+use super::listing::{
+    answer_page, bound_window, is_counted, read_order, translate_initial_token_order,
+};
 use super::views::{show_initial_token, show_realm_settings};
 use crate::error::render_failure;
 use crate::extract::admin::Caller;
@@ -70,20 +72,19 @@ pub async fn list_initial_tokens(
     parameters: web::Query<ListParameters>,
 ) -> HttpResponse {
     let listed = async {
-        let (window, cut) = parameters.bound()?;
-        let tokens = list_initial_access_tokens(&product, &caller, window).await?;
-        Ok::<_, Failure>((window, cut, tokens))
+        let window = bound_window(&parameters)?;
+        let order = translate_initial_token_order(read_order(&parameters)?);
+        let counted = is_counted(&parameters);
+        let (tokens, total) =
+            list_initial_access_tokens(&product, &caller, window, order, counted).await?;
+        Ok::<_, Failure>((window, tokens, total))
     }
     .await;
     match listed {
-        Ok((window, cut, tokens)) => answer_page(
+        Ok((window, tokens, total)) => answer_page(
             window,
-            cut,
-            tokens
-                .iter()
-                .map(show_initial_token)
-                .collect::<Vec<InitialTokenView>>(),
-            None,
+            tokens.iter().map(show_initial_token).collect(),
+            total,
         ),
         Err(failure) => render_failure(&failure),
     }

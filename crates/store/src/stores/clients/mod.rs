@@ -2,7 +2,7 @@ mod registrations;
 
 use async_trait::async_trait;
 use saffui_core::authz::capability::Capability;
-use saffui_core::clients::store::{ClientStore, ListWindow};
+use saffui_core::clients::store::{ClientOrder, ClientStore, ListWindow};
 use saffui_core::clients::{
     AssertionAlgorithm, Client, ClientAuthMethod, ClientStanding, KeptProof,
 };
@@ -17,9 +17,10 @@ use crate::query::criteria::Criteria;
 use crate::query::ident::Column;
 use crate::query::insert::Insert;
 use crate::query::list_query::ListQuery;
-use crate::query::select::{Select, SortDirection};
+use crate::query::select::Select;
 use crate::query::update::Update;
 use crate::schema::clients;
+use crate::stores::translate_direction;
 use crate::work::PgUnitOfWork;
 
 const WRITE_CAPABILITIES: &str = "
@@ -192,11 +193,15 @@ fn read_proof_row(row: &Row) -> KeptProof {
     }
 }
 
-/// The clients of a realm in the order of their identifiers. The identifier
-/// is unique in the realm: the order is total, so a window neither repeats
-/// a row nor skips one.
-fn order_clients(window: ListWindow) -> ListQuery {
-    ListQuery::new(window).sorted_by(clients::CLIENT_ID, SortDirection::Ascending)
+/// The clients of a realm in the order asked for. The identifier is unique
+/// in the realm: the order is total, so a window neither repeats a row nor
+/// skips one.
+fn order_clients(window: ListWindow, order: ClientOrder) -> ListQuery {
+    match order {
+        ClientOrder::ClientId(direction) => {
+            ListQuery::new(window).sorted_by(clients::CLIENT_ID, translate_direction(direction))
+        }
+    }
 }
 
 /// A page of clients, without what proves them.
@@ -342,8 +347,12 @@ impl ClientStore for PgUnitOfWork {
             .transpose()
     }
 
-    async fn list_clients(&mut self, window: ListWindow) -> Result<Vec<Client>, StorageError> {
-        let ordered = order_clients(window);
+    async fn list_clients(
+        &mut self,
+        window: ListWindow,
+        order: ClientOrder,
+    ) -> Result<Vec<Client>, StorageError> {
+        let ordered = order_clients(window, order);
         let page = select_client_page(&ordered);
         self.read_all(&page)
             .await?
@@ -471,7 +480,7 @@ impl ClientStore for PgUnitOfWork {
 
 #[cfg(test)]
 mod tests {
-    use saffui_core::clients::store::ListWindow;
+    use saffui_core::clients::store::{ClientOrder, ListWindow};
 
     use super::{
         CLIENT, CLIENT_WITH_PROOF, READ_CLIENT_FOR_SHARE, READ_CLIENT_FOR_UPDATE, order_clients,
@@ -480,7 +489,7 @@ mod tests {
 
     #[test]
     fn a_page_of_clients_reads_nothing_of_what_proves_them() {
-        let ordered = order_clients(ListWindow { first: 0, max: 10 });
+        let ordered = order_clients(ListWindow { first: 0, max: 10 }, ClientOrder::default());
         let page = select_client_page(&ordered);
 
         for proof in ["secret_digest", "sealed_secret", "jwks"] {

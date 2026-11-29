@@ -8,7 +8,7 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::store::ListWindow;
+use super::store::{InitialTokenOrder, ListWindow};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
@@ -115,8 +115,9 @@ pub async fn create_initial_access_token(
     Ok((made, token))
 }
 
-/// Lists the initial access tokens of the realm of the caller, spent and
-/// expired ones included, until an administrator removes them.
+/// Lists the initial access tokens of the realm of the caller in the order
+/// asked for, spent and expired ones included, until an administrator
+/// removes them, and counts them when asked, in one snapshot.
 ///
 /// # Errors
 ///
@@ -125,9 +126,21 @@ pub async fn list_initial_access_tokens(
     app: &App,
     caller: &AdminCaller,
     window: ListWindow,
-) -> Result<Vec<InitialAccessToken>, Failure> {
-    let mut work = app.storage.begin(caller.scope).await?;
-    Ok(work.list_initial_access_tokens(window).await?)
+    order: InitialTokenOrder,
+    counted: bool,
+) -> Result<(Vec<InitialAccessToken>, Option<u64>), Failure> {
+    let mut work = app.storage.begin_snapshot(caller.scope).await?;
+    let tokens = if window.is_empty() {
+        Vec::new()
+    } else {
+        work.list_initial_access_tokens(window, order).await?
+    };
+    let total = if counted {
+        Some(work.count_initial_access_tokens().await?)
+    } else {
+        None
+    };
+    Ok((tokens, total))
 }
 
 /// Takes an initial access token back, spent or not.
@@ -159,7 +172,7 @@ mod tests {
         list_initial_access_tokens,
     };
     use crate::authz::capability::Capability;
-    use crate::clients::store::ListWindow;
+    use crate::clients::store::{InitialTokenOrder, ListWindow};
     use crate::error::ErrorCode;
     use crate::oidc::scenario::Scenario;
     use crate::testkit::drive::complete;
@@ -241,9 +254,23 @@ mod tests {
         assert_eq!(made.created_by, "operator");
 
         let window = ListWindow { first: 0, max: 10 };
-        let listed =
-            complete(list_initial_access_tokens(&scenario.app, &operator, window)).expect("a list");
+        let order = InitialTokenOrder::default();
+        let snapshots = scenario.storage.count_snapshots();
+        let (listed, total) = complete(list_initial_access_tokens(
+            &scenario.app,
+            &operator,
+            window,
+            order,
+            true,
+        ))
+        .expect("a list");
+        assert_eq!(
+            scenario.storage.count_snapshots(),
+            snapshots + 1,
+            "the page and its total, in one snapshot"
+        );
         assert_eq!(listed, std::slice::from_ref(&made));
+        assert_eq!(total, Some(1));
         assert!(
             !format!("{listed:?}").contains(std::str::from_utf8(token.expose()).expect("text")),
             "a list never holds the token"

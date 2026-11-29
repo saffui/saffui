@@ -11,6 +11,7 @@ use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::authz::admin::AdminCaller;
+use crate::clients::store::ListWindow;
 use crate::clients::{check_client_identifier, neutralize_unshowable};
 use crate::error::{ErrorCode, Failure};
 use crate::login::session::{Session, SessionTicket, find_answering_session};
@@ -95,9 +96,8 @@ pub async fn list_my_consents(
     let (_, scope) = resolve_realm(app, realm).await?;
     let mut work = app.storage.begin(scope).await?;
     let session = find_signed_in_session(app, work.as_mut(), ticket).await?;
-    let mut listed = work
-        .list_consents(session.person, MOST_LISTED_CONSENTS)
-        .await?;
+    let shown = ListWindow::bound_by_core(MOST_LISTED_CONSENTS);
+    let mut listed = work.list_consents(session.person, shown).await?;
     for held in &mut listed {
         held.client_name = neutralize_unshowable(&held.client_name);
     }
@@ -127,7 +127,8 @@ pub async fn withdraw_my_consent(
     Ok(())
 }
 
-/// The consents of a person, as an administrator reads them.
+/// The consents of a person, as an administrator reads them: within the
+/// window, and counted when asked, in one snapshot.
 ///
 /// # Errors
 ///
@@ -137,12 +138,24 @@ pub async fn list_person_consents(
     app: &App,
     caller: &AdminCaller,
     person: Uuid,
-) -> Result<Vec<ListedConsent>, Failure> {
-    let mut work = app.storage.begin(caller.scope).await?;
+    window: ListWindow,
+    counted: bool,
+) -> Result<(Vec<ListedConsent>, Option<u64>), Failure> {
+    let mut work = app.storage.begin_snapshot(caller.scope).await?;
     work.read_person(person)
         .await?
         .ok_or(Failure::new(ErrorCode::PersonNotFound))?;
-    Ok(work.list_consents(person, MOST_LISTED_CONSENTS).await?)
+    let consents = if window.is_empty() {
+        Vec::new()
+    } else {
+        work.list_consents(person, window).await?
+    };
+    let total = if counted {
+        Some(work.count_consents(person).await?)
+    } else {
+        None
+    };
+    Ok((consents, total))
 }
 
 /// Withdraws a consent of a person in their place.

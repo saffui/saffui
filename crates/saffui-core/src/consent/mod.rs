@@ -14,7 +14,7 @@ use crate::error::Failure;
 use crate::oidc::authorize::leave_out_offline_access;
 use crate::ports::storage::UnitOfWork;
 
-/// How many consents of one person a list shows: a person allows few clients.
+/// How many of their consents a person is shown: a person allows few clients.
 pub const MOST_LISTED_CONSENTS: u32 = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

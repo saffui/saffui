@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use saffui_core::clients::store::ListWindow;
 use saffui_core::directory::Person;
-use saffui_core::directory::store::PersonStore;
+use saffui_core::directory::store::{PersonOrder, PersonStore};
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
@@ -12,8 +12,9 @@ use crate::query::criteria::Criteria;
 use crate::query::ident::Column;
 use crate::query::insert::Insert;
 use crate::query::list_query::ListQuery;
-use crate::query::select::{Select, SortDirection};
+use crate::query::select::Select;
 use crate::schema::{password_credentials, persons};
+use crate::stores::translate_direction;
 use crate::work::PgUnitOfWork;
 
 /// What is read of a person, in the order `read_person_row` reads it.
@@ -76,9 +77,17 @@ impl PersonStore for PgUnitOfWork {
         Ok(self.read_one(&select).await?.as_ref().map(read_person_row))
     }
 
-    async fn list_persons(&mut self, window: ListWindow) -> Result<Vec<Person>, StorageError> {
+    async fn list_persons(
+        &mut self,
+        window: ListWindow,
+        order: PersonOrder,
+    ) -> Result<Vec<Person>, StorageError> {
         // The name is unique in the realm: the order is total.
-        let query = ListQuery::new(window).sorted_by(persons::USERNAME, SortDirection::Ascending);
+        let query = match order {
+            PersonOrder::Username(direction) => {
+                ListQuery::new(window).sorted_by(persons::USERNAME, translate_direction(direction))
+            }
+        };
         let page = query.select(persons::TABLE, PERSON);
         Ok(self
             .read_all(&page)

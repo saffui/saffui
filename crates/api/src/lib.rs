@@ -1,12 +1,23 @@
 //! What the administration API says and hears, written once. The server
 //! answers with these types and the command line reads them: a field renamed
 //! on one side alone does not compile on the other.
+//!
+//! A request refuses what it does not know, and an answer tolerates it. A
+//! body the server reads denies a field this version does not know, and a
+//! list denies any parameter of its query string it does not declare, so
+//! that a request that asks for more than it gets is not taken as answered;
+//! what the server writes denies nothing, so that a member added later breaks
+//! no client that reads it with this version. Another route of the plane
+//! does not read its query string.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// A list, and the window it was cut by. `total` is present only when asked for.
+/// A page of a list that grows with use, and the window it was read in:
+/// `max` is the window applied, lower than the one asked for past 500.
+/// `total` is there only when asked for. Pages are read by offset: a row
+/// written or removed between two reads may be served twice, or not at all.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page<T> {
     pub items: Vec<T>,
@@ -14,6 +25,140 @@ pub struct Page<T> {
     pub max: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+}
+
+/// A list a bound on writes keeps short: every item, as many at most as the
+/// bound of the list, never cut and never paged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Items<T> {
+    pub items: Vec<T>,
+}
+
+/// The query string of a list that is never paged: it declares no parameter,
+/// and refuses any.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoParameters {}
+
+/// What a page of a list reads in its query string: where it starts, how
+/// many rows it holds at most, whether the answer counts them all, and in
+/// which order. A parameter this version does not know is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListParameters {
+    /// The offset of the page: 0 when left out, refused past 100000.
+    pub first: Option<u32>,
+    /// Rows at most: 100 when left out, lowered to 500 past it, none at 0,
+    /// as `max=0&count=true` asks for the total alone.
+    pub max: Option<u32>,
+    /// Whether the answer carries `total`.
+    pub count: Option<bool>,
+    /// `<key>`, `<key>:asc` or `<key>:desc`, one key the list declares.
+    pub sort: Option<String>,
+}
+
+impl ListParameters {
+    /// The order asked for among the keys `K` of the list, ascending when no
+    /// direction is said: none when `sort` is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnknownSort`] for a key `K` does not declare, or for a
+    /// direction other than `asc` and `desc`.
+    pub fn read_sort<K: SortKey>(&self) -> Result<Option<Sort<K>>, UnknownSort> {
+        let Some(written) = self.sort.as_deref() else {
+            return Ok(None);
+        };
+        let (name, direction) = match written.split_once(':') {
+            None => (written, SortDirection::Ascending),
+            Some((name, "asc")) => (name, SortDirection::Ascending),
+            Some((name, "desc")) => (name, SortDirection::Descending),
+            Some(_) => return Err(UnknownSort),
+        };
+        K::NAMED
+            .iter()
+            .find(|(named, _)| *named == name)
+            .map(|&(_, key)| Some(Sort { key, direction }))
+            .ok_or(UnknownSort)
+    }
+}
+
+/// Which way a list runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+/// The order a list was asked for: one key, one way. Rows that tie on the
+/// key are ordered by their identifier, ascending, so the order is total.
+/// The names of roles and groups run byte for byte; the identifiers of
+/// clients and the names of people in the collation of the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort<K> {
+    pub key: K,
+    pub direction: SortDirection,
+}
+
+/// A key a list does not sort by, or a direction that is not one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownSort;
+
+/// The keys of one list, each the name of a member of its items.
+pub trait SortKey: Copy + 'static {
+    /// Each key, under the name `sort` gives it.
+    const NAMED: &'static [(&'static str, Self)];
+}
+
+/// The keys of the list of clients. Unasked, it runs by `client_id`, ascending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientSortKey {
+    ClientId,
+}
+
+impl SortKey for ClientSortKey {
+    const NAMED: &'static [(&'static str, Self)] = &[("client_id", Self::ClientId)];
+}
+
+/// The keys of the list of people. Unasked, it runs by `username`, ascending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserSortKey {
+    Username,
+}
+
+impl SortKey for UserSortKey {
+    const NAMED: &'static [(&'static str, Self)] = &[("username", Self::Username)];
+}
+
+/// The keys of the list of roles. Unasked, it runs by `name`, ascending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleSortKey {
+    Name,
+}
+
+impl SortKey for RoleSortKey {
+    const NAMED: &'static [(&'static str, Self)] = &[("name", Self::Name)];
+}
+
+/// The keys of the list of groups. Unasked, it runs by `name`, ascending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupSortKey {
+    Name,
+}
+
+impl SortKey for GroupSortKey {
+    const NAMED: &'static [(&'static str, Self)] = &[("name", Self::Name)];
+}
+
+/// The keys of the list of initial access tokens. Unasked, it runs by
+/// `created_at`, the newest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialTokenSortKey {
+    CreatedAt,
+}
+
+impl SortKey for InitialTokenSortKey {
+    const NAMED: &'static [(&'static str, Self)] = &[("created_at", Self::CreatedAt)];
 }
 
 /// What the type of every problem starts with, written here and nowhere
@@ -412,12 +557,19 @@ pub struct NewKey {
     pub alg: String,
 }
 
-/// The attributes of a person a caller reaches, read and replaced whole.
-/// Those whose name starts with `policy.` are read with `policy:read`,
-/// written with `policy:write`, and taken away only by a caller that holds both.
+/// The attributes of a person a caller reaches. Those whose name starts with
+/// `policy.` are read with `policy:read`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AttributesView {
+    pub attributes: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The attributes of a person, written whole in place of those the caller
+/// reaches. Those whose name starts with `policy.` are written with
+/// `policy:write`, and taken away only by a caller that holds `policy:read` too.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Attributes {
+pub struct NewAttributes {
     pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -432,6 +584,14 @@ pub struct RelationSchemaView {
 #[serde(deny_unknown_fields)]
 pub struct NewRelationSchema {
     pub source: String,
+}
+
+/// A schema of relations just written: its types, and how many relations
+/// went with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenRelationSchema {
+    pub relations_removed: u64,
+    pub types: Vec<String>,
 }
 
 /// A fault of a schema of relations, at the line it is on.
@@ -529,10 +689,126 @@ impl fmt::Debug for CreatedInitialToken {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::{
-        ClientView, CreatedClient, CreatedInitialToken, InitialTokenView, NewClient, NewUser,
-        PROBLEM_TYPE_BASE, Problem, RotatedSecret,
+        AttributesView, ClientView, CreatedClient, CreatedInitialToken, InitialTokenView, Items,
+        ListParameters, NewAttributes, NewClient, NewUser, NoParameters, PROBLEM_TYPE_BASE, Page,
+        Problem, RoleSortKey, RotatedSecret, Sort, SortDirection, UnknownSort,
     };
+
+    #[test]
+    fn a_list_reads_its_four_parameters_and_refuses_one_it_does_not_know() {
+        let read = serde_json::from_value::<ListParameters>;
+
+        assert_eq!(
+            read(json!({ "first": 40, "max": 10, "count": true, "sort": "name:desc" }))
+                .expect("the four parameters"),
+            ListParameters {
+                first: Some(40),
+                max: Some(10),
+                count: Some(true),
+                sort: Some("name:desc".to_owned()),
+            }
+        );
+        assert_eq!(read(json!({})).expect("none"), ListParameters::default());
+        assert!(
+            read(json!({ "total": true })).is_err(),
+            "a parameter this version does not know is not ignored"
+        );
+    }
+
+    #[test]
+    fn a_list_that_is_never_paged_reads_no_parameter_and_refuses_each() {
+        let read = serde_json::from_value::<NoParameters>;
+
+        assert_eq!(read(json!({})).expect("none"), NoParameters {});
+        for asked in [
+            json!({ "max": 5 }),
+            json!({ "first": 0 }),
+            json!({ "sort": "name" }),
+        ] {
+            assert!(read(asked.clone()).is_err(), "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_sort_names_one_key_of_its_list_and_runs_ascending_unless_told_otherwise() {
+        let sort = |written: Option<&str>| {
+            let parameters = ListParameters {
+                sort: written.map(str::to_owned),
+                ..ListParameters::default()
+            };
+            parameters.read_sort::<RoleSortKey>()
+        };
+        let by_name = |direction| {
+            Ok(Some(Sort {
+                key: RoleSortKey::Name,
+                direction,
+            }))
+        };
+
+        assert_eq!(sort(None), Ok(None));
+        assert_eq!(sort(Some("name")), by_name(SortDirection::Ascending));
+        assert_eq!(sort(Some("name:asc")), by_name(SortDirection::Ascending));
+        assert_eq!(sort(Some("name:desc")), by_name(SortDirection::Descending));
+        for unknown in [
+            "",
+            "username",
+            "Name",
+            "name:DESC",
+            "name:up",
+            "name:",
+            ":asc",
+            "name:asc:desc",
+            "name desc",
+            "-name",
+        ] {
+            assert_eq!(sort(Some(unknown)), Err(UnknownSort), "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn a_bounded_list_is_its_items_alone_and_a_page_says_the_window_it_was_read_in() {
+        assert_eq!(
+            serde_json::to_value(Items { items: vec!["a"] }).expect("a list"),
+            json!({ "items": ["a"] })
+        );
+        let page = Page {
+            items: vec!["a"],
+            first: 0,
+            max: 500,
+            total: None,
+        };
+        assert_eq!(
+            serde_json::to_value(page).expect("a page"),
+            json!({ "items": ["a"], "first": 0, "max": 500 }),
+            "a total not asked for is not there"
+        );
+    }
+
+    #[test]
+    fn attributes_read_tolerate_a_member_this_version_does_not_know_and_attributes_written_refuse_it()
+     {
+        let sent = json!({ "attributes": { "department": "sales" }, "since": "2026" });
+
+        let read = serde_json::from_value::<AttributesView>(sent.clone())
+            .expect("an answer tolerates a member added later");
+        assert_eq!(read.attributes["department"], "sales");
+        assert!(
+            serde_json::from_value::<NewAttributes>(sent).is_err(),
+            "a request refuses a member it does not know"
+        );
+        let attributes = read.attributes;
+        assert_eq!(
+            serde_json::to_value(NewAttributes {
+                attributes: attributes.clone()
+            })
+            .expect("a request"),
+            serde_json::to_value(AttributesView { attributes }).expect("an answer"),
+            "one format on the wire, each way"
+        );
+    }
 
     #[test]
     fn a_problem_is_typed_by_its_code_under_one_absolute_base_and_says_nothing_else() {

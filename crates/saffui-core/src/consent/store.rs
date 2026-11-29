@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::{Allowance, Consent, ConsentHold, ConsentTerms, ListedConsent};
+use crate::clients::store::ListWindow;
 use crate::ports::storage::StorageError;
 
 #[async_trait]
@@ -39,12 +40,14 @@ pub trait ConsentStore {
     async fn add_consent(&mut self, consent: &Consent) -> Result<Allowance, StorageError>;
 
     /// The consents of a person with the names of their clients, by client,
-    /// `most` at most.
+    /// within the window.
     async fn list_consents(
         &mut self,
         person: Uuid,
-        most: u32,
+        window: ListWindow,
     ) -> Result<Vec<ListedConsent>, StorageError>;
+
+    async fn count_consents(&mut self, person: Uuid) -> Result<u64, StorageError>;
 
     /// Answers whether there was one.
     async fn delete_consent(&mut self, person: Uuid, client_id: &str)

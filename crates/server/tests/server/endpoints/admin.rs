@@ -322,7 +322,7 @@ async fn nobody_grants_a_capability_they_do_not_hold_and_an_unknown_one_does_not
 }
 
 #[actix_web::test]
-async fn a_list_is_cut_to_500_with_a_warning_and_refused_past_an_offset_of_100000() {
+async fn a_list_is_lowered_to_500_without_a_header_and_refused_past_an_offset_of_100000() {
     let (product, token) = start(&[Capability::ClientRead]).await;
     let path = "/admin/v1/realms/acme/clients";
 
@@ -346,8 +346,8 @@ async fn a_list_is_cut_to_500_with_a_warning_and_refused_past_an_offset_of_10000
     )
     .await;
     assert_eq!(cut.status, StatusCode::OK);
-    assert_eq!(cut.body["max"], 500);
-    assert!(cut.warning.is_some_and(|warning| warning.contains("500")));
+    assert_eq!(cut.body["max"], 500, "the window applied says it");
+    assert_eq!(cut.warning, None, "and nothing else does");
 
     let too_far = call(
         &product,

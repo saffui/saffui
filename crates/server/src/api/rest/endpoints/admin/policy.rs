@@ -1,18 +1,20 @@
 //! The policies of a client that guards resources.
 
 use actix_web::{HttpResponse, delete, get, post, web};
-use api::NewPolicy;
+use api::{NewPolicy, NoParameters};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::authz::policy::{self, Combine, Effect};
 use saffui_core::error::{ErrorCode, Failure};
 use uuid::Uuid;
 
+use super::listing::answer_items;
 use super::views::show_policy;
 use crate::error::render_failure;
 use crate::extract::admin::Caller;
 use crate::middleware::admin_guard::RequireCapability;
 
+/// Every policy of a client, two hundred at most.
 #[get(
     "/admin/v1/realms/{realm}/clients/{client}/policies",
     wrap = "RequireCapability(Capability::PolicyRead)"
@@ -21,13 +23,11 @@ pub async fn list_policies(
     caller: Caller,
     product: web::Data<Product>,
     path: web::Path<(String, String)>,
+    _parameters: web::Query<NoParameters>,
 ) -> HttpResponse {
     let (_realm, client_id) = path.into_inner();
     match policy::list_policies(&product, caller.scope, &client_id).await {
-        Ok(policies) => {
-            let items: Vec<api::PolicyView> = policies.iter().map(show_policy).collect();
-            HttpResponse::Ok().json(serde_json::json!({ "items": items }))
-        }
+        Ok(policies) => answer_items(policies.iter().map(show_policy).collect()),
         Err(failure) => render_failure(&failure),
     }
 }

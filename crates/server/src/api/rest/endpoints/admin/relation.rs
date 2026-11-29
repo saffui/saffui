@@ -4,7 +4,9 @@
 
 use actix_web::dev::JsonBody;
 use actix_web::{HttpRequest, HttpResponse, delete, get, put, web};
-use api::{NewRelationSchema, RelationSchemaView, SchemaFaultView};
+use api::{
+    ListParameters, NewRelationSchema, RelationSchemaView, SchemaFaultView, WrittenRelationSchema,
+};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::authz::relations::schema::SCHEMA_MAX_BYTES;
@@ -14,6 +16,7 @@ use saffui_core::authz::relations::{
 use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::instant::write_instant;
 
+use super::listing::{answer_page, bound_window, is_counted, refuse_order};
 use crate::error::{render_failure, render_schema_faults, render_unreadable_json};
 use crate::extract::admin::Caller;
 use crate::middleware::admin_guard::RequireCapability;
@@ -67,10 +70,10 @@ pub async fn write_schema(
         Err(unreadable) => return render_unreadable_json(&unreadable, &request),
     };
     match relations::write_relation_schema(&product, &caller, &wanted.source).await {
-        Ok((compiled, removed)) => HttpResponse::Ok().json(serde_json::json!({
-            "relations_removed": removed,
-            "types": compiled.types.keys().collect::<Vec<_>>(),
-        })),
+        Ok((compiled, removed)) => HttpResponse::Ok().json(WrittenRelationSchema {
+            relations_removed: removed,
+            types: compiled.types.into_keys().collect(),
+        }),
         Err(SchemaRefusal::Faults(faults)) => {
             let shown = faults
                 .shown
@@ -94,6 +97,8 @@ fn read_tuple(object: &str, relation: &str, subject: &str) -> Option<RelationTup
     })
 }
 
+/// The subjects a relation of an object names, a page at a time: the first
+/// 100 500 are reached, past the thousand a decision walks.
 #[get(
     "/admin/v1/realms/{realm}/relations/{object}/{relation}",
     wrap = "RequireCapability(Capability::PolicyRead)"
@@ -102,13 +107,30 @@ pub async fn list_relations(
     caller: Caller,
     product: web::Data<Product>,
     path: web::Path<(String, String, String)>,
+    parameters: web::Query<ListParameters>,
 ) -> HttpResponse {
     let (_realm, object, relation) = path.into_inner();
     let Some(object) = read_object(&object) else {
         return render_failure(&Failure::new(ErrorCode::RelationInvalid));
     };
-    match relations::list_relation_subjects(&product, caller.scope, &object, &relation).await {
-        Ok((subjects, cut)) => {
+    let listed = async {
+        let window = bound_window(&parameters)?;
+        refuse_order(&parameters)?;
+        let counted = is_counted(&parameters);
+        let (subjects, total) = relations::list_relation_subjects(
+            &product,
+            caller.scope,
+            &object,
+            &relation,
+            window,
+            counted,
+        )
+        .await?;
+        Ok::<_, Failure>((window, subjects, total))
+    }
+    .await;
+    match listed {
+        Ok((window, subjects, total)) => {
             let items: Vec<String> = subjects
                 .iter()
                 .map(|subject| {
@@ -122,8 +144,7 @@ pub async fn list_relations(
                     )
                 })
                 .collect();
-            // A list cut at its ceiling says so: what is not listed is not absent.
-            HttpResponse::Ok().json(serde_json::json!({ "items": items, "cut": cut }))
+            answer_page(window, items, total)
         }
         Err(failure) => render_failure(&failure),
     }
@@ -167,6 +188,7 @@ pub async fn delete_relation(
     }
 }
 
+/// The clients that guard a type, a page at a time.
 #[get(
     "/admin/v1/realms/{realm}/relations/types/{type}/guards",
     wrap = "RequireCapability(Capability::PolicyRead)"
@@ -175,10 +197,21 @@ pub async fn list_guards(
     caller: Caller,
     product: web::Data<Product>,
     path: web::Path<(String, String)>,
+    parameters: web::Query<ListParameters>,
 ) -> HttpResponse {
     let (_realm, object_type) = path.into_inner();
-    match relations::list_relation_guards(&product, caller.scope, &object_type).await {
-        Ok(clients) => HttpResponse::Ok().json(serde_json::json!({ "items": clients })),
+    let listed = async {
+        let window = bound_window(&parameters)?;
+        refuse_order(&parameters)?;
+        let counted = is_counted(&parameters);
+        let (clients, total) =
+            relations::list_relation_guards(&product, caller.scope, &object_type, window, counted)
+                .await?;
+        Ok::<_, Failure>((window, clients, total))
+    }
+    .await;
+    match listed {
+        Ok((window, clients, total)) => answer_page(window, clients, total),
         Err(failure) => render_failure(&failure),
     }
 }

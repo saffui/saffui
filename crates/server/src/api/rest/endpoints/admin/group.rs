@@ -1,7 +1,7 @@
 //! The groups of a realm: the roles they carry, and their members.
 
 use actix_web::{HttpResponse, delete, get, post, put, web};
-use api::NewGroup;
+use api::{ListParameters, NewGroup};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::authz::grants::{self, GrantTerms, RoleHolder};
@@ -10,7 +10,7 @@ use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::instant::read_instant;
 use uuid::Uuid;
 
-use super::listing::{ListParameters, answer_page};
+use super::listing::{answer_page, bound_window, is_counted, read_order, translate_group_order};
 use super::views::{show_grant, show_group};
 use crate::error::render_failure;
 use crate::extract::admin::Caller;
@@ -52,13 +52,18 @@ pub async fn list_groups(
     product: web::Data<Product>,
     parameters: web::Query<ListParameters>,
 ) -> HttpResponse {
-    let (window, cut) = match parameters.bound() {
-        Ok(bounded) => bounded,
-        Err(failure) => return render_failure(&failure),
-    };
-    match roles::list_groups(&product, caller.scope, window, parameters.is_counted()).await {
-        Ok((listed, total)) => {
-            answer_page(window, cut, listed.iter().map(show_group).collect(), total)
+    let listed = async {
+        let window = bound_window(&parameters)?;
+        let order = translate_group_order(read_order(&parameters)?);
+        let counted = is_counted(&parameters);
+        let (groups, total) =
+            roles::list_groups(&product, caller.scope, window, order, counted).await?;
+        Ok::<_, Failure>((window, groups, total))
+    }
+    .await;
+    match listed {
+        Ok((window, listed, total)) => {
+            answer_page(window, listed.iter().map(show_group).collect(), total)
         }
         Err(failure) => render_failure(&failure),
     }

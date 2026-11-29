@@ -14,6 +14,7 @@ use super::schema::{CompiledSchema, MemberKind, Rule};
 use super::{ObjectRef, SubjectRef};
 use crate::app::App;
 use crate::authz::shares::DecisionShare;
+use crate::clients::store::ListWindow;
 use crate::ports::storage::{StorageError, UnitOfWork};
 
 /// How deep a walk goes before it gives up.
@@ -126,10 +127,11 @@ impl Walker<'_> {
         if let Some(limit) = self.check_time() {
             return Ok(Subjects::Bound(limit));
         }
-        let ceiling = u32::try_from(MAX_FANOUT + 1).unwrap_or(u32::MAX);
+        // One more than a walk reads, to see whether there are more.
+        let window = ListWindow::bound_by_core(u32::try_from(MAX_FANOUT + 1).unwrap_or(u32::MAX));
         let subjects = self
             .work
-            .list_relation_subjects(object, relation, ceiling)
+            .list_relation_subjects(object, relation, window)
             .await?;
         if subjects.len() > MAX_FANOUT {
             return Ok(Subjects::Bound(WalkLimit::Fanout));

@@ -458,3 +458,45 @@ fn the_operator_command_answers_by_its_exit_code_what_it_refuses() {
         read_text(&without_root_key.stderr)
     );
 }
+
+/// What the rules of the keys refuse is a failure of the storage as any
+/// other: none of the words of the database leaves, and the node goes on.
+#[test]
+fn a_key_the_database_refuses_is_a_failure_that_says_nothing_of_it() {
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_with_administrator(&database);
+    let node = node::Node::start(support::saffui_command(), &database);
+    let token = get_token(&node, &made.secret);
+    // No key the product makes is past the bound: it is lowered under them.
+    write_as_owner(
+        &database,
+        &made,
+        "ALTER TABLE signing_keys DROP CONSTRAINT signing_keys_private_bounded;
+         ALTER TABLE signing_keys ADD CONSTRAINT signing_keys_private_bounded
+             CHECK (octet_length(sealed_private_key) <= 1) NOT VALID;",
+    );
+
+    let refused = call(&node, "POST", KEYS, &token, r#"{"alg":"ES384"}"#);
+    let by_the_operator = operate(
+        &database,
+        &["rotate-key", "--realm", "acme", "--alg", "EdDSA"],
+    );
+
+    assert_eq!(refused.status, 500, "{}", refused.body);
+    assert_eq!(read_json(&refused.body)["code"], "platform.internal");
+    assert_eq!(by_the_operator.status.code(), Some(1));
+    // Beside it, the journal says the rule that refused.
+    let journal = read_text(&by_the_operator.stderr);
+    let told = journal
+        .lines()
+        .find(|line| line.starts_with("error: "))
+        .expect("what the operator is told");
+    for word in ["signing_keys", "bounded", "constraint", "violates"] {
+        assert!(!refused.body.contains(word), "{word}: {}", refused.body);
+        assert!(!told.contains(word), "{word}: {told}");
+        assert!(journal.contains(word), "{word}: {journal}");
+    }
+    let listed = call(&node, "GET", KEYS, &token, "");
+    let held = read_json(&listed.body)["items"].as_array().map(Vec::len);
+    assert_eq!(held, Some(2), "nothing was kept: {}", listed.body);
+}

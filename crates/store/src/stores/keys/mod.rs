@@ -1,12 +1,13 @@
 use async_trait::async_trait;
+use pgcore::probe::describe_driver_error;
 use saffui_core::keys::store::KeyStore;
-use saffui_core::keys::{KeyStatus, SealedSigningKey, SigningKey};
+use saffui_core::keys::{KeyStatus, MAX_SIGNING_KEYS, SealedSigningKey, SigningKey};
 use saffui_core::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
 use saffui_core::ports::storage::StorageError;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use crate::query::bind::col;
+use crate::query::bind::{Built, col};
 use crate::query::criteria::Criteria;
 use crate::query::ident::Column;
 use crate::query::insert::Insert;
@@ -50,18 +51,32 @@ const DELETE_RETIRED_KEY: &str = "
     DELETE FROM signing_keys
     WHERE tenant_id = $1 AND realm_id = $2 AND signing_key_id = $3 AND status = 'retired'";
 
+/// No more than `most` keys of the realm, in the order of the primary key:
+/// the server reads as many rows as it answers, however many there are.
+fn select_keys(most: &i64) -> Built<'_> {
+    Select::from(signing_keys::TABLE, PUBLIC_KEY)
+        .sorted_by(signing_keys::SIGNING_KEY_ID, SortDirection::Ascending)
+        .limited_to(most)
+        .build()
+}
+
 /// Reads the public half of a key from the first six columns of a row.
 fn read_public_row(row: &Row) -> Result<SigningKey, StorageError> {
     // The schema holds both lists: a name unknown here was not written by
     // this binary.
     let (algorithm, status): (String, String) = (row.get(2), row.get(5));
+    let unreadable = |error: tokio_postgres::Error| {
+        tracing::error!(cause = %describe_driver_error(&error), "a signing key cannot be read");
+        StorageError::Failed
+    };
     Ok(SigningKey {
         id: row.get(0),
-        key_id: row.get(1),
+        // Of the types of these three, the database holds values no node reads.
+        key_id: row.try_get(1).map_err(unreadable)?,
         algorithm: SignatureAlgorithm::parse(&algorithm).ok_or(StorageError::Failed)?,
         status: KeyStatus::parse(&status).ok_or(StorageError::Failed)?,
-        public_jwk: row.get(3),
-        created_at: row.get(4),
+        public_jwk: row.try_get(3).map_err(unreadable)?,
+        created_at: row.try_get(4).map_err(unreadable)?,
     })
 }
 
@@ -120,16 +135,19 @@ impl KeyStore for PgUnitOfWork {
     }
 
     async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey>, StorageError> {
+        let (_, realm) = self.scope_keys();
+        // One row past the bound tells a realm past it.
+        let most = i64::try_from(MAX_SIGNING_KEYS + 1).map_err(|_| StorageError::Failed)?;
+        let rows = self.read_all(&select_keys(&most)).await?;
+        if rows.len() > MAX_SIGNING_KEYS {
+            tracing::error!(%realm, "a realm holds more signing keys than it may");
+            return Err(StorageError::Failed);
+        }
+        let mut keys: Vec<SigningKey> =
+            rows.iter().map(read_public_row).collect::<Result<_, _>>()?;
         // The identifier breaks the ties of the instant: the order is total.
-        let select = Select::from(signing_keys::TABLE, PUBLIC_KEY)
-            .sorted_by(signing_keys::CREATED_AT, SortDirection::Ascending)
-            .sorted_by(signing_keys::SIGNING_KEY_ID, SortDirection::Ascending)
-            .build();
-        self.read_all(&select)
-            .await?
-            .iter()
-            .map(read_public_row)
-            .collect()
+        keys.sort_by_key(|key| (key.created_at, key.id));
+        Ok(keys)
     }
 
     async fn read_signing_key(&mut self, key_id: &str) -> Result<Option<SigningKey>, StorageError> {
@@ -201,22 +219,33 @@ impl KeyStore for PgUnitOfWork {
 mod tests {
     use pgcore::migrate::EMBEDDED;
     use pgcore::testkit::TestDatabase;
+    use tokio_postgres::Client;
+    use tokio_postgres::types::ToSql;
     use uuid::Uuid;
 
-    use super::READ_ACTIVE_KEYS;
+    use super::{READ_ACTIVE_KEYS, select_keys};
+
+    const TENANT: Uuid = Uuid::from_u128(1);
+    const REALM: Uuid = Uuid::from_u128(2);
+
+    /// Whoever lists them counts what is read: what is not is told here.
+    #[test]
+    fn the_server_sends_no_more_keys_than_are_asked_for() {
+        let select = select_keys(&21);
+
+        assert!(select.sql.ends_with(" LIMIT $3"), "{}", select.sql);
+        assert_eq!(select.count_values(), 1);
+    }
 
     /// A realm whose keys were turned over by the thousand, past any bound
-    /// the product holds: the keys that sign are read by the index that
-    /// holds one active key per algorithm, not from every key of the realm.
-    #[tokio::test]
-    async fn the_keys_that_sign_are_read_by_the_index_of_the_active_keys() {
-        let database = TestDatabase::create(EMBEDDED).await;
+    /// the product holds.
+    async fn plant_thousands_of_keys(database: &TestDatabase) -> Client {
         let mut owner = database
             .plan("saffui_owner")
             .connect_directly()
             .await
             .expect("a connection");
-        let (tenant, realm) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (tenant, realm) = (TENANT, REALM);
         let planting = owner.transaction().await.expect("a transaction");
         planting
             .batch_execute(&format!(
@@ -239,23 +268,56 @@ mod tests {
             .batch_execute("ANALYZE signing_keys")
             .await
             .expect("statistics");
-        let algorithms = vec!["ES256", "RS256"];
+        owner
+    }
 
-        let plan: Vec<String> = owner
-            .query(
-                &format!("EXPLAIN {READ_ACTIVE_KEYS}"),
-                &[&tenant, &realm, &algorithms],
-            )
+    async fn explain(
+        owner: &Client,
+        statement: &str,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Vec<String> {
+        owner
+            .query(&format!("EXPLAIN {statement}"), values)
             .await
             .expect("the plan of the read")
             .iter()
             .map(|row| row.get(0))
-            .collect();
+            .collect()
+    }
+
+    /// The keys that sign are read by the index that holds one active key per
+    /// algorithm, not from every key of the realm.
+    #[tokio::test]
+    async fn the_keys_that_sign_are_read_by_the_index_of_the_active_keys() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let owner = plant_thousands_of_keys(&database).await;
+        let algorithms = vec!["ES256", "RS256"];
+
+        let values: [&(dyn ToSql + Sync); 3] = [&TENANT, &REALM, &algorithms];
+        let plan = explain(&owner, READ_ACTIVE_KEYS, &values).await;
 
         assert!(
             plan.iter()
                 .any(|line| line.contains("signing_keys_one_active")),
             "{plan:#?}"
         );
+    }
+
+    /// Whoever holds the role that serves may write keys by the million, and
+    /// a list is read for each token: it reads the rows it answers alone.
+    #[tokio::test]
+    async fn the_keys_of_a_realm_are_read_by_the_primary_key_and_none_is_sorted() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let owner = plant_thousands_of_keys(&database).await;
+
+        let most = 21_i64;
+        let values: [&(dyn ToSql + Sync); 3] = [&TENANT, &REALM, &most];
+        let plan = explain(&owner, &select_keys(&most).sql, &values).await;
+
+        assert!(
+            plan.iter().any(|line| line.contains("signing_keys_pkey")),
+            "{plan:#?}"
+        );
+        assert!(!plan.iter().any(|line| line.contains("Sort")), "{plan:#?}");
     }
 }

@@ -2,7 +2,7 @@
 //! still of use stays, and the work is done by one node, under a role that
 //! may do nothing else.
 
-use pgcore::connect::{TlsMode, plan_connection};
+use pgcore::connect::{ConnectionPlan, TlsMode, plan_connection};
 use pgcore::pool::PoolSettings;
 use pgcore::testkit::TestDatabase;
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE};
@@ -23,6 +23,7 @@ use time::{Duration, OffsetDateTime};
 use tokio_postgres::Client;
 
 use crate::support;
+use crate::support::locks::{ON_A_TABLE, wait_for_waiter};
 
 /// More than any of these passes needs.
 const TIME_ENOUGH: std::time::Duration = std::time::Duration::from_mins(1);
@@ -732,6 +733,111 @@ async fn a_pass_goes_on_while_its_batches_come_back_full_and_still_leaves_what_i
     );
 }
 
+/// Whether a session holds the lock of the pass, asked from another thread
+/// while this one waits: a task of the runtime of the test closes the link of
+/// a pass, and runs none meanwhile. A lock left to that is still held.
+fn is_pass_locked(plan: ConnectionPlan) -> bool {
+    let observe = async move {
+        plan.connect_directly()
+            .await
+            .expect("a connection")
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_locks AS held
+                     JOIN pg_database AS base ON base.oid = held.database
+                     WHERE held.locktype = 'advisory' AND base.datname = current_database()
+                       AND (held.classid::int8 << 32) + held.objid::int8 = $1)",
+                &[&RETENTION_LOCK],
+            )
+            .await
+            .expect("the locks")
+            .get(0)
+    };
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(observe)
+    })
+    .join()
+    .expect("an observer")
+}
+
+/// Runs a pass, and tells whether its lock is still held when it answers.
+async fn run_pass_then_look(
+    plan: ConnectionPlan,
+    now: OffsetDateTime,
+) -> (Result<Option<PurgeReport>, StorageError>, bool) {
+    let retention = PgRetention::new(plan.clone());
+    let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
+    (report, is_pass_locked(plan))
+}
+
+/// The pass is stopped on the last table it purges.
+#[tokio::test]
+async fn a_pass_holds_its_lock_to_its_last_table_and_gives_it_back_before_it_answers() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let plan = database.plan(RETENTION_ROLE);
+    let observer = support::connect(&database, RETENTION_ROLE).await;
+    let operator = support::connect(&database, "saffui_owner").await;
+    operator
+        .batch_execute("BEGIN; LOCK TABLE client_registrations")
+        .await
+        .expect("the table held");
+    let pass = tokio::spawn(run_pass_then_look(plan.clone(), app.now()));
+    assert!(
+        wait_for_waiter(&observer, ON_A_TABLE, &pass).await,
+        "the pass reaches its last table"
+    );
+
+    assert!(is_pass_locked(plan), "a table is left to purge");
+    operator
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the table let go");
+    let (report, still_locked) = pass.await.expect("the pass");
+
+    assert_eq!(report, Ok(Some(PurgeReport::default())));
+    assert!(!still_locked, "given back when the pass answers");
+}
+
+#[tokio::test]
+async fn a_pass_that_cannot_ask_for_its_lock_is_a_failure() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    support::run_as_superuser(
+        &database,
+        "REVOKE EXECUTE ON FUNCTION pg_try_advisory_lock(int8) FROM PUBLIC",
+    )
+    .await;
+    let retention = PgRetention::new(database.plan(RETENTION_ROLE));
+
+    let report = run_retention_pass(&retention, app.now(), TIME_ENOUGH).await;
+
+    assert_eq!(report, Err(StorageError::Failed));
+}
+
+#[tokio::test]
+async fn a_lock_that_cannot_be_given_back_takes_nothing_from_its_pass_and_goes_with_its_link() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    support::run_as_superuser(
+        &database,
+        "REVOKE EXECUTE ON FUNCTION pg_advisory_unlock(int8) FROM PUBLIC",
+    )
+    .await;
+    let plan = database.plan(RETENTION_ROLE);
+
+    let (report, still_locked) = run_pass_then_look(plan.clone(), app.now()).await;
+
+    assert_eq!(report, Ok(Some(PurgeReport::default())));
+    assert!(still_locked, "nothing gave it back");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while is_pass_locked(plan.clone()) {
+        assert!(std::time::Instant::now() < deadline, "its link closes");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_pass_that_spent_its_time_leaves_the_rest_to_the_next_one() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
@@ -1260,12 +1366,11 @@ async fn a_pass_whose_every_table_fails_is_a_failure() {
         ))
         .await
         .expect("refusing triggers");
-    let retention = PgRetention::new(database.plan(RETENTION_ROLE));
 
     assert_eq!(
-        run_retention_pass(&retention, now, TIME_ENOUGH).await,
-        Err(StorageError::Failed),
-        "a pass that removed nothing anywhere failed"
+        run_pass_then_look(database.plan(RETENTION_ROLE), now).await,
+        (Err(StorageError::Failed), false),
+        "a pass that removed nothing anywhere failed, and gave its lock back"
     );
 }
 

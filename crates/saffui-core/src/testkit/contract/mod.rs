@@ -500,6 +500,115 @@ pub async fn check_keys_contract(app: &App) {
         kept, expected,
         "the removal was kept, and nothing else went"
     );
+    drop(work);
+    check_that_keys_are_bounded(app, scope, &second.key).await;
+    check_that_no_more_keys_are_read_than_a_realm_holds(app, scope).await;
+}
+
+/// A node reads the data key of a realm for each value it seals or opens,
+/// and its signing keys for each token: each is kept up to its bounds, and
+/// refused one past them.
+async fn check_that_keys_are_bounded(
+    app: &App,
+    scope: RealmScope,
+    known: &crate::keys::SigningKey,
+) {
+    use crate::keys::{SealedSigningKey, SigningKey};
+    use crate::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
+
+    let refused = Err(StorageError::Failed);
+    for (generation, bytes, kept) in [
+        (1_000, 1_024, Ok(())),
+        (1_001, 1_024, refused),
+        (1_000, 1_025, refused),
+    ] {
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let key = WrappedDataKey {
+            generation,
+            wrapped: vec![7; bytes],
+        };
+        let answer = work.insert_data_key(&key).await;
+        assert_eq!(answer, kept, "generation {generation}, of {bytes} bytes");
+    }
+    // Of two bytes a character: a bound is one of bytes.
+    let fill = |bytes: usize| "\u{e9}".repeat(bytes / 2) + &"e".repeat(bytes % 2);
+    // As jsonb writes it: a space after each colon and each comma, those of
+    // a value apart.
+    let around = r#"{"kid": "a:b,c", "x5c": ["", {"x": ""}]}"#.len();
+    for (name, private, public, kept) in [
+        (255, 16_384, 16_384, Ok(())),
+        (256, 16_384, 16_384, refused),
+        (255, 16_385, 16_384, refused),
+        (255, 16_384, 16_385, refused),
+    ] {
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let filler = fill(public - around);
+        let key = SealedSigningKey {
+            key: SigningKey {
+                id: mint_id(app).expect("an identifier"),
+                key_id: fill(name),
+                algorithm: SignatureAlgorithm::Es384,
+                public_jwk: serde_json::json!({ "kid": "a:b,c", "x5c": ["", { "x": filler }] }),
+                ..known.clone()
+            },
+            sealed_private_key: vec![7; private],
+        };
+        let answer = work.insert_signing_key(&key).await;
+        assert_eq!(
+            answer, kept,
+            "a name of {name} bytes, halves of {private} and {public}"
+        );
+    }
+}
+
+/// As many keys as a realm may hold are read, and one more is a failure: of
+/// that realm, and of no other.
+async fn check_that_no_more_keys_are_read_than_a_realm_holds(app: &App, other: RealmScope) {
+    use crate::keys::{KeyStatus, MAX_SIGNING_KEYS, SealedSigningKey};
+    use crate::tenancy::realm::{NewRealm, provision_first_realm};
+
+    let provisioned = provision_first_realm(
+        app,
+        NewRealm {
+            tenant_name: "Keyed",
+            realm_name: "contract-many-keys",
+        },
+    )
+    .await
+    .expect("a realm");
+    let scope = RealmScope::bind(provisioned.tenant.id, provisioned.realm.id);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let born = work.list_signing_keys().await.expect("the keys");
+    for number in born.len()..=MAX_SIGNING_KEYS {
+        let listed = work.list_signing_keys().await.expect("as many as it may");
+        assert_eq!(listed.len(), number);
+        let mut key = born[0].clone();
+        key.id = mint_id(app).expect("an identifier");
+        key.key_id = format!("retired-{number}");
+        key.status = KeyStatus::Retired;
+        let sealed_private_key = vec![7];
+        work.insert_signing_key(&SealedSigningKey {
+            key,
+            sealed_private_key,
+        })
+        .await
+        .expect("a retired key");
+    }
+
+    assert_eq!(work.list_signing_keys().await, Err(StorageError::Failed));
+    assert_eq!(
+        work.read_signing_key(&born[0].key_id).await,
+        Ok(Some(born[0].clone())),
+        "a key is still found by its name"
+    );
+    work.commit().await.expect("a commit");
+    let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
+    let listed = elsewhere.list_signing_keys().await;
+    assert_eq!(
+        listed.map(|keys| keys.len()),
+        Ok(2),
+        "another realm reads its own"
+    );
 }
 
 /// Plays the clients contract on the storage `app` is wired on.

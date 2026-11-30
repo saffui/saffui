@@ -5,6 +5,8 @@ use std::io::{BufRead, BufReader};
 use std::process::{Command, Output, Stdio};
 
 use pgcore::APP_ROLE;
+use pgcore::migrate::EMBEDDED;
+use pgcore::testkit::TestDatabase;
 
 use crate::support::{self, database};
 
@@ -82,6 +84,43 @@ fn migrate_brings_an_empty_database_to_the_schema_a_node_then_serves_from() {
         first_line.contains(" listening "),
         "a node serves from the migrated schema: {first_line:?}"
     );
+}
+
+/// The server tells the rule that refused and, apart, every value of the row
+/// it refused: who migrates is told the first alone.
+#[tokio::test]
+async fn a_migration_that_fails_names_the_rule_that_refused_and_no_value_of_the_row() {
+    let (last, before) = EMBEDDED.split_last().expect("the migrations");
+    let version = last.version;
+    let database = TestDatabase::create(before).await;
+    database
+        .plan(OWNER)
+        .connect_directly()
+        .await
+        .expect("a connection")
+        .batch_execute(&format!(
+            "ALTER TABLE schema_migrations
+                 ADD COLUMN note text NOT NULL DEFAULT 'a value of the row',
+                 ADD CONSTRAINT migrations_ended CHECK (version < {version})"
+        ))
+        .await
+        .expect("a row the server refuses");
+
+    let stopped = run_migrate(|command| {
+        command.env(
+            "SAFFUI_MIGRATION_DATABASE_URL",
+            database.connection_string(OWNER),
+        );
+    });
+
+    assert_eq!(stopped.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    let told = format!(
+        "migration {version} failed and was rolled back: 23514 new row for relation \
+         \"schema_migrations\" violates check constraint \"migrations_ended\""
+    );
+    assert!(stderr.contains(&told), "{stderr}");
+    assert!(!stderr.contains("a value of the row"), "{stderr}");
 }
 
 #[test]

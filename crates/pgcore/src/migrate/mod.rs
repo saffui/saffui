@@ -6,6 +6,7 @@ use tokio_postgres::Client;
 
 use crate::connect::{ConnectionPlan, DirectConnectionError};
 use crate::lock::{LockError, MIGRATION_LOCK, SessionLock};
+use crate::probe::describe_driver_error;
 use crate::{APP_ROLE, MAINTENANCE_ROLE, RELAY_ROLE, RETENTION_ROLE};
 use plan::{PlanError, plan_pending};
 
@@ -86,6 +87,9 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(63, "0063_initial_tokens_by_creation"),
     embed!(64, "0064_outbox"),
     embed!(65, "0065_email_challenges"),
+    embed!(66, "0066_data_key_bound"),
+    embed!(67, "0067_signing_key_bounds"),
+    embed!(68, "0068_signing_key_bounds_checked"),
 ];
 
 /// One numbered step of the schema, as SQL text.
@@ -116,7 +120,9 @@ pub enum MigrateError {
     RunnerBypassesRowSecurity(String),
     #[error(transparent)]
     Plan(#[from] PlanError),
-    #[error("migration {version} failed and was rolled back")]
+    // The message of the server, and never its detail, which holds the row. A
+    // migration that converts a column would have it quote a value.
+    #[error("migration {version} failed and was rolled back: {}", describe_driver_error(.source))]
     Failed {
         version: i32,
         #[source]

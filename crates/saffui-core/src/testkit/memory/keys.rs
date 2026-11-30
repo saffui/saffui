@@ -1,13 +1,34 @@
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::MemoryUnitOfWork;
 use crate::keys::store::KeyStore;
-use crate::keys::{KeyStatus, SealedSigningKey, SigningKey};
+use crate::keys::{KeyStatus, MAX_SIGNING_KEYS, SealedSigningKey, SigningKey};
 use crate::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
 use crate::ports::storage::StorageError;
+
+/// The length of what the database writes `document` as, when it holds
+/// strings, objects, arrays and integers, and no float: serde writes no
+/// space, and jsonb one after each colon and each comma.
+fn measure_jsonb_text(document: &Value) -> usize {
+    fn count_spaces(part: &Value) -> usize {
+        match part {
+            Value::Object(members) => {
+                let between = members.len().saturating_sub(1);
+                members.len() + between + members.values().map(count_spaces).sum::<usize>()
+            }
+            Value::Array(items) => {
+                let between = items.len().saturating_sub(1);
+                between + items.iter().map(count_spaces).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+    document.to_string().len() + count_spaces(document)
+}
 
 impl MemoryUnitOfWork {
     fn keep_data_key(&mut self, key: &WrappedDataKey) -> Result<(), StorageError> {
@@ -19,7 +40,8 @@ impl MemoryUnitOfWork {
             .data_keys
             .get(&realm)
             .is_none_or(|known| known.generation < key.generation);
-        if !newer {
+        // As the rules of the table: a bounded length and generation.
+        if !newer || key.wrapped.len() > 1_024 || key.generation > 1_000 {
             return Err(StorageError::Failed);
         }
         self.working.data_keys.insert(realm, key.clone());
@@ -29,6 +51,13 @@ impl MemoryUnitOfWork {
     fn keep_signing_key(&mut self, sealed: &SealedSigningKey) -> Result<(), StorageError> {
         self.refuse_in_snapshot()?;
         let key = &sealed.key;
+        // As the rules of the table: a name and two halves of a bounded length.
+        if key.key_id.len() > 255
+            || sealed.sealed_private_key.len() > 16_384
+            || measure_jsonb_text(&key.public_jwk) > 16_384
+        {
+            return Err(StorageError::Failed);
+        }
         let keys = self
             .working
             .signing_keys
@@ -104,11 +133,11 @@ impl KeyStore for MemoryUnitOfWork {
     }
 
     async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey>, StorageError> {
-        Ok(self
-            .held_keys()
-            .iter()
-            .map(|sealed| sealed.key.clone())
-            .collect())
+        let held = self.held_keys();
+        if held.len() > MAX_SIGNING_KEYS {
+            return Err(StorageError::Failed);
+        }
+        Ok(held.iter().map(|sealed| sealed.key.clone()).collect())
     }
 
     async fn read_signing_key(&mut self, key_id: &str) -> Result<Option<SigningKey>, StorageError> {

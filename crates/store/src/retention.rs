@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pgcore::connect::ConnectionPlan;
+use pgcore::lock::{LockError, SessionLock};
+use pgcore::probe::describe_driver_error;
 use saffui_core::ports::storage::{StorageError, StorageUnavailable};
 use saffui_core::retention::{PurgeCutoffs, PurgeOutcome, PurgeReport, Retention, TablePurge};
 use time::OffsetDateTime;
@@ -13,8 +15,8 @@ use tokio_postgres::Client;
 
 use crate::fitness::{WorkRights, read_fitness};
 
-/// The lock of the pass, held by one node at a time for the session of its
-/// link: it spares the others the same work, and guards nothing.
+/// The lock of the pass, held by one node at a time until its pass ends: it
+/// spares the others the same work, and guards nothing.
 pub const RETENTION_LOCK: i64 = 0x7361_6666_7569_0003;
 
 /// What a pass takes: to read and remove the rows of each table it purges,
@@ -315,15 +317,32 @@ impl Retention for PgRetention {
             )
             .await
             .map_err(|error| report_failure(&error))?;
-        // Held for the session of this link, released when it closes.
-        let held: bool = client
-            .query_one("SELECT pg_try_advisory_lock($1)", &[&RETENTION_LOCK])
-            .await
-            .map_err(|error| report_failure(&error))?
-            .get(0);
-        if !held {
-            return Ok(None);
+        let lock = match SessionLock::try_acquire(client, RETENTION_LOCK).await {
+            Ok(lock) => lock,
+            Err(LockError::Held) => return Ok(None),
+            Err(LockError::Database(error)) => return Err(report_failure(&error)),
+        };
+        let report = Self::purge_tables(lock.client(), cutoffs, budget).await;
+        // Given back here: the server sees a link close some time after its
+        // pass answered, and the next pass would find the lock still taken.
+        if let Err(error) = lock.release().await {
+            tracing::warn!(
+                cause = %describe_driver_error(&error),
+                "the lock of a retention pass is left to the end of its link"
+            );
         }
+        report.map(Some)
+    }
+}
+
+impl PgRetention {
+    /// Removes what expired from every table, over the link that holds the
+    /// lock of the pass.
+    async fn purge_tables(
+        client: &Client,
+        cutoffs: PurgeCutoffs,
+        budget: Duration,
+    ) -> Result<PurgeReport, StorageError> {
         let cutoff_of_each = [
             cutoffs.expired_before,
             cutoffs.codes_before,
@@ -348,7 +367,7 @@ impl Retention for PgRetention {
         for (slot, ((table, statement), before)) in purged.iter_mut().zip(tables) {
             let share = budget.saturating_sub(started.elapsed()) / tables_left;
             tables_left -= 1;
-            *slot = purge_table(&client, table, statement, before, share).await;
+            *slot = purge_table(client, table, statement, before, share).await;
             if slot.outcome == PurgeOutcome::Failed && client.is_closed() {
                 tracing::error!(table, "the retention link closed during a pass");
                 return Err(StorageError::Unavailable(StorageUnavailable::Unreachable));
@@ -374,7 +393,7 @@ impl Retention for PgRetention {
             client_assertions,
             registered_clients,
         ] = purged;
-        Ok(Some(PurgeReport {
+        Ok(PurgeReport {
             pending_requests,
             codes,
             refresh_tokens,
@@ -387,6 +406,6 @@ impl Retention for PgRetention {
             outbox_messages,
             client_assertions,
             registered_clients,
-        }))
+        })
     }
 }

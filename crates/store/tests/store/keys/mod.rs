@@ -7,8 +7,9 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use pgcore::MAINTENANCE_ROLE;
 use pgcore::pool::PoolSettings;
+use pgcore::testkit::TestDatabase;
+use pgcore::{APP_ROLE, MAINTENANCE_ROLE};
 use saffui_core::app::App;
 use saffui_core::authz::admin::{AdminCaller, authorize_admin_call};
 use saffui_core::authz::capability::Capability;
@@ -16,6 +17,7 @@ use saffui_core::error::ErrorCode;
 use saffui_core::keys::rotate::{list_realm_keys, remove_retired_key, rotate_signing_key};
 use saffui_core::keys::{KeyStatus, MAX_SIGNING_KEYS};
 use saffui_core::ports::crypto::SignatureAlgorithm;
+use saffui_core::ports::storage::StorageError;
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::crypto::WeakSigner;
 use saffui_core::testkit::fixtures::{create_administrator, create_realm};
@@ -186,6 +188,114 @@ async fn two_removals_of_one_key_at_once_remove_it_once_and_say_so_once() {
         .expect("a count")
         .get(0);
     assert_eq!(said, 1, "the chain says the removal once");
+}
+
+/// Writes a key of the realm as the role that serves may: the product writes
+/// none of these.
+async fn plant_key(database: &TestDatabase, scope: RealmScope, columns: &str) {
+    plant_key_of(database, scope, "gen_random_uuid()", columns).await;
+}
+
+async fn plant_key_of(database: &TestDatabase, scope: RealmScope, id: &str, columns: &str) {
+    connect(database, APP_ROLE)
+        .await
+        .batch_execute(&format!(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '{}', true),
+                    set_config('saffui.realm', '{}', true);
+             INSERT INTO signing_keys (tenant_id, realm_id, signing_key_id, kid, sealed_private_key,
+                                       algorithm, status, public_jwk, created_at)
+                 SELECT saffui_current_tenant(), saffui_current_realm(), {id},
+                        gen_random_uuid()::text, '', {columns};
+             COMMIT",
+            scope.tenant().as_uuid(),
+            scope.realm().as_uuid()
+        ))
+        .await
+        .expect("a key the serving role may write");
+}
+
+/// They are read in the order of their identifiers, whatever it is.
+#[tokio::test]
+async fn the_keys_of_a_realm_are_listed_oldest_first_and_by_identifier_at_one_instant() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scope = create_realm(&app, "acme").await;
+    for (number, year) in [(3, 2020), (2, 2021), (1, 2021)] {
+        let id = format!("'00000000-0000-0000-0000-00000000000{number}'");
+        let columns = format!("'ES256', 'retired', '{{}}', '{year}-01-01'");
+        plant_key_of(&database, scope, &id, &columns).await;
+    }
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let listed = work.list_signing_keys().await.expect("the keys");
+
+    let first: Vec<u128> = listed.iter().take(3).map(|key| key.id.as_u128()).collect();
+    assert_eq!(first, [3, 1, 2]);
+    assert_eq!(listed.len(), 5, "and the two the realm was born with, last");
+}
+
+/// At its bound, a realm goes on: a retired key is removed, and another is
+/// made. Past it, which only a hand in the database does, it makes none and
+/// reads none: no token is verified, and only such a hand removes one. It
+/// goes on from there.
+#[tokio::test]
+async fn a_realm_at_its_bound_turns_its_keys_over_and_past_it_until_one_is_removed_does_not() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scope = create_realm(&app, "acme").await;
+    let caller = name_operator(&app, scope).await;
+    let retired = "'ES256', 'retired', '{}', '2020-01-01'";
+    for _ in list_realm_keys(&app, scope).await.expect("the keys").len()..MAX_SIGNING_KEYS {
+        plant_key(&database, scope, retired).await;
+    }
+    let list = async || {
+        let keys = list_realm_keys(&app, scope).await;
+        keys.map(|keys| (keys.len(), keys[0].key_id.clone()))
+            .map_err(|failure| failure.code)
+    };
+    let (held, oldest) = list().await.expect("as many as it may hold");
+    assert_eq!(held, MAX_SIGNING_KEYS);
+
+    assert_eq!(remove(&app, &caller, &oldest).await, Ok(()));
+    let made = rotate(&app, &caller, SignatureAlgorithm::Es384).await;
+    assert!(made.is_ok(), "room for one: {made:?}");
+    let (held, oldest) = list().await.expect("as many as it may hold");
+    assert_eq!(held, MAX_SIGNING_KEYS);
+
+    plant_key(&database, scope, retired).await;
+    assert_eq!(list().await, Err(ErrorCode::Internal));
+    assert_eq!(
+        rotate(&app, &caller, SignatureAlgorithm::EdDsa).await,
+        Err(ErrorCode::SigningKeyLimitReached)
+    );
+    assert_eq!(remove(&app, &caller, &oldest).await, Ok(()));
+    let (held, _) = list().await.expect("as many as it may hold");
+    assert_eq!(held, MAX_SIGNING_KEYS);
+}
+
+/// The database takes what no node reads: a document nested past what is
+/// parsed, an instant past the calendar. A node answers a failure, for that
+/// realm alone, and goes on.
+#[tokio::test]
+async fn a_key_no_node_can_read_is_a_failure_of_its_realm_alone() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let globex = create_realm(&app, "globex").await;
+    let nested = format!("'{}{}'", "[".repeat(130), "]".repeat(130));
+    for (number, (public, created)) in [(nested.as_str(), "now()"), ("'{}'", "'infinity'")]
+        .into_iter()
+        .enumerate()
+    {
+        let scope = create_realm(&app, &format!("acme-{number}")).await;
+        let columns = format!("'ES384', 'active', {public}, {created}");
+        plant_key(&database, scope, &columns).await;
+
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let failed = Some(StorageError::Failed);
+        assert_eq!(work.list_signing_keys().await.err(), failed, "{columns}");
+        let signing = work.read_active_keys(&[SignatureAlgorithm::Es384]).await;
+        assert_eq!(signing.err(), failed, "{columns}");
+    }
+    let keys = list_realm_keys(&app, globex).await.expect("the keys");
+    assert_eq!(keys.len(), 2, "another realm reads its own");
 }
 
 /// Under the rules of the schema, the serving role retires an active key,

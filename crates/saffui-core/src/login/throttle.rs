@@ -196,7 +196,9 @@ async fn count_one_more_in_day(
         .await?)
 }
 
-/// The two counters that lock a name for everyone: the window, and the day.
+/// The two counters that lock a name for everyone: the day, then the window.
+/// Whoever takes both takes them in this order: an unlock and a failure of
+/// one name would otherwise each wait for the other.
 ///
 /// # Errors
 ///
@@ -208,8 +210,8 @@ pub(crate) fn digest_name_locks(
 ) -> Result<[Vec<u8>; 2], Failure> {
     let typed = typed.as_bytes();
     Ok([
-        digest_counter(app, scope, 1, &[typed])?,
         digest_counter(app, scope, 5, &[typed])?,
+        digest_counter(app, scope, 1, &[typed])?,
     ])
 }
 
@@ -246,7 +248,7 @@ impl Brake {
     ) -> Result<Self, Failure> {
         let address = caller.map(write_address_bucket);
         let address = address.as_deref();
-        let [name, name_today] = digest_name_locks(app, scope, typed)?;
+        let [name_today, name] = digest_name_locks(app, scope, typed)?;
         let typed = typed.as_bytes();
         Ok(Self {
             name,

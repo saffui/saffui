@@ -16,7 +16,7 @@ pub trait KeyStore {
     async fn insert_signing_key(&mut self, key: &SealedSigningKey) -> Result<(), StorageError>;
 
     /// The public half of every signing key of the realm, oldest first. A
-    /// realm holds a handful.
+    /// realm past [`MAX_SIGNING_KEYS`](super::MAX_SIGNING_KEYS) is a failure.
     async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey>, StorageError>;
 
     /// The public half of the key of that `kid`.

@@ -4,8 +4,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::login::throttle::{
-    MAX_PENDING_SIGN_INS_PER_ADDRESS, MAX_RECENT_ATTEMPTS_PER_ADDRESS,
-    MAX_RECENT_REGISTRATIONS_PER_ADDRESS,
+    MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_PENDING_SIGN_INS_PER_ADDRESS,
+    MAX_RECENT_ATTEMPTS_PER_ADDRESS, MAX_RECENT_REGISTRATIONS_PER_ADDRESS,
 };
 
 /// Where the public reaches this deployment: a scheme and an authority,
@@ -188,6 +188,14 @@ impl Default for AddressBounds {
     }
 }
 
+/// Whether this deployment hands mail over to a relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailService {
+    Served,
+    /// No relay is named: what would be sent is refused when it is asked.
+    Off,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub public_origin: PublicOrigin,
@@ -195,16 +203,22 @@ pub struct Settings {
     /// ranges is believed when it says who the request comes from.
     pub trusted_proxies: Vec<AddressRange>,
     pub address_bounds: AddressBounds,
+    pub mail: MailService,
+    /// How many codes one realm may be sent in a day to prove addresses.
+    pub email_codes_per_realm: u32,
 }
 
 impl Settings {
-    /// The settings of a deployment that nothing stands in front of.
+    /// The settings of a deployment that nothing stands in front of, and
+    /// that sends no mail.
     #[must_use]
     pub fn reached_directly(public_origin: PublicOrigin) -> Self {
         Self {
             public_origin,
             trusted_proxies: Vec::new(),
             address_bounds: AddressBounds::default(),
+            mail: MailService::Off,
+            email_codes_per_realm: MAX_DAILY_EMAIL_CODES_PER_REALM,
         }
     }
 }

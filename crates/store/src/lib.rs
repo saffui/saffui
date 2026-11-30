@@ -1,7 +1,9 @@
 //! The storage port of the core, on Postgres. This crate executes: it
 //! decides nothing and never commits on its own.
 
+mod fitness;
 mod query;
+pub mod relay;
 pub mod retention;
 mod schema;
 mod stores;

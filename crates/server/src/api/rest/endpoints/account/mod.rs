@@ -2,4 +2,5 @@
 
 pub mod authenticator;
 pub mod consent;
+pub mod email;
 pub mod security_key;

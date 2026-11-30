@@ -22,6 +22,8 @@ pub struct EnvelopeSealer {
     envelope: Envelope,
     /// Derived once from the root key, for the names people type.
     typed_names: MacKey,
+    /// Derived once from the root key, for the codes that prove an address.
+    email_proofs: MacKey,
 }
 
 impl EnvelopeSealer {
@@ -36,11 +38,35 @@ impl EnvelopeSealer {
         let typed_names = envelope
             .derive_mac_key(MacPurpose::TypedNames)
             .map_err(|_| CryptoFailure)?;
+        let email_proofs = envelope
+            .derive_mac_key(MacPurpose::EmailProofs)
+            .map_err(|_| CryptoFailure)?;
         Ok(Self {
             provider,
             envelope,
             typed_names,
+            email_proofs,
         })
+    }
+
+    /// A MAC under a derived key, bound to the realm.
+    fn digest_in_realm(
+        &self,
+        key: &MacKey,
+        tenant: Uuid,
+        realm: Uuid,
+        written: &[u8],
+    ) -> Result<Vec<u8>, CryptoFailure> {
+        // The two identifiers have a fixed length: nothing typed can be
+        // read as part of them.
+        let mut message = Vec::with_capacity(32 + written.len());
+        message.extend_from_slice(tenant.as_bytes());
+        message.extend_from_slice(realm.as_bytes());
+        message.extend_from_slice(written);
+        self.provider
+            .hmac()
+            .hmac(HmacAlg::Hs256, key.secret(), &message)
+            .map_err(|_| CryptoFailure)
     }
 
     fn unwrap_data_key(
@@ -146,16 +172,16 @@ impl Sealer for EnvelopeSealer {
         realm: Uuid,
         typed: &[u8],
     ) -> Result<Vec<u8>, CryptoFailure> {
-        // The two identifiers have a fixed length: nothing typed can be
-        // read as part of them.
-        let mut message = Vec::with_capacity(32 + typed.len());
-        message.extend_from_slice(tenant.as_bytes());
-        message.extend_from_slice(realm.as_bytes());
-        message.extend_from_slice(typed);
-        self.provider
-            .hmac()
-            .hmac(HmacAlg::Hs256, self.typed_names.secret(), &message)
-            .map_err(|_| CryptoFailure)
+        self.digest_in_realm(&self.typed_names, tenant, realm, typed)
+    }
+
+    fn digest_email_proof(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+        written: &[u8],
+    ) -> Result<Vec<u8>, CryptoFailure> {
+        self.digest_in_realm(&self.email_proofs, tenant, realm, written)
     }
 }
 
@@ -278,6 +304,43 @@ mod tests {
         );
         assert_ne!(
             open_sealer(2).digest_typed_name(tenant, realm, b"ada"),
+            Ok(digest),
+            "another root key gives another digest: the table alone tells nothing"
+        );
+    }
+
+    #[test]
+    fn a_code_is_digested_under_a_key_of_its_own_and_for_its_realm_only() {
+        let sealer = open_sealer(1);
+        let (tenant, realm) = (Uuid::from_u128(1), Uuid::from_u128(2));
+
+        let digest = sealer
+            .digest_email_proof(tenant, realm, b"123456")
+            .expect("a digest");
+
+        assert_eq!(digest.len(), 32);
+        assert_eq!(
+            sealer.digest_email_proof(tenant, realm, b"123456"),
+            Ok(digest.clone())
+        );
+        assert_ne!(
+            sealer.digest_typed_name(tenant, realm, b"123456"),
+            Ok(digest.clone()),
+            "the key of the names people type is not the key of the codes"
+        );
+        for (other_tenant, other_realm, written) in [
+            (tenant, realm, b"123457"),
+            (tenant, Uuid::from_u128(3), b"123456"),
+            (Uuid::from_u128(3), realm, b"123456"),
+        ] {
+            assert_ne!(
+                sealer.digest_email_proof(other_tenant, other_realm, written),
+                Ok(digest.clone()),
+                "{other_tenant} {other_realm} {written:?}"
+            );
+        }
+        assert_ne!(
+            open_sealer(2).digest_email_proof(tenant, realm, b"123456"),
             Ok(digest),
             "another root key gives another digest: the table alone tells nothing"
         );

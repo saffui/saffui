@@ -5,9 +5,11 @@
 mod audit;
 mod cli;
 mod clients;
+mod directory;
 mod keys;
 mod login;
 mod oidc;
+mod relay;
 mod retention;
 mod support;
 mod tenancy;

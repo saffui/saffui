@@ -105,12 +105,16 @@ const MAC_KEY_LEN: usize = 32;
 pub enum MacPurpose {
     /// The digest a count of failed attempts keeps of each name typed.
     TypedNames,
+    /// The digest a challenge keeps of a code sent to prove an address, and
+    /// of that address.
+    EmailProofs,
 }
 
 impl MacPurpose {
     fn label(self) -> &'static [u8] {
         match self {
             MacPurpose::TypedNames => b"saffui/typed-names/v1",
+            MacPurpose::EmailProofs => b"saffui/email-proofs/v1",
         }
     }
 }
@@ -736,6 +740,39 @@ mod tests {
                 .derive_mac_key(MacPurpose::TypedNames)
                 .unwrap()
                 .expose()
+        );
+    }
+
+    /// As above for the codes that prove an address: spelled out, and no
+    /// other purpose is handed the key.
+    #[test]
+    fn a_mac_key_of_the_email_proofs_is_of_no_other_purpose() {
+        let envelope = envelope();
+        let proofs = envelope.derive_mac_key(MacPurpose::EmailProofs).unwrap();
+
+        let expected = envelope
+            .crypto
+            .kdf()
+            .hkdf(
+                HashAlg::Sha256,
+                &envelope.kek,
+                None,
+                b"saffui/email-proofs/v1",
+                MAC_KEY_LEN,
+            )
+            .unwrap();
+        assert_eq!(proofs.expose(), expected.expose_secret().as_slice());
+        assert_ne!(
+            proofs.expose(),
+            envelope
+                .derive_mac_key(MacPurpose::TypedNames)
+                .unwrap()
+                .expose()
+        );
+        assert_ne!(
+            proofs.expose(),
+            envelope.wrapping_key().unwrap().expose(),
+            "a MAC key is the key that wraps"
         );
     }
 

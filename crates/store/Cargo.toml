@@ -15,15 +15,18 @@ pgcore.workspace = true
 saffui-core.workspace = true
 serde_json.workspace = true
 time.workspace = true
-tokio.workspace = true
+# A lock held across a statement: the one link of the relay.
+tokio = { workspace = true, features = ["sync"] }
 tokio-postgres.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 pgcore = { workspace = true, features = ["testkit"] }
 saffui-core = { workspace = true, features = ["testkit"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# A proxy a test freezes stands between the relay and the database.
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 tokio-postgres.workspace = true
 uuid.workspace = true
 

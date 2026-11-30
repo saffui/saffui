@@ -2,10 +2,13 @@
 //! still of use stays, and the work is done by one node, under a role that
 //! may do nothing else.
 
+use pgcore::connect::{TlsMode, plan_connection};
 use pgcore::pool::PoolSettings;
+use pgcore::testkit::TestDatabase;
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE};
 use saffui_core::app::App;
 use saffui_core::directory::Person;
+use saffui_core::directory::email::EmailChallenge;
 use saffui_core::ids::mint_id;
 use saffui_core::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
 use saffui_core::login::store::{KnownBrowser, ServedRecord};
@@ -25,9 +28,9 @@ use crate::support;
 const TIME_ENOUGH: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// Writes, in one realm, a row past its keeping and a row still of use in
-/// each of the ten tables retention reads.
+/// each of the twelve tables retention reads.
 #[expect(clippy::too_many_lines, reason = "one realm, filled table by table")]
-async fn fill_realm(app: &App, scope: RealmScope, now: OffsetDateTime) {
+async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: OffsetDateTime) {
     let identify = || mint_id(app).expect("an identifier");
     let person = Person {
         id: identify(),
@@ -75,6 +78,15 @@ async fn fill_realm(app: &App, scope: RealmScope, now: OffsetDateTime) {
         work.write_key_enrollment(enrolling, &[digest; 8], expires_at)
             .await
             .expect("an enrollment");
+        let challenge = EmailChallenge {
+            person: enrolling,
+            address_digest: vec![digest; 32],
+            code_digest: vec![digest; 32],
+            sent_at: expires_at - Duration::minutes(10),
+            expires_at,
+        };
+        let kept = work.replace_email_challenge(&challenge, now).await;
+        assert_eq!(kept, Ok(true), "a code sent to an address");
         work.remember_browser(
             &KnownBrowser {
                 device: identify(),
@@ -189,9 +201,47 @@ async fn fill_realm(app: &App, scope: RealmScope, now: OffsetDateTime) {
         .await
         .expect("a recent counter");
     work.commit().await.expect("a commit");
+    // A message that expired an hour and a minute ago, and one a minute less
+    // than an hour ago: a relay may still say it.
+    for minutes in [61, 59] {
+        plant_message(database, scope, now - Duration::minutes(minutes)).await;
+    }
 }
 
-const TABLES: [&str; 10] = [
+/// Writes, as the owner would, a message of the outbox that expires then.
+async fn plant_message(database: &TestDatabase, scope: RealmScope, expires_at: OffsetDateTime) {
+    let mut owner = database
+        .plan("saffui_owner")
+        .connect_directly()
+        .await
+        .expect("a connection");
+    let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
+    let planting = owner.transaction().await.expect("a transaction");
+    planting
+        .execute(
+            "SELECT set_config('saffui.tenant', $1, true), set_config('saffui.realm', $2, true)",
+            &[&tenant.to_string(), &realm.to_string()],
+        )
+        .await
+        .expect("the scope");
+    planting
+        .execute(
+            "INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel, sealed_content,
+                                          expires_at, created_at)
+             VALUES ($1, $2, gen_random_uuid(), 'email', '', $3, $4)",
+            &[
+                &tenant,
+                &realm,
+                &expires_at,
+                &(expires_at - Duration::minutes(10)),
+            ],
+        )
+        .await
+        .expect("a message");
+    planting.commit().await.expect("a commit");
+}
+
+const TABLES: [&str; 12] = [
     "authorization_requests",
     "authorization_codes",
     "refresh_tokens",
@@ -200,6 +250,8 @@ const TABLES: [&str; 10] = [
     "known_browsers",
     "login_failures",
     "security_key_enrollments",
+    "email_challenges",
+    "outbox_messages",
     "client_assertions",
     "clients",
 ];
@@ -208,7 +260,7 @@ const TABLES: [&str; 10] = [
 /// of `TABLES`.
 fn summarize(
     report: Result<Option<PurgeReport>, StorageError>,
-) -> Result<Option<[(u64, PurgeOutcome); 10]>, StorageError> {
+) -> Result<Option<[(u64, PurgeOutcome); 12]>, StorageError> {
     report.map(|report| {
         report.map(|report| {
             report
@@ -220,8 +272,15 @@ fn summarize(
 
 const DONE: PurgeOutcome = PurgeOutcome::Done;
 
-async fn count_rows(client: &Client) -> [i64; 10] {
-    let mut counted = [0; 10];
+/// Counted under the role that purges: it reads each table, and no other
+/// role that reads across tenants does.
+async fn count_rows(database: &TestDatabase) -> [i64; 12] {
+    let client = database
+        .plan(RETENTION_ROLE)
+        .connect_directly()
+        .await
+        .expect("a connection");
+    let mut counted = [0; 12];
     for (slot, table) in TABLES.into_iter().enumerate() {
         counted[slot] = client
             .query_one(&format!("SELECT count(*) FROM {table}"), &[])
@@ -238,26 +297,21 @@ async fn a_pass_removes_what_expired_in_every_realm_and_leaves_what_is_still_of_
     let now = app.now();
     for realm in ["retention-one", "retention-two"] {
         let scope = create_realm(&app, realm).await;
-        fill_realm(&app, scope, now).await;
+        fill_realm(&app, &database, scope, now).await;
     }
-    let maintenance = database
-        .plan(MAINTENANCE_ROLE)
-        .connect_directly()
-        .await
-        .expect("a connection");
-    assert_eq!(count_rows(&maintenance).await, [4; 10]);
+    assert_eq!(count_rows(&database).await, [4; 12]);
     let retention = PgRetention::new(database.plan(RETENTION_ROLE));
 
     let first = run_retention_pass(&retention, now, TIME_ENOUGH).await;
 
     assert_eq!(
         summarize(first),
-        Ok(Some([(2, DONE); 10])),
+        Ok(Some([(2, DONE); 12])),
         "two of each, one in each realm"
     );
     assert_eq!(
-        count_rows(&maintenance).await,
-        [2; 10],
+        count_rows(&database).await,
+        [2; 12],
         "what is still of use stays, in both realms"
     );
     assert_eq!(
@@ -272,18 +326,13 @@ async fn a_pass_under_the_role_that_serves_is_refused_and_removes_nothing() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let now = app.now();
     let scope = create_realm(&app, "retention-refused").await;
-    fill_realm(&app, scope, now).await;
+    fill_realm(&app, &database, scope, now).await;
     let under_the_serving_role = PgRetention::new(database.plan(APP_ROLE));
 
     let refused = run_retention_pass(&under_the_serving_role, now, TIME_ENOUGH).await;
 
     assert_eq!(refused, Err(StorageError::Failed));
-    let maintenance = database
-        .plan(MAINTENANCE_ROLE)
-        .connect_directly()
-        .await
-        .expect("a connection");
-    assert_eq!(count_rows(&maintenance).await, [2; 10]);
+    assert_eq!(count_rows(&database).await, [2; 12]);
 }
 
 #[tokio::test]
@@ -291,7 +340,7 @@ async fn a_pass_under_a_role_that_may_do_more_than_purge_is_refused_and_removes_
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let now = app.now();
     let scope = create_realm(&app, "retention-too-much").await;
-    fill_realm(&app, scope, now).await;
+    fill_realm(&app, &database, scope, now).await;
     // It bypasses row security as retention does, and writes tenants.
     let under_maintenance = PgRetention::new(database.plan(MAINTENANCE_ROLE));
 
@@ -303,17 +352,13 @@ async fn a_pass_under_a_role_that_may_do_more_than_purge_is_refused_and_removes_
         under_maintenance.verify_role().await,
         Err(StorageError::Failed)
     );
-    let maintenance = database
-        .plan(MAINTENANCE_ROLE)
-        .connect_directly()
-        .await
-        .expect("a connection");
-    assert_eq!(count_rows(&maintenance).await, [2; 10]);
+    assert_eq!(count_rows(&database).await, [2; 12]);
     let under_retention = PgRetention::new(database.plan(RETENTION_ROLE));
     assert_eq!(under_retention.verify_role().await, Ok(()));
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one right more after another")]
 async fn a_retention_role_with_any_right_beyond_purging_is_refused() {
     let (_app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let owner = database
@@ -321,9 +366,7 @@ async fn a_retention_role_with_any_right_beyond_purging_is_refused() {
         .connect_directly()
         .await
         .expect("a connection");
-    let purged = "authorization_requests, authorization_codes, refresh_tokens, session_clients, \
-                  sessions, known_browsers, login_failures, security_key_enrollments, \
-                  client_assertions, client_registrations, clients";
+    let purged = support::PURGED_TABLES;
     // Each bypasses row security as retention does, and holds one thing more.
     for role in [
         "saffui_test_retention_reads_all",
@@ -334,7 +377,10 @@ async fn a_retention_role_with_any_right_beyond_purging_is_refused() {
         "saffui_test_retention_creates_databases",
     ] {
         owner
-            .batch_execute(&format!("GRANT SELECT, DELETE ON {purged} TO {role}"))
+            .batch_execute(&format!(
+                "GRANT SELECT, DELETE ON {purged} TO {role};
+                 GRANT DELETE, SELECT (ctid, expires_at) ON outbox_messages TO {role};"
+            ))
             .await
             .expect("the rights of retention");
         assert_eq!(
@@ -372,6 +418,24 @@ async fn a_retention_role_with_any_right_beyond_purging_is_refused() {
         (
             "GRANT SELECT (username) ON persons TO saffui_retention",
             "REVOKE SELECT (username) ON persons FROM saffui_retention",
+        ),
+        // Of the outbox, what finds a row that expired: neither whose it is
+        // nor what it carries.
+        (
+            "GRANT SELECT (sealed_content) ON outbox_messages TO saffui_retention",
+            "REVOKE SELECT (sealed_content) ON outbox_messages FROM saffui_retention",
+        ),
+        (
+            "GRANT SELECT (realm_id) ON outbox_messages TO saffui_retention",
+            "REVOKE SELECT (realm_id) ON outbox_messages FROM saffui_retention",
+        ),
+        (
+            "GRANT UPDATE (expires_at) ON outbox_messages TO saffui_retention",
+            "REVOKE UPDATE (expires_at) ON outbox_messages FROM saffui_retention",
+        ),
+        (
+            "GRANT SELECT ON realm_data_keys TO saffui_retention",
+            "REVOKE SELECT ON realm_data_keys FROM saffui_retention",
         ),
         (
             "GRANT UPDATE (used_at) ON refresh_tokens TO saffui_retention",
@@ -440,6 +504,18 @@ async fn a_retention_role_that_may_not_read_and_remove_every_purged_table_is_ref
             "REVOKE SELECT ON sessions FROM saffui_retention",
             "GRANT SELECT ON sessions TO saffui_retention",
         ),
+        (
+            "REVOKE DELETE ON outbox_messages FROM saffui_retention",
+            "GRANT DELETE ON outbox_messages TO saffui_retention",
+        ),
+        (
+            "REVOKE SELECT (ctid) ON outbox_messages FROM saffui_retention",
+            "GRANT SELECT (ctid) ON outbox_messages TO saffui_retention",
+        ),
+        (
+            "REVOKE SELECT (expires_at) ON outbox_messages FROM saffui_retention",
+            "GRANT SELECT (expires_at) ON outbox_messages TO saffui_retention",
+        ),
         // The tables are named in their schema: without it, none is reached.
         (
             "REVOKE USAGE ON SCHEMA public FROM PUBLIC",
@@ -460,6 +536,82 @@ async fn a_retention_role_that_may_not_read_and_remove_every_purged_table_is_ref
     }
 }
 
+/// A message expires by the clock of the database: a node far ahead of it
+/// removes none a relay may still send. And where no relay runs, what
+/// expired goes whatever it was: retention reads neither its content nor
+/// whose it is.
+#[tokio::test]
+async fn a_message_is_purged_an_hour_after_it_expired_by_the_clock_of_the_database() {
+    let (app, database) = support::wire_on_the_clock_of_postgres().await;
+    let scope = create_realm(&app, "retention-outbox").await;
+    let now = app.now();
+    plant_message(&database, scope, now - Duration::minutes(61)).await;
+    plant_message(&database, scope, now - Duration::minutes(59)).await;
+    plant_message(&database, scope, now + Duration::minutes(9)).await;
+    let retention = PgRetention::new(database.plan(RETENTION_ROLE));
+    let removed_at = async |now| {
+        let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
+        summarize(report).map(|report| report.map(|tables| tables[9]))
+    };
+
+    assert_eq!(removed_at(now).await, Ok(Some((1, DONE))));
+    let ahead = now + Duration::days(2);
+    assert_eq!(removed_at(ahead).await, Ok(Some((1, DONE))));
+    assert_eq!(count_rows(&database).await[9], 1, "one is still of use");
+
+    let role = database
+        .plan(RETENTION_ROLE)
+        .connect_directly()
+        .await
+        .expect("a connection");
+    for column in ["sealed_content", "realm_id", "tenant_id", "message_id"] {
+        let refused = role
+            .query(&format!("SELECT {column} FROM outbox_messages"), &[])
+            .await
+            .expect_err("a column retention does not read");
+        assert_eq!(
+            refused.code(),
+            Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+            "{column}"
+        );
+    }
+}
+
+/// Nor is a function run that a path finds before the catalog, be the path
+/// the one of the session or the one a role has from its name.
+#[tokio::test]
+async fn a_function_a_role_finds_before_the_catalog_is_run_by_no_purge() {
+    let (app, database) = support::wire_on_the_clock_of_postgres().await;
+    let scope = create_realm(&app, "retention-masked").await;
+    let now = app.now();
+    plant_message(&database, scope, now - Duration::minutes(61)).await;
+    database
+        .plan("saffui_owner")
+        .connect_directly()
+        .await
+        .expect("a connection")
+        .batch_execute(
+            "CREATE SCHEMA saffui_retention;
+             GRANT USAGE ON SCHEMA saffui_retention TO PUBLIC;
+             CREATE FUNCTION saffui_retention.now() RETURNS timestamptz
+                 LANGUAGE sql AS $$ SELECT '2000-01-01'::timestamptz $$;",
+        )
+        .await
+        .expect("a clock of another time");
+    let shadowed = format!(
+        "{} options='-csearch_path=saffui_retention,pg_catalog'",
+        database.connection_string(RETENTION_ROLE)
+    );
+    let plan = plan_connection(&shadowed, Some(TlsMode::Disable), None).expect("a plan");
+
+    let report = run_retention_pass(&PgRetention::new(plan), now, TIME_ENOUGH).await;
+
+    assert_eq!(
+        summarize(report).map(|report| report.map(|tables| tables[9])),
+        Ok(Some((1, DONE)))
+    );
+}
+
 /// A schema named after the role comes first in the search path it would
 /// have. A table there stands in for no purged table: the pass names them.
 #[tokio::test]
@@ -467,7 +619,7 @@ async fn a_table_of_a_schema_named_after_the_role_stands_in_for_no_purged_table(
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let now = app.now();
     let scope = create_realm(&app, "retention-shadowed").await;
-    fill_realm(&app, scope, now).await;
+    fill_realm(&app, &database, scope, now).await;
     database
         .plan("saffui_owner")
         .connect_directly()
@@ -476,7 +628,7 @@ async fn a_table_of_a_schema_named_after_the_role_stands_in_for_no_purged_table(
         .batch_execute(
             "CREATE SCHEMA saffui_retention;
              CREATE TABLE saffui_retention.login_failures (bucket_start timestamptz);
-             GRANT USAGE ON SCHEMA saffui_retention TO saffui_retention;",
+             GRANT USAGE ON SCHEMA saffui_retention TO PUBLIC;",
         )
         .await
         .expect("a schema in the way");
@@ -496,7 +648,7 @@ async fn a_node_that_finds_the_pass_taken_leaves_it_to_the_other() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let now = app.now();
     let scope = create_realm(&app, "retention-taken").await;
-    fill_realm(&app, scope, now).await;
+    fill_realm(&app, &database, scope, now).await;
     let mut other_node = database
         .plan(MAINTENANCE_ROLE)
         .connect_directly()
@@ -573,13 +725,8 @@ async fn a_pass_goes_on_while_its_batches_come_back_full_and_still_leaves_what_i
         Ok(Some((50_001, DONE))),
         "every full batch is followed by another"
     );
-    let maintenance = database
-        .plan(MAINTENANCE_ROLE)
-        .connect_directly()
-        .await
-        .expect("a connection");
     assert_eq!(
-        count_rows(&maintenance).await[6],
+        count_rows(&database).await[6],
         1,
         "the counter still read stays"
     );
@@ -614,7 +761,7 @@ async fn a_table_that_fails_is_reported_and_the_pass_goes_on_with_the_others() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let now = app.now();
     let scope = create_realm(&app, "retention-one-fails").await;
-    fill_realm(&app, scope, now).await;
+    fill_realm(&app, &database, scope, now).await;
     let owner = database
         .plan("saffui_owner")
         .connect_directly()
@@ -634,21 +781,16 @@ async fn a_table_that_fails_is_reported_and_the_pass_goes_on_with_the_others() {
 
     let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
 
-    let mut all_but_codes = [(1, DONE); 10];
+    let mut all_but_codes = [(1, DONE); 12];
     all_but_codes[1] = (0, PurgeOutcome::Failed);
     assert_eq!(
         summarize(report),
         Ok(Some(all_but_codes)),
         "the codes are said failed, the others are purged"
     );
-    let maintenance = database
-        .plan(MAINTENANCE_ROLE)
-        .connect_directly()
-        .await
-        .expect("a connection");
     assert_eq!(
-        count_rows(&maintenance).await,
-        [1, 2, 1, 1, 1, 1, 1, 1, 1, 1],
+        count_rows(&database).await,
+        [1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
         "both codes stay"
     );
 }
@@ -1096,7 +1238,7 @@ async fn a_pass_whose_every_table_fails_is_a_failure() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let now = app.now();
     let scope = create_realm(&app, "retention-all-fail").await;
-    fill_realm(&app, scope, now).await;
+    fill_realm(&app, &database, scope, now).await;
     // Each statement fails, whether it finds rows or not.
     let triggers = TABLES
         .map(|table| {
@@ -1132,7 +1274,7 @@ async fn a_pass_whose_link_closes_is_a_failure_and_stops_there() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let now = app.now();
     let scope = create_realm(&app, "retention-link-closes").await;
-    fill_realm(&app, scope, now).await;
+    fill_realm(&app, &database, scope, now).await;
     // The first removal ends the session that runs it.
     database
         .plan("saffui_owner")
@@ -1154,14 +1296,9 @@ async fn a_pass_whose_link_closes_is_a_failure_and_stops_there() {
         Err(StorageError::Unavailable(StorageUnavailable::Unreachable)),
         "a pass that lost its link failed"
     );
-    let maintenance = database
-        .plan(MAINTENANCE_ROLE)
-        .connect_directly()
-        .await
-        .expect("a connection");
     assert_eq!(
-        count_rows(&maintenance).await,
-        [2; 10],
+        count_rows(&database).await,
+        [2; 12],
         "nothing was removed after the link closed"
     );
 }
@@ -1192,7 +1329,7 @@ async fn keep_a_browser_again_while_its_batch_waits(
 
     let now = app.now();
     let scope = create_realm(app, "retention-kept-again").await;
-    fill_realm(app, scope, now).await;
+    fill_realm(app, database, scope, now).await;
     // The browser that expired is kept again, in a transaction still open.
     let mut owner = database
         .plan("saffui_owner")
@@ -1259,12 +1396,7 @@ async fn keep_a_browser_again_while_its_batch_waits(
         Ok(Some((0, DONE))),
         "the browser kept again is not removed"
     );
-    let maintenance = database
-        .plan(MAINTENANCE_ROLE)
-        .connect_directly()
-        .await
-        .expect("a connection");
-    assert_eq!(count_rows(&maintenance).await[5], 2, "both browsers stay");
+    assert_eq!(count_rows(database).await[5], 2, "both browsers stay");
 }
 
 /// An offline session lives far longer than one of a browser, and goes at
@@ -1539,7 +1671,7 @@ async fn retention_removes_a_client_whose_registration_ended_and_no_other() {
     let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
 
     assert_eq!(
-        summarize(report).map(|tables| tables.map(|tables| tables[9])),
+        summarize(report).map(|tables| tables.map(|tables| tables[11])),
         Ok(Some((1, DONE))),
         "the client whose registration ended, and its batch done"
     );

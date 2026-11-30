@@ -9,6 +9,7 @@ mod claims;
 mod consent;
 mod decisions;
 mod discovery;
+mod email;
 mod headers;
 mod health;
 mod introspect;

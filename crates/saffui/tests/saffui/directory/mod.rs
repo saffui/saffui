@@ -1,0 +1,281 @@
+//! Journeys through the real binary: a person signed in asks for a code,
+//! receives it from the mail relay of the node, types it back, and is told
+//! verified to the applications of the realm.
+
+use std::time::Duration;
+
+use pgcore::RELAY_ROLE;
+use pgcore::migrate::EMBEDDED;
+use pgcore::testkit::TestDatabase;
+
+use crate::login::{
+    PASSWORD, VERIFIER, ask_operator_token, exchange_code, prepare_realm_with_operator,
+    read_passwords_and_events, sign_in, verify_with_published_keys,
+};
+use crate::relay::{count_waiting, write_relaying_command};
+use crate::support::http::{read_header, read_parameter};
+use crate::support::mail::{Recipients, TakenMail, start_mail_relay};
+use crate::support::product::connect_as;
+use crate::support::{self, database, http, node, read_json};
+
+const PAGE: &str = "/realms/acme/account/email";
+const SEND: &str = "/realms/acme/account/email/code";
+const CONFIRM: &str = "/realms/acme/account/email/confirm";
+
+/// Signs `ada` in. Returns the cookie of her session, and the claims of the
+/// identity token the application is given.
+fn sign_in_and_read_identity(node: &node::Node) -> (String, serde_json::Value) {
+    let (back, session) = sign_in(node, PASSWORD);
+    let location = read_header(&back, "location").expect("a location");
+    let code = read_parameter(location, "code").expect("a code");
+    let granted = read_json(&exchange_code(node, &code, VERIFIER).body);
+    let token = granted["id_token"].as_str().expect("an identity token");
+    let (_, claims) = verify_with_published_keys(node, token);
+    (session.expect("a session cookie"), claims)
+}
+
+fn post(node: &node::Node, path: &str, session: &str, form: &str) -> http::Answer {
+    let head = [
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Cookie", session),
+        ("Origin", node::PUBLIC_ORIGIN),
+    ];
+    http::send_request(node.data, "POST", path, &head, form).expect("an answer")
+}
+
+fn show(node: &node::Node, session: &str) -> http::Answer {
+    http::send_request(node.data, "GET", PAGE, &[("Cookie", session)], "").expect("an answer")
+}
+
+fn read_code(mail: &TakenMail) -> String {
+    let (_, rest) = mail.text.split_once("Your code is ").expect("a code");
+    let (code, _) = rest.split_once('.').expect("its end");
+    assert_eq!(code.len(), 8, "{code}");
+    assert!(code.bytes().all(|byte| byte.is_ascii_digit()), "{code}");
+    code.to_owned()
+}
+
+fn mistype(code: &str) -> &'static str {
+    if code == "00000000" {
+        "00000001"
+    } else {
+        "00000000"
+    }
+}
+
+fn list_event_kinds(database: &TestDatabase) -> Vec<String> {
+    read_passwords_and_events(database).1
+}
+
+/// Makes the code that was sent a minute older, as the owner of the tables: a
+/// hand in the database, behind the product.
+fn let_a_minute_pass(database: &TestDatabase) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(async {
+            connect_as(database, "saffui_owner")
+                .await
+                .batch_execute(
+                    "BEGIN;
+                     SELECT set_config('saffui.tenant', tenant_id::text, true),
+                            set_config('saffui.realm', realm_id::text, true)
+                     FROM realm_directory WHERE name = 'acme';
+                     UPDATE email_challenges SET sent_at = sent_at - interval '1 minute';
+                     COMMIT",
+                )
+                .await
+                .expect("a minute");
+        });
+}
+
+#[test]
+fn a_person_receives_a_code_types_it_back_and_is_verified_in_what_the_realm_issues() {
+    let database = database::create_database(EMBEDDED);
+    let (relay, mails) = start_mail_relay(Recipients::Taken);
+    let command = write_relaying_command(&database, relay);
+    let (node, operator) = prepare_realm_with_operator(&database, command);
+    let (session, identity) = sign_in_and_read_identity(&node);
+    assert_eq!(identity["email"], "ada@example.org");
+    assert_eq!(identity["email_verified"], false);
+
+    let offered = show(&node, &session);
+    assert_eq!(offered.status, 200, "{}", offered.body);
+    assert!(
+        offered.body.contains("ada@example.org is not verified."),
+        "{}",
+        offered.body
+    );
+    let asked = post(&node, SEND, &session, "");
+    assert_eq!(asked.status, 200, "{}", asked.body);
+
+    let mail = mails
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the message, in time");
+    assert_eq!(mail.read_header("To"), Some("<ada@example.org>"));
+    assert_eq!(mail.read_header("Subject"), Some("Your verification code"));
+    let code = read_code(&mail);
+    assert!(mail.text.contains(node::PUBLIC_ORIGIN), "{}", mail.text);
+    assert!(
+        !asked.body.contains(&code),
+        "the code is in the message alone"
+    );
+
+    let wrong = mistype(&code);
+    let refused = post(&node, CONFIRM, &session, &format!("code={wrong}"));
+    assert_eq!(refused.status, 401, "{}", refused.body);
+    let confirmed = post(&node, CONFIRM, &session, &format!("code={code}"));
+    assert_eq!(confirmed.status, 200, "{}", confirmed.body);
+    assert!(
+        confirmed.body.contains("Your email address is verified."),
+        "{}",
+        confirmed.body
+    );
+    let shown = show(&node, &session);
+    assert!(
+        shown.body.contains("ada@example.org is verified."),
+        "{}",
+        shown.body
+    );
+    let spent = post(&node, CONFIRM, &session, &format!("code={code}"));
+    assert_eq!(spent.status, 409, "{}", spent.body);
+
+    let (_, identity) = sign_in_and_read_identity(&node);
+    assert_eq!(identity["email"], "ada@example.org");
+    assert_eq!(identity["email_verified"], true);
+
+    let kinds = list_event_kinds(&database);
+    let told = kinds
+        .iter()
+        .filter(|kind| *kind == "person.email_verified")
+        .count();
+    assert_eq!(told, 1, "{kinds:?}");
+    let bearer = ask_operator_token(&node, &operator);
+    let verdict = http::send_request(
+        node.data,
+        "GET",
+        "/admin/v1/realms/acme/audit/verification",
+        &[("Authorization", &bearer)],
+        "",
+    )
+    .expect("an answer");
+    let report = read_json(&verdict.body);
+    assert_eq!(report["intact"], true, "{}", verdict.body);
+    assert_eq!(
+        report["events"].as_u64(),
+        // The token of the operator was issued since the kinds were read.
+        u64::try_from(kinds.len()).ok().map(|events| events + 1)
+    );
+    for kept in ["ada@example.org", code.as_str(), "Your code"] {
+        assert_eq!(node.count_journal_lines(&[kept]), 0, "{kept}");
+    }
+    assert!(
+        node.wait_for_journal_line(&["relay pass done", "sent=1"], Duration::from_secs(10))
+            .is_some()
+    );
+    assert_eq!(count_waiting(&database), 0);
+    assert_eq!(
+        node.count_journal_lines(&["a realm was sent every code"]),
+        0,
+        "4 999 are left"
+    );
+}
+
+/// Nothing is drawn, kept nor sent for a message that would never leave; and
+/// a code another node may have sent is still taken.
+#[test]
+fn a_deployment_that_names_no_mail_relay_says_so_and_sends_no_code() {
+    let database = database::create_database(EMBEDDED);
+    let mut command = support::saffui_command();
+    command.env_remove("SAFFUI_RELAY").env(
+        "SAFFUI_RELAY_DATABASE_URL",
+        database.connection_string(RELAY_ROLE),
+    );
+    let (node, _) = prepare_realm_with_operator(&database, command);
+    let (session, _) = sign_in_and_read_identity(&node);
+
+    for answer in [show(&node, &session), post(&node, SEND, &session, "")] {
+        assert_eq!(answer.status, 503, "{}", answer.body);
+        assert!(
+            answer.body.contains("No message can be sent from here."),
+            "{}",
+            answer.body
+        );
+    }
+    assert_eq!(count_waiting(&database), 0);
+    let typed = post(&node, CONFIRM, &session, "code=00000000");
+    assert_eq!(typed.status, 401, "{}", typed.body);
+}
+
+/// One code is left to the realm: it is sent, and typed wrong until it is
+/// spent. The chain says it was, and the journal that no other is sent for
+/// now, once.
+#[test]
+fn the_last_code_of_the_day_of_a_realm_is_said_and_so_is_a_code_typed_wrong_to_its_end() {
+    let database = database::create_database(EMBEDDED);
+    let (relay, mails) = start_mail_relay(Recipients::Taken);
+    let mut command = write_relaying_command(&database, relay);
+    command.env("SAFFUI_EMAIL_CODES_PER_REALM", "1");
+    let (node, operator) = prepare_realm_with_operator(&database, command);
+    let (session, _) = sign_in_and_read_identity(&node);
+
+    assert_eq!(post(&node, SEND, &session, "").status, 200);
+    let mail = mails
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the message, in time");
+    let code = read_code(&mail);
+    let too_soon = post(&node, SEND, &session, "");
+    assert_eq!(too_soon.status, 429, "{}", too_soon.body);
+    assert!(
+        too_soon
+            .body
+            .contains("A code was sent less than a minute ago."),
+        "told before the codes of the realm: {}",
+        too_soon.body
+    );
+    let_a_minute_pass(&database);
+    for _ in 0..3 {
+        let refused = post(&node, SEND, &session, "");
+        assert_eq!(refused.status, 429, "{}", refused.body);
+        assert!(
+            refused
+                .body
+                .contains("As many codes as may be in a day were asked for here."),
+            "{}",
+            refused.body
+        );
+    }
+    let told = [
+        "WARN",
+        "a realm was sent every code it may be in a day",
+        "codes=1",
+    ];
+    assert!(
+        node.wait_for_journal_line(&told, Duration::from_secs(5))
+            .is_some()
+    );
+    assert_eq!(node.count_journal_lines(&told), 1, "once, not per refusal");
+
+    for _ in 0..5 {
+        let form = format!("code={}", mistype(&code));
+        assert_eq!(post(&node, CONFIRM, &session, &form).status, 401);
+    }
+    let late = post(&node, CONFIRM, &session, &format!("code={code}"));
+    assert_eq!(late.status, 401, "{}", late.body);
+    let kinds = list_event_kinds(&database);
+    let count = |name: &str| kinds.iter().filter(|kind| *kind == name).count();
+    assert_eq!(count("person.email_code_exhausted"), 1, "{kinds:?}");
+    assert_eq!(count("person.email_verified"), 0, "{kinds:?}");
+    let bearer = ask_operator_token(&node, &operator);
+    let verdict = http::send_request(
+        node.data,
+        "GET",
+        "/admin/v1/realms/acme/audit/verification",
+        &[("Authorization", &bearer)],
+        "",
+    )
+    .expect("an answer");
+    let report = read_json(&verdict.body);
+    assert_eq!(report["intact"], true, "{}", verdict.body);
+}

@@ -12,6 +12,10 @@ use pgcore::testkit::TestDatabase;
 
 pub const PUBLIC_ORIGIN: &str = "http://localhost:8080";
 
+/// How long a node that is asked to stop is waited for: past it, it never
+/// will.
+const STOP_PATIENCE: Duration = Duration::from_mins(1);
+
 pub struct Node {
     process: Child,
     journal: Arc<Mutex<Vec<String>>>,
@@ -28,7 +32,13 @@ impl Drop for Node {
 
 impl Node {
     /// Starts `serve` on free ports and waits until it says where it listens.
-    pub fn start(mut command: Command, database: &TestDatabase) -> Self {
+    pub fn start(command: Command, database: &TestDatabase) -> Self {
+        Self::start_draining(command, database, 0)
+    }
+
+    /// As [`Self::start`], one that goes on serving for as many seconds once
+    /// it is asked to stop.
+    pub fn start_draining(mut command: Command, database: &TestDatabase, seconds: u32) -> Self {
         command
             .args([
                 "serve",
@@ -37,7 +47,7 @@ impl Node {
                 "--ops-listen",
                 "127.0.0.1:0",
             ])
-            .args(["--drain-delay", "0"])
+            .args(["--drain-delay", &seconds.to_string()])
             .env("SAFFUI_DATABASE_URL", database.connection_string(APP_ROLE))
             .env("SAFFUI_PUBLIC_ORIGIN", PUBLIC_ORIGIN)
             .stdout(Stdio::null())
@@ -75,6 +85,30 @@ impl Node {
             journal: kept,
             process,
         }
+    }
+
+    /// Asks the node to stop, and returns its exit code once it did, and how
+    /// long it took. One that does not is killed, and fails the test.
+    pub fn stop(mut self) -> (Option<i32>, Duration) {
+        let asked = Instant::now();
+        self.ask_to_stop();
+        loop {
+            let stopped = self.process.try_wait().expect("a node that was started");
+            if let Some(stopped) = stopped {
+                return (stopped.code(), asked.elapsed());
+            }
+            assert!(asked.elapsed() < STOP_PATIENCE, "the node did not stop");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Asks the node to stop, and waits for nothing.
+    pub fn ask_to_stop(&self) {
+        let sent = Command::new("kill")
+            .args(["-s", "TERM", &self.process.id().to_string()])
+            .status()
+            .expect("the kill command runs");
+        assert!(sent.success(), "the signal was not sent");
     }
 
     /// Waits up to `patience` for a line of the journal that holds every one of `parts`.

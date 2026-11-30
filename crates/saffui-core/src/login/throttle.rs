@@ -74,6 +74,19 @@ pub const MAX_RECENT_REGISTRATIONS_PER_NETWORK: u32 = 30;
 /// wherever it asks.
 pub const MAX_DAILY_CHANGES_PER_CLIENT: u32 = 20;
 
+/// How many codes one person may be sent in a day to prove their address. A
+/// code is judged five times: ten of them leave a person who is signed in
+/// fifty guesses a day at a hundred million codes, and whoever holds the
+/// address ten messages.
+pub const MAX_DAILY_EMAIL_CODES: u32 = 10;
+
+/// How many codes the people of one realm may be sent in a day together,
+/// unless the node sets another bound: a realm makes as many people as it
+/// likes, at whatever addresses. Its 25 000 guesses a day, at a hundred
+/// million codes, prove one that is not its own every 4 000 days or so, and
+/// its 5 000 messages leave under the one sender of the deployment.
+pub const MAX_DAILY_EMAIL_CODES_PER_REALM: u32 = 5_000;
+
 /// The start of the bucket an instant falls in.
 #[must_use]
 pub fn start_bucket(now: OffsetDateTime) -> OffsetDateTime {
@@ -522,15 +535,96 @@ pub(crate) async fn admit_client_change(
     }
 }
 
+/// The counter of the codes sent to `person` to prove their address, of a
+/// kind of its own.
+fn digest_email_code_counter(
+    app: &App,
+    scope: RealmScope,
+    person: Uuid,
+) -> Result<Vec<u8>, Failure> {
+    digest_counter(app, scope, 16, &[person.as_bytes()])
+}
+
+/// Counts one more code sent to prove the address of `person`, or refuses it
+/// once they were sent [`MAX_DAILY_EMAIL_CODES`] in their day. It is counted
+/// under the person alone: what it answers tells nothing of who else has the
+/// address. Refused, it adds nothing; and a code that is not sent in the end
+/// counts for nothing, its unit of work being dropped.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::EmailCodesSpent`],
+/// [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest, or the
+/// storage failure.
+pub(crate) async fn admit_email_code(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    person: Uuid,
+) -> Result<(), Failure> {
+    let counter = digest_email_code_counter(app, work.scope(), person)?;
+    if count_one_more_in_day(work, &counter, app.now(), MAX_DAILY_EMAIL_CODES).await? {
+        Ok(())
+    } else {
+        Err(Failure::new(ErrorCode::EmailCodesSpent))
+    }
+}
+
+/// What the codes of a realm come to once one more is counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RealmEmailCodes {
+    Left,
+    /// It took the last place: those whose day ends make room again, and
+    /// another may take the last then.
+    LastSpent,
+}
+
+/// The counter of the codes sent to the people of the realm, of a kind no
+/// other counter has.
+fn digest_realm_email_code_counter(app: &App, scope: RealmScope) -> Result<Vec<u8>, Failure> {
+    digest_counter(app, scope, 17, &[])
+}
+
+/// Counts one more code sent to anybody of the realm, or refuses it once the
+/// realm was sent as many in its day as the node lets it. It is counted
+/// after the one of the person and before the challenge, by every unit of
+/// work that takes both: none waits for another that waits for it. Refused,
+/// it adds nothing.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::EmailRealmCodesSpent`],
+/// [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest, or the
+/// storage failure.
+pub(crate) async fn admit_realm_email_code(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+) -> Result<RealmEmailCodes, Failure> {
+    let counter = digest_realm_email_code_counter(app, work.scope())?;
+    let (now, most) = (app.now(), app.settings.email_codes_per_realm);
+    if !count_one_more_in_day(work, &counter, now, most).await? {
+        return Err(Failure::new(ErrorCode::EmailRealmCodesSpent));
+    }
+    let spent = work
+        .count_login_failures(&counter, start_long_window(now))
+        .await?;
+    Ok(if spent < most {
+        RealmEmailCodes::Left
+    } else {
+        RealmEmailCodes::LastSpent
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use time::OffsetDateTime;
+    use uuid::Uuid;
 
     use std::net::IpAddr;
 
     use super::{
-        digest_client_change_counter, digest_counter, digest_registration_counters, is_locked,
-        start_bucket, start_window, write_address_bucket, write_network_bucket,
+        digest_client_change_counter, digest_counter, digest_email_code_counter,
+        digest_realm_email_code_counter, digest_registration_counters, is_locked, start_bucket,
+        start_window, write_address_bucket, write_network_bucket,
     };
     use crate::oidc::scenario::Scenario;
 
@@ -577,6 +671,31 @@ mod tests {
             let other =
                 digest_counter(app, scope, kind, &[client_id.as_bytes()]).expect("a counter");
             assert_ne!(changes, other, "kind {kind}");
+        }
+    }
+
+    #[test]
+    fn the_codes_sent_to_a_person_are_counted_apart_from_every_other_counter() {
+        let scenario = Scenario::start();
+        let (app, scope) = (&scenario.app, scenario.scope);
+        let person = Uuid::from_u128(7);
+        let codes = digest_email_code_counter(app, scope, person).expect("a counter");
+        for kind in 1..=15 {
+            let other = digest_counter(app, scope, kind, &[person.as_bytes()]).expect("a counter");
+            assert_ne!(codes, other, "kind {kind}");
+        }
+        let someone = digest_email_code_counter(app, scope, Uuid::from_u128(8));
+        assert_ne!(Ok(codes), someone, "each person is counted alone");
+    }
+
+    #[test]
+    fn the_codes_sent_in_a_realm_are_counted_apart_from_every_other_counter() {
+        let scenario = Scenario::start();
+        let (app, scope) = (&scenario.app, scenario.scope);
+        let codes = digest_realm_email_code_counter(app, scope).expect("a counter");
+        for kind in 1..=16 {
+            let other = digest_counter(app, scope, kind, &[]).expect("a counter");
+            assert_ne!(codes, other, "kind {kind}");
         }
     }
 

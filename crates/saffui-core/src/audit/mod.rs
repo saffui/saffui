@@ -59,6 +59,8 @@ pub enum EventKind {
     ClientRegistered,
     ClientRegistrationUpdated,
     ClientRegistrationDeleted,
+    PersonEmailVerified,
+    PersonEmailCodeExhausted,
 }
 
 impl EventKind {
@@ -110,6 +112,8 @@ impl EventKind {
             Self::ClientRegistered => "client.registered",
             Self::ClientRegistrationUpdated => "client.registration_updated",
             Self::ClientRegistrationDeleted => "client.registration_deleted",
+            Self::PersonEmailVerified => "person.email_verified",
+            Self::PersonEmailCodeExhausted => "person.email_code_exhausted",
         }
     }
 }
@@ -127,4 +131,26 @@ pub fn hash_link(digester: &dyn Digester, previous: &[u8], seq: i64, envelope: &
     preimage.extend_from_slice(&seq.to_be_bytes());
     preimage.extend_from_slice(envelope);
     digester.sha256(&preimage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EventKind;
+
+    /// Spelled out: whoever reads a chain finds the event by this name.
+    #[test]
+    fn a_proven_address_is_named_as_every_chain_will_read_it() {
+        assert_eq!(
+            EventKind::PersonEmailVerified.name(),
+            "person.email_verified"
+        );
+    }
+
+    #[test]
+    fn a_code_tried_as_often_as_it_may_be_is_named_as_every_chain_will_read_it() {
+        assert_eq!(
+            EventKind::PersonEmailCodeExhausted.name(),
+            "person.email_code_exhausted"
+        );
+    }
 }

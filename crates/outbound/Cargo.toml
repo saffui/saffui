@@ -1,0 +1,28 @@
+[package]
+name = "outbound"
+description = "What saffui says outside the deployment: the mail it hands over to a relay."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+# The body of a message and an encoded word of its subject (RFC 2045, RFC 2047).
+base64.workspace = true
+saffui-core.workspace = true
+thiserror.workspace = true
+time.workspace = true
+# A message is handed over on a blocking thread.
+tokio.workspace = true
+
+[dev-dependencies]
+saffui-core = { workspace = true, features = ["testkit"] }
+# A listener whose queue is as short as a test wants it.
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -9,6 +9,7 @@ pub mod clients;
 pub mod consent;
 pub mod directory;
 pub mod error;
+pub mod events;
 pub mod ids;
 pub mod instant;
 pub mod keys;

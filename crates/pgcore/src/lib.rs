@@ -21,3 +21,7 @@ pub const MAINTENANCE_ROLE: &str = "saffui_maintenance";
 /// The role of retention. It bypasses row security too, and may only read
 /// and remove what expired.
 pub const RETENTION_ROLE: &str = "saffui_retention";
+
+/// The role of the relay. It bypasses row security too, and may only send
+/// what waits in the outbox.
+pub const RELAY_ROLE: &str = "saffui_relay";

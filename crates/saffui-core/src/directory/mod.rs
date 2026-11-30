@@ -1,6 +1,7 @@
 //! The people of a realm.
 
 pub mod create;
+pub mod email;
 pub mod list;
 pub mod store;
 

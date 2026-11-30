@@ -28,6 +28,10 @@ impl Sealer for RefusingSealer {
     fn digest_typed_name(&self, _: Uuid, _: Uuid, _: &[u8]) -> Result<Vec<u8>, CryptoFailure> {
         Err(CryptoFailure)
     }
+
+    fn digest_email_proof(&self, _: Uuid, _: Uuid, _: &[u8]) -> Result<Vec<u8>, CryptoFailure> {
+        Err(CryptoFailure)
+    }
 }
 
 #[cfg(test)]
@@ -62,6 +66,11 @@ mod tests {
         assert!(
             sealer
                 .digest_typed_name(place.tenant, place.realm, b"ada")
+                .is_err()
+        );
+        assert!(
+            sealer
+                .digest_email_proof(place.tenant, place.realm, b"123456")
                 .is_err()
         );
     }

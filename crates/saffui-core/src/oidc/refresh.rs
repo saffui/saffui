@@ -297,6 +297,15 @@ mod tests {
         ) -> Result<Vec<u8>, CryptoFailure> {
             TransparentSealer.digest_typed_name(tenant, realm, typed)
         }
+
+        fn digest_email_proof(
+            &self,
+            tenant: Uuid,
+            realm: Uuid,
+            written: &[u8],
+        ) -> Result<Vec<u8>, CryptoFailure> {
+            TransparentSealer.digest_email_proof(tenant, realm, written)
+        }
     }
 
     #[test]

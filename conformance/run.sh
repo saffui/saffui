@@ -495,6 +495,7 @@ psql_admin --command "DROP DATABASE IF EXISTS saffui_conformance WITH (FORCE)" \
   --command "CREATE DATABASE saffui_conformance OWNER saffui_owner"
 owner_url="host=127.0.0.1 port=${pg_port} user=saffui_owner dbname=saffui_conformance"
 app_url="host=127.0.0.1 port=${pg_port} user=saffui_app dbname=saffui_conformance"
+relay_url="host=127.0.0.1 port=${pg_port} user=saffui_relay dbname=saffui_conformance"
 SAFFUI_MIGRATION_DATABASE_URL="${owner_url}" "${saffui}" migrate >/dev/null 9>&-
 
 # Drawn for this run, and given to the commands of saffui alone.
@@ -573,8 +574,8 @@ probe.bind((sys.argv[1], int(sys.argv[2])))
   || fail "${listen} is taken: the node listens there, and the proxy was told so"
 SAFFUI_CONFORMANCE_ROOT_KEY="${root_key}" SAFFUI_ROOT_KEY=env://SAFFUI_CONFORMANCE_ROOT_KEY \
   SAFFUI_DATABASE_URL="${app_url}" SAFFUI_PUBLIC_ORIGIN="${origin}" \
-  SAFFUI_LISTEN="${listen}" SAFFUI_OPS_LISTEN=127.0.0.1:0 SAFFUI_RETENTION=off \
-  SAFFUI_TRUSTED_PROXIES="${proxies}" \
+  SAFFUI_RELAY_DATABASE_URL="${relay_url}" SAFFUI_RETENTION=off \
+  SAFFUI_LISTEN="${listen}" SAFFUI_OPS_LISTEN=127.0.0.1:0 SAFFUI_TRUSTED_PROXIES="${proxies}" \
   SAFFUI_SIGN_IN_ATTEMPTS_PER_ADDRESS=1000 SAFFUI_PENDING_SIGN_INS_PER_ADDRESS=1000 \
   SAFFUI_REGISTRATIONS_PER_ADDRESS=100 \
   "${saffui}" serve >/dev/null 2>"${out}/saffui.log" &

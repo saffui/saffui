@@ -15,6 +15,7 @@ base64.workspace = true
 clap.workspace = true
 crypto.workspace = true
 deadpool-postgres.workspace = true
+outbound.workspace = true
 pgcore.workspace = true
 saffui-core.workspace = true
 serde_json.workspace = true
@@ -35,6 +36,7 @@ pgcore = { workspace = true, features = ["testkit"] }
 saffui-core = { workspace = true, features = ["testkit"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 tokio-postgres.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

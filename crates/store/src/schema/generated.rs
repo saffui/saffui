@@ -426,6 +426,37 @@ pub(crate) mod consents {
     pub(crate) const ALL: &[Column] = &[PERSON_ID, CLIENT_ID, SCOPES, GRANTED_AT, CLAIMS];
 }
 
+pub(crate) mod email_challenges {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "email_challenges",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const PERSON_ID: Column = Column("person_id");
+    /// bytea
+    pub(crate) const ADDRESS_DIGEST: Column = Column("address_digest");
+    /// bytea
+    pub(crate) const CODE_DIGEST: Column = Column("code_digest");
+    /// integer
+    pub(crate) const ATTEMPTS: Column = Column("attempts");
+    /// timestamp with time zone
+    pub(crate) const SENT_AT: Column = Column("sent_at");
+    /// timestamp with time zone
+    pub(crate) const EXPIRES_AT: Column = Column("expires_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[
+        PERSON_ID,
+        ADDRESS_DIGEST,
+        CODE_DIGEST,
+        ATTEMPTS,
+        SENT_AT,
+        EXPIRES_AT,
+    ];
+}
+
 pub(crate) mod group_members {
     use super::{Column, ScopeKeys, Table};
 
@@ -579,6 +610,46 @@ pub(crate) mod login_failures {
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[IDENTIFIER_DIGEST, BUCKET_START, FAILURES];
+}
+
+pub(crate) mod outbox_messages {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "outbox_messages",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const MESSAGE_ID: Column = Column("message_id");
+    /// text
+    pub(crate) const CHANNEL: Column = Column("channel");
+    /// bytea
+    pub(crate) const SEALED_CONTENT: Column = Column("sealed_content");
+    /// integer
+    pub(crate) const ATTEMPTS: Column = Column("attempts");
+    /// timestamp with time zone
+    pub(crate) const NEXT_ATTEMPT_AT: Column = Column("next_attempt_at");
+    /// timestamp with time zone
+    pub(crate) const EXPIRES_AT: Column = Column("expires_at");
+    /// timestamp with time zone, nullable
+    pub(crate) const CLAIMED_UNTIL: Column = Column("claimed_until");
+    /// uuid, nullable
+    pub(crate) const CLAIM_TOKEN: Column = Column("claim_token");
+    /// timestamp with time zone
+    pub(crate) const CREATED_AT: Column = Column("created_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[
+        MESSAGE_ID,
+        CHANNEL,
+        SEALED_CONTENT,
+        ATTEMPTS,
+        NEXT_ATTEMPT_AT,
+        EXPIRES_AT,
+        CLAIMED_UNTIL,
+        CLAIM_TOKEN,
+        CREATED_AT,
+    ];
 }
 
 pub(crate) mod password_credentials {
@@ -1065,12 +1136,14 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (clients::TABLE, clients::ALL),
     (code_attempts::TABLE, code_attempts::ALL),
     (consents::TABLE, consents::ALL),
+    (email_challenges::TABLE, email_challenges::ALL),
     (group_members::TABLE, group_members::ALL),
     (group_roles::TABLE, group_roles::ALL),
     (groups::TABLE, groups::ALL),
     (initial_access_tokens::TABLE, initial_access_tokens::ALL),
     (known_browsers::TABLE, known_browsers::ALL),
     (login_failures::TABLE, login_failures::ALL),
+    (outbox_messages::TABLE, outbox_messages::ALL),
     (password_credentials::TABLE, password_credentials::ALL),
     (person_roles::TABLE, person_roles::ALL),
     (persons::TABLE, persons::ALL),

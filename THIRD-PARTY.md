@@ -346,6 +346,11 @@ Code meant for the whole crate goes into a module of its own rather than into
     is not 65537 or whose modulus is longer than 4096 bits. Under
     `fips-strict`, EdDSA is neither made, signed nor verified.
 
+21. `envelope::MacPurpose::EmailProofs` (proving an address): a second purpose,
+    under a label of its own, for the digest a challenge keeps of the code it
+    was sent with and of the address it was sent to. `adapters::seal` serves it
+    to the core, beside the names people type and under another key.
+
 ## Before vendoring anything
 
 Record the entry **in the same commit that introduces the code**, never

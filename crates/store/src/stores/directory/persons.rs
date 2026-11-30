@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use saffui_core::clients::store::ListWindow;
 use saffui_core::directory::Person;
+use saffui_core::directory::email::{EmailChallenge, EmailProof};
 use saffui_core::directory::store::{PersonOrder, PersonStore};
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
@@ -13,6 +14,7 @@ use crate::query::ident::Column;
 use crate::query::insert::Insert;
 use crate::query::list_query::ListQuery;
 use crate::query::select::Select;
+use crate::query::update::Update;
 use crate::schema::{password_credentials, persons};
 use crate::stores::translate_direction;
 use crate::work::PgUnitOfWork;
@@ -130,5 +132,127 @@ impl PersonStore for PgUnitOfWork {
             .filter(Criteria::new().where_equal(password_credentials::PERSON_ID, &person))
             .build();
         Ok(self.read_one(&select).await?.map(|row| row.get(0)))
+    }
+
+    async fn replace_email_challenge(
+        &mut self,
+        challenge: &EmailChallenge,
+        sent_until: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        // One statement writes the challenge or replaces the one there, judged
+        // on its row as it is locked: of two at once, the second waits for the
+        // first, then finds a challenge just sent and writes nothing.
+        let written = self
+            .execute_raw(
+                "INSERT INTO email_challenges (tenant_id, realm_id, person_id, address_digest,
+                                               code_digest, sent_at, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (tenant_id, realm_id, person_id) DO UPDATE
+                     SET address_digest = EXCLUDED.address_digest,
+                         code_digest = EXCLUDED.code_digest,
+                         attempts = 0,
+                         sent_at = EXCLUDED.sent_at,
+                         expires_at = EXCLUDED.expires_at
+                     WHERE email_challenges.sent_at <= $8",
+                &[
+                    &tenant,
+                    &realm,
+                    &challenge.person,
+                    &challenge.address_digest,
+                    &challenge.code_digest,
+                    &challenge.sent_at,
+                    &challenge.expires_at,
+                    &sent_until,
+                ],
+            )
+            .await?;
+        Ok(written == 1)
+    }
+
+    async fn count_email_attempt(
+        &mut self,
+        person: Uuid,
+        now: OffsetDateTime,
+        most: u32,
+    ) -> Result<Option<EmailProof>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let most = i32::try_from(most).map_err(|_| StorageError::Failed)?;
+        // One statement counts and answers, and answers nothing past the bound.
+        // The row stays locked until the unit of work ends: a second attempt
+        // waits for the first, then counts from what it left.
+        let counted = self
+            .read_raw(
+                "UPDATE email_challenges SET attempts = attempts + 1
+                 WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+                   AND expires_at > $4 AND attempts < $5
+                 RETURNING address_digest, code_digest, attempts",
+                &[&tenant, &realm, &person, &now, &most],
+            )
+            .await?;
+        counted
+            .first()
+            .map(|row| {
+                let attempts: i32 = row.get(2);
+                Ok(EmailProof {
+                    address_digest: row.get(0),
+                    code_digest: row.get(1),
+                    attempts: u32::try_from(attempts).map_err(|_| StorageError::Failed)?,
+                })
+            })
+            .transpose()
+    }
+
+    async fn read_email_code_instant(
+        &mut self,
+        person: Uuid,
+    ) -> Result<Option<OffsetDateTime>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let read = self
+            .read_raw(
+                "SELECT sent_at FROM email_challenges
+                 WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3",
+                &[&tenant, &realm, &person],
+            )
+            .await?;
+        Ok(read.first().map(|row| row.get(0)))
+    }
+
+    async fn spend_email_challenge(
+        &mut self,
+        person: Uuid,
+        code_digest: &[u8],
+    ) -> Result<bool, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        // One statement asks and spends: of two that judged one code, the
+        // second waits for the first, then finds nothing.
+        let spent = self
+            .execute_raw(
+                "DELETE FROM email_challenges
+                 WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+                   AND code_digest = $4",
+                &[&tenant, &realm, &person, &code_digest],
+            )
+            .await?;
+        Ok(spent == 1)
+    }
+
+    async fn mark_email_verified(
+        &mut self,
+        person: Uuid,
+        address: &str,
+    ) -> Result<bool, StorageError> {
+        let unproven = Criteria::new()
+            .where_equal(persons::PERSON_ID, &person)
+            .where_equal(persons::EMAIL, &address)
+            .where_equal(persons::EMAIL_VERIFIED, &false);
+        let update = Update::table(
+            persons::TABLE,
+            vec![col(persons::EMAIL_VERIFIED, &true)],
+            unproven,
+        )
+        .build()
+        .map_err(|_| StorageError::Failed)?;
+        Ok(self.execute(&update).await? == 1)
     }
 }

@@ -2,6 +2,7 @@ pub mod database;
 pub mod http;
 pub mod jwk;
 pub mod jws;
+pub mod mail;
 pub mod node;
 pub mod product;
 
@@ -13,11 +14,13 @@ use serde_json::Value;
 /// node that serves afterwards must open with the same one.
 const ROOT_KEY_VARIABLE: &str = "ROOT_KEY_OF_THE_JOURNEYS";
 const ROOT_KEY: &str = "c2FmZnVpLWpvdXJuZXlzLXJvb3Qta2V5LTMyYnl0ZXM=";
+/// The same key, in the clear, for a product in process beside the node.
+pub const ROOT_KEY_BYTES: &[u8; 32] = b"saffui-journeys-root-key-32bytes";
 
 /// The built binary, without any `SAFFUI_*` variable of the machine that runs
-/// the tests: a test must never read the configuration of its host. Two
+/// the tests: a test must never read the configuration of its host. Three
 /// settings are given by default: the root key, by reference, and retention
-/// off, which a journey of retention turns back on.
+/// and the relay off, which their journeys turn back on.
 pub fn saffui_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_saffui"));
     for (name, _) in std::env::vars_os() {
@@ -28,7 +31,8 @@ pub fn saffui_command() -> Command {
     command
         .env("SAFFUI_ROOT_KEY", format!("env://{ROOT_KEY_VARIABLE}"))
         .env(ROOT_KEY_VARIABLE, ROOT_KEY)
-        .env("SAFFUI_RETENTION", "off");
+        .env("SAFFUI_RETENTION", "off")
+        .env("SAFFUI_RELAY", "off");
     command
 }
 

@@ -573,11 +573,89 @@ async fn a_statement_under_one_scope_removes_no_consent_of_another_realm() {
     assert_eq!(left, [scopes[1].realm().as_uuid()]);
 }
 
+/// The code sent to a person of one realm is read, counted at, replaced and
+/// removed in that realm alone, whatever the statement asks.
+#[tokio::test]
+async fn a_statement_under_one_scope_reaches_no_challenge_of_another_realm() {
+    use saffui_core::directory::email::EmailChallenge;
+    use saffui_core::tenancy::RealmScope;
+    use saffui_core::testkit::fixtures::{create_person, create_realm};
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let now = app.now();
+    let mut scopes = Vec::new();
+    for realm_name in ["acme", "globex"] {
+        let scope = create_realm(&app, realm_name).await;
+        let person = create_person(&app, scope, "ada", "correct horse battery").await;
+        let challenge = EmailChallenge {
+            person: person.id,
+            address_digest: vec![1; 32],
+            code_digest: vec![2; 32],
+            sent_at: now,
+            expires_at: now + time::Duration::minutes(10),
+        };
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let kept = work.replace_email_challenge(&challenge, now).await;
+        assert_eq!(kept, Ok(true));
+        work.commit().await.expect("a commit");
+        scopes.push((scope, person.id));
+    }
+    let session = connect(&database, APP_ROLE).await;
+    let run = async |scope: RealmScope, statement: &str| {
+        session
+            .batch_execute(&format!(
+                "BEGIN; SELECT set_config('saffui.tenant', '{}', true), \
+                 set_config('saffui.realm', '{}', true)",
+                scope.tenant().as_uuid(),
+                scope.realm().as_uuid()
+            ))
+            .await
+            .expect("a scoped transaction");
+        let outcome = session.execute(statement, &[]).await;
+        session.batch_execute("ROLLBACK").await.expect("a rollback");
+        outcome.map_err(|error| error.code().cloned())
+    };
+    let (acme, _) = scopes[0];
+    let (globex, stranger) = scopes[1];
+
+    for statement in [
+        "SELECT * FROM email_challenges",
+        "UPDATE email_challenges SET attempts = 0, code_digest = '\\x00'",
+        "DELETE FROM email_challenges",
+    ] {
+        assert_eq!(run(acme, statement).await, Ok(1), "{statement}");
+    }
+    let (tenant, realm) = (globex.tenant().as_uuid(), globex.realm().as_uuid());
+    for (statement, code) in [
+        (
+            format!(
+                "INSERT INTO email_challenges VALUES ('{tenant}', '{realm}', '{stranger}', '', '',
+                                                      0, now(), now())"
+            ),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            format!("UPDATE email_challenges SET realm_id = '{realm}'"),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            format!("UPDATE email_challenges SET person_id = '{stranger}'"),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            "UPDATE email_challenges SET attempts = 6".to_owned(),
+            SqlState::CHECK_VIOLATION,
+        ),
+    ] {
+        assert_eq!(run(acme, &statement).await, Err(Some(code)), "{statement}");
+    }
+}
+
 /// The serving role may update of a client its realm for the lock of its
 /// row, the capabilities the operator grants, the two forms of its secret
 /// and its method, what a registered client says of itself and whether it
-/// is enabled, and the attributes of a person: row security keeps the first
-/// where it is and each in its realm, the schema keeps the capabilities to
+/// is enabled, and of a person their attributes and whether their address is
+/// verified: row security keeps the first where it is and each in its realm, the schema keeps the capabilities to
 /// its list and to the clients that act as themselves, a secret to the form
 /// its method keeps and a method between the two ways of presenting one
 /// secret, and nothing else of either changes.
@@ -714,7 +792,10 @@ async fn the_rights_to_update_a_client_and_a_person_reach_their_columns_in_their
         "UPDATE clients SET allows_authorization_code = false",
         "UPDATE clients SET created_at = now()",
         "UPDATE clients SET self_registered = true",
-        "UPDATE persons SET email_verified = true",
+        "UPDATE persons SET email = 'eve@example.org'",
+        "UPDATE persons SET email = 'eve@example.org', email_verified = true",
+        "UPDATE persons SET username = 'eve'",
+        "UPDATE persons SET enabled = false",
     ] {
         let refused = refuse(statement.to_owned()).await;
         assert_eq!(
@@ -739,6 +820,10 @@ async fn the_rights_to_update_a_client_and_a_person_reach_their_columns_in_their
         )
         .await
         .expect("an update that reaches nothing");
+    let proven = session
+        .execute("UPDATE persons SET email_verified = true", &[])
+        .await
+        .expect("the column a proven address changes");
     let granted = session
         .execute(
             "UPDATE clients SET capabilities = '{key:write}' WHERE client_id = 'billing'",
@@ -773,6 +858,7 @@ async fn the_rights_to_update_a_client_and_a_person_reach_their_columns_in_their
     }
     session.batch_execute("ROLLBACK").await.expect("a rollback");
     assert_eq!(reached, 0, "a person of another realm");
+    assert_eq!(proven, 1, "ada, and nobody of another realm");
     assert_eq!(granted, 1, "the column the operator writes");
     assert_eq!(turned_over, 1, "the column an administrator turns over");
     assert_eq!(moved, 2, "there and back");

@@ -47,6 +47,9 @@ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'saffui_retention') THEN
     CREATE ROLE saffui_retention LOGIN BYPASSRLS;
   END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'saffui_relay') THEN
+    CREATE ROLE saffui_relay LOGIN BYPASSRLS;
+  END IF;
   -- Roles the check of the serving role must refuse, each for what it may
   -- reach. Only the tests connect as them.
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'saffui_test_member_of_maintenance') THEN
@@ -86,8 +89,8 @@ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'saffui_test_replicates') THEN
     CREATE ROLE saffui_test_replicates LOGIN REPLICATION;
   END IF;
-  -- Roles the check of the retention role must refuse: each bypasses row
-  -- security as retention does, and holds one thing more.
+  -- Roles the checks of the retention and the relay roles must refuse: each
+  -- bypasses row security as they do, and holds one thing more.
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'saffui_test_retention_reads_all') THEN
     CREATE ROLE saffui_test_retention_reads_all LOGIN BYPASSRLS IN ROLE pg_read_all_data;
   END IF;
@@ -106,7 +109,16 @@ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'saffui_test_retention_creates_databases') THEN
     CREATE ROLE saffui_test_retention_creates_databases LOGIN BYPASSRLS CREATEDB;
   END IF;
-  -- And one that holds less: it bypasses row security, and may purge nothing.
+  -- One that holds no thing more, and that row security binds.
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'saffui_test_bound_by_row_security') THEN
+    CREATE ROLE saffui_test_bound_by_row_security LOGIN;
+  END IF;
+  -- One a test makes own something: what a role owns anywhere, every
+  -- database sees, so that no role of a work is ever made to.
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'saffui_test_owns_something') THEN
+    CREATE ROLE saffui_test_owns_something LOGIN BYPASSRLS;
+  END IF;
+  -- And one that holds less: it bypasses row security, and may do nothing.
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'saffui_test_retention_holds_nothing') THEN
     CREATE ROLE saffui_test_retention_holds_nothing LOGIN BYPASSRLS;
   END IF;

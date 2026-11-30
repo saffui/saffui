@@ -28,6 +28,17 @@ impl FixedClock {
     }
 }
 
+/// The clock of the machine: what a storage that judges by its own clock is
+/// tested with.
+#[derive(Default)]
+pub struct MachineClock;
+
+impl Clock for MachineClock {
+    fn now(&self) -> OffsetDateTime {
+        OffsetDateTime::now_utc()
+    }
+}
+
 impl Clock for FixedClock {
     fn now(&self) -> OffsetDateTime {
         *self.now.lock().unwrap_or_else(PoisonError::into_inner)

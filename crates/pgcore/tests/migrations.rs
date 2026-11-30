@@ -708,6 +708,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0053_requested_claims",
         "0057_session_clients",
         "0060_require_pkce",
+        "0064_outbox",
     ];
     let first = EMBEDDED
         .iter()

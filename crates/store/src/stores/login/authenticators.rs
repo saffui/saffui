@@ -105,7 +105,7 @@ impl AuthenticatorStore for PgUnitOfWork {
         let (tenant, realm) = self.scope_keys();
         // One statement counts and answers. The row stays locked until the
         // unit of work ends: a second attempt of the same person waits for
-        // the first to be judged.
+        // the first to be counted, and each answers a count of its own.
         let rows = self
             .read_raw(
                 "INSERT INTO code_attempts (tenant_id, realm_id, person_id, attempts, last_at)

@@ -12,8 +12,8 @@ use super::session::{
     AuthenticationMethod, Session, SessionTicket, proves_second_factor, read_proven_session,
 };
 use super::steps::password::verify_password;
-use super::steps::totp::{accept_code, read_secret_place};
-use super::store::{SecurityKey, TotpAuthenticator, TotpUse};
+use super::steps::totp::{accept_first_code, read_secret_place};
+use super::store::{SecurityKey, TotpAuthenticator};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
@@ -186,17 +186,7 @@ pub async fn confirm_totp_enrollment(
         return Err(Failure::new(ErrorCode::AuthenticatorAlreadyEnrolled));
     }
     require_factor_proof(work.as_mut(), person.id, &session).await?;
-    let confirmation = TotpUse::Confirmation;
-    if !accept_code(
-        app,
-        work.as_mut(),
-        person.id,
-        &pending.sealed_secret,
-        code,
-        confirmation,
-    )
-    .await?
-    {
+    if !accept_first_code(app, work.as_mut(), person.id, &pending.sealed_secret, code).await? {
         return Err(Failure::new(ErrorCode::CodeRejected));
     }
     work.clear_code_attempts(person.id).await?;
@@ -1159,13 +1149,13 @@ mod tests {
 
     #[test]
     fn an_application_set_up_starts_with_no_code_counted_against_its_person() {
-        use crate::login::steps::totp::MAX_CODE_FAILURES;
+        use crate::login::steps::totp::SUSPENDING_COUNT;
 
         let scenario = Scenario::start();
         let ticket = scenario.sign_in("openid").ticket;
         let person = scenario.find_ada();
         // Left by codes counted before the application was set up.
-        for _ in 0..MAX_CODE_FAILURES {
+        for _ in 0..SUSPENDING_COUNT {
             count_one_more_code(&scenario, person);
         }
 

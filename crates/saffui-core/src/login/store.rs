@@ -161,17 +161,17 @@ pub trait AuthenticatorStore {
     /// Removes the authenticator of a person. Answers whether there was one.
     async fn delete_totp(&mut self, person: Uuid) -> Result<bool, StorageError>;
 
-    /// Counts one more code typed by a person, in one operation, and answers
-    /// how many that makes since their last right one. Two attempts that run
-    /// beside each other are both counted.
+    /// Adds one to what is counted against the codes of a person, in one
+    /// operation, and answers the count. Two attempts that run beside each
+    /// other are both counted, and no two are answered the same.
     async fn count_code_attempt(
         &mut self,
         person: Uuid,
         now: OffsetDateTime,
     ) -> Result<u32, StorageError>;
 
-    /// Forgets the codes a person typed: they gave a right one, set up a new
-    /// application, or an administrator let them in.
+    /// Forgets the codes a person typed, a suspension with them: they set up a
+    /// new application, or an administrator let them in.
     async fn clear_code_attempts(&mut self, person: Uuid) -> Result<(), StorageError>;
 
     /// Forgets the codes a person typed only while they are fewer than

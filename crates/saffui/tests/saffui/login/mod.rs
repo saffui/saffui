@@ -644,29 +644,36 @@ fn give_password_then_owe_a_code(node: &node::Node) -> (String, String) {
 }
 
 fn give_code(node: &node::Node, request: &str, flow: &str, code: &str) -> http::Answer {
-    http::send_request(
-        node.data,
-        "POST",
-        "/realms/acme/login",
-        &[FORM, ("Cookie", flow), ("Origin", node::PUBLIC_ORIGIN)],
-        &format!("request={request}&code={code}"),
-    )
-    .expect("an answer")
+    give_code_from(node, request, flow, code, None)
 }
 
-#[test]
-fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_it_away() {
-    let database = database::create_database(EMBEDDED);
-    let (node, operator) = prepare_realm_with_operator(&database, support::saffui_command());
-    let (_, session) = sign_in(&node, PASSWORD);
+/// As [`give_code`], behind a proxy that says where the request comes from.
+fn give_code_from(
+    node: &node::Node,
+    request: &str,
+    flow: &str,
+    code: &str,
+    forwarded_for: Option<&str>,
+) -> http::Answer {
+    let mut head = vec![FORM, ("Cookie", flow), ("Origin", node::PUBLIC_ORIGIN)];
+    if let Some(address) = forwarded_for {
+        head.push(("X-Forwarded-For", address));
+    }
+    let form = format!("request={request}&code={code}");
+    http::send_request(node.data, "POST", "/realms/acme/login", &head, &form).expect("an answer")
+}
+
+/// Signs `ada` in and sets up her authenticator application: a secret shown
+/// once, then her password and a first code. Returns the secret, and when the
+/// code that is spent was computed.
+fn set_up_authenticator(node: &node::Node) -> (String, u64) {
+    let (_, session) = sign_in(node, PASSWORD);
     let session = session.expect("a session cookie");
     let browser = [
         FORM,
         ("Cookie", session.as_str()),
         ("Origin", node::PUBLIC_ORIGIN),
     ];
-
-    // A secret shown once, then the password and a first code.
     let authenticator = "/realms/acme/account/authenticator";
     let offered =
         http::send_request(node.data, "POST", authenticator, &browser, "").expect("an answer");
@@ -688,6 +695,15 @@ fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_i
     )
     .expect("an answer");
     assert_eq!(confirmed.status, 200, "{}", confirmed.body);
+    (secret, enrolled_at)
+}
+
+#[test]
+fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_it_away() {
+    let database = database::create_database(EMBEDDED);
+    let (node, operator) = prepare_realm_with_operator(&database, support::saffui_command());
+    let (secret, enrolled_at) = set_up_authenticator(&node);
+    let first_code = compute_code(&secret, enrolled_at);
 
     // Signing in now takes the password, then a code. The code that
     // confirmed is spent: whoever read it over a shoulder gets nothing.
@@ -751,6 +767,86 @@ fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_i
     let (_, identity) =
         verify_with_published_keys(&node, tokens["id_token"].as_str().expect("an ID token"));
     assert_eq!(identity["amr"], json!(["pwd"]));
+}
+
+/// Six digits that are the code of no step near `unix_seconds`.
+fn find_wrong_code(typed_secret: &str, unix_seconds: u64) -> String {
+    let near: Vec<String> = (0..20)
+        .map(|step| compute_code(typed_secret, unix_seconds - 300 + step * 30))
+        .collect();
+    (0..=near.len())
+        .map(|code| format!("{code:06}"))
+        .find(|code| !near.contains(code))
+        .expect("a code of no step")
+}
+
+/// Takes the head of the chain of `acme`, as whatever writes an event does,
+/// and keeps it until the connection is told otherwise.
+async fn hold_chain_of_acme(database: &TestDatabase) -> tokio_postgres::Client {
+    let owner = database
+        .plan(OWNER)
+        .connect_directly()
+        .await
+        .expect("a connection");
+    owner
+        .batch_execute(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', tenant_id::text, true),
+                    set_config('saffui.realm', realm_id::text, true)
+             FROM realm_directory WHERE name = 'acme';
+             SELECT 1 FROM audit_chain_heads FOR UPDATE",
+        )
+        .await
+        .expect("the head of the chain");
+    owner
+}
+
+#[test]
+fn a_tenth_wrong_code_lost_while_it_waits_is_counted_and_the_right_code_after_it_comes_too_late() {
+    let database = database::create_database(EMBEDDED);
+    let mut behind_a_proxy = support::saffui_command();
+    behind_a_proxy.env("SAFFUI_TRUSTED_PROXIES", "127.0.0.0/8");
+    let node = prepare_realm(&database, behind_a_proxy);
+    let (secret, enrolled_at) = set_up_authenticator(&node);
+    let (request, flow) = give_password_then_owe_a_code(&node);
+    let wrong_code = find_wrong_code(&secret, enrolled_at);
+    // From an address of its own each time: the lock of the name refuses none.
+    let give = |last: u8, code: &str| {
+        let address = format!("203.0.113.{last}");
+        give_code_from(&node, &request, &flow, code, Some(&address)).status
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let count_suspensions = || {
+        let (_, kinds) = read_passwords_and_events(&database);
+        kinds
+            .iter()
+            .filter(|kind| *kind == "authenticator.codes_suspended")
+            .count()
+    };
+
+    let held = runtime.block_on(hold_chain_of_acme(&database));
+    for last in 1..=9 {
+        assert_eq!(
+            give(last, &wrong_code),
+            401,
+            "code {last} waits for nothing"
+        );
+    }
+    // Judged, it gives up waiting to say the suspension: what it wrote of the
+    // judgment is lost, and what was counted before it stands.
+    assert_eq!(give(10, &wrong_code), 503);
+    runtime
+        .block_on(held.batch_execute("ROLLBACK"))
+        .expect("the head let go");
+    assert_eq!(count_suspensions(), 0);
+
+    let code_now = compute_code(&secret, read_unix_seconds() + 30);
+    assert_eq!(give(11, &code_now), 401, "the right code comes too late");
+    assert_eq!(count_suspensions(), 1, "and says the suspension");
 }
 
 const SECURITY_KEY: &str = "/realms/acme/account/security-key";

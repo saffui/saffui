@@ -113,6 +113,20 @@ pub trait Sealer: Send + Sync {
         realm: Uuid,
         typed: &[u8],
     ) -> Result<Vec<u8>, CryptoFailure>;
+
+    /// Digests a code sent to prove an address, or that address, under a key
+    /// of its own derived from the root key, and bound to the realm: whoever
+    /// reads the table must not be able to try the hundred million codes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the key cannot be used.
+    fn digest_email_proof(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+        written: &[u8],
+    ) -> Result<Vec<u8>, CryptoFailure>;
 }
 
 /// The signature algorithms of the product. One is listed only once the

@@ -2,9 +2,11 @@
 //! expiry can never be finished, a session past its expiry answers nothing,
 //! nor do its refresh tokens, and no client it served is told it ended, a
 //! browser kept past its mark proves nothing, the enrollment of a key
-//! nobody finished in time finishes nothing, the
-//! identifier of an assertion past its expiry guards nothing, and a counter
-//! of the brake older than every window that reads it counts for nothing.
+//! nobody finished in time finishes nothing, the code sent to an address and
+//! not typed back in time proves nothing, a message of the outbox past its
+//! expiry is sent by no relay, the identifier of an assertion past its expiry
+//! guards nothing, and a counter of the brake older than every window that
+//! reads it counts for nothing.
 //! A spent code is kept while what it obtained could still be taken back.
 //! A client whose registration ended goes a month later, with what its keys
 //! take along: until then it counts against the bound of its realm.
@@ -29,6 +31,10 @@ pub const FAILURE_COUNTERS_KEPT: Duration = Duration::days(2);
 /// presented later still obtains nothing, and takes nothing back.
 pub const CODES_KEPT: Duration = SESSION_LIFETIME;
 
+/// How long a message of the outbox is kept after it expired: a relay removes
+/// it first, and says so. What is left then was relayed by no node.
+pub const EXPIRED_MESSAGES_KEPT: Duration = Duration::hours(1);
+
 /// How long a client that registered itself is kept after its registration
 /// ended: disabled, it counts against the bound of its realm, so that ending
 /// a registration frees no place for a while.
@@ -38,11 +44,13 @@ pub const ENDED_REGISTRATIONS_KEPT: Duration = Duration::days(30);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PurgeCutoffs {
     /// Pending requests, sessions, refresh tokens, known browsers,
-    /// enrollments of keys and identifiers of assertions that expired before
-    /// this.
+    /// enrollments of keys, codes sent to an address and identifiers of
+    /// assertions that expired before this.
     pub expired_before: OffsetDateTime,
     /// Codes that expired before this.
     pub codes_before: OffsetDateTime,
+    /// Messages of the outbox that expired before this.
+    pub messages_before: OffsetDateTime,
     /// Counters of the brake whose bucket started before this.
     pub counters_before: OffsetDateTime,
     /// Clients whose registration ended before this.
@@ -55,6 +63,7 @@ impl PurgeCutoffs {
         Self {
             expired_before: now,
             codes_before: now - CODES_KEPT,
+            messages_before: now - EXPIRED_MESSAGES_KEPT,
             counters_before: now - FAILURE_COUNTERS_KEPT,
             registrations_ended_before: now - ENDED_REGISTRATIONS_KEPT,
         }
@@ -92,6 +101,10 @@ pub struct PurgeReport {
     pub known_browsers: TablePurge,
     pub failure_counters: TablePurge,
     pub key_enrollments: TablePurge,
+    /// The codes sent to prove an address.
+    pub email_challenges: TablePurge,
+    /// Messages no relay removed.
+    pub outbox_messages: TablePurge,
     pub client_assertions: TablePurge,
     /// Clients that registered themselves, with their registration.
     pub registered_clients: TablePurge,
@@ -100,7 +113,7 @@ pub struct PurgeReport {
 impl PurgeReport {
     /// Each table under the name the journal gives it, in the order of a pass.
     #[must_use]
-    pub fn list_tables(&self) -> [(&'static str, TablePurge); 10] {
+    pub fn list_tables(&self) -> [(&'static str, TablePurge); 12] {
         [
             ("pending_requests", self.pending_requests),
             ("codes", self.codes),
@@ -110,6 +123,8 @@ impl PurgeReport {
             ("known_browsers", self.known_browsers),
             ("failure_counters", self.failure_counters),
             ("key_enrollments", self.key_enrollments),
+            ("email_challenges", self.email_challenges),
+            ("outbox_messages", self.outbox_messages),
             ("client_assertions", self.client_assertions),
             ("registered_clients", self.registered_clients),
         ]
@@ -172,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_removes_what_expired_keeps_codes_a_session_long_counters_two_days_and_ended_registrations_a_month()
+    fn a_pass_removes_what_expired_keeps_messages_an_hour_codes_a_session_long_counters_two_days_and_ended_registrations_a_month()
      {
         let retention = Recorded::default();
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("an instant");
@@ -189,6 +204,7 @@ mod tests {
             [PurgeCutoffs {
                 expired_before: now,
                 codes_before: now - Duration::hours(12),
+                messages_before: now - Duration::hours(1),
                 counters_before: now - Duration::days(2),
                 registrations_ended_before: now - Duration::days(30),
             }]

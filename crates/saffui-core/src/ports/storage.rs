@@ -6,6 +6,7 @@ use crate::claims::store::ClaimStore;
 use crate::clients::store::{ClientStore, RegistrationStore};
 use crate::consent::store::ConsentStore;
 use crate::directory::store::PersonStore;
+use crate::events::store::OutboxStore;
 use crate::keys::store::KeyStore;
 use crate::login::store::{
     AuthenticatorStore, KnownBrowserStore, SecurityKeyStore, SessionStore, ThrottleStore,
@@ -63,6 +64,7 @@ pub trait UnitOfWork:
     + ConsentStore
     + ClaimStore
     + RegistrationStore
+    + OutboxStore
     + Send
 {
     fn scope(&self) -> RealmScope;

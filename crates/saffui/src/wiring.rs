@@ -2,6 +2,7 @@
 //! application once, by hand.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use crypto::adapters::digest::ProviderDigester;
 use crypto::adapters::open_provider;
@@ -13,6 +14,7 @@ use crypto::adapters::sealing_refused::RefusingSealer;
 use crypto::adapters::sign::JoseSigner;
 use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
 use deadpool_postgres::Pool;
+use outbound::mail::SmtpMailer;
 use pgcore::connect::ConnectionPlan;
 use pgcore::migrate::EMBEDDED;
 use pgcore::migrate::window::SchemaWindow;
@@ -24,11 +26,15 @@ use saffui_core::authz::shares::DecisionShares;
 use saffui_core::login::fairness::HashingShares;
 use saffui_core::ports::clock::Clock;
 use saffui_core::ports::crypto::Sealer;
+use saffui_core::ports::delivery::Mailer;
 use saffui_core::ports::storage::StorageUnavailable;
 use saffui_core::secret::Secret;
 use saffui_core::settings::Settings;
 use store::PgStorage;
+use store::relay::PgRelay;
 use time::OffsetDateTime;
+
+use crate::config::mail::MailSettings;
 
 struct SystemClock;
 
@@ -80,6 +86,10 @@ pub(crate) enum StartupRefusal {
         "the retention link cannot purge: it must reach the database under the retention role, which bypasses row security, is no superuser, and may only read and remove what expired"
     )]
     RetentionRole,
+    #[error(
+        "the relay link cannot relay: it must reach the database under the relay role, which bypasses row security, is no superuser, and may only send what waits in the outbox"
+    )]
+    RelayRole,
 }
 
 /// Wires the product on its database, its secrets sealed as `sealing` says.
@@ -130,6 +140,31 @@ pub(crate) fn wire_product(
         },
         pool,
     })
+}
+
+/// What a node relays with: the outbox, and who its messages are handed to,
+/// when the deployment sends mail.
+pub(crate) struct WiredRelay {
+    pub(crate) outbox: Arc<PgRelay>,
+    pub(crate) mailer: Option<Arc<dyn Mailer>>,
+}
+
+/// How long the relay waits for its link to the database, each time: longer
+/// than the ten seconds the server gives a statement. Once claimed, a message
+/// waits for it four times at worst, to open the link, read a key, open it
+/// again and settle: the whole of the minute a claim is held beyond it.
+const RELAY_LINK_PATIENCE: Duration = Duration::from_secs(15);
+const _: () =
+    assert!(RELAY_LINK_PATIENCE.as_secs() > 10 && 4 * RELAY_LINK_PATIENCE.as_secs() <= 60);
+
+/// Wires the relay. No connection is opened yet.
+pub(crate) fn wire_relay(link: ConnectionPlan, mail: Option<MailSettings>) -> WiredRelay {
+    WiredRelay {
+        outbox: Arc::new(PgRelay::new(link, RELAY_LINK_PATIENCE)),
+        mailer: mail.map(|mail| -> Arc<dyn Mailer> {
+            Arc::new(SmtpMailer::new(mail.relay, mail.from, mail.patience))
+        }),
+    }
 }
 
 /// What an operator is told when no security key is served.

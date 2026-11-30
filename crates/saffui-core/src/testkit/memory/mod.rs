@@ -11,6 +11,7 @@ mod clients;
 mod consents;
 mod keys;
 mod login;
+mod outbox;
 mod refresh;
 mod roles;
 mod tenancy;
@@ -116,6 +117,12 @@ pub(crate) struct State {
     pub(crate) mappers: HashMap<Uuid, Vec<Mapper>>,
     /// The attributes of a person, by realm then person.
     pub(crate) attributes: HashMap<(Uuid, Uuid), serde_json::Map<String, serde_json::Value>>,
+    /// The code sent to prove the address of a person, with the attempts
+    /// counted at it, by realm then person.
+    pub(crate) email_challenges:
+        HashMap<(Uuid, Uuid), (crate::directory::email::EmailChallenge, u32)>,
+    /// What waits in the outbox, of every realm.
+    pub(crate) outbox: Vec<outbox::KeptMessage>,
     /// The settings document of each realm, by realm.
     pub(crate) realm_settings: HashMap<Uuid, serde_json::Value>,
     /// The initial access tokens of each realm, with their digests, by realm.
@@ -185,6 +192,9 @@ pub struct MemoryStorage {
     reads: Arc<CountedReads>,
     /// A unit of work that records an event of this kind is refused its commit.
     refused_commits: Arc<Mutex<Option<EventKind>>>,
+    /// The clock the outbox is written and judged by, as a database does by
+    /// its own.
+    clock: Arc<FixedClock>,
 }
 
 pub struct MemoryUnitOfWork {
@@ -199,6 +209,7 @@ pub struct MemoryUnitOfWork {
     read_only: bool,
     live_units: Arc<AtomicUsize>,
     refused_commits: Arc<Mutex<Option<EventKind>>>,
+    clock: Arc<FixedClock>,
 }
 
 impl MemoryUnitOfWork {
@@ -239,7 +250,7 @@ impl MemoryStorage {
     #[must_use]
     pub fn wire_with_clock() -> (App, Arc<Self>, Arc<FixedClock>) {
         let storage = Arc::new(Self::default());
-        let clock = Arc::new(FixedClock::default());
+        let clock = Arc::clone(&storage.clock);
         let app = App {
             settings: Settings::reached_directly(
                 PublicOrigin::parse("https://id.example.test").expect("a well-formed origin"),
@@ -402,6 +413,22 @@ impl MemoryStorage {
         }
     }
 
+    /// Gives the person of that username this address in every realm that
+    /// has one, as an operator would: one that changes is to be proven
+    /// again. Nothing of the product changes one yet.
+    pub fn give_address(&self, username: &str, address: Option<&str>) {
+        for persons in lock(&self.state).persons.values_mut() {
+            for person in persons
+                .iter_mut()
+                .filter(|person| person.username == username)
+            {
+                let given = address.map(str::to_owned);
+                person.email_verified &= person.email == given;
+                person.email = given;
+            }
+        }
+    }
+
     /// Ends every session, as if each person had signed out.
     pub fn end_every_session(&self) {
         for sessions in lock(&self.state).sessions.values_mut() {
@@ -484,6 +511,7 @@ impl MemoryStorage {
             live_units: Arc::clone(&self.live_units),
             read_only,
             refused_commits: Arc::clone(&self.refused_commits),
+            clock: Arc::clone(&self.clock),
         }))
     }
 
@@ -568,6 +596,8 @@ impl Drop for MemoryUnitOfWork {
 #[cfg(test)]
 mod tests {
     use super::MemoryStorage;
+    use crate::testkit::contract::email::check_email_contract;
+    use crate::testkit::contract::outbox::check_outbox_contract;
     use crate::testkit::contract::{
         check_audit_contract, check_authenticators_contract, check_claims_contract,
         check_client_grants_contract, check_clients_contract, check_codes_contract,
@@ -710,5 +740,21 @@ mod tests {
     fn the_double_passes_the_refresh_contract() {
         let (app, _storage) = MemoryStorage::wire();
         complete(check_refresh_contract(&app));
+    }
+
+    #[test]
+    fn the_double_passes_the_email_contract() {
+        let (app, _storage) = MemoryStorage::wire();
+        complete(check_email_contract(&app));
+    }
+
+    #[test]
+    fn the_double_passes_the_outbox_contract() {
+        let (app, storage, clock) = MemoryStorage::wire_with_clock();
+        complete(check_outbox_contract(
+            &app,
+            storage.as_ref(),
+            clock.as_ref(),
+        ));
     }
 }

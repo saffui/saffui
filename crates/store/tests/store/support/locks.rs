@@ -15,6 +15,20 @@ use super::connect;
 pub const ON_A_ROW: &[&str] = &["transactionid", "tuple"];
 pub const ON_A_TABLE: &[&str] = &["relation"];
 
+/// How many sessions of the database wait on a lock of one of `kinds`.
+pub async fn count_waiters(observer: &Client, kinds: &[&str]) -> i64 {
+    observer
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND wait_event = ANY($1)",
+            &[&kinds],
+        )
+        .await
+        .expect("a count")
+        .get(0)
+}
+
 /// Waits until a session of the database waits on a lock of one of `kinds`,
 /// until `task` is done, or three seconds at most: short of what a unit of
 /// work waits for a lock, so that a writer left waiting is not timed out.
@@ -22,17 +36,7 @@ pub const ON_A_TABLE: &[&str] = &["relation"];
 pub async fn wait_for_waiter<T>(observer: &Client, kinds: &[&str], task: &JoinHandle<T>) -> bool {
     let deadline = Instant::now() + Duration::from_secs(3);
     while !task.is_finished() && Instant::now() < deadline {
-        let waiting: i64 = observer
-            .query_one(
-                "SELECT count(*) FROM pg_stat_activity
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'
-                   AND wait_event = ANY($1)",
-                &[&kinds],
-            )
-            .await
-            .expect("a count")
-            .get(0);
-        if waiting > 0 {
+        if count_waiters(observer, kinds).await > 0 {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

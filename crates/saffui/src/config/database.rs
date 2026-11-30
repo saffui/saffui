@@ -18,6 +18,11 @@ pub(crate) const MIGRATION_DATABASE_URL: &str = "SAFFUI_MIGRATION_DATABASE_URL";
 pub(crate) const RETENTION_DATABASE_URL: &str = "SAFFUI_RETENTION_DATABASE_URL";
 /// `off` to serve without purging, said once and on purpose.
 pub(crate) const RETENTION: &str = "SAFFUI_RETENTION";
+/// The connection of the relay role, which sends what waits in the outbox
+/// across tenants and may do nothing else.
+pub(crate) const RELAY_DATABASE_URL: &str = "SAFFUI_RELAY_DATABASE_URL";
+/// `off` to serve without relaying, said once and on purpose.
+pub(crate) const RELAY: &str = "SAFFUI_RELAY";
 pub(crate) const DATABASE_TLS_OPTION: &str = "--database-tls";
 pub(crate) const DATABASE_TLS: &str = "SAFFUI_DATABASE_TLS";
 pub(crate) const DATABASE_CA_FILE: &str = "SAFFUI_DATABASE_CA_FILE";
@@ -127,6 +132,46 @@ pub(crate) fn resolve_retention(
     }
 }
 
+/// Whether a node sends what waits in the outbox, and under which link.
+#[derive(Debug)]
+pub(crate) enum RelayPlan {
+    Relay(Box<ConnectionPlan>),
+    Off,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RelaySettingError {
+    #[error(
+        "{RELAY_DATABASE_URL} is required: a node sends what waits in the outbox under the relay role. {RELAY}=off serves without relaying"
+    )]
+    Missing,
+    #[error("{RELAY}: expected on or off")]
+    Unreadable,
+    #[error(transparent)]
+    Database(DatabaseSettingsError),
+}
+
+/// Reads whether a node relays. Unsaid, it must: a node that does not leaves
+/// every message to the others, and nobody tells when there is none. Off is
+/// said in so many words, and wins over a link that is also given.
+pub(crate) fn resolve_relay(
+    tls_option: Option<&str>,
+    read_variable: impl Fn(&str) -> Option<String>,
+) -> Result<RelayPlan, RelaySettingError> {
+    match read_variable(RELAY).as_deref() {
+        Some("off") => Ok(RelayPlan::Off),
+        Some("on") | None => {
+            if read_variable(RELAY_DATABASE_URL).is_none() {
+                return Err(RelaySettingError::Missing);
+            }
+            resolve_connection(RELAY_DATABASE_URL, tls_option, read_variable)
+                .map(|plan| RelayPlan::Relay(Box::new(plan)))
+                .map_err(RelaySettingError::Database)
+        }
+        Some(_) => Err(RelaySettingError::Unreadable),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DATABASE_URL, DatabaseSettingsError, resolve_connection, resolve_pool_settings};
@@ -212,5 +257,43 @@ mod tests {
             read(Some("no"), link),
             Err(RetentionSettingError::Unreadable)
         ));
+    }
+
+    #[test]
+    fn a_node_relays_unless_told_off_in_so_many_words() {
+        use super::{RELAY, RELAY_DATABASE_URL, RelayPlan, RelaySettingError, resolve_relay};
+
+        let read = |relay: Option<&'static str>, link: Option<&'static str>| {
+            resolve_relay(None, move |name| match name {
+                RELAY => relay.map(str::to_owned),
+                RELAY_DATABASE_URL => link.map(str::to_owned),
+                _ => None,
+            })
+        };
+        let link = Some("host=127.0.0.1 user=saffui_relay dbname=saffui");
+
+        assert!(matches!(read(None, None), Err(RelaySettingError::Missing)));
+        assert!(matches!(
+            read(Some("on"), None),
+            Err(RelaySettingError::Missing)
+        ));
+        assert!(matches!(read(None, link), Ok(RelayPlan::Relay(_))));
+        assert!(matches!(read(Some("on"), link), Ok(RelayPlan::Relay(_))));
+        assert!(matches!(read(Some("off"), None), Ok(RelayPlan::Off)));
+        assert!(matches!(read(Some("off"), link), Ok(RelayPlan::Off)));
+        for unreadable in ["no", "OFF", ""] {
+            assert!(
+                matches!(
+                    read(Some(unreadable), link),
+                    Err(RelaySettingError::Unreadable)
+                ),
+                "{unreadable:?}"
+            );
+        }
+        let refused = read(None, Some("host=db.internal password=hunter2"))
+            .expect_err("a remote host without a TLS mode");
+        let told = refused.to_string();
+        assert!(told.contains("SAFFUI_RELAY_DATABASE_URL"), "{told}");
+        assert!(!told.contains("hunter2"), "{told}");
     }
 }

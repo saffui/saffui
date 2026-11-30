@@ -6,7 +6,7 @@ use tokio_postgres::Client;
 
 use crate::connect::{ConnectionPlan, DirectConnectionError};
 use crate::lock::{LockError, MIGRATION_LOCK, SessionLock};
-use crate::{APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE};
+use crate::{APP_ROLE, MAINTENANCE_ROLE, RELAY_ROLE, RETENTION_ROLE};
 use plan::{PlanError, plan_pending};
 
 macro_rules! embed {
@@ -84,6 +84,8 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(61, "0061_require_pkce_checked"),
     embed!(62, "0062_challenge_of_codes"),
     embed!(63, "0063_initial_tokens_by_creation"),
+    embed!(64, "0064_outbox"),
+    embed!(65, "0065_email_challenges"),
 ];
 
 /// One numbered step of the schema, as SQL text.
@@ -164,7 +166,7 @@ async fn apply_under_lock(
     client
         .batch_execute("SET lock_timeout = '5s'; SET search_path = public")
         .await?;
-    for role in [APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE] {
+    for role in [APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE, RELAY_ROLE] {
         let known = client
             .query_opt(
                 "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1",

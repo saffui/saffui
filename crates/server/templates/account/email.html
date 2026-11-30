@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{%- macro send_form(realm, label) -%}
+    <form method="post" action="/realms/{{ realm }}/account/email/code">{# -#}
+        <button type="submit">{{ label }}</button>{# -#}
+    </form>
+{%- endmacro -%}
+{%- macro code_form(realm) -%}
+    <form method="post" action="/realms/{{ realm }}/account/email/confirm">{# -#}
+        <label>The code you received<input name="code" inputmode="numeric" {# -#}
+            autocomplete="one-time-code" pattern="\s*[0-9]{8}\s*" required></label>{# -#}
+        <button type="submit">Verify</button>{# -#}
+    </form>
+{%- endmacro -%}
+{%- block body -%}
+<h1>Your email address</h1>
+{%- match shown -%}
+    {%- when Shown::Refusal with { message } -%}
+        <p class="error">{{ message }}</p>
+    {%- when Shown::Verified with { address } -%}
+        <p>{{ address }} is verified.</p>
+    {%- when Shown::Offer with { realm, address } -%}
+        <p>{{ address }} is not verified.</p>
+        {%- call send_form(realm, "Send me a code") %}{% endcall -%}
+        {%- call code_form(realm) %}{% endcall -%}
+    {%- when Shown::Code with { realm, message } -%}
+        {%- if message.is_empty() -%}
+            <p>A code is on its way to your address. It expires in ten minutes.</p>
+        {%- else -%}
+            <p class="error">{{ message }}</p>
+        {%- endif -%}
+        {%- call code_form(realm) %}{% endcall -%}
+        {%- call send_form(realm, "Send me another code") %}{% endcall -%}
+    {%- when Shown::Confirmed -%}
+        <p>Your email address is verified.</p>
+{%- endmatch -%}
+{%- endblock %}

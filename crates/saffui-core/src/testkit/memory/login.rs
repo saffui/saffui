@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::{KeptCode, MemoryUnitOfWork, ServedLine, orient_ordering};
 use crate::clients::store::ListWindow;
 use crate::directory::Person;
+use crate::directory::email::{EmailChallenge, EmailProof};
 use crate::directory::store::{PersonOrder, PersonStore};
 use crate::login::session::{AuthenticationMethod, ReadSession, Session, SessionState};
 use crate::login::store::{
@@ -56,6 +57,16 @@ impl MemoryUnitOfWork {
             .security_keys
             .get(&realm)
             .is_some_and(|keys| keys.iter().any(|key| key.person == person))
+    }
+
+    /// As the foreign key does: a challenge is of a person of the realm.
+    fn refuse_stray_challenge(&self, challenge: &EmailChallenge) -> Result<(), StorageError> {
+        self.refuse_in_snapshot()?;
+        self.persons_of_the_realm()
+            .iter()
+            .any(|known| known.id == challenge.person)
+            .then_some(())
+            .ok_or(StorageError::Failed)
     }
 
     fn keep_password(&mut self, person: Uuid, phc: &str) -> Result<(), StorageError> {
@@ -139,6 +150,91 @@ impl PersonStore for MemoryUnitOfWork {
         Ok(known
             .then(|| self.working.passwords.get(&person).cloned())
             .flatten())
+    }
+
+    async fn replace_email_challenge(
+        &mut self,
+        challenge: &EmailChallenge,
+        sent_until: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        let outcome = self.refuse_stray_challenge(challenge);
+        self.record_refusal(outcome)?;
+        let place = (self.scope.realm().as_uuid(), challenge.person);
+        let held = self.working.email_challenges.get(&place);
+        if held.is_some_and(|(known, _)| known.sent_at > sent_until) {
+            return Ok(false);
+        }
+        self.working
+            .email_challenges
+            .insert(place, (challenge.clone(), 0));
+        Ok(true)
+    }
+
+    async fn count_email_attempt(
+        &mut self,
+        person: Uuid,
+        now: OffsetDateTime,
+        most: u32,
+    ) -> Result<Option<EmailProof>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let place = (self.scope.realm().as_uuid(), person);
+        let alive = self
+            .working
+            .email_challenges
+            .get_mut(&place)
+            .filter(|(known, attempts)| known.expires_at > now && *attempts < most);
+        Ok(alive.map(|(known, attempts)| {
+            *attempts += 1;
+            EmailProof {
+                address_digest: known.address_digest.clone(),
+                code_digest: known.code_digest.clone(),
+                attempts: *attempts,
+            }
+        }))
+    }
+
+    async fn read_email_code_instant(
+        &mut self,
+        person: Uuid,
+    ) -> Result<Option<OffsetDateTime>, StorageError> {
+        let place = (self.scope.realm().as_uuid(), person);
+        let held = self.working.email_challenges.get(&place);
+        Ok(held.map(|(known, _)| known.sent_at))
+    }
+
+    async fn spend_email_challenge(
+        &mut self,
+        person: Uuid,
+        code_digest: &[u8],
+    ) -> Result<bool, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let place = (self.scope.realm().as_uuid(), person);
+        let challenges = &mut self.working.email_challenges;
+        let judged = challenges
+            .get(&place)
+            .is_some_and(|(known, _)| known.code_digest == code_digest);
+        if judged {
+            challenges.remove(&place);
+        }
+        Ok(judged)
+    }
+
+    async fn mark_email_verified(
+        &mut self,
+        person: Uuid,
+        address: &str,
+    ) -> Result<bool, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let persons = self.working.persons.get_mut(&self.scope.realm().as_uuid());
+        let unverified = persons.into_iter().flatten().find(|known| {
+            known.id == person && known.email.as_deref() == Some(address) && !known.email_verified
+        });
+        Ok(unverified
+            .map(|known| known.email_verified = true)
+            .is_some())
     }
 }
 

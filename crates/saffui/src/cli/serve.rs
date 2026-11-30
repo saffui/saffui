@@ -6,26 +6,33 @@ use std::future::{Future, poll_fn};
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use actix_rt::System;
 use actix_rt::signal::unix::{SignalKind, signal};
+use actix_rt::task::JoinHandle;
 use clap::Args;
-use saffui_core::settings::Settings;
+use saffui_core::settings::{MailService, Settings};
 use server::serve::{
-    BindError, DEFAULT_DRAIN_TIMEOUT_SECONDS, PlaneAddresses, ShutdownOptions, bind_planes,
+    BindError, BoundPlanes, DEFAULT_DRAIN_TIMEOUT_SECONDS, PlaneAddresses, ShutdownOptions,
+    bind_planes,
 };
 
 use crate::config::crypto::{RootKeyError, resolve_root_key};
 use crate::config::database::{
-    DATABASE_POOL_SIZE, DATABASE_TLS, DATABASE_URL, DatabaseSettingsError, RETENTION,
-    RetentionPlan, RetentionSettingError, resolve_connection, resolve_pool_settings,
-    resolve_retention,
+    DATABASE_POOL_SIZE, DATABASE_TLS, DATABASE_URL, DatabaseSettingsError, RELAY, RETENTION,
+    RelayPlan, RelaySettingError, RetentionPlan, RetentionSettingError, resolve_connection,
+    resolve_pool_settings, resolve_relay, resolve_retention,
 };
 use crate::config::hashing::{PASSWORD_HASHERS, PasswordHashersError, resolve_password_hashers};
+use crate::config::mail::{MailSettingsError, SMTP_URL, describe_service, resolve_mail};
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
 use crate::config::proxy::{TrustedProxiesError, resolve_trusted_proxies};
-use crate::config::throttle::{AddressBoundError, list_changed_bounds, resolve_address_bounds};
+use crate::config::throttle::{
+    BoundError, list_changed_bounds, resolve_address_bounds, resolve_email_codes_per_realm,
+};
 use crate::jobs;
 use store::retention::PgRetention;
 use tracing::{info, warn};
@@ -34,7 +41,9 @@ use crate::config::serving::{
     DATA_PLANE, DRAIN_DELAY, OPS_PLANE, ServingSettingsError, Setting, resolve_serving_settings,
 };
 use crate::telemetry;
-use crate::wiring::{Sealing, StartupRefusal, WiringError, wire_product};
+use crate::wiring::{
+    Sealing, StartupRefusal, Wired, WiredRelay, WiringError, wire_product, wire_relay,
+};
 
 #[derive(Args)]
 pub(crate) struct ServeOptions {
@@ -105,10 +114,12 @@ enum ServeError {
     Settings(ServingSettingsError),
     Origin(PublicOriginSettingError),
     Proxies(TrustedProxiesError),
-    Bounds(AddressBoundError),
+    Bounds(BoundError),
     Hashers(PasswordHashersError),
     Database(DatabaseSettingsError),
     Retention(RetentionSettingError),
+    Relay(RelaySettingError),
+    Mail(MailSettingsError),
     RootKey(RootKeyError),
     Wiring(WiringError),
     Refused(StartupRefusal),
@@ -127,6 +138,8 @@ impl ServeError {
             | Self::Hashers(_)
             | Self::Database(_)
             | Self::Retention(_)
+            | Self::Relay(_)
+            | Self::Mail(_)
             | Self::RootKey(_) => ExitCode::from(2),
             Self::Wiring(_) | Self::Refused(_) | Self::Bind(_) | Self::Serving(_) => {
                 ExitCode::FAILURE
@@ -145,6 +158,8 @@ impl fmt::Display for ServeError {
             Self::Hashers(error) => error.fmt(formatter),
             Self::Database(error) => error.fmt(formatter),
             Self::Retention(error) => error.fmt(formatter),
+            Self::Relay(error) => error.fmt(formatter),
+            Self::Mail(error) => error.fmt(formatter),
             Self::RootKey(error) => error.fmt(formatter),
             Self::Wiring(error) => error.fmt(formatter),
             Self::Refused(error) => write!(formatter, "refusing to serve: {error}"),
@@ -173,6 +188,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     let root_key = resolve_root_key(read_variable).map_err(ServeError::RootKey)?;
     let trusted_proxies = resolve_trusted_proxies(read_variable).map_err(ServeError::Proxies)?;
     let address_bounds = resolve_address_bounds(read_variable).map_err(ServeError::Bounds)?;
+    let email_codes_per_realm =
+        resolve_email_codes_per_realm(read_variable).map_err(ServeError::Bounds)?;
     let password_hashers =
         resolve_password_hashers(options.password_hashers.as_deref(), read_variable)
             .map_err(ServeError::Hashers)?;
@@ -184,11 +201,23 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         RetentionPlan::Purge(plan) => Some(PgRetention::new(*plan)),
         RetentionPlan::Off => None,
     };
+    // Mail is served as soon as a relay is named, by whichever node relays.
+    let mail = resolve_mail(read_variable).map_err(ServeError::Mail)?;
+    let mail_service = describe_service(mail.as_ref());
+    // The relay too needs a role of its own, and a node relays unless told off.
+    let relay = match resolve_relay(options.database_tls.as_deref(), read_variable)
+        .map_err(ServeError::Relay)?
+    {
+        RelayPlan::Relay(link) => Some(wire_relay(*link, mail)),
+        RelayPlan::Off => None,
+    };
     telemetry::start_journal();
     let settings_of_the_product = Settings {
         public_origin,
         trusted_proxies,
         address_bounds,
+        mail: mail_service,
+        email_codes_per_realm,
     };
     let wired = wire_product(
         settings_of_the_product,
@@ -216,18 +245,11 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
 
     System::new()
         .block_on(async {
-            // Before anything is announced: a node that cannot read its
-            // database, or that row security does not bind, never serves.
-            if let Err(refusal) = wired.refuse_unfit_database().await {
-                return Ok(Err(refusal));
-            }
-            if let Err(refusal) = wired.prepare_decoy_hash().await {
-                return Ok(Err(refusal));
-            }
-            if let Some(retention) = &retention
-                && retention.verify_role().await.is_err()
+            // Before anything is announced.
+            if let Err(refusal) =
+                refuse_unfit_node(&wired, retention.as_ref(), relay.as_ref()).await
             {
-                return Ok(Err(StartupRefusal::RetentionRole));
+                return Ok(Err(refusal));
             }
             let shutdown_requested = listen_for_shutdown_signals()?;
             info!(
@@ -236,23 +258,105 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
                 "listening"
             );
             // After the node said it listens: its first line is where it serves.
-            for (variable, bound, default) in list_changed_bounds(address_bounds) {
+            for (variable, bound, default) in
+                list_changed_bounds(address_bounds, email_codes_per_realm)
+            {
                 warn!("{variable} is {bound} in every realm of this node, where the default is {default}");
             }
-            if let Some(retention) = retention {
-                jobs::start_retention(Arc::new(retention), Arc::clone(&wired.app.clock));
-            } else {
-                warn!("{RETENTION} is off: expired rows are not purged");
-            }
+            let stopping = Arc::new(AtomicBool::new(false));
+            let relaying = start_works(&wired, retention, relay, &stopping);
             if let Some(refused) = wired.security_keys_refused {
                 warn!("{refused}");
             }
-            planes.run_until(shutdown_requested).await.map(Ok)
+            let drain = settings
+                .drain_delay_seconds
+                .saturating_add(DEFAULT_DRAIN_TIMEOUT_SECONDS);
+            let drain = Duration::from_secs(drain);
+            serve_then_drain(planes, shutdown_requested, &stopping, relaying, drain)
+                .await
+                .map(Ok)
         })
         .map_err(ServeError::Serving)?
         .map_err(ServeError::Refused)?;
 
     info!("shutdown complete");
+    Ok(())
+}
+
+/// Serves until a stop is asked for, then drains: the requests in flight and
+/// the message the relay has at hand have until the end of it, counted from
+/// when the stop was asked for. The relay claims nothing more from then on.
+async fn serve_then_drain(
+    planes: BoundPlanes,
+    shutdown_requested: impl Future<Output = ()>,
+    stopping: &AtomicBool,
+    relaying: Option<JoinHandle<()>>,
+    drain: Duration,
+) -> io::Result<()> {
+    let mut asked_at = Instant::now();
+    let shutdown_requested = async {
+        shutdown_requested.await;
+        stopping.store(true, Ordering::Relaxed);
+        asked_at = Instant::now();
+    };
+    planes.run_until(shutdown_requested).await?;
+    if let Some(relaying) = relaying {
+        let left = drain.saturating_sub(asked_at.elapsed());
+        jobs::wait_for_relay(relaying, left).await;
+    }
+    Ok(())
+}
+
+/// Starts what a node does beside answering, and says what it does not. The
+/// relay claims nothing more once `stopping` is raised: what is returned ends
+/// with the message it has at hand.
+fn start_works(
+    wired: &Wired,
+    retention: Option<PgRetention>,
+    relay: Option<WiredRelay>,
+    stopping: &Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    if let Some(retention) = retention {
+        jobs::start_retention(Arc::new(retention), Arc::clone(&wired.app.clock));
+    } else {
+        warn!("{RETENTION} is off: expired rows are not purged");
+    }
+    let relaying = relay.map(|relay| {
+        let (app, stopping) = (wired.app.clone(), Arc::clone(stopping));
+        jobs::start_relay(app, relay.outbox, relay.mailer, stopping)
+    });
+    if relaying.is_none() {
+        warn!("{RELAY} is off: this node sends nothing of the outbox");
+    }
+    match wired.app.settings.mail {
+        MailService::Off => {
+            info!("{SMTP_URL} is not set: no mail is sent, and what needs one is refused");
+        }
+        MailService::Served if relaying.is_none() => warn!(
+            "{SMTP_URL} is set and {RELAY} is off: mail is accepted here, and sent by another node or by none"
+        ),
+        MailService::Served => {}
+    }
+    relaying
+}
+
+/// Refuses to serve from a database a node cannot read or that row security
+/// does not bind, and under a link that cannot do the work it was given for.
+async fn refuse_unfit_node(
+    wired: &Wired,
+    retention: Option<&PgRetention>,
+    relay: Option<&WiredRelay>,
+) -> Result<(), StartupRefusal> {
+    wired.refuse_unfit_database().await?;
+    wired.prepare_decoy_hash().await?;
+    if let Some(retention) = retention {
+        let verified = retention.verify_role().await;
+        verified.map_err(|_| StartupRefusal::RetentionRole)?;
+    }
+    if let Some(relay) = relay {
+        let verified = relay.outbox.verify_role().await;
+        verified.map_err(|_| StartupRefusal::RelayRole)?;
+    }
     Ok(())
 }
 

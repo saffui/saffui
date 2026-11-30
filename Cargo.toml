@@ -37,6 +37,7 @@ foreign-types = "0.3.2"
 futures-util = { version = "0.3.34", default-features = false }
 openssl = "0.10.81"
 openssl-sys = "0.9.117"
+outbound = { path = "crates/outbound" }
 pgcore = { path = "crates/pgcore" }
 postgres-openssl = "0.5.3"
 proptest = "1.12.0"

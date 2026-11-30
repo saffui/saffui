@@ -62,6 +62,14 @@ pub enum ErrorCode {
     AuthenticatorNotFound = 207,
     SecurityKeyNotFound = 208,
     AttributesInvalid = 209,
+    EmailMissing = 210,
+    EmailCodeTooSoon = 211,
+    EmailCodeRejected = 212,
+    EmailAlreadyVerified = 213,
+    MailUnavailable = 214,
+    EmailUnsupported = 215,
+    EmailCodesSpent = 216,
+    EmailRealmCodesSpent = 217,
     ClientAuthenticationFailed = 300,
     ClientIdentifierInvalid = 301,
     ClientIdentifierTaken = 302,
@@ -140,7 +148,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 104] = [
+    pub const ALL: [Self; 112] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -245,6 +253,14 @@ impl ErrorCode {
         Self::AnswerPostedToDeployment,
         Self::RequestObjectInvalid,
         Self::ListSortUnknown,
+        Self::EmailMissing,
+        Self::EmailCodeTooSoon,
+        Self::EmailCodeRejected,
+        Self::EmailAlreadyVerified,
+        Self::MailUnavailable,
+        Self::EmailUnsupported,
+        Self::EmailCodesSpent,
+        Self::EmailRealmCodesSpent,
     ];
 
     #[must_use]
@@ -263,12 +279,18 @@ impl ErrorCode {
             | Self::HashingBusy
             | Self::SignInRequestsTooFrequent
             | Self::RegistrationsTooFrequent
+            | Self::MailUnavailable
             | Self::KeyMakingBusy => ErrorKind::Unavailable,
             Self::Conflict
             | Self::RealmNameTaken
             | Self::ClientIdentifierTaken
             | Self::UsernameTaken
             | Self::EmailTaken
+            | Self::EmailCodeTooSoon
+            | Self::EmailAlreadyVerified
+            | Self::EmailUnsupported
+            | Self::EmailCodesSpent
+            | Self::EmailRealmCodesSpent
             | Self::AuthenticatorAlreadyEnrolled
             | Self::RoleNameTaken
             | Self::GroupNameTaken
@@ -289,6 +311,7 @@ impl ErrorCode {
             | Self::RouteUnknown
             | Self::ClientNotFound
             | Self::PersonNotFound
+            | Self::EmailMissing
             | Self::AuthenticatorNotFound
             | Self::SecurityKeyNotFound
             | Self::RoleNotFound
@@ -308,6 +331,7 @@ impl ErrorCode {
             | Self::SignInFailed
             | Self::SessionRequired
             | Self::CodeRejected
+            | Self::EmailCodeRejected
             | Self::RegistrationTokenInvalid
             | Self::KeyRejected => ErrorKind::Unauthenticated,
             Self::GrantNotAllowed
@@ -452,6 +476,14 @@ impl ErrorCode {
             Self::ConsentPageOutdated => "auth.consent_page_outdated",
             Self::SecurityKeyNotFound => "user.security_key_not_found",
             Self::AttributesInvalid => "user.attributes_invalid",
+            Self::EmailMissing => "user.email_missing",
+            Self::EmailCodeTooSoon => "user.email_code_too_soon",
+            Self::EmailCodeRejected => "user.email_code_rejected",
+            Self::EmailAlreadyVerified => "user.email_already_verified",
+            Self::MailUnavailable => "user.mail_unavailable",
+            Self::EmailUnsupported => "user.email_unsupported",
+            Self::EmailCodesSpent => "user.email_codes_spent",
+            Self::EmailRealmCodesSpent => "user.email_realm_codes_spent",
             Self::TenantNameInvalid => "tenant.name_invalid",
             Self::RoleNameInvalid => "authz.role_name_invalid",
             Self::RoleNameTaken => "authz.role_name_taken",
@@ -664,6 +696,24 @@ impl ErrorCode {
                 "The application signed a request that cannot be read, or that was not made for this realm now."
             }
             Self::ClaimsTooLarge => "The mappers of this client write more than a token can carry.",
+            Self::EmailMissing => "This account has no email address.",
+            Self::EmailCodeTooSoon => {
+                "A code was sent less than a minute ago. Wait before you ask for another."
+            }
+            Self::EmailCodeRejected => {
+                "The code is wrong, expired, or was tried too often. Ask for another."
+            }
+            Self::EmailAlreadyVerified => "This email address is already verified.",
+            Self::MailUnavailable => "No message can be sent from here. Ask an administrator.",
+            Self::EmailUnsupported => {
+                "This service cannot send a message to an address written that way yet."
+            }
+            Self::EmailCodesSpent => {
+                "This account asked for as many codes as it may in a day. Try again later."
+            }
+            Self::EmailRealmCodesSpent => {
+                "As many codes as may be in a day were asked for here. Try again later, or ask an administrator."
+            }
         }
     }
 }
@@ -879,6 +929,14 @@ mod tests {
         AnswerPostedToDeployment => 101,
         RequestObjectInvalid => 102,
         ListSortUnknown => 103,
+        EmailMissing => 104,
+        EmailCodeTooSoon => 105,
+        EmailCodeRejected => 106,
+        EmailAlreadyVerified => 107,
+        MailUnavailable => 108,
+        EmailUnsupported => 109,
+        EmailCodesSpent => 110,
+        EmailRealmCodesSpent => 111,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

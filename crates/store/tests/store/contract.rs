@@ -1,8 +1,11 @@
 //! The contract of the core, played on Postgres: the adapter must answer as
 //! the double does.
 
+use pgcore::RELAY_ROLE;
 use pgcore::pool::PoolSettings;
 use saffui_core::consent::{Allowance, ConsentHold};
+use saffui_core::testkit::contract::email::check_email_contract;
+use saffui_core::testkit::contract::outbox::check_outbox_contract;
 use saffui_core::testkit::contract::{
     check_authenticators_contract, check_claims_contract, check_client_grants_contract,
     check_clients_contract, check_codes_contract, check_consents_contract,
@@ -14,6 +17,21 @@ use saffui_core::testkit::contract::{
 };
 
 use crate::support;
+
+#[tokio::test]
+async fn postgres_passes_the_email_contract() {
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
+
+    check_email_contract(&app).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_the_outbox_contract() {
+    let (app, database) = support::wire_on_the_clock_of_postgres().await;
+    let relay = support::open_relay(&database, RELAY_ROLE);
+
+    check_outbox_contract(&app, &relay, &support::AgedOutbox(&database)).await;
+}
 
 #[tokio::test]
 async fn postgres_passes_the_tenancy_contract() {

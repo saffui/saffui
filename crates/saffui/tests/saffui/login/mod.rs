@@ -26,8 +26,8 @@ use crate::support::{self, database, http, node, read_json};
 
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
 const JSON: (&str, &str) = ("Content-Type", "application/json");
-const PASSWORD: &str = "correct horse battery";
-const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+pub(crate) const PASSWORD: &str = "correct horse battery";
+pub(crate) const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const TOKEN: &str = "/realms/acme/oauth2/token";
 const OWNER: &str = "saffui_owner";
 
@@ -38,7 +38,7 @@ fn prepare_realm(database: &TestDatabase, node_command: std::process::Command) -
 }
 
 /// As [`prepare_realm`], and the `Authorization` header of the operator.
-fn prepare_realm_with_operator(
+pub(crate) fn prepare_realm_with_operator(
     database: &TestDatabase,
     node_command: std::process::Command,
 ) -> (node::Node, String) {
@@ -134,7 +134,7 @@ fn write_authorize_path_asking(scope: &str) -> String {
 
 /// Signs `ada` in on the hosted page. Returns where the browser is sent
 /// back, and the session cookie it was given.
-fn sign_in(node: &node::Node, password: &str) -> (http::Answer, Option<String>) {
+pub(crate) fn sign_in(node: &node::Node, password: &str) -> (http::Answer, Option<String>) {
     sign_in_from(node, password, None)
 }
 
@@ -185,7 +185,7 @@ fn sign_in_through(
     (answer, session)
 }
 
-fn exchange_code(node: &node::Node, code: &str, verifier: &str) -> http::Answer {
+pub(crate) fn exchange_code(node: &node::Node, code: &str, verifier: &str) -> http::Answer {
     let form = format!(
         "grant_type=authorization_code&client_id=portal&code={code}\
          &redirect_uri=https%3A%2F%2Fapp.example.test%2Fcallback&code_verifier={verifier}"
@@ -195,7 +195,7 @@ fn exchange_code(node: &node::Node, code: &str, verifier: &str) -> http::Answer 
 
 /// Verifies a token with the keys the realm publishes, and returns its
 /// header and its claims.
-fn verify_with_published_keys(node: &node::Node, token: &str) -> (Value, Value) {
+pub(crate) fn verify_with_published_keys(node: &node::Node, token: &str) -> (Value, Value) {
     let key_set = read_json(
         &http::get(node.data, "/realms/acme/oauth2/jwks")
             .expect("an answer")
@@ -225,7 +225,7 @@ fn verify_with_published_keys(node: &node::Node, token: &str) -> (Value, Value) 
 
 /// The stored passwords, read as the owner in the scope of `acme`, and the
 /// kinds of the events of the chain, read as maintenance.
-fn read_passwords_and_events(database: &TestDatabase) -> (Vec<String>, Vec<String>) {
+pub(crate) fn read_passwords_and_events(database: &TestDatabase) -> (Vec<String>, Vec<String>) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -776,7 +776,7 @@ fn read_key_options(page: &str) -> Value {
 }
 
 /// The `Authorization` header of a token the operator asked for itself.
-fn ask_operator_token(node: &node::Node, operator: &str) -> String {
+pub(crate) fn ask_operator_token(node: &node::Node, operator: &str) -> String {
     let granted = http::send_request(
         node.data,
         "POST",

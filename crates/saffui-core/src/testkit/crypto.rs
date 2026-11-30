@@ -86,6 +86,19 @@ impl Sealer for TransparentSealer {
         written.extend_from_slice(typed);
         Ok(WeakDigester.sha256(&written).to_vec())
     }
+
+    fn digest_email_proof(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+        proof: &[u8],
+    ) -> Result<Vec<u8>, CryptoFailure> {
+        let mut written = b"email-proof:".to_vec();
+        written.extend_from_slice(tenant.as_bytes());
+        written.extend_from_slice(realm.as_bytes());
+        written.extend_from_slice(proof);
+        Ok(WeakDigester.sha256(&written).to_vec())
+    }
 }
 
 /// A signer whose public key is a digest of its private key, and whose

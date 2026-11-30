@@ -4,6 +4,7 @@
 pub mod locks;
 
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use pgcore::APP_ROLE;
 use pgcore::migrate::EMBEDDED;
@@ -12,13 +13,15 @@ use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
 use saffui_core::settings::{PublicOrigin, Settings};
-use saffui_core::testkit::clock::FixedClock;
+use saffui_core::testkit::clock::{FixedClock, MachineClock};
+use saffui_core::testkit::contract::outbox::Passage;
 use saffui_core::testkit::crypto::{
     InstantHasher, PredictableCodes, TransparentSealer, TrustingKeys, WeakSigner,
 };
 use saffui_core::testkit::digest::WeakDigester;
 use saffui_core::testkit::random::CountingRandom;
 use store::PgStorage;
+use store::relay::PgRelay;
 use tokio_postgres::Client;
 
 pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
@@ -45,6 +48,73 @@ pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
         decoy_hash: Arc::new(OnceLock::new()),
     };
     (app, database)
+}
+
+/// As [`wire_on_postgres`], on the clock of the machine: the database judges
+/// its outbox by the same one.
+pub async fn wire_on_the_clock_of_postgres() -> (App, TestDatabase) {
+    let (mut app, database) = wire_on_postgres(PoolSettings::default()).await;
+    app.clock = Arc::new(MachineClock);
+    (app, database)
+}
+
+/// Every instant of the outbox is moved back: what the database finds is an
+/// outbox that waited that long. The owner is bound by row security as any
+/// role, unless it lifts it, in a transaction that puts it back.
+pub struct AgedOutbox<'a>(pub &'a TestDatabase);
+
+#[async_trait::async_trait]
+impl Passage for AgedOutbox<'_> {
+    async fn let_pass(&self, time: time::Duration) {
+        connect(self.0, "saffui_owner")
+            .await
+            .batch_execute(&format!(
+                "BEGIN;
+                 ALTER TABLE outbox_messages NO FORCE ROW LEVEL SECURITY;
+                 UPDATE outbox_messages
+                 SET next_attempt_at = next_attempt_at - make_interval(secs => {0}),
+                     expires_at = expires_at - make_interval(secs => {0}),
+                     created_at = created_at - make_interval(secs => {0}),
+                     claimed_until = claimed_until - make_interval(secs => {0});
+                 ALTER TABLE outbox_messages FORCE ROW LEVEL SECURITY;
+                 COMMIT;",
+                time.as_seconds_f64()
+            ))
+            .await
+            .expect("an outbox that waited");
+    }
+}
+
+/// The tables retention reads and removes the rows of, whole.
+pub const PURGED_TABLES: &str = "authorization_requests, authorization_codes, refresh_tokens, session_clients, sessions, \
+     known_browsers, login_failures, security_key_enrollments, email_challenges, \
+     client_assertions, client_registrations, clients";
+
+/// A relay under `role`, as patient as the one of a node.
+pub fn open_relay(database: &TestDatabase, role: &str) -> PgRelay {
+    PgRelay::new(database.plan(role), Duration::from_secs(15))
+}
+
+/// Runs statements as the superuser of the cluster, in a session of their
+/// own, ended when they are: a database it still reaches is not dropped, and
+/// would keep what a test that fails gave to a role.
+pub async fn run_as_superuser(database: &TestDatabase, statements: &str) {
+    let superuser = connect(database, "postgres").await;
+    let ran = superuser.batch_execute(statements).await;
+    drop(superuser);
+    let observer = connect(database, "saffui_owner").await;
+    let count = "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND usename = 'postgres'";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = observer.query_one(count, &[]).await.expect("a count");
+        if row.get::<_, i64>(0) == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the session of the superuser");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ran.expect("statements of the superuser");
 }
 
 pub async fn connect(database: &TestDatabase, role: &str) -> Client {

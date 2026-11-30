@@ -221,9 +221,10 @@ pub async fn finish_sign_in_with_code(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use time::OffsetDateTime;
     use uuid::Uuid;
 
     use super::{
@@ -234,10 +235,16 @@ mod tests {
     use crate::login::device::DeviceMark;
     use crate::login::session::AuthenticationMethod;
     use crate::oidc::scenario::{PASSWORD, Scenario};
-    use crate::ports::crypto::KeyCeremony;
+    use crate::ports::crypto::{
+        CryptoFailure, KeyCeremony, OneTimeCodes, SealPlace, Sealer, TotpEnrollmentText,
+        WrappedDataKey,
+    };
+    use crate::ports::storage::{Storage, StorageError};
     use crate::secret::Secret;
-    use crate::testkit::crypto::{TrustingKeys, UnservedKeys};
+    use crate::tenancy::RealmScope;
+    use crate::testkit::crypto::{PredictableCodes, TransparentSealer, TrustingKeys, UnservedKeys};
     use crate::testkit::drive::complete;
+    use crate::testkit::memory::MemoryStorage;
 
     /// A person with an authenticator, and the secret their application holds.
     fn start_enrolled() -> (Scenario, String) {
@@ -407,24 +414,29 @@ mod tests {
         for _ in 0..9 {
             assert_eq!(guess("000000"), Err(ErrorCode::CodeRejected));
         }
-        assert_eq!(guess(&scenario.read_code_now(&secret)), Ok(()));
-        next_step();
+        for said in ["the tenth is judged", "and forgot the nine before it"] {
+            assert_eq!(guess(&scenario.read_code_now(&secret)), Ok(()), "{said}");
+            next_step();
+        }
         for _ in 0..10 {
             assert_eq!(guess("000000"), Err(ErrorCode::CodeRejected));
         }
-        assert_eq!(
-            guess(&scenario.read_code_now(&secret)),
-            Err(ErrorCode::CodeRejected),
-            "suspended: even the right code is refused"
-        );
-        assert_eq!(
+        let count_suspensions = || {
             scenario
                 .read_event_kinds()
                 .iter()
                 .filter(|kind| *kind == "authenticator.codes_suspended")
-                .count(),
-            1
-        );
+                .count()
+        };
+        assert_eq!(count_suspensions(), 1, "said at the tenth");
+        for _ in 0..2 {
+            assert_eq!(
+                guess(&scenario.read_code_now(&secret)),
+                Err(ErrorCode::CodeRejected),
+                "suspended: even the right code is refused"
+            );
+            assert_eq!(count_suspensions(), 1, "said once");
+        }
 
         let token = complete(create_administrator(
             &scenario.app,
@@ -443,6 +455,166 @@ mod tests {
         complete(resume_codes(&scenario.app, &operator, person)).expect("resumed");
         next_step();
         assert_eq!(guess(&scenario.read_code_now(&secret)), Ok(()));
+    }
+
+    #[test]
+    fn codes_refused_without_being_compared_lock_the_name_as_the_compared_ones_do() {
+        use crate::login::steps::totp::MAX_CODE_FAILURES;
+
+        let lock_by_guessing = |scenario: &Scenario, person: Uuid| {
+            for _ in 0..5 {
+                assert_eq!(
+                    give_code(scenario, person, "000000", &[]).map(|_| ()),
+                    Err(ErrorCode::CodeRejected)
+                );
+            }
+            give_password(scenario, PASSWORD, &[]).map(|_| ())
+        };
+
+        let scenario = start_with_a_key();
+        let (person, _) = owe_a_key(&scenario);
+        assert_eq!(
+            lock_by_guessing(&scenario, person),
+            Err(ErrorCode::SignInFailed),
+            "the codes of a person who has none"
+        );
+
+        let (scenario, _) = start_enrolled();
+        let person = owe_a_code(&scenario, &[]);
+        guess_codes(&scenario, person, MAX_CODE_FAILURES + 1);
+        scenario.clock.advance(Duration::from_mins(10));
+        assert_eq!(
+            lock_by_guessing(&scenario, person),
+            Err(ErrorCode::SignInFailed),
+            "the codes of a person whose codes are suspended"
+        );
+    }
+
+    /// The codes of the double, which keep how many attempts were committed
+    /// when each code was compared.
+    struct CountedCodes {
+        inner: PredictableCodes,
+        storage: Arc<MemoryStorage>,
+        scope: RealmScope,
+        person: Uuid,
+        committed: Mutex<Vec<u32>>,
+    }
+
+    impl OneTimeCodes for CountedCodes {
+        fn make_totp_secret(&self) -> Result<Secret, CryptoFailure> {
+            self.inner.make_totp_secret()
+        }
+
+        fn find_totp_step(
+            &self,
+            secret: &Secret,
+            code: &str,
+            unix_seconds: u64,
+        ) -> Result<Option<u64>, CryptoFailure> {
+            // Counted once more in a unit of work that is not committed.
+            let counted = complete(async {
+                let mut work = self.storage.begin(self.scope).await.expect("a unit");
+                work.count_code_attempt(self.person, OffsetDateTime::UNIX_EPOCH)
+                    .await
+                    .expect("a count")
+            });
+            self.committed.lock().expect("counts").push(counted - 1);
+            self.inner.find_totp_step(secret, code, unix_seconds)
+        }
+
+        fn write_totp_enrollment(
+            &self,
+            issuer: &str,
+            account: &str,
+            secret: &Secret,
+        ) -> Result<TotpEnrollmentText, CryptoFailure> {
+            self.inner.write_totp_enrollment(issuer, account, secret)
+        }
+    }
+
+    #[test]
+    fn a_code_is_compared_once_its_attempt_is_counted_for_good_and_past_the_bound_never() {
+        let (mut scenario, _) = start_enrolled();
+        let person = owe_a_code(&scenario, &[]);
+        let codes = Arc::new(CountedCodes {
+            inner: PredictableCodes::default(),
+            storage: scenario.storage.clone(),
+            scope: scenario.scope,
+            person,
+            committed: Mutex::default(),
+        });
+        scenario.app.one_time_codes = codes.clone();
+
+        guess_codes(&scenario, person, 12);
+
+        let committed = codes.committed.lock().expect("counts").clone();
+        assert_eq!(committed, (1..=10).collect::<Vec<u32>>());
+    }
+
+    /// A sealer that opens nothing, as a node given another root key.
+    struct ShutSealer;
+
+    impl Sealer for ShutSealer {
+        fn make_data_key(
+            &self,
+            tenant: Uuid,
+            realm: Uuid,
+            generation: u32,
+        ) -> Result<WrappedDataKey, CryptoFailure> {
+            TransparentSealer.make_data_key(tenant, realm, generation)
+        }
+
+        fn seal(
+            &self,
+            _data_key: &WrappedDataKey,
+            _place: &SealPlace,
+            _plaintext: &Secret,
+        ) -> Result<Vec<u8>, CryptoFailure> {
+            Err(CryptoFailure)
+        }
+
+        fn open(
+            &self,
+            _data_key: &WrappedDataKey,
+            _place: &SealPlace,
+            _sealed: &[u8],
+        ) -> Result<Secret, CryptoFailure> {
+            Err(CryptoFailure)
+        }
+
+        fn digest_typed_name(
+            &self,
+            tenant: Uuid,
+            realm: Uuid,
+            typed: &[u8],
+        ) -> Result<Vec<u8>, CryptoFailure> {
+            TransparentSealer.digest_typed_name(tenant, realm, typed)
+        }
+
+        fn digest_email_proof(
+            &self,
+            tenant: Uuid,
+            realm: Uuid,
+            written: &[u8],
+        ) -> Result<Vec<u8>, CryptoFailure> {
+            TransparentSealer.digest_email_proof(tenant, realm, written)
+        }
+    }
+
+    #[test]
+    fn a_node_that_opens_no_secret_counts_no_code_and_suspends_nobody() {
+        let (mut scenario, secret) = start_enrolled();
+        let person = owe_a_code(&scenario, &[]);
+        let sealer = std::mem::replace(&mut scenario.app.sealer, Arc::new(ShutSealer));
+        for _ in 0..12 {
+            assert_eq!(
+                give_code(&scenario, person, "000000", &[]).map(|_| ()),
+                Err(ErrorCode::CryptoUnavailable)
+            );
+        }
+        scenario.app.sealer = sealer;
+
+        assert!(give_code(&scenario, person, &scenario.read_code_now(&secret), &[]).is_ok());
     }
 
     #[test]
@@ -857,12 +1029,39 @@ mod tests {
     }
 
     #[test]
+    fn a_proven_key_gives_no_code_back_to_a_person_who_spent_them_all_unsaid() {
+        use crate::login::steps::totp::{MAX_CODE_FAILURES, SUSPENDING_COUNT};
+
+        let (scenario, secret) = start_enrolled();
+        let proved = scenario.sign_in_with_code(&secret);
+        scenario.enroll_security_key(&proved, "k1");
+        let person = owe_a_code_beside_a_key(&scenario);
+        let count_one_more = || {
+            complete(async {
+                let mut work = scenario.app.storage.begin(scenario.scope).await?;
+                let counted = work.count_code_attempt(person, scenario.app.now()).await?;
+                work.commit().await?;
+                Ok::<u32, StorageError>(counted)
+            })
+            .expect("a count")
+        };
+        // The tenth was lost once it was judged: nothing says the suspension.
+        for _ in 0..MAX_CODE_FAILURES {
+            count_one_more();
+        }
+
+        scenario.sign_in_with_key("k1", 1);
+
+        assert_eq!(count_one_more(), SUSPENDING_COUNT);
+    }
+
+    #[test]
     fn codes_given_by_a_person_without_an_application_are_not_counted_and_suspend_nothing() {
         use crate::login::steps::totp::MAX_CODE_FAILURES;
 
         let scenario = start_with_a_key();
         let (person, _) = owe_a_key(&scenario);
-        guess_codes(&scenario, person, MAX_CODE_FAILURES);
+        guess_codes(&scenario, person, MAX_CODE_FAILURES + 1);
 
         assert!(
             !scenario

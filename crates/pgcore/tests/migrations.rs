@@ -709,6 +709,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0057_session_clients",
         "0060_require_pkce",
         "0064_outbox",
+        "0066_data_key_bound",
     ];
     let first = EMBEDDED
         .iter()
@@ -858,6 +859,21 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
             "0061_require_pkce_checked",
             &["authorization_requests_challenge_only_for_a_code"],
         ),
+        (
+            "0066_data_key_bound",
+            &[
+                "realm_data_keys_wrapped_bounded",
+                "realm_data_keys_generation_bounded",
+            ],
+        ),
+        (
+            "0067_signing_key_bounds",
+            &[
+                "signing_keys_kid_bounded",
+                "signing_keys_private_bounded",
+                "signing_keys_public_bounded",
+            ],
+        ),
     ] {
         let set_at = EMBEDDED
             .iter()
@@ -923,6 +939,89 @@ async fn every_rule_is_checked_once_every_migration_ran() {
         Vec::<String>::new(),
         "each rule set NOT VALID is checked by a later migration"
     );
+}
+
+/// A key past its bound, of whatever tenant, stops the migration that checks
+/// it, under a role that sees the rows of none. What came before it stays,
+/// and the run goes on once that row is gone.
+#[tokio::test]
+async fn a_key_past_its_bound_in_any_tenant_stops_the_migration_that_checks_it_until_it_goes() {
+    let bounds_at = EMBEDDED
+        .iter()
+        .position(|migration| migration.name == "0066_data_key_bound")
+        .expect("the migration of the bounds");
+    let database = TestDatabase::create(&EMBEDDED[..bounds_at]).await;
+    let owner = database.plan(OWNER);
+    let client = owner.connect_directly().await.expect("a connection");
+    let scope = |number: u8| {
+        format!(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '00000000-0000-0000-0000-00000000000{number}', true),
+                    set_config('saffui.realm', '00000000-0000-0000-0000-00000000010{number}', true);"
+        )
+    };
+    for (number, key) in [
+        (
+            1,
+            "INSERT INTO realm_data_keys
+                 VALUES (saffui_current_tenant(), saffui_current_realm(), 1,
+                         decode(repeat('00', 1025), 'hex'))",
+        ),
+        (
+            2,
+            "INSERT INTO signing_keys (tenant_id, realm_id, signing_key_id, kid, algorithm,
+                                       public_jwk, sealed_private_key, created_at, status)
+                 VALUES (saffui_current_tenant(), saffui_current_realm(), gen_random_uuid(),
+                         repeat('k', 256), 'ES256', '{}', '', now(), 'retired')",
+        ),
+    ] {
+        client
+            .batch_execute(&format!(
+                "{}
+                 INSERT INTO tenants VALUES (saffui_current_tenant(), 'Tenant {number}', now());
+                 INSERT INTO realms VALUES (saffui_current_tenant(), saffui_current_realm(),
+                                            'realm-{number}', true, now());
+                 {key};
+                 COMMIT",
+                scope(number)
+            ))
+            .await
+            .expect("a key of a tenant of its own");
+    }
+
+    for (version, rule, number, table) in [
+        (67, "realm_data_keys_wrapped_bounded", 1, "realm_data_keys"),
+        (68, "signing_keys_kid_bounded", 2, "signing_keys"),
+    ] {
+        let stopped = apply_pending(&owner, EMBEDDED)
+            .await
+            .expect_err("a key past it");
+        assert!(
+            matches!(stopped, MigrateError::Failed { version: at, .. } if at == version),
+            "{stopped}"
+        );
+        assert!(stopped.to_string().contains(rule), "{stopped}");
+        let checked: bool = client
+            .query_one(
+                "SELECT convalidated FROM pg_constraint WHERE conname = $1",
+                &[&rule],
+            )
+            .await
+            .expect("the rule")
+            .get(0);
+        assert!(!checked, "{rule} holds for new rows alone");
+        let outside = client
+            .execute(&format!("DELETE FROM {table}"), &[])
+            .await
+            .expect("no row of no realm");
+        assert_eq!(outside, 0, "the owner removes it in the scope of its realm");
+        client
+            .batch_execute(&format!("{} DELETE FROM {table}; COMMIT", scope(number)))
+            .await
+            .expect("the key removed");
+    }
+    let applied = apply_pending(&owner, EMBEDDED).await.expect("a run");
+    assert_eq!(applied.applied.first(), Some(&68));
 }
 
 /// A client written before its method was kept proves itself as it did: by

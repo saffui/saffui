@@ -113,9 +113,9 @@ const REMOVE_EXPIRED: &str = "
       AND message.message_id = expired.message_id
     RETURNING message.realm_id, message.message_id";
 
-/// Ten times what a wrapped key takes. Nothing bounds that column, and the
-/// role that serves writes it: a larger one is none, told by its length alone
-/// and never unfolded, and the key before it is read.
+/// As the rule of the table, which a hand in the database may lift: a larger
+/// one is none, told by its length alone and never unfolded, and the key
+/// before it is read.
 const WRAPPED_KEY_MAX_BYTES: i32 = 1_024;
 
 const READ_DATA_KEY: &str = "
@@ -510,7 +510,9 @@ mod tests {
                         set_config('saffui.realm', '{realm}', true);
                  INSERT INTO tenants VALUES ('{tenant}', 'acme', now());
                  INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
-                 ALTER TABLE realm_data_keys ALTER COLUMN wrapped SET STORAGE EXTERNAL;
+                 ALTER TABLE realm_data_keys
+                     DROP CONSTRAINT realm_data_keys_wrapped_bounded,
+                     ALTER COLUMN wrapped SET STORAGE EXTERNAL;
                  INSERT INTO realm_data_keys VALUES
                      ('{tenant}', '{realm}', 1, decode(repeat('00', 1024), 'hex')),
                      ('{tenant}', '{realm}', 2, decode(repeat('00', 1025), 'hex')),

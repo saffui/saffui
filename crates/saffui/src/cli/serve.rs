@@ -23,7 +23,7 @@ use server::serve::{
 use crate::config::crypto::{RootKeyError, resolve_root_key};
 use crate::config::database::{
     DATABASE_POOL_SIZE, DATABASE_TLS, DATABASE_URL, DatabaseSettingsError, RELAY, RETENTION,
-    RelayPlan, RelaySettingError, RetentionPlan, RetentionSettingError, resolve_connection,
+    RelaySettingError, RetentionPlan, RetentionSettingError, resolve_connection,
     resolve_pool_settings, resolve_relay, resolve_retention,
 };
 use crate::config::hashing::{PASSWORD_HASHERS, PasswordHashersError, resolve_password_hashers};
@@ -33,6 +33,7 @@ use crate::config::proxy::{TrustedProxiesError, resolve_trusted_proxies};
 use crate::config::throttle::{
     BoundError, list_changed_bounds, resolve_address_bounds, resolve_email_codes_per_realm,
 };
+use crate::config::trust::{TrustRootsError, resolve_trust_roots};
 use crate::jobs;
 use store::retention::PgRetention;
 use tracing::{info, warn};
@@ -120,6 +121,7 @@ enum ServeError {
     Retention(RetentionSettingError),
     Relay(RelaySettingError),
     Mail(MailSettingsError),
+    TrustRoots(TrustRootsError),
     RootKey(RootKeyError),
     Wiring(WiringError),
     Refused(StartupRefusal),
@@ -140,6 +142,7 @@ impl ServeError {
             | Self::Retention(_)
             | Self::Relay(_)
             | Self::Mail(_)
+            | Self::TrustRoots(_)
             | Self::RootKey(_) => ExitCode::from(2),
             Self::Wiring(_) | Self::Refused(_) | Self::Bind(_) | Self::Serving(_) => {
                 ExitCode::FAILURE
@@ -160,6 +163,7 @@ impl fmt::Display for ServeError {
             Self::Retention(error) => error.fmt(formatter),
             Self::Relay(error) => error.fmt(formatter),
             Self::Mail(error) => error.fmt(formatter),
+            Self::TrustRoots(error) => error.fmt(formatter),
             Self::RootKey(error) => error.fmt(formatter),
             Self::Wiring(error) => error.fmt(formatter),
             Self::Refused(error) => write!(formatter, "refusing to serve: {error}"),
@@ -204,13 +208,11 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     // Mail is served as soon as a relay is named, by whichever node relays.
     let mail = resolve_mail(read_variable).map_err(ServeError::Mail)?;
     let mail_service = describe_service(mail.as_ref());
+    let mail_described = mail.as_ref().map(|mail| mail.described.clone());
+    let trust_roots = resolve_trust_roots(read_variable).map_err(ServeError::TrustRoots)?;
     // The relay too needs a role of its own, and a node relays unless told off.
-    let relay = match resolve_relay(options.database_tls.as_deref(), read_variable)
-        .map_err(ServeError::Relay)?
-    {
-        RelayPlan::Relay(link) => Some(wire_relay(*link, mail)),
-        RelayPlan::Off => None,
-    };
+    let relay =
+        resolve_relay(options.database_tls.as_deref(), read_variable).map_err(ServeError::Relay)?;
     telemetry::start_journal();
     let settings_of_the_product = Settings {
         public_origin,
@@ -227,6 +229,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         password_hashers,
     )
     .map_err(ServeError::Wiring)?;
+    let relay = wire_relay(relay, mail, &trust_roots).map_err(ServeError::Wiring)?;
 
     // Both are bound before anything is announced: an address already taken
     // fails here, not after the journal says the process listens.
@@ -264,7 +267,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
                 warn!("{variable} is {bound} in every realm of this node, where the default is {default}");
             }
             let stopping = Arc::new(AtomicBool::new(false));
-            let relaying = start_works(&wired, retention, relay, &stopping);
+            let mail = mail_described.as_deref();
+            let relaying = start_works(&wired, retention, relay, mail, &stopping);
             if let Some(refused) = wired.security_keys_refused {
                 warn!("{refused}");
             }
@@ -307,13 +311,15 @@ async fn serve_then_drain(
     Ok(())
 }
 
-/// Starts what a node does beside answering, and says what it does not. The
-/// relay claims nothing more once `stopping` is raised: what is returned ends
-/// with the message it has at hand.
+/// Starts what a node does beside answering, and says what it does not, and
+/// where mail goes, as `mail` describes it. The relay claims nothing more
+/// once `stopping` is raised: what is returned ends with the message it has
+/// at hand.
 fn start_works(
     wired: &Wired,
     retention: Option<PgRetention>,
     relay: Option<WiredRelay>,
+    mail: Option<&str>,
     stopping: &Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     if let Some(retention) = retention {
@@ -327,6 +333,9 @@ fn start_works(
     });
     if relaying.is_none() {
         warn!("{RELAY} is off: this node sends nothing of the outbox");
+    }
+    if let Some(mail) = mail {
+        info!("{mail}");
     }
     match wired.app.settings.mail {
         MailService::Off => {

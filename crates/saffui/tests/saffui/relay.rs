@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crypto::adapters::soft_server::{Certified, Intermediate, SoftAuthority, Speech};
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE, RELAY_ROLE, RETENTION_ROLE};
@@ -17,7 +18,10 @@ use saffui_core::events::outbox::enqueue_mail;
 use saffui_core::secret::Secret;
 use saffui_core::tenancy::RealmScope;
 
-use crate::support::mail::{Recipients, SLOW_ANSWER, TakenMail, start_mail_relay};
+use crate::support::mail::{
+    PrivateFile, Recipients, SLOW_ANSWER, SMTP_PASSWORD, SMTP_USER, Secured, Start, TakenMail,
+    list_written_forms, start_mail_relay, start_secured_relay,
+};
 use crate::support::product::{create_realm, wire_app};
 use crate::support::{self, database, http, node};
 
@@ -120,19 +124,22 @@ fn a_node_given_the_relay_role_serves_and_one_told_off_says_it_does_not_relay() 
 }
 
 #[test]
-fn a_mail_relay_this_build_does_not_reach_is_refused_with_code_2_and_not_repeated() {
+fn a_setting_of_mail_that_cannot_be_used_is_refused_with_code_2_and_not_repeated() {
     let database = database::create_database(EMBEDDED);
     let from = ("SAFFUI_MAIL_FROM", "no-reply@example.test");
     for (relay, said) in [
-        ("smtps://mail.example.test:465", "not served yet"),
+        ("mail.example.test:465", "expected smtps://host:port"),
+        ("smtp://mail.example.test", "expected smtps://host:port"),
+        ("smtp://0x7f.1:25", "expected smtps://host:port"),
         (
             "smtp://mail.example.test:587?tls=required",
-            "not served yet",
+            "without parameters",
         ),
-        ("smtp://mail.example.test:25", "on this machine alone"),
-        ("smtp://10.0.0.1:25", "on this machine alone"),
-        ("smtp://localhost:25", "on this machine alone"),
-        ("smtp://ada:hunter2@127.0.0.1:25", "no credentials"),
+        ("smtp://ada:hunter2@127.0.0.1:25", "without credentials"),
+        (
+            "smtps://ada:hunter2@mail.example.test:465",
+            "without credentials",
+        ),
     ] {
         let (code, told) = refuse_to_serve(
             &database,
@@ -179,6 +186,86 @@ fn a_mail_relay_this_build_does_not_reach_is_refused_with_code_2_and_not_repeate
     }
 }
 
+#[test]
+fn credentials_and_authorities_that_cannot_be_used_are_refused_with_code_2_and_not_repeated() {
+    let database = database::create_database(EMBEDDED);
+    let from = ("SAFFUI_MAIL_FROM", "no-reply@example.test");
+    let (open, submissions) = (
+        ("SAFFUI_SMTP_URL", "smtp://127.0.0.1:25"),
+        ("SAFFUI_SMTP_URL", "smtps://mail.example.test:465"),
+    );
+    let user = ("SAFFUI_SMTP_USER", "hunter2");
+    let password = ("SAFFUI_SMTP_PASSWORD", "env://SMTP_SECRET");
+    let held = ("SMTP_SECRET", "hunter2");
+    let roots = PrivateFile::write(b"hunter2");
+    let roots = roots.refer();
+    let under = SoftAuthority::make("a root").certify_authority("under", Intermediate::Sound);
+    let under = PrivateFile::write(&under.write_pem());
+    let under = under.refer();
+    for (settings, named) in [
+        (
+            vec![open, from, user, password, held],
+            "SAFFUI_SMTP_USER and SAFFUI_SMTP_PASSWORD are set and SAFFUI_SMTP_URL names a relay reached in clear",
+        ),
+        (
+            vec![submissions, from, user],
+            "SAFFUI_SMTP_USER is set and SAFFUI_SMTP_PASSWORD is not",
+        ),
+        (
+            vec![submissions, from, password, held],
+            "SAFFUI_SMTP_PASSWORD is set and SAFFUI_SMTP_USER is not",
+        ),
+        (
+            vec![submissions, from, user, ("SAFFUI_SMTP_PASSWORD", "hunter2")],
+            "SAFFUI_SMTP_PASSWORD: the reference must start with file:// or env://",
+        ),
+        (
+            vec![submissions, from, user, password],
+            "SAFFUI_SMTP_PASSWORD: the variable it names is not set",
+        ),
+        // A password that reads as the name of a variable.
+        (
+            vec![
+                submissions,
+                from,
+                user,
+                ("SAFFUI_SMTP_PASSWORD", "env://HUNTER2"),
+            ],
+            "SAFFUI_SMTP_PASSWORD: the variable it names is not set",
+        ),
+        (
+            vec![submissions, from, user, password, ("SMTP_SECRET", "")],
+            "SAFFUI_SMTP_PASSWORD: the password is not 1 to 255 printable ASCII characters",
+        ),
+        (
+            vec![user],
+            "SAFFUI_SMTP_USER is set and SAFFUI_SMTP_URL is not",
+        ),
+        (
+            vec![submissions, from, ("SAFFUI_TRUST_ROOTS", "/hunter2")],
+            "SAFFUI_TRUST_ROOTS: the reference must start with file://",
+        ),
+        (
+            vec![submissions, from, ("SAFFUI_TRUST_ROOTS", &roots)],
+            "SAFFUI_TRUST_ROOTS: the file it names holds no certificate",
+        ),
+        (
+            vec![submissions, from, ("SAFFUI_TRUST_ROOTS", &under)],
+            "SAFFUI_TRUST_ROOTS: the file it names holds an authority its own key did not sign: only a root is trusted",
+        ),
+        // Read whatever it is of use to.
+        (
+            vec![("SAFFUI_TRUST_ROOTS", "file:///no/such/hunter2")],
+            "SAFFUI_TRUST_ROOTS: the file it names cannot be read",
+        ),
+    ] {
+        let (code, told) = refuse_to_serve(&database, &settings);
+        assert_eq!(code, Some(2), "{settings:?}: {told}");
+        assert!(told.contains(named), "{settings:?}: {told}");
+        assert!(!told.to_ascii_lowercase().contains("hunter2"), "{told}");
+    }
+}
+
 /// The product in process, on the database and under the root key of a node
 /// to come, with the realm `acme`.
 fn prepare_outbox(database: &TestDatabase) -> (App, RealmScope) {
@@ -196,6 +283,9 @@ fn run<T>(work: impl Future<Output = T>) -> T {
         .expect("a runtime")
         .block_on(work)
 }
+
+/// The body of the message [`enqueue`] writes, as it leaves.
+const BODY: &str = "WW91ciBjb2RlIGlzIDEyMzQ1Ni4NCg==";
 
 /// Writes a message for `ada` in the outbox, sealed as the node will open it.
 fn enqueue(app: &App, scope: RealmScope) {
@@ -233,6 +323,11 @@ pub(crate) fn count_waiting(database: &TestDatabase) -> i64 {
 
 /// The command of a node that relays to a mail relay of the loopback at `relay`.
 pub(crate) fn write_relaying_command(database: &TestDatabase, relay: SocketAddr) -> Command {
+    write_command_to(database, &format!("smtp://{relay}"))
+}
+
+/// The command of a node that relays to the mail relay `url` names.
+pub(crate) fn write_command_to(database: &TestDatabase, url: &str) -> Command {
     let mut command = support::saffui_command();
     command
         .env_remove("SAFFUI_RELAY")
@@ -240,7 +335,7 @@ pub(crate) fn write_relaying_command(database: &TestDatabase, relay: SocketAddr)
             "SAFFUI_RELAY_DATABASE_URL",
             database.connection_string(RELAY_ROLE),
         )
-        .env("SAFFUI_SMTP_URL", format!("smtp://{relay}"))
+        .env("SAFFUI_SMTP_URL", url)
         .env("SAFFUI_MAIL_FROM", "no-reply@id.example.test");
     command
 }
@@ -279,6 +374,7 @@ fn what_waits_in_the_outbox_reaches_the_mail_relay_of_the_node_and_leaves_the_ou
         mail.head
     );
     assert_eq!(mail.text, "Your code is 123456.\r\n");
+    assert_eq!(mail.body, [BODY]);
     assert!(
         node.wait_for_journal_line(&["INFO", "relay pass done", "sent=1"], PATIENCE)
             .is_some()
@@ -295,8 +391,9 @@ fn what_waits_in_the_outbox_reaches_the_mail_relay_of_the_node_and_leaves_the_ou
         second.read_header("Message-ID"),
         mail.read_header("Message-ID")
     );
-    assert_eq!(node.count_journal_lines(&["ada@example.org"]), 0);
-    assert_eq!(node.count_journal_lines(&["123456"]), 0);
+    for kept in ["ada@example.org", "123456", BODY] {
+        assert_eq!(node.count_journal_lines(&[kept]), 0, "{kept}");
+    }
 }
 
 #[test]
@@ -314,7 +411,13 @@ fn a_message_given_up_leaves_the_outbox_and_the_journal_says_which_and_not_to_wh
         .wait_for_journal_line(&["WARN", "given up", &realm, "message_id="], PATIENCE)
         .expect("the message given up is said");
     assert!(said.contains("RCPT TO was refused with 550"), "{said}");
-    for kept in ["ada@example.org", "no such mailbox", "123456", "Your code"] {
+    for kept in [
+        "ada@example.org",
+        "no such mailbox",
+        "123456",
+        BODY,
+        "Your code",
+    ] {
         assert_eq!(node.count_journal_lines(&[kept]), 0, "{kept}");
     }
     assert!(
@@ -431,8 +534,8 @@ fn wait_for_empty_outbox(database: &TestDatabase) {
     }
 }
 
-/// Two nodes pass over one outbox for as long as both live. What the one
-/// claims and cannot send is due at once: the other takes it.
+/// Two nodes pass over one outbox while the one sends. What the other claims
+/// and cannot send is due at once: the one takes it.
 #[test]
 fn every_message_leaves_while_the_mail_relay_of_one_node_of_two_is_down() {
     let database = database::create_database(EMBEDDED);
@@ -449,15 +552,24 @@ fn every_message_leaves_while_the_mail_relay_of_one_node_of_two_is_down() {
     );
     let (relay, mails) = start_mail_relay(Recipients::Taken);
     let _able = start_relaying(&database, relay);
+    receive_mails(&mails, 1, Duration::from_secs(15));
 
-    // Over more than a rest of both.
-    for _ in 0..9 {
-        std::thread::sleep(Duration::from_millis(700));
+    // Until the one that is down met what the other sends, in a pass of its
+    // own while that one sends: its rest is twice as long by then.
+    let given_back = ["relay pass done", "given_back=1"];
+    let met_before = unable.count_journal_lines(&given_back);
+    let deadline = Instant::now() + Duration::from_mins(1);
+    let mut written = 0;
+    while unable.count_journal_lines(&given_back) == met_before {
+        assert!(Instant::now() < deadline, "the two never met");
         enqueue(&app, scope);
+        written += 1;
+        std::thread::sleep(Duration::from_millis(700));
     }
+    enqueue(&app, scope);
 
     // The longest rest, twice: a message the other held in a pass leaves in the next.
-    receive_mails(&mails, 10, Duration::from_secs(15));
+    receive_mails(&mails, written + 1, Duration::from_secs(15));
     wait_for_empty_outbox(&database);
 }
 
@@ -585,20 +697,35 @@ fn a_message_that_would_expire_before_its_next_attempt_is_given_up_and_the_journ
 /// a second of either, the other unsaid.
 #[test]
 fn a_mail_relay_that_does_not_answer_is_waited_for_as_long_as_the_node_is_told() {
+    let authority = SoftAuthority::make("the authority of the operator");
+    let roots = PrivateFile::write(&authority.write_pem());
     for variable in ["SAFFUI_MAIL_COMMAND_TIMEOUT", "SAFFUI_MAIL_MESSAGE_TIMEOUT"] {
-        let database = database::create_database(EMBEDDED);
-        let (app, scope) = prepare_outbox(&database);
-        enqueue(&app, scope);
-        let (relay, _mails) = start_mail_relay(Recipients::Ignored);
-        let mut command = write_relaying_command(&database, relay);
-        command.env(variable, "1");
+        for over_tls in [false, true] {
+            let database = database::create_database(EMBEDDED);
+            let (app, scope) = prepare_outbox(&database);
+            enqueue(&app, scope);
+            let mut command = if over_tls {
+                let secured = Secured {
+                    server: authority.certify(&Certified::by_names(&["localhost"]), Speech::Tls13),
+                    start: Start::AtOnce,
+                    mechanisms: "PLAIN",
+                };
+                let (relay, _mails, _) = start_secured_relay(Recipients::Ignored, secured);
+                let url = format!("smtps://localhost:{}", relay.port());
+                write_secured_command(&database, &url, SMTP_PASSWORD, Some(&roots))
+            } else {
+                let (relay, _mails) = start_mail_relay(Recipients::Ignored);
+                write_relaying_command(&database, relay)
+            };
+            command.env(variable, "1");
 
-        let node = node::Node::start(command, &database);
+            let node = node::Node::start(command, &database);
 
-        let said = node
-            .wait_for_journal_line(&["WARN", "waits for another attempt"], PATIENCE)
-            .expect("an attempt that timed out is said");
-        assert!(said.contains("timed out"), "{variable}: {said}");
+            let said = node
+                .wait_for_journal_line(&["WARN", "waits for another attempt"], PATIENCE)
+                .expect("an attempt that timed out is said");
+            assert!(said.contains("timed out"), "{variable}: {said}");
+        }
     }
 }
 
@@ -673,4 +800,291 @@ fn a_node_told_to_stop_waits_for_a_mail_relay_that_does_not_answer_until_it_drai
     let late = drain + Duration::from_secs(9);
     assert!(took >= drain && took < late, "{took:?}");
     assert_eq!(count_waiting(&database), 1, "its claim runs out by itself");
+}
+
+/// The command of a node that relays over TLS to the mail relay `url` names,
+/// and tells it who it is with `password`.
+fn write_secured_command(
+    database: &TestDatabase,
+    url: &str,
+    password: &str,
+    roots: Option<&PrivateFile>,
+) -> Command {
+    let mut command = write_command_to(database, url);
+    command
+        .env("SAFFUI_SMTP_USER", SMTP_USER)
+        .env("SAFFUI_SMTP_PASSWORD", "env://SMTP_PASSWORD_OF_THE_JOURNEY")
+        .env("SMTP_PASSWORD_OF_THE_JOURNEY", password);
+    if let Some(roots) = roots {
+        command.env("SAFFUI_TRUST_ROOTS", roots.refer());
+    }
+    command
+}
+
+const WRONG_PASSWORD: &str = "a password nobody takes";
+
+#[test]
+fn a_message_reaches_a_relay_over_tls_whatever_its_version_its_start_and_its_mechanism() {
+    let database = database::create_database(EMBEDDED);
+    let (app, scope) = prepare_outbox(&database);
+    let authority = SoftAuthority::make("the authority of the operator");
+    let roots = PrivateFile::write(&authority.write_pem());
+    for (speech, version) in [(Speech::Tls12, "TLSv1.2"), (Speech::Tls13, "TLSv1.3")] {
+        for (start, scheme) in [(Start::AtOnce, "smtps"), (Start::WhenAsked, "smtp")] {
+            for mechanism in ["PLAIN", "LOGIN"] {
+                let secured = Secured {
+                    server: authority.certify(&Certified::by_names(&["localhost"]), speech),
+                    start,
+                    mechanisms: mechanism,
+                };
+                let (relay, mails, told) = start_secured_relay(Recipients::Taken, secured);
+                enqueue(&app, scope);
+                let url = format!("{scheme}://localhost:{}", relay.port());
+                let command = write_secured_command(&database, &url, SMTP_PASSWORD, Some(&roots));
+
+                let _node = node::Node::start(command, &database);
+
+                let mail = mails.recv_timeout(PATIENCE).expect("the message, in time");
+                let commands = [
+                    "EHLO id.example.test",
+                    &format!("AUTH {mechanism}"),
+                    "MAIL FROM:<no-reply@id.example.test>",
+                    "RCPT TO:<ada@example.org>",
+                    "DATA",
+                ];
+                assert_eq!(mail.commands, commands, "{version} {scheme}");
+                assert_eq!(mail.text, "Your code is 123456.\r\n");
+                let told = told.lock().expect("what it was told");
+                assert_eq!(told.versions, [version], "{scheme} {mechanism}");
+                wait_for_empty_outbox(&database);
+            }
+        }
+    }
+}
+
+/// The message is given back, and the relay told nothing of it nor of who
+/// the node is, whatever made it fail: the journal says which.
+#[test]
+fn a_relay_that_does_not_prove_who_it_is_is_told_nothing_and_the_journal_says_why() {
+    let database = database::create_database(EMBEDDED);
+    let (app, scope) = prepare_outbox(&database);
+    enqueue(&app, scope);
+    let authority = SoftAuthority::make("the authority of the operator");
+    let roots = PrivateFile::write(&authority.write_pem());
+    let stranger = PrivateFile::write(&SoftAuthority::make("another").write_pem());
+    let sound = Certified::by_names(&["localhost"]);
+    let expired = Certified {
+        lives: (-7_200, -60),
+        ..sound
+    };
+    for (roots, certified, speech, host, why) in [
+        (
+            None,
+            sound,
+            Speech::Tls13,
+            "localhost",
+            "no authority this node trusts vouches for its certificate",
+        ),
+        (
+            Some(&stranger),
+            sound,
+            Speech::Tls12,
+            "localhost",
+            "no authority this node trusts vouches for its certificate",
+        ),
+        (
+            Some(&roots),
+            sound,
+            Speech::Tls13,
+            "127.0.0.1",
+            "its certificate is for another name",
+        ),
+        (
+            Some(&roots),
+            Certified::by_names(&["mail.example.test"]),
+            Speech::Tls13,
+            "localhost",
+            "its certificate is for another name",
+        ),
+        (
+            Some(&roots),
+            expired,
+            Speech::Tls13,
+            "localhost",
+            "its certificate, or one that vouches for it, expired or is not valid yet",
+        ),
+        (
+            Some(&roots),
+            sound,
+            Speech::Tls11,
+            "localhost",
+            "it speaks no version of TLS this node accepts",
+        ),
+    ] {
+        for start in [Start::AtOnce, Start::WhenAsked] {
+            // Written in digits, the loopback is reached in clear.
+            if start == Start::WhenAsked && host != "localhost" {
+                continue;
+            }
+            let secured = Secured {
+                server: authority.certify(&certified, speech),
+                start,
+                mechanisms: "PLAIN LOGIN",
+            };
+            let (relay, _mails, told) = start_secured_relay(Recipients::Taken, secured);
+            let scheme = match start {
+                Start::AtOnce => "smtps",
+                Start::WhenAsked => "smtp",
+            };
+            let url = format!("{scheme}://{host}:{}", relay.port());
+            let command = write_secured_command(&database, &url, WRONG_PASSWORD, roots);
+
+            let node = node::Node::start(command, &database);
+
+            let said = node
+                .wait_for_journal_line(&["WARN", "waits for another attempt"], PATIENCE)
+                .expect("an attempt that failed is said");
+            let expected = format!("the relay did not prove who it is: {why}");
+            assert!(said.contains(&expected), "{url}: {said}");
+            assert!(
+                node.wait_for_journal_line(&["relay pass done", "given_back=1"], PATIENCE)
+                    .is_some()
+            );
+            assert_eq!(count_waiting(&database), 1);
+            let told = told.lock().expect("what it was told");
+            assert_eq!(told.under_tls, Vec::<String>::new(), "{why}");
+            let expected: &[&str] = match start {
+                Start::AtOnce => &[],
+                Start::WhenAsked => &["EHLO id.example.test\r\n", "STARTTLS\r\n"],
+            };
+            assert_eq!(told.in_clear, expected, "{why}");
+            for kept in list_written_forms(WRONG_PASSWORD) {
+                assert_eq!(node.count_journal_lines(&[&kept]), 0, "{kept}");
+            }
+            for kept in ["ada@example.org", BODY] {
+                assert_eq!(node.count_journal_lines(&[kept]), 0, "{kept}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_relay_that_offers_no_tls_or_takes_no_credentials_is_handed_nothing_and_the_journal_says_why() {
+    let database = database::create_database(EMBEDDED);
+    let (app, scope) = prepare_outbox(&database);
+    enqueue(&app, scope);
+    let authority = SoftAuthority::make("the authority of the operator");
+    let roots = PrivateFile::write(&authority.write_pem());
+    let start_over_tls = |mechanisms| {
+        let secured = Secured {
+            server: authority.certify(&Certified::by_names(&["localhost"]), Speech::Tls13),
+            start: Start::AtOnce,
+            mechanisms,
+        };
+        start_secured_relay(Recipients::Taken, secured)
+    };
+    let (clear, _clear_mails) = start_mail_relay(Recipients::Taken);
+    let (mute, _mute_mails, _) = start_over_tls("CRAM-MD5 XOAUTH2");
+    let (strict, _strict_mails, told) = start_over_tls("PLAIN");
+    for (url, why) in [
+        (
+            format!("smtp://localhost:{}", clear.port()),
+            "the relay offers no STARTTLS, and is told nothing in clear",
+        ),
+        (
+            format!("smtps://localhost:{}", mute.port()),
+            "the relay offers no way to authenticate that this node knows",
+        ),
+        (
+            format!("smtps://localhost:{}", strict.port()),
+            "the relay refused the credentials of this node",
+        ),
+    ] {
+        let command = write_secured_command(&database, &url, WRONG_PASSWORD, Some(&roots));
+
+        let node = node::Node::start(command, &database);
+
+        let said = node
+            .wait_for_journal_line(&["WARN", "waits for another attempt"], PATIENCE)
+            .expect("an attempt that failed is said");
+        assert!(said.contains(why), "{said}");
+        assert!(
+            node.wait_for_journal_line(&["relay pass done", "given_back=1"], PATIENCE)
+                .is_some()
+        );
+        assert_eq!(count_waiting(&database), 1, "{why}");
+        // Nor the text of the other end, nor the address.
+        for kept in ["not who you say", "ada@example", BODY] {
+            assert_eq!(node.count_journal_lines(&[kept]), 0, "{kept}");
+        }
+        for kept in list_written_forms(WRONG_PASSWORD) {
+            assert_eq!(node.count_journal_lines(&[&kept]), 0, "{kept}");
+        }
+    }
+    let told = told.lock().expect("what it was told");
+    assert_eq!(told.under_tls[1], "AUTH PLAIN\r\n");
+    let mail = told.under_tls.iter().any(|line| line.starts_with("MAIL"));
+    assert!(!mail, "{:?}", told.under_tls);
+}
+
+/// The store of the system is named to the node by the library it reads it
+/// with, as an operator may.
+#[test]
+fn the_authorities_a_node_is_given_are_trusted_beside_those_of_its_system() {
+    let [system, operator] = ["the system", "the operator"].map(SoftAuthority::make);
+    let under = operator.certify_authority("under the operator", Intermediate::Sound);
+    let of_the_system = PrivateFile::write(&system.write_pem());
+    let of_the_operator = PrivateFile::write(&operator.write_pem());
+    let database = database::create_database(EMBEDDED);
+    let (app, scope) = prepare_outbox(&database);
+    for (authority, roots) in [
+        (&system, None),
+        (&system, Some(&of_the_operator)),
+        (&operator, Some(&of_the_operator)),
+        (&under, Some(&of_the_operator)),
+    ] {
+        let secured = Secured {
+            server: authority.certify(&Certified::by_names(&["localhost"]), Speech::Tls13),
+            start: Start::AtOnce,
+            mechanisms: "",
+        };
+        let (relay, mails, _) = start_secured_relay(Recipients::Taken, secured);
+        enqueue(&app, scope);
+        let url = format!("smtps://localhost:{}", relay.port());
+        let mut command = write_command_to(&database, &url);
+        command.env("SSL_CERT_FILE", of_the_system.path());
+        if let Some(roots) = roots {
+            command.env("SAFFUI_TRUST_ROOTS", roots.refer());
+        }
+
+        let node = node::Node::start(command, &database);
+
+        let mail = mails.recv_timeout(PATIENCE).expect("the message, in time");
+        assert_eq!(mail.commands[1], "MAIL FROM:<no-reply@id.example.test>");
+        let described = ["INFO", "TLS at once, without credentials: it must take"];
+        assert!(node.wait_for_journal_line(&described, PATIENCE).is_some());
+        assert_eq!(node.count_journal_lines(&described), 1);
+        wait_for_empty_outbox(&database);
+    }
+}
+
+/// One that is down keeps no node from serving.
+#[test]
+fn a_node_reaches_its_mail_relay_when_it_has_a_message_and_not_before() {
+    let database = database::create_database(EMBEDDED);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    listener.set_nonblocking(true).expect("a setting");
+    let relay = listener.local_addr().expect("an address");
+    for url in [
+        format!("smtps://localhost:{}", relay.port()),
+        format!("smtp://{relay}"),
+    ] {
+        let node = node::Node::start(write_command_to(&database, &url), &database);
+
+        let ready = http::get(node.ops, "/readyz").expect("an answer");
+        assert_eq!(ready.status, 200, "{}", ready.body);
+        // Its first pass runs at once: given the time of a dozen.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(listener.accept().is_err(), "{url}: a connection was opened");
+    }
 }

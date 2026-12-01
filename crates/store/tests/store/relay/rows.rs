@@ -410,25 +410,35 @@ async fn rows_nobody_reads_in_a_dozen_realms_keep_no_message_of_another_from_lea
     assert_eq!(mailer.read_handed()[0].to.as_str(), "ada@example.org");
 }
 
-/// Nothing bounds the keys of a realm, and the role that serves writes them.
-/// One no key is as long as is none: the messages of the realm open under the
-/// one before, and those of the others leave in the same pass.
+/// The role that serves writes no key longer than one is. A hand in the
+/// database may, and what it wrote is none: the messages of the realm open
+/// under the one before, and those of the others leave in the same pass.
 #[tokio::test]
 async fn a_key_of_two_megabytes_in_one_realm_stops_the_messages_of_none() {
     let (app, database, acme) = prepare(1).await;
     let globex = create_realm(&app, "globex").await;
     enqueue(&app, globex, "globex@example.org").await;
+    let too_long = "INSERT INTO realm_data_keys (tenant_id, realm_id, generation, wrapped)
+                    VALUES (saffui_current_tenant(), saffui_current_realm(), 2147483647,
+                            decode(repeat('00', 2000000), 'hex'))";
     let session = connect(&database, APP_ROLE).await;
     open_scope(&session, acme).await;
-    session
-        .batch_execute(
-            "INSERT INTO realm_data_keys (tenant_id, realm_id, generation, wrapped)
-             VALUES (saffui_current_tenant(), saffui_current_realm(), 2147483647,
-                     decode(repeat('00', 2000000), 'hex'))",
-        )
+    let refused = session
+        .batch_execute(too_long)
         .await
-        .expect("a key the role that serves may write");
-    session.batch_execute("COMMIT").await.expect("a commit");
+        .expect_err("a key the role that serves may not write");
+    assert_eq!(refused.code(), Some(&SqlState::CHECK_VIOLATION));
+    session.batch_execute("ROLLBACK").await.expect("a rollback");
+    let owner = connect(&database, OWNER).await;
+    open_scope(&owner, acme).await;
+    owner
+        .batch_execute(&format!(
+            "ALTER TABLE realm_data_keys DROP CONSTRAINT realm_data_keys_wrapped_bounded,
+                                          DROP CONSTRAINT realm_data_keys_generation_bounded;
+             {too_long}; COMMIT"
+        ))
+        .await
+        .expect("a hand in the database");
     let relay = support::open_relay(&database, RELAY_ROLE);
     let mailer = RecordingMailer::default();
 

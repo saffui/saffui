@@ -2,8 +2,11 @@
 //! receives it from the mail relay of the node, types it back, and is told
 //! verified to the applications of the realm.
 
+use std::process::Command;
+use std::sync::mpsc;
 use std::time::Duration;
 
+use crypto::adapters::soft_server::{Certified, SoftAuthority, Speech};
 use pgcore::RELAY_ROLE;
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
@@ -12,9 +15,12 @@ use crate::login::{
     PASSWORD, VERIFIER, ask_operator_token, exchange_code, prepare_realm_with_operator,
     read_passwords_and_events, sign_in, verify_with_published_keys,
 };
-use crate::relay::{count_waiting, write_relaying_command};
+use crate::relay::{count_waiting, write_command_to, write_relaying_command};
 use crate::support::http::{read_header, read_parameter};
-use crate::support::mail::{Recipients, TakenMail, start_mail_relay};
+use crate::support::mail::{
+    PrivateFile, Recipients, SMTP_PASSWORD, SMTP_USER, Secured, Start, TakenMail,
+    list_written_forms, start_mail_relay, start_secured_relay,
+};
 use crate::support::product::connect_as;
 use crate::support::{self, database, http, node, read_json};
 
@@ -95,7 +101,86 @@ fn a_person_receives_a_code_types_it_back_and_is_verified_in_what_the_realm_issu
     let database = database::create_database(EMBEDDED);
     let (relay, mails) = start_mail_relay(Recipients::Taken);
     let command = write_relaying_command(&database, relay);
-    let (node, operator) = prepare_realm_with_operator(&database, command);
+    prove_an_address(&database, command, &mails);
+}
+
+/// The same, through a relay that proves who it is and is told who the node
+/// is, in each way and each version it may be. Neither the user nor the
+/// password is said by the node, and nothing but `EHLO` and `STARTTLS` is
+/// told in clear.
+#[test]
+fn the_code_reaches_the_person_through_a_relay_over_tls_that_is_told_the_credentials_of_the_node() {
+    let authority = SoftAuthority::make("the authority of the operator");
+    let roots = PrivateFile::write(&authority.write_pem());
+    let password = PrivateFile::write(format!("{SMTP_PASSWORD}\n").as_bytes());
+    for (scheme, start, speech, version, mechanisms, mechanism) in [
+        (
+            "smtps",
+            Start::AtOnce,
+            Speech::Tls13,
+            "TLSv1.3",
+            "LOGIN PLAIN",
+            "AUTH PLAIN",
+        ),
+        (
+            "smtp",
+            Start::WhenAsked,
+            Speech::Tls12,
+            "TLSv1.2",
+            "XOAUTH2 LOGIN",
+            "AUTH LOGIN",
+        ),
+    ] {
+        let database = database::create_database(EMBEDDED);
+        let secured = Secured {
+            server: authority.certify(&Certified::by_names(&["localhost"]), speech),
+            start,
+            mechanisms,
+        };
+        let (relay, mails, told) = start_secured_relay(Recipients::Taken, secured);
+        let url = format!("{scheme}://localhost:{}", relay.port());
+        let mut command = write_command_to(&database, &url);
+        command
+            .env("SAFFUI_TRUST_ROOTS", roots.refer())
+            .env("SAFFUI_SMTP_USER", SMTP_USER)
+            .env("SAFFUI_SMTP_PASSWORD", password.refer());
+
+        let (node, mail) = prove_an_address(&database, command, &mails);
+
+        assert_eq!(mail.commands[1], mechanism);
+        let told = told.lock().expect("what it was told");
+        assert_eq!(told.versions, [version]);
+        match start {
+            Start::AtOnce => assert!(told.in_clear.is_empty(), "{:?}", told.in_clear),
+            Start::WhenAsked => {
+                assert_eq!(told.in_clear, ["EHLO id.example.test\r\n", "STARTTLS\r\n"]);
+            }
+        }
+        assert_eq!(told.under_tls[0], "EHLO id.example.test\r\n");
+        let mut lines = told.in_clear.iter().chain(&told.under_tls);
+        assert!(!lines.any(|line| line.contains("127.0.0.1")), "its address");
+        for kept in list_written_forms(SMTP_PASSWORD) {
+            assert_eq!(node.count_journal_lines(&[&kept]), 0, "{kept}");
+        }
+        let described = match start {
+            Start::AtOnce => "TLS at once, with credentials",
+            Start::WhenAsked => "STARTTLS required, with credentials",
+        };
+        let described = ["INFO", "mail goes to localhost:", described];
+        let patience = Duration::from_secs(10);
+        assert!(node.wait_for_journal_line(&described, patience).is_some());
+        assert_eq!(node.count_journal_lines(&described), 1);
+    }
+}
+
+/// The journey of a code on a node that `command` starts: asked for, received
+/// by the relay `mails` come from, typed back. Returns the message.
+fn prove_an_address(
+    database: &TestDatabase,
+    command: Command,
+    mails: &mpsc::Receiver<TakenMail>,
+) -> (node::Node, TakenMail) {
+    let (node, operator) = prepare_realm_with_operator(database, command);
     let (session, identity) = sign_in_and_read_identity(&node);
     assert_eq!(identity["email"], "ada@example.org");
     assert_eq!(identity["email_verified"], false);
@@ -145,7 +230,7 @@ fn a_person_receives_a_code_types_it_back_and_is_verified_in_what_the_realm_issu
     assert_eq!(identity["email"], "ada@example.org");
     assert_eq!(identity["email_verified"], true);
 
-    let kinds = list_event_kinds(&database);
+    let kinds = list_event_kinds(database);
     let told = kinds
         .iter()
         .filter(|kind| *kind == "person.email_verified")
@@ -167,19 +252,24 @@ fn a_person_receives_a_code_types_it_back_and_is_verified_in_what_the_realm_issu
         // The token of the operator was issued since the kinds were read.
         u64::try_from(kinds.len()).ok().map(|events| events + 1)
     );
-    for kept in ["ada@example.org", code.as_str(), "Your code"] {
-        assert_eq!(node.count_journal_lines(&[kept]), 0, "{kept}");
-    }
     assert!(
         node.wait_for_journal_line(&["relay pass done", "sent=1"], Duration::from_secs(10))
             .is_some()
     );
-    assert_eq!(count_waiting(&database), 0);
+    for kept in ["ada@example.org", code.as_str(), "Your code"] {
+        assert_eq!(node.count_journal_lines(&[kept]), 0, "{kept}");
+    }
+    // Nor the code as it leaves.
+    for line in &mail.body {
+        assert_eq!(node.count_journal_lines(&[line]), 0, "{line}");
+    }
+    assert_eq!(count_waiting(database), 0);
     assert_eq!(
         node.count_journal_lines(&["a realm was sent every code"]),
         0,
         "4 999 are left"
     );
+    (node, mail)
 }
 
 /// Nothing is drawn, kept nor sent for a message that would never leave; and

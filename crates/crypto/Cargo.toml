@@ -41,8 +41,9 @@ pkcs11 = ["dep:cryptoki"]
 # webauthn-rs draw their challenges from `rand`.
 fips-strict = []
 
-# A security key in software, for the tests of whoever wires this crate: it
-# answers the ceremonies of `adapters::webauthn` as a browser and its key do.
+# A security key and a TLS server in software, for the tests of whoever wires
+# this crate: the one answers the ceremonies of `adapters::webauthn` as a
+# browser and its key do, the other the handshakes of `adapters::tls`.
 testkit = ["dep:serde_cbor_2"]
 
 [dependencies]

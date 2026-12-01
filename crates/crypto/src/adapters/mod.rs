@@ -11,6 +11,9 @@ pub mod sealing_refused;
 pub mod sign;
 #[cfg(feature = "testkit")]
 pub mod soft_key;
+#[cfg(feature = "testkit")]
+pub mod soft_server;
+pub mod tls;
 pub mod webauthn;
 
 use std::sync::Arc;

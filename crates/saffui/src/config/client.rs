@@ -61,7 +61,7 @@ pub(crate) struct ClientCredentials {
 
 /// Reads the node to talk to. Only `http://` to a loopback address written
 /// in digits is accepted: the secret of the client crosses this link, and
-/// this build has no TLS to protect it on any other.
+/// the command line has no TLS to protect it on any other.
 pub(crate) fn resolve_server(
     option: Option<&str>,
     read_variable: impl Fn(&str) -> Option<String>,
@@ -93,12 +93,13 @@ pub(crate) fn resolve_credentials(
     let client_id = read_variable(CLIENT_ID).ok_or(ClientSettingError::ClientMissing)?;
     check_client_identifier(&client_id).map_err(|_| ClientSettingError::ClientInvalid)?;
     let reference = read_variable(CLIENT_SECRET).ok_or(ClientSettingError::SecretMissing)?;
-    let secret = follow_reference(&reference, read_variable).map_err(|failure| match failure {
+    let refuse = |failure: ReferenceFailure| match failure.keep_variable_untold() {
         ReferenceFailure::UnknownScheme => ClientSettingError::SecretScheme,
         ReferenceFailure::VariableNotSet(place) => ClientSettingError::SecretVariableNotSet(place),
         ReferenceFailure::FileUnreadable(place) => ClientSettingError::SecretFileUnreadable(place),
         ReferenceFailure::FileExposed(place) => ClientSettingError::SecretFileExposed(place),
-    })?;
+    };
+    let secret = follow_reference(&reference, read_variable).map_err(refuse)?;
     Ok(ClientCredentials {
         client_id,
         secret: Secret::new(secret.trim().as_bytes().to_vec()),
@@ -197,19 +198,21 @@ mod tests {
 
     #[test]
     fn a_secret_a_shell_expanded_after_env_is_not_repeated() {
-        let expanded = "q3Zx-8Lm_0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456";
-        let reference = format!("env://{expanded}");
-        let read = |name: &str| match name {
-            CLIENT_ID => Some("operator".to_owned()),
-            CLIENT_SECRET => Some(reference.clone()),
-            _ => None,
-        };
-        let refused = resolve_credentials(read)
-            .map(|_| ())
-            .expect_err("nothing there");
-        assert_eq!(
-            refused.to_string(),
-            "SAFFUI_CLIENT_SECRET: the variable it names is not set"
-        );
+        // The second reads as the name of a variable.
+        for expanded in ["q3Zx-8Lm_0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456", "HUNTER2"] {
+            let reference = format!("env://{expanded}");
+            let read = |name: &str| match name {
+                CLIENT_ID => Some("operator".to_owned()),
+                CLIENT_SECRET => Some(reference.clone()),
+                _ => None,
+            };
+            let refused = resolve_credentials(read)
+                .map(|_| ())
+                .expect_err("nothing there");
+            assert_eq!(
+                refused.to_string(),
+                "SAFFUI_CLIENT_SECRET: the variable it names is not set"
+            );
+        }
     }
 }

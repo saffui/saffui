@@ -1,71 +1,221 @@
-//! A relay that takes one message, for the tests of this crate.
+//! A relay that takes one message, for the tests of this crate, and the veil
+//! it speaks under in place of TLS, which no crate but one links.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How a relay answers: as one that takes every message, but for one verb,
+use saffui_core::ports::transport::{
+    Connection, HandshakeFailure, SecureStream, SecureTransport, ServerName,
+};
+
+/// The handshake of the veil: a line each way, in clear.
+const VEIL_HELLO: &str = "VEIL";
+const VEIL_ANSWER: &[u8] = b"VEILED\r\n";
+/// What every byte under it is changed by: no line of one is a line of the other.
+const VEIL: u8 = 0x80;
+
+/// How a relay answers: as one that takes every message, but for some verbs,
 /// answered with these lines as they are. The greeting answers no verb, the
-/// content of a message answers as ".", and an empty answer is none.
-#[derive(Clone, Copy, Default)]
+/// content of a message answers as ".", and an empty answer is none. A
+/// response to a challenge answers as "334", the second as "334 334". Under
+/// the veil, a verb is written after "~".
+#[derive(Clone, Default)]
 pub(crate) struct Script {
-    pub(crate) odd: Option<(&'static str, &'static [u8])>,
+    pub(crate) odd: Vec<(&'static str, &'static [u8])>,
     /// Waited before each answer.
     pub(crate) pause: Duration,
+    /// Whether the veil is drawn before anything is said.
+    pub(crate) veiled: bool,
 }
 
 impl Script {
     pub(crate) fn answering(verb: &'static str, with: &'static [u8]) -> Self {
-        Self {
-            odd: Some((verb, with)),
-            ..Self::default()
-        }
+        Self::default().and(verb, with)
     }
 
-    fn answer(self, verb: &str) -> &'static [u8] {
+    pub(crate) fn and(mut self, verb: &'static str, with: &'static [u8]) -> Self {
+        self.odd.push((verb, with));
+        self
+    }
+
+    fn answer(&self, verb: &str) -> &'static [u8] {
         thread::sleep(self.pause);
-        match (verb, self.odd) {
-            (_, Some((odd, with))) if odd == verb => with,
-            ("", _) => b"220 relay\r\n",
-            ("EHLO", _) => b"250-relay greets you\r\n250-8BITMIME\r\n250 SIZE 1000\r\n",
-            ("DATA", _) => b"354 go on\r\n",
-            ("QUIT", _) => b"221 bye\r\n",
+        if let Some((_, with)) = self.odd.iter().find(|(odd, _)| *odd == verb) {
+            return with;
+        }
+        match verb {
+            "" | "~" => b"220 relay\r\n",
+            "EHLO" => b"250-relay greets you\r\n250-STARTTLS\r\n250 SIZE 1000\r\n",
+            "~EHLO" => b"250-relay greets you\r\n250-AUTH LOGIN PLAIN\r\n250 SIZE 1000\r\n",
+            "DATA" | "~DATA" => b"354 go on\r\n",
+            "QUIT" | "~QUIT" => b"221 bye\r\n",
+            "~AUTH" => b"334 \r\n",
+            "~334" | "~334 334" => b"235 welcome\r\n",
             _ => b"250 ok\r\n",
         }
     }
 }
 
-/// A relay that serves one connection, and returns each line it was sent.
+/// A relay that serves one connection, and returns each line it was sent,
+/// those it was sent under the veil after "~".
 pub(crate) fn start_relay(script: Script) -> (SocketAddr, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let address = listener.local_addr().expect("an address");
-    let heard = thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("a connection");
-        converse(stream, script)
-    });
+    let heard = thread::spawn(move || serve_one(&listener, script));
     (address, heard)
 }
 
-fn converse(mut stream: TcpStream, script: Script) -> Vec<String> {
-    let mut reader = BufReader::new(stream.try_clone().expect("a second handle"));
-    let _ = stream.write_all(script.answer(""));
-    let (mut heard, mut in_content) = (Vec::new(), false);
-    let mut line = String::new();
-    while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
-        let written = line.strip_suffix("\r\n").expect("a line ended by CRLF");
-        heard.push(written.to_owned());
-        let verb = match written {
-            "." if in_content => Some("."),
-            _ if in_content => None,
-            _ => written.split([' ', ':']).next(),
-        };
-        if let Some(verb) = verb {
-            let answer = script.answer(verb);
-            in_content = verb == "DATA" && answer.starts_with(b"3");
-            let _ = stream.write_all(answer);
+/// As [`start_relay`], one that serves as many connections as it has scripts,
+/// and tells each as it ends. It is gone after the last.
+pub(crate) fn start_relay_in_turn(scripts: Vec<Script>) -> (SocketAddr, Receiver<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("an address");
+    let (tell, served) = mpsc::channel();
+    thread::spawn(move || {
+        for script in scripts {
+            let _ = tell.send(serve_one(&listener, script));
         }
-        line.clear();
-    }
-    heard
+        // Before it is told that none is left to come.
+        drop(listener);
+    });
+    (address, served)
 }
+
+pub(crate) fn serve_one(listener: &TcpListener, script: Script) -> Vec<String> {
+    let (stream, _) = listener.accept().expect("a connection");
+    let served = Served {
+        stream,
+        script,
+        veiled: false,
+    };
+    served.converse()
+}
+
+struct Served {
+    stream: TcpStream,
+    script: Script,
+    veiled: bool,
+}
+
+impl Served {
+    fn converse(mut self) -> Vec<String> {
+        if !self.script.veiled {
+            self.send(self.script.answer(""));
+        }
+        let (mut heard, mut in_content, mut challenges) = (Vec::new(), false, 0);
+        while let Some(line) = self.read_line() {
+            let mark = if self.veiled { "~" } else { "" };
+            heard.push(format!("{mark}{line}"));
+            if line == VEIL_HELLO && !self.veiled {
+                let _ = self.stream.write_all(VEIL_ANSWER);
+                self.veiled = true;
+                if self.script.veiled {
+                    self.send(self.script.answer("~"));
+                }
+                continue;
+            }
+            let verb = match line.as_str() {
+                "." if in_content => ".",
+                _ if in_content => continue,
+                _ if challenges == 1 => "334",
+                _ if challenges > 1 => "334 334",
+                _ => line.split([' ', ':']).next().unwrap_or_default(),
+            };
+            let verb = format!("{mark}{verb}");
+            let answer = self.script.answer(&verb);
+            in_content = verb.ends_with("DATA") && answer.starts_with(b"3");
+            challenges = if answer.starts_with(b"334") {
+                challenges + 1
+            } else {
+                0
+            };
+            self.send(answer);
+        }
+        heard
+    }
+
+    fn send(&mut self, answer: &[u8]) {
+        let mask = if self.veiled { VEIL } else { 0 };
+        let sent: Vec<u8> = answer.iter().map(|byte| byte ^ mask).collect();
+        let _ = self.stream.write_all(&sent);
+    }
+
+    /// Reads a line, or what came before the end of the link.
+    fn read_line(&mut self) -> Option<String> {
+        let mut line = Vec::new();
+        let mut byte = [0];
+        while self.stream.read(&mut byte).is_ok_and(|read| read == 1) {
+            line.push(if self.veiled { byte[0] ^ VEIL } else { byte[0] });
+            if let Some(whole) = line.strip_suffix(b"\r\n") {
+                return Some(String::from_utf8_lossy(whole).into_owned());
+            }
+        }
+        assert!(
+            line.is_empty(),
+            "a line ended otherwise than by CRLF: {line:?}"
+        );
+        None
+    }
+}
+
+/// Shakes hands as the relay of these tests does, or fails as it is told.
+/// It keeps who it was asked for.
+#[derive(Default)]
+pub(crate) struct Veil {
+    pub(crate) fails: Option<HandshakeFailure>,
+    pub(crate) asked: Mutex<Vec<ServerName>>,
+}
+
+impl SecureTransport for Veil {
+    fn shake_hands(
+        &self,
+        mut connection: Box<dyn Connection>,
+        server: &ServerName,
+    ) -> Result<Box<dyn SecureStream>, HandshakeFailure> {
+        self.asked.lock().expect("the names").push(server.clone());
+        if let Some(failure) = self.fails {
+            return Err(failure);
+        }
+        let mut answer = [0; VEIL_ANSWER.len()];
+        let shaken = write!(connection, "{VEIL_HELLO}\r\n")
+            .and_then(|()| connection.read_exact(&mut answer));
+        shaken.map_err(|error| HandshakeFailure::Link(error.kind()))?;
+        if answer != VEIL_ANSWER {
+            return Err(HandshakeFailure::Refused);
+        }
+        Ok(Box::new(Veiled(connection)))
+    }
+}
+
+struct Veiled(Box<dyn Connection>);
+
+impl Read for Veiled {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.0.read(buffer)?;
+        buffer[..read].iter_mut().for_each(|byte| *byte ^= VEIL);
+        Ok(read)
+    }
+}
+
+impl Write for Veiled {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let veiled: Vec<u8> = bytes.iter().map(|byte| byte ^ VEIL).collect();
+        self.0.write(&veiled)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Connection for Veiled {
+    fn bound_waits(&mut self, deadline: Instant) {
+        self.0.bound_waits(deadline);
+    }
+}
+
+impl SecureStream for Veiled {}

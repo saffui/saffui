@@ -12,6 +12,7 @@ use crypto::adapters::random::ProviderRandom;
 use crypto::adapters::seal::EnvelopeSealer;
 use crypto::adapters::sealing_refused::RefusingSealer;
 use crypto::adapters::sign::JoseSigner;
+use crypto::adapters::tls::OpensslTransport;
 use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
 use deadpool_postgres::Pool;
 use outbound::mail::SmtpMailer;
@@ -34,7 +35,9 @@ use store::PgStorage;
 use store::relay::PgRelay;
 use time::OffsetDateTime;
 
-use crate::config::mail::MailSettings;
+use crate::config::database::RelayPlan;
+use crate::config::mail::{MailRoute, MailSettings};
+use crate::config::trust::TrustRoots;
 
 struct SystemClock;
 
@@ -70,6 +73,8 @@ pub(crate) enum WiringError {
     RootKey,
     #[error("the password hasher cannot be set up")]
     Hasher,
+    #[error("the TLS of the link to the mail relay cannot be set up")]
+    Transport,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -157,14 +162,34 @@ const RELAY_LINK_PATIENCE: Duration = Duration::from_secs(15);
 const _: () =
     assert!(RELAY_LINK_PATIENCE.as_secs() > 10 && 4 * RELAY_LINK_PATIENCE.as_secs() <= 60);
 
-/// Wires the relay. No connection is opened yet.
-pub(crate) fn wire_relay(link: ConnectionPlan, mail: Option<MailSettings>) -> WiredRelay {
-    WiredRelay {
+/// Wires the relay of a node that has one. No connection is opened yet: a
+/// mail relay that is down keeps no node from serving.
+pub(crate) fn wire_relay(
+    plan: RelayPlan,
+    mail: Option<MailSettings>,
+    roots: &TrustRoots,
+) -> Result<Option<WiredRelay>, WiringError> {
+    let link = match plan {
+        RelayPlan::Relay(link) => *link,
+        RelayPlan::Off => return Ok(None),
+    };
+    let mailer = mail.map(|mail| wire_mailer(mail, roots)).transpose()?;
+    Ok(Some(WiredRelay {
         outbox: Arc::new(PgRelay::new(link, RELAY_LINK_PATIENCE)),
-        mailer: mail.map(|mail| -> Arc<dyn Mailer> {
-            Arc::new(SmtpMailer::new(mail.relay, mail.from, mail.patience))
-        }),
-    }
+        mailer,
+    }))
+}
+
+fn wire_mailer(mail: MailSettings, roots: &TrustRoots) -> Result<Arc<dyn Mailer>, WiringError> {
+    let (from, patience) = (mail.from, mail.patience);
+    Ok(Arc::new(match mail.route {
+        MailRoute::Loopback(relay) => SmtpMailer::over_loopback(relay, from, patience),
+        MailRoute::Secured { relay, credentials } => {
+            let transport =
+                OpensslTransport::trusting(&roots.0).map_err(|_| WiringError::Transport)?;
+            SmtpMailer::over_tls(relay, Arc::new(transport), credentials, from, patience)
+        }
+    }))
 }
 
 /// What an operator is told when no security key is served.

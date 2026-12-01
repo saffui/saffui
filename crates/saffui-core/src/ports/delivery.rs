@@ -9,10 +9,11 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// The longest local part and the longest label (RFC 5321, section 4.5.3.1.1,
-/// and RFC 1035, section 2.3.4), and the longest address that fits a path.
+use super::transport::{HandshakeFailure, is_label};
+
+/// The longest local part (RFC 5321, section 4.5.3.1.1), and the longest
+/// address that fits a path.
 const LOCAL_PART_MAX_BYTES: usize = 64;
-const LABEL_MAX_BYTES: usize = 63;
 const ADDRESS_MAX_BYTES: usize = 254;
 
 /// An address mail is sent to or from: a dot-atom, an at sign, a domain of
@@ -32,20 +33,12 @@ impl MailAddress {
     pub fn parse(written: &str) -> Option<Self> {
         let (local, domain) = written.split_once('@')?;
         let atom = |part: &str| !part.is_empty() && part.bytes().all(is_atom_byte);
-        let label = |part: &str| {
-            (1..=LABEL_MAX_BYTES).contains(&part.len())
-                && !part.starts_with('-')
-                && !part.ends_with('-')
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        };
         let top = domain.rsplit('.').next().unwrap_or_default();
         let readable = written.len() <= ADDRESS_MAX_BYTES
             && local.len() <= LOCAL_PART_MAX_BYTES
             && local.split('.').all(atom)
             && domain.contains('.')
-            && domain.split('.').all(label)
+            && domain.split('.').all(is_label)
             && !top.bytes().all(|byte| byte.is_ascii_digit());
         readable.then(|| Self(written.to_owned()))
     }
@@ -95,12 +88,16 @@ impl fmt::Debug for Mail {
     }
 }
 
-/// The steps of a submission, in their order.
+/// The steps of a submission, in their order. TLS may also start after EHLO,
+/// which is then said again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryStep {
     Connection,
+    /// Until the other end proved who it is: STARTTLS, if any, and the handshake.
+    Upgrade,
     Greeting,
     Hello,
+    Authentication,
     Sender,
     Recipient,
     Data,
@@ -112,7 +109,12 @@ impl DeliveryStep {
     /// the one of the deployment, the same for all.
     fn precedes_the_message(self) -> bool {
         match self {
-            Self::Connection | Self::Greeting | Self::Hello | Self::Sender => true,
+            Self::Connection
+            | Self::Upgrade
+            | Self::Greeting
+            | Self::Hello
+            | Self::Authentication
+            | Self::Sender => true,
             Self::Recipient | Self::Data | Self::Message => false,
         }
     }
@@ -122,8 +124,10 @@ impl fmt::Display for DeliveryStep {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Connection => "the connection",
+            Self::Upgrade => "the start of TLS",
             Self::Greeting => "the greeting",
             Self::Hello => "EHLO",
+            Self::Authentication => "AUTH",
             Self::Sender => "MAIL FROM",
             Self::Recipient => "RCPT TO",
             Self::Data => "DATA",
@@ -147,6 +151,15 @@ pub enum DeliveryFailure {
     },
     #[error("the answer to {step} cannot be read")]
     Unreadable { step: DeliveryStep },
+    #[error("the relay offers no STARTTLS, and is told nothing in clear")]
+    TlsNotOffered,
+    #[error("the relay did not prove who it is: {0}")]
+    Handshake(HandshakeFailure),
+    #[error("the relay offers no way to authenticate that this node knows")]
+    MechanismNotOffered,
+    /// Told apart from any other refusal (RFC 4954, section 6, code 535).
+    #[error("the relay refused the credentials of this node")]
+    CredentialsRefused,
     #[error("the message cannot be written")]
     Unwritable,
     #[error("the message was not handed over to its end")]
@@ -177,6 +190,10 @@ impl DeliveryFailure {
             {
                 DeliveryVerdict::Outage
             }
+            Self::TlsNotOffered
+            | Self::Handshake(_)
+            | Self::MechanismNotOffered
+            | Self::CredentialsRefused => DeliveryVerdict::Outage,
             Self::Refused { .. } | Self::Unwritable => DeliveryVerdict::Final,
             Self::PutOff { .. } | Self::Link { .. } | Self::Unreadable { .. } | Self::Abandoned => {
                 DeliveryVerdict::Passing
@@ -206,6 +223,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{DeliveryFailure, DeliveryStep, DeliveryVerdict, Mail, MailAddress};
+    use crate::ports::transport::HandshakeFailure;
 
     #[test]
     fn an_address_is_a_dot_atom_at_a_domain_of_labels() {
@@ -322,14 +340,47 @@ mod tests {
     fn what_fails_before_the_message_is_named_is_the_fault_of_the_relay_whatever_it_answers() {
         for (step, told) in [
             (DeliveryStep::Connection, "the connection"),
+            (DeliveryStep::Upgrade, "the start of TLS"),
             (DeliveryStep::Greeting, "the greeting"),
             (DeliveryStep::Hello, "EHLO"),
+            (DeliveryStep::Authentication, "AUTH"),
             (DeliveryStep::Sender, "MAIL FROM"),
         ] {
             assert_eq!(step.to_string(), told);
             for failure in list_failures_at(step) {
                 assert_eq!(failure.judge(), DeliveryVerdict::Outage, "{failure}");
             }
+        }
+    }
+
+    /// The code of a person is not spent on what the operator must mend.
+    #[test]
+    fn a_relay_that_does_not_prove_itself_or_takes_no_credentials_is_at_fault_and_says_why() {
+        for (failure, told) in [
+            (DeliveryFailure::TlsNotOffered, "offers no STARTTLS"),
+            (
+                DeliveryFailure::Handshake(HandshakeFailure::Untrusted),
+                "no authority this node trusts",
+            ),
+            (
+                DeliveryFailure::Handshake(HandshakeFailure::AnotherName),
+                "its certificate is for another name",
+            ),
+            (
+                DeliveryFailure::Handshake(HandshakeFailure::Version),
+                "no version of TLS this node accepts",
+            ),
+            (
+                DeliveryFailure::MechanismNotOffered,
+                "no way to authenticate that this node knows",
+            ),
+            (
+                DeliveryFailure::CredentialsRefused,
+                "refused the credentials",
+            ),
+        ] {
+            assert_eq!(failure.judge(), DeliveryVerdict::Outage, "{failure}");
+            assert!(failure.to_string().contains(told), "{failure}");
         }
     }
 

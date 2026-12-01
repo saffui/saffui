@@ -84,12 +84,30 @@ impl fmt::Display for Place {
 }
 
 /// Why a reference cannot be followed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ReferenceFailure {
+    #[error("the reference must start with file:// or env://")]
     UnknownScheme,
+    #[error("{0} is not set")]
     VariableNotSet(Place),
+    #[error("{0} cannot be read")]
     FileUnreadable(Place),
+    #[error("{0} is readable by others than its owner")]
     FileExposed(Place),
+}
+
+impl ReferenceFailure {
+    /// The same, without the name of the variable: a secret that was written
+    /// in place of one may read as a name.
+    pub(crate) fn keep_variable_untold(self) -> Self {
+        match self {
+            Self::VariableNotSet(place) => Self::VariableNotSet(Place {
+                told: None,
+                ..place
+            }),
+            Self::UnknownScheme | Self::FileUnreadable(_) | Self::FileExposed(_) => self,
+        }
+    }
 }
 
 /// Follows a reference, `env://NAME` or `file:///path`, to what it names.

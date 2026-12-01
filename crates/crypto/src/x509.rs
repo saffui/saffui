@@ -417,6 +417,20 @@ pub fn is_authority(der: &[u8]) -> bool {
     flags & openssl_sys::EXFLAG_CA != 0 && flags & openssl_sys::EXFLAG_INVALID == 0
 }
 
+/// Whether a certificate was issued by itself, as a root is: the name of its
+/// issuer is its own, and its signature holds under its own key. False for
+/// bytes that are none.
+pub fn is_self_signed(der: &[u8]) -> bool {
+    let Ok(certificate) = X509::from_der(der) else {
+        return false;
+    };
+    let named = certificate
+        .issuer_name()
+        .try_cmp(certificate.subject_name())
+        .is_ok_and(|order| order == Ordering::Equal);
+    named && signs_itself(&certificate)
+}
+
 /// The subject key identifier a certificate states: how a certificate issued
 /// under it names it (RFC 5280 §4.2.1.2), and how a verifier asks a wallet for
 /// credentials under that authority. Nothing when it states none.
@@ -787,9 +801,9 @@ mod tests {
     use super::{
         CertificateFacts, CertifiedKey, Certifying, ChainedCertificate, Issuance, RequestedSubject,
         RevocationPoints, TakenChain, Unanchored, Untaken, certify_key, encode_der, is_authority,
-        issue_authority_certificate, issue_certificate, public_key_of, read_certificate_facts,
-        read_chained_certificate, request_certificate, subject_key_identifier,
-        take_certificate_chain, verify_chain,
+        is_self_signed, issue_authority_certificate, issue_certificate, public_key_of,
+        read_certificate_facts, read_chained_certificate, request_certificate,
+        subject_key_identifier, take_certificate_chain, verify_chain,
     };
     use crate::provider::{PrivateKey, PublicKey};
     use openssl::asn1::{Asn1Time, Asn1TimeRef};
@@ -877,6 +891,38 @@ mod tests {
         let plain = issue_certificate(&issuance).expect("a certificate");
         assert!(!is_authority(&plain));
         assert_eq!(subject_key_identifier(&plain), None);
+    }
+
+    /// A root is issued by itself, in its name and by its key: neither alone
+    /// makes one.
+    #[test]
+    fn a_certificate_is_self_signed_by_its_name_and_by_its_key() {
+        let keys = [rsa_key(2048), rsa_key(2048)].map(|key| {
+            (
+                PrivateKey::from_der(key.private_key_to_der().expect("PKCS#8")),
+                PublicKey::from_der(key.public_key_to_der().expect("SPKI")),
+            )
+        });
+        let [(issuer_key, own), (_, other)] = &keys;
+        for (subject_key, issuer_name, expected) in [
+            (own, "Authority", true),
+            (own, "Another", false),
+            (other, "Authority", false),
+            (other, "Another", false),
+        ] {
+            let der = issue_authority_certificate(&Issuance {
+                subject_key,
+                subject_name: "Authority",
+                issuer_key,
+                issuer_name,
+                serial: &[1],
+                not_before: 1_789_372_800,
+                not_after: 2_104_992_000,
+            });
+            let der = der.expect("a certificate");
+            assert_eq!(is_self_signed(&der), expected, "{issuer_name}");
+        }
+        assert!(!is_self_signed(b"not a certificate"));
     }
 
     /// A certificate is issued for the subject's key under the issuer's RSA key with

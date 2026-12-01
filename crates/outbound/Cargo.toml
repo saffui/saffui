@@ -10,7 +10,8 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-# The body of a message and an encoded word of its subject (RFC 2045, RFC 2047).
+# The body of a message and an encoded word of its subject (RFC 2045, RFC 2047),
+# and what is told to authenticate (RFC 4954).
 base64.workspace = true
 saffui-core.workspace = true
 thiserror.workspace = true

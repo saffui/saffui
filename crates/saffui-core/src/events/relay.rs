@@ -928,8 +928,10 @@ mod tests {
     fn a_relay_that_does_not_answer_ends_the_pass_and_costs_no_message_an_attempt() {
         let steps = [
             DeliveryStep::Connection,
+            DeliveryStep::Upgrade,
             DeliveryStep::Greeting,
             DeliveryStep::Hello,
+            DeliveryStep::Authentication,
             DeliveryStep::Sender,
         ];
         for step in steps {

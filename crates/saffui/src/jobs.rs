@@ -30,6 +30,19 @@ const RETENTION_BUDGET: Duration = Duration::from_mins(1);
 /// until its attempts are spent.
 const RELAY_RESTS: RangeInclusive<Duration> = Duration::from_secs(3)..=Duration::from_secs(5);
 
+/// How many times its rest a node waits at most after a pass that met a mail
+/// relay which did not take what it was handed. Each such pass doubles it,
+/// until the relay settles a message: a hosted one is not hammered with a
+/// password it refuses, and one that is back is found in a minute of rest.
+const LONGEST_STRETCH: u32 = 12;
+const LONGEST_RELAY_REST: Duration = RELAY_RESTS.end().saturating_mul(LONGEST_STRETCH);
+
+/// How long after the last of them such passes are forgotten: none of the
+/// codes it was handed is of use by then. A pass that found nothing due says
+/// nothing of the relay: another node may have sent it all.
+const OUTAGES_LIFETIME: Duration = EMAIL_CODE_LIFETIME.unsigned_abs();
+const _: () = assert!(OUTAGES_LIFETIME.as_secs() >= 10 * LONGEST_RELAY_REST.as_secs());
+
 /// How long a pass of the relay goes on claiming. What expired is removed
 /// between two passes: a mail relay that is slow on each message keeps it
 /// there no longer than that, and the message claimed last.
@@ -115,6 +128,7 @@ fn start_relay_resting(
     let random = Arc::clone(&app.random);
     actix_rt::spawn(async move {
         let mut parts = Parts::default();
+        let mut outages = Outages::default();
         while !stopping.load(Ordering::Relaxed) {
             let (app, outbox, mailer) = (app.clone(), Arc::clone(&outbox), mailer.clone());
             let raised = Arc::clone(&stopping);
@@ -149,8 +163,12 @@ fn start_relay_resting(
                 Ok(Err(failure)) => error!(code = failure.code.slug(), "relay pass failed"),
                 Err(_) => error!("relay pass panicked"),
             }
-            if !matches!(&passed, Ok(Ok(report)) if is_followed_at_once(report)) {
+            let report = passed.as_ref().ok().and_then(|passed| passed.as_ref().ok());
+            outages = count_outages(outages, report, Instant::now());
+            if !report.is_some_and(is_followed_at_once) {
                 let rest = draw_rest(random.as_ref(), &rests);
+                let end = report.map(|report| report.end);
+                let rest = stretch_rest(rest, end, outages.passes);
                 wait_unless_stopping(rest, &stopping).await;
             }
         }
@@ -161,8 +179,61 @@ fn start_relay_resting(
 /// a pass claims. Not after one that only gave messages back, or removed
 /// what expired, for a node that opens none would go round without a rest.
 fn is_followed_at_once(report: &RelayReport) -> bool {
-    let settled = report.sent + report.delayed + report.given_up;
-    report.end == PassEnd::MessagesSpent && settled > 0
+    report.end == PassEnd::MessagesSpent && has_settled_messages(report)
+}
+
+/// Whether a message was settled: sent, put off or given up.
+fn has_settled_messages(report: &RelayReport) -> bool {
+    report.sent + report.delayed + report.given_up > 0
+}
+
+/// The passes that met a mail relay which did not take what it was handed,
+/// since it last settled a message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Outages {
+    passes: u32,
+    last: Option<Instant>,
+}
+
+/// Counts a pass that ended `now`, with a report unless it failed or panicked.
+fn count_outages(before: Outages, report: Option<&RelayReport>, now: Instant) -> Outages {
+    let forgotten = before
+        .last
+        .is_some_and(|last| now.saturating_duration_since(last) >= OUTAGES_LIFETIME);
+    let known = if forgotten || report.is_some_and(has_settled_messages) {
+        Outages::default()
+    } else {
+        before
+    };
+    match report.map(|report| report.end) {
+        Some(PassEnd::RelayDown) => Outages {
+            passes: known.passes.saturating_add(1),
+            last: Some(now),
+        },
+        Some(
+            PassEnd::NothingDue
+            | PassEnd::MessagesSpent
+            | PassEnd::BudgetSpent
+            | PassEnd::NodeStopping,
+        )
+        | None => known,
+    }
+}
+
+/// How long to rest after a pass that ended so, or that failed, after as many
+/// that met no mail relay. One that failed may have met it too.
+fn stretch_rest(rest: Duration, end: Option<PassEnd>, outages: u32) -> Duration {
+    match end {
+        Some(PassEnd::RelayDown) | None => {
+            rest.saturating_mul(2_u32.saturating_pow(outages).min(LONGEST_STRETCH))
+        }
+        Some(
+            PassEnd::NothingDue
+            | PassEnd::MessagesSpent
+            | PassEnd::BudgetSpent
+            | PassEnd::NodeStopping,
+        ) => rest,
+    }
 }
 
 /// Draws how long to rest between two bounds, each length as likely as any
@@ -245,8 +316,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        RELAY_RESTS, draw_rest, is_followed_at_once, start_relay_resting, start_retention_every,
-        wait_for_relay,
+        LONGEST_STRETCH, Outages, RELAY_RESTS, count_outages, draw_rest, is_followed_at_once,
+        start_relay_resting, start_retention_every, stretch_rest, wait_for_relay,
     };
 
     /// A work whose first pass panics, and whose others take `pass`.
@@ -419,13 +490,7 @@ mod tests {
         fn over(app: &App, outbox: &Arc<MemoryStorage>) -> Self {
             Self {
                 app: app.clone(),
-                relay: Arc::new(Counted {
-                    outbox: Arc::clone(outbox),
-                    opens: true,
-                    starts: Mutex::default(),
-                    settled: Mutex::default(),
-                    removed: AtomicUsize::new(0),
-                }),
+                relay: Arc::new(Counted::over(outbox)),
                 mailer: Arc::default(),
                 stopping: Arc::default(),
             }
@@ -433,17 +498,25 @@ mod tests {
 
         /// One whose keys are the wrong ones.
         fn blind_over(app: &App, outbox: &Arc<MemoryStorage>) -> Self {
-            let node = Self::over(app, outbox);
             let relay = Counted {
-                outbox: Arc::clone(outbox),
                 opens: false,
-                starts: Mutex::default(),
-                settled: Mutex::default(),
-                removed: AtomicUsize::new(0),
+                ..Counted::over(outbox)
             };
             Self {
                 relay: Arc::new(relay),
-                ..node
+                ..Self::over(app, outbox)
+            }
+        }
+
+        /// One whose third pass fails, and whose fourth panics.
+        fn broken_over(app: &App, outbox: &Arc<MemoryStorage>) -> Self {
+            let relay = Counted {
+                breaks: true,
+                ..Counted::over(outbox)
+            };
+            Self {
+                relay: Arc::new(relay),
+                ..Self::over(app, outbox)
             }
         }
 
@@ -585,13 +658,27 @@ mod tests {
     }
 
     /// A relay over an outbox that says when each pass started and each
-    /// message was settled, and opens none if a test has it.
+    /// message was settled, and opens none or breaks if a test has it.
     struct Counted {
         outbox: Arc<MemoryStorage>,
         opens: bool,
+        breaks: bool,
         starts: Mutex<Vec<Instant>>,
         settled: Mutex<Vec<Instant>>,
         removed: AtomicUsize,
+    }
+
+    impl Counted {
+        fn over(outbox: &Arc<MemoryStorage>) -> Self {
+            Self {
+                outbox: Arc::clone(outbox),
+                opens: true,
+                breaks: false,
+                starts: Mutex::default(),
+                settled: Mutex::default(),
+                removed: AtomicUsize::new(0),
+            }
+        }
     }
 
     #[async_trait]
@@ -617,7 +704,16 @@ mod tests {
             &self,
             most: u32,
         ) -> Result<Vec<ExpiredMessage>, StorageError> {
-            self.starts.lock().expect("the starts").push(Instant::now());
+            let pass = {
+                let mut starts = self.starts.lock().expect("the starts");
+                starts.push(Instant::now());
+                starts.len()
+            };
+            match pass {
+                3 if self.breaks => return Err(StorageError::Failed),
+                4 if self.breaks => panic!("a pass that panics"),
+                _ => {}
+            }
             let removed = self.outbox.remove_expired_messages(most).await?;
             self.removed.fetch_add(removed.len(), Ordering::Relaxed);
             Ok(removed)
@@ -804,8 +900,194 @@ mod tests {
         }
     }
 
-    /// Two nodes over one outbox, both alive: what the one gives back, the
-    /// other sends, in the next pass it makes.
+    const DOWN: RelayReport = RelayReport {
+        sent: 0,
+        delayed: 0,
+        given_back: 1,
+        given_up: 0,
+        expired: 0,
+        lost: 0,
+        end: PassEnd::RelayDown,
+    };
+
+    #[test]
+    fn the_rest_doubles_after_each_pass_that_meets_no_mail_relay_until_it_is_a_minute() {
+        let now = Instant::now();
+        let mut outages = Outages::default();
+        for (shortest, longest) in [(6, 10), (12, 20), (24, 40), (36, 60), (36, 60)] {
+            outages = count_outages(outages, Some(&DOWN), now);
+            for (rest, expected) in [
+                (RELAY_RESTS.start(), shortest),
+                (RELAY_RESTS.end(), longest),
+            ] {
+                // One that failed may have met the relay too.
+                for end in [Some(PassEnd::RelayDown), None] {
+                    let stretched = stretch_rest(*rest, end, outages.passes);
+                    assert_eq!(stretched, Duration::from_secs(expected), "{outages:?}");
+                }
+            }
+        }
+        let stretched = stretch_rest(*RELAY_RESTS.end(), Some(PassEnd::RelayDown), u32::MAX);
+        assert_eq!(stretched, Duration::from_mins(1), "however long it lasts");
+        let rest = stretch_rest(*RELAY_RESTS.start(), None, 0);
+        assert_eq!(rest, *RELAY_RESTS.start(), "nothing says the relay is down");
+    }
+
+    #[test]
+    fn a_message_the_relay_settles_puts_the_rest_back_to_what_it_was_and_nothing_else_does() {
+        let now = Instant::now();
+        let met_before = |passes| Outages {
+            passes,
+            last: Some(now),
+        };
+        let count =
+            |passes, report: Option<&RelayReport>| count_outages(met_before(passes), report, now);
+        assert_eq!(count(0, Some(&DOWN)), met_before(1));
+        assert_eq!(count(4, Some(&DOWN)), met_before(5));
+        assert_eq!(count(4, None), met_before(4), "one that failed");
+        let unsettled = RelayReport {
+            given_back: 1,
+            expired: 1,
+            lost: 1,
+            ..DOWN
+        };
+        assert_eq!(count(4, Some(&unsettled)), met_before(5));
+        for end in [
+            PassEnd::NothingDue,
+            PassEnd::MessagesSpent,
+            PassEnd::BudgetSpent,
+            PassEnd::NodeStopping,
+        ] {
+            let unsettled = RelayReport { end, ..unsettled };
+            assert_eq!(count(4, Some(&unsettled)), met_before(4), "{end:?}");
+            for settled in [
+                RelayReport {
+                    sent: 1,
+                    ..unsettled
+                },
+                RelayReport {
+                    delayed: 1,
+                    ..unsettled
+                },
+                RelayReport {
+                    given_up: 1,
+                    ..unsettled
+                },
+            ] {
+                assert_eq!(count(4, Some(&settled)), Outages::default(), "{settled:?}");
+                let then_down = RelayReport {
+                    end: PassEnd::RelayDown,
+                    ..settled
+                };
+                assert_eq!(count(4, Some(&then_down)), met_before(1));
+            }
+            // Whatever came before, it rests as it always does.
+            for rest in [*RELAY_RESTS.start(), *RELAY_RESTS.end()] {
+                assert_eq!(stretch_rest(rest, Some(end), 4), rest, "{end:?}");
+            }
+        }
+    }
+
+    /// A pass that finds nothing does not say that the relay is back: of two
+    /// nodes, one may be refused each time the other sent it all.
+    #[test]
+    fn the_passes_that_met_no_mail_relay_are_forgotten_ten_minutes_after_the_last() {
+        let last = Instant::now();
+        let before = Outages {
+            passes: 4,
+            last: Some(last),
+        };
+        let after = |seconds| last + Duration::from_secs(seconds);
+        let nothing = RelayReport::default();
+        for report in [Some(&nothing), None] {
+            for soon in [0, 60, 599] {
+                assert_eq!(count_outages(before, report, after(soon)), before);
+            }
+            for late in [600, 3_600] {
+                let counted = count_outages(before, report, after(late));
+                assert_eq!(counted, Outages::default());
+            }
+        }
+        for (seconds, passes) in [(599, 5), (600, 1)] {
+            let counted = count_outages(before, Some(&DOWN), after(seconds));
+            let last = Some(after(seconds));
+            assert_eq!(counted, Outages { passes, last });
+        }
+    }
+
+    #[test]
+    fn a_node_whose_mail_relay_is_down_leaves_it_alone_longer_after_each_pass() {
+        actix_rt::System::new().block_on(async {
+            let (app, outbox) = MemoryStorage::wire();
+            let scope = create_realm(&app, "acme").await;
+            enqueue(&app, scope, "ada@example.org", 1).await;
+            let node = Node::over(&app, &outbox);
+            let period = Duration::from_millis(20);
+
+            node.start_with(Arc::new(Down), period);
+            wait_until(|| node.count_passes() > 5).await;
+
+            let starts = node.relay.starts.lock().expect("the starts");
+            for (pair, times) in starts.windows(2).zip([2, 4, 8, 12, 12]) {
+                let rested = pair[1] - pair[0];
+                assert!(rested >= period * times, "{times}: {rested:?}");
+            }
+        });
+    }
+
+    /// Nothing says that it did not meet the relay too, nor that it is back.
+    #[test]
+    fn a_pass_that_fails_or_panics_while_the_mail_relay_is_down_rests_as_the_one_before() {
+        actix_rt::System::new().block_on(async {
+            let (app, outbox) = MemoryStorage::wire();
+            let scope = create_realm(&app, "acme").await;
+            enqueue(&app, scope, "ada@example.org", 1).await;
+            let node = Node::broken_over(&app, &outbox);
+            let period = Duration::from_millis(20);
+
+            node.start_with(Arc::new(Down), period);
+            wait_until(|| node.count_passes() > 5).await;
+
+            let starts = node.relay.starts.lock().expect("the starts");
+            for (pair, times) in starts.windows(2).zip([2, 4, 4, 4, 8]) {
+                let rested = pair[1] - pair[0];
+                assert!(rested >= period * times, "{times}: {rested:?}");
+            }
+        });
+    }
+
+    /// Full, the pass that sends is followed at once by another: it puts the
+    /// rest back all the same.
+    #[test]
+    fn a_node_whose_mail_relay_is_back_rests_from_then_on_as_if_it_never_was_down() {
+        actix_rt::System::new().block_on(async {
+            let (app, outbox) = MemoryStorage::wire();
+            let scope = create_realm(&app, "acme").await;
+            enqueue(&app, scope, "ada@example.org", 101).await;
+            let node = Node::over(&app, &outbox);
+            let down = Err(DeliveryFailure::Link {
+                step: DeliveryStep::Connection,
+                kind: std::io::ErrorKind::ConnectionRefused,
+            });
+            let answers = [vec![down; 3], vec![Ok(()); 100], vec![down]].concat();
+            for answer in answers {
+                node.mailer.answer_next(answer);
+            }
+            let period = Duration::from_millis(200);
+
+            node.start(period);
+            // Three that meet nobody, the full one, one that meets nobody.
+            wait_until(|| node.count_passes() > 5).await;
+
+            let starts = node.relay.starts.lock().expect("the starts");
+            assert!(starts[3] - starts[2] >= period * 8, "the third doubled");
+            let rested = starts[5] - starts[4];
+            assert!(rested >= period * 2 && rested < period * 11, "{rested:?}");
+        });
+    }
+
+    /// Two nodes over one outbox, both alive, and both passing for as long as
+    /// the one sends: what the other gives back, it sends in its next pass.
     #[test]
     fn a_node_that_cannot_send_keeps_no_message_from_one_that_can() {
         actix_rt::System::new().block_on(async {
@@ -819,21 +1101,26 @@ mod tests {
                 } else {
                     Node::over(&app, &outbox)
                 };
-                // The one that cannot send passes first, and as often.
+                // The one that cannot send passes first, and as often: its
+                // rest is that of the other once it is as long as it gets.
                 enqueue(&app, scope, "ada@example.org", 1).await;
                 if blind {
                     unable.start(period);
                 } else {
-                    unable.start_with(Arc::new(Down), period);
+                    unable.start_with(Arc::new(Down), period / LONGEST_STRETCH);
                 }
                 wait_until(|| unable.count_settled() > 0).await;
                 able.start(period);
 
-                for message in 1..=10 {
+                let met_alone = unable.count_settled();
+                let mut sent = 0;
+                while sent < 10 || unable.count_settled() < met_alone + 5 {
+                    sent += 1;
                     let passes = able.count_passes();
-                    wait_until(|| able.count_sent() == message).await;
+                    wait_until(|| able.count_sent() == sent).await;
                     let passes = able.count_passes() - passes;
-                    assert!(passes <= 3, "message {message}: {passes} passes");
+                    assert!(passes <= 3, "message {sent}: {passes} passes");
+                    assert!(sent < 200, "{blind}: the two hardly ever meet");
                     enqueue(&app, scope, "ada@example.org", 1).await;
                 }
 

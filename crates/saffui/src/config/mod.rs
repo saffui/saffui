@@ -7,3 +7,4 @@ pub(crate) mod origin;
 pub(crate) mod proxy;
 pub(crate) mod serving;
 pub(crate) mod throttle;
+pub(crate) mod trust;

@@ -3182,6 +3182,157 @@
           }
         ]
       }
+    },
+    "/admin/v1/realms/{realm}/webhooks": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "list_webhooks",
+        "responses": {
+          "200": {
+            "description": "Every webhook of the realm, twenty at most, the oldest first: never their URLs nor their secrets.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Items_WebhookView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "egress:write"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "description": "Creates a webhook. It requires `audit:read` beside `egress:write`: a webhook asks for what the audit chain of the realm holds.",
+        "operationId": "create_webhook",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewWebhook"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The webhook, and its secret shown this once. Nothing is sent to it yet.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedWebhook"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/ContentTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "egress:write",
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/admin/v1/realms/{realm}/webhooks/{webhook}": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "webhook",
+          "in": "path",
+          "description": "The identifier of a webhook.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "delete_webhook",
+        "responses": {
+          "204": {
+            "description": "The webhook is deleted."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "egress:write"
+            ]
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -3405,6 +3556,27 @@
         ],
         "description": "An initial access token that was just made, with the one showing of it."
       },
+      "CreatedWebhook": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/WebhookView"
+          },
+          {
+            "type": "object",
+            "required": [
+              "secret"
+            ],
+            "properties": {
+              "secret": {
+                "type": "string",
+                "format": "password",
+                "description": "`whsec_`, then 32 bytes in base64 with their padding."
+              }
+            }
+          }
+        ],
+        "description": "A webhook that was just created, with the one showing of its secret."
+      },
       "GrantTerms": {
         "type": "object",
         "description": "How long a grant or a membership stands, and why. Instants are written in\nRFC 3339. Left out, it starts now and stands until it is taken away.",
@@ -3624,6 +3796,21 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/PolicyView"
+            }
+          }
+        }
+      },
+      "Items_WebhookView": {
+        "type": "object",
+        "description": "A list a bound on writes keeps short: every item, as many at most as the\nbound of the list, never cut and never paged.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WebhookView"
             }
           }
         }
@@ -4093,6 +4280,28 @@
           },
           "username": {
             "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "NewWebhook": {
+        "type": "object",
+        "description": "A webhook to create. Its URL is used as it was written: its path, if any,\nstarts with a slash, and no segment of it is one or two dots, even escaped.",
+        "required": [
+          "url",
+          "kinds"
+        ],
+        "properties": {
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The kinds of events it asks for, at least one, each by its exact name\nand once: `docs/admin-api.md` tells what each is."
+          },
+          "url": {
+            "type": "string",
+            "description": "An https URL of at most 2000 characters, without a user or a fragment, to a public name\nor address (IPv4 in decimals, IPv6 in brackets), path and query as in RFC 3986."
           }
         },
         "additionalProperties": false
@@ -4626,6 +4835,41 @@
           }
         }
       },
+      "WebhookView": {
+        "type": "object",
+        "description": "A webhook as an administrator sees it: neither its URL, which often\ncarries a token of its own, nor its secret.",
+        "required": [
+          "id",
+          "host",
+          "kinds",
+          "created_at",
+          "created_by"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": "string",
+            "description": "The client of the administration plane that made it."
+          },
+          "host": {
+            "type": "string",
+            "description": "Where its URL leads: a name in lower case or an address, with the\nport when it is not 443."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The kinds of events it is to be sent, by name, sorted."
+          }
+        }
+      },
       "WrittenRelationSchema": {
         "type": "object",
         "description": "A schema of relations just written: its types, and how many relations\nwent with it.",
@@ -4734,7 +4978,7 @@
       "admin_token": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An access token the realm issued to one of its clients for the client itself, never in a person's name, with the scope `admin` and the realm as its only audience. The role an operation names is the capability the client must hold."
+        "description": "An access token the realm issued to one of its clients for the client itself, never in a person's name, with the scope `admin` and the realm as its only audience. Each role an operation names is a capability the client must hold."
       }
     }
   }

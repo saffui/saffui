@@ -10,6 +10,10 @@ use super::{describe_admin_api, locate_description};
 
 type Reread = fn(Value) -> Result<Value, serde_json::Error>;
 
+/// The operations that ask for a second capability beside the one of their
+/// route: no other does.
+const SECOND_CAPABILITY: [&str; 1] = ["create_webhook"];
+
 /// Each type of the contract, read from JSON and written back.
 macro_rules! list_types {
     ($($name:ident),* $(,)?) => {
@@ -27,6 +31,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     ConsentView,
     CreatedClient,
     CreatedInitialToken,
+    CreatedWebhook,
     GrantTerms,
     GrantView,
     GroupView,
@@ -46,6 +51,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     NewRelationSchema,
     NewRole,
     NewUser,
+    NewWebhook,
     PolicyView,
     Problem,
     ProblemWithFaults,
@@ -56,6 +62,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     RotatedSecret,
     SchemaFaultView,
     UserView,
+    WebhookView,
     WrittenRelationSchema,
 ];
 
@@ -251,7 +258,7 @@ fn the_committed_description_is_the_one_this_tool_writes() {
 }
 
 #[test]
-fn the_description_is_openapi_3_1_and_each_operation_has_its_own_identifier_and_one_capability() {
+fn the_description_is_openapi_3_1_and_each_operation_has_its_own_identifier_and_its_capabilities() {
     let description = read_description();
     let operations = list_operations(&description);
 
@@ -278,9 +285,14 @@ fn the_description_is_openapi_3_1_and_each_operation_has_its_own_identifier_and_
             }
             _ => None,
         };
+        let expected = if identifier.is_some_and(|it| SECOND_CAPABILITY.contains(&it)) {
+            2
+        } else {
+            1
+        };
         assert!(
-            matches!(capability, Some([Value::String(_)])),
-            "{method} {path} does not ask the token for one capability: {security}"
+            capability.is_some_and(|it| it.len() == expected && it.iter().all(Value::is_string)),
+            "{method} {path} does not ask the token for what it requires: {security}"
         );
     }
 }
@@ -501,7 +513,7 @@ fn an_instant_and_a_secret_are_told_by_their_format() {
         .expect("schemas");
     let instants =
         name_all("created_at expires_at granted_at until valid_from valid_until written_at");
-    let secrets = name_all("client_secret initial_access_token password");
+    let secrets = name_all("client_secret initial_access_token password secret");
     let (mut told, mut hidden) = (0, 0);
 
     for (name, schema) in schemas {
@@ -638,20 +650,20 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         name_all(
             "add_group_member add_mapper change_client_auth_method create_policy create_role \
              delete_group delete_guard delete_initial_token delete_policy delete_relation \
-             delete_role end_registration grant_group_role grant_user_role list_mappers \
-             list_policies list_user_consents list_user_roles read_client read_user_attributes \
-             remove_authenticator remove_group_member remove_key remove_mapper \
-             remove_user_security_keys replace_user_attributes resume_person_codes \
-             revoke_group_role revoke_user_role rotate_client_secret unlock_user \
-             withdraw_user_consent write_guard"
+             delete_role delete_webhook end_registration grant_group_role grant_user_role \
+             list_mappers list_policies list_user_consents list_user_roles read_client \
+             read_user_attributes remove_authenticator remove_group_member remove_key \
+             remove_mapper remove_user_security_keys replace_user_attributes \
+             resume_person_codes revoke_group_role revoke_user_role rotate_client_secret \
+             unlock_user withdraw_user_consent write_guard"
         )
     );
     assert_eq!(
         list_answering(&description, "409"),
         name_all(
             "add_mapper create_client create_group create_initial_token create_policy \
-             create_role create_user delete_group delete_role list_user_roles remove_key \
-             rotate_client_secret rotate_key write_schema"
+             create_role create_user create_webhook delete_group delete_role list_user_roles \
+             remove_key rotate_client_secret rotate_key write_schema"
         )
     );
     // These read neither a body, nor a query string, nor a value that the
@@ -662,11 +674,11 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
             .collect::<BTreeSet<_>>(),
         name_all(
             "delete_group delete_guard delete_initial_token delete_policy delete_relation \
-             delete_role end_registration read_client read_realm read_schema read_settings \
-             read_user_attributes remove_authenticator remove_group_member remove_key \
-             remove_mapper remove_user_security_keys resume_person_codes revoke_group_role \
-             revoke_user_role rotate_client_secret unlock_user verify_audit_chain \
-             withdraw_user_consent"
+             delete_role delete_webhook end_registration read_client read_realm read_schema \
+             read_settings read_user_attributes remove_authenticator remove_group_member \
+             remove_key remove_mapper remove_user_security_keys resume_person_codes \
+             revoke_group_role revoke_user_role rotate_client_secret unlock_user \
+             verify_audit_chain withdraw_user_consent"
         )
     );
     assert_eq!(

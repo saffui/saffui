@@ -8,6 +8,7 @@ pub mod claims;
 pub mod clients;
 pub mod consent;
 pub mod directory;
+pub mod egress;
 pub mod error;
 pub mod events;
 pub mod ids;

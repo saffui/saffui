@@ -85,6 +85,28 @@ impl Passage for AgedOutbox<'_> {
     }
 }
 
+/// Every webhook is moved back, as [`AgedOutbox`] moves what waits: the
+/// database writes the instant of one itself.
+pub struct AgedWebhooks<'a>(pub &'a TestDatabase);
+
+#[async_trait::async_trait]
+impl Passage for AgedWebhooks<'_> {
+    async fn let_pass(&self, time: time::Duration) {
+        connect(self.0, "saffui_owner")
+            .await
+            .batch_execute(&format!(
+                "BEGIN;
+                 ALTER TABLE webhooks NO FORCE ROW LEVEL SECURITY;
+                 UPDATE webhooks SET created_at = created_at - make_interval(secs => {});
+                 ALTER TABLE webhooks FORCE ROW LEVEL SECURITY;
+                 COMMIT;",
+                time.as_seconds_f64()
+            ))
+            .await
+            .expect("webhooks opened before");
+    }
+}
+
 /// The tables retention reads and removes the rows of, whole.
 pub const PURGED_TABLES: &str = "authorization_requests, authorization_codes, refresh_tokens, session_clients, sessions, \
      known_browsers, login_failures, security_key_enrollments, email_challenges, \

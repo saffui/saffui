@@ -29,7 +29,10 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Starts `serve` with these settings, and returns its exit code and what
 /// it wrote, for a node that refuses before it serves.
-fn refuse_to_serve(database: &TestDatabase, settings: &[(&str, &str)]) -> (Option<i32>, String) {
+pub(crate) fn refuse_to_serve(
+    database: &TestDatabase,
+    settings: &[(&str, &str)],
+) -> (Option<i32>, String) {
     let mut command = support::saffui_command();
     command
         .args([

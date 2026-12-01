@@ -1,0 +1,673 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::json;
+use time::OffsetDateTime;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::kinds::read_kinds;
+use super::target::Destination;
+use super::{MOST_WEBHOOKS, NewWebhook, Webhook, WebhookTarget, locate_target};
+use crate::app::App;
+use crate::audit::EventKind;
+use crate::audit::append::record_event;
+use crate::authz::admin::AdminCaller;
+use crate::authz::capability::{Capability, check_capabilities_held};
+use crate::authz::roles::describe_actor;
+use crate::egress::admits_host;
+use crate::error::{ErrorCode, Failure};
+use crate::ids::mint_id;
+use crate::ports::storage::UnitOfWork;
+use crate::secret::Secret;
+use crate::tenancy::RealmScope;
+
+/// How many times a creation aims at a place, while others take the one it
+/// aimed at.
+const MOST_TRIES: u32 = 64;
+
+/// What a secret starts with, so that whoever finds one knows what it is.
+const SECRET_PREFIX: &str = "whsec_";
+
+/// Draws the secret of a webhook, 256 bits in base64 after its prefix.
+fn draw_secret(app: &App) -> Result<Secret, Failure> {
+    let mut drawn = Zeroizing::new([0_u8; 32]);
+    app.random
+        .fill(&mut drawn[..])
+        .map_err(|_| Failure::new(ErrorCode::RandomUnavailable))?;
+    let mut written = SECRET_PREFIX.to_owned();
+    STANDARD.encode_string(&drawn[..], &mut written);
+    Ok(Secret::new(written.into_bytes()))
+}
+
+/// Seals the target of a webhook for its row, under the data key of the realm.
+async fn seal_target(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    webhook: Uuid,
+    target: &WebhookTarget<'_>,
+) -> Result<Vec<u8>, Failure> {
+    let unavailable = |detail: &str| Failure::with_detail(ErrorCode::CryptoUnavailable, detail);
+    let scope = work.scope();
+    let data_key = work
+        .read_data_key()
+        .await?
+        .ok_or_else(|| unavailable("the realm has no data key"))?;
+    let place = locate_target(scope.tenant().as_uuid(), scope.realm().as_uuid(), webhook);
+    let written = serde_json::to_vec(target).map(Secret::new).map_err(|_| {
+        Failure::with_detail(ErrorCode::Internal, "a target that cannot be written")
+    })?;
+    app.sealer
+        .seal(&data_key, &place, &written)
+        .map_err(|_| unavailable("a target cannot be sealed"))
+}
+
+async fn refuse_past_the_last(work: &mut dyn UnitOfWork) -> Result<(), Failure> {
+    if work.count_webhooks().await? >= MOST_WEBHOOKS {
+        return Err(Failure::new(ErrorCode::WebhookLimitReached));
+    }
+    Ok(())
+}
+
+/// Writes a webhook at a place of the realm, and returns when. What it aims
+/// at may be taken by the time it gets there: it then aims at the next.
+async fn insert_at_a_place(
+    work: &mut dyn UnitOfWork,
+    webhook: &NewWebhook<'_>,
+) -> Result<OffsetDateTime, Failure> {
+    for _ in 0..MOST_TRIES {
+        if let Some(created_at) = work.insert_webhook(webhook).await? {
+            return Ok(created_at);
+        }
+        refuse_past_the_last(work).await?;
+    }
+    Err(Failure::new(ErrorCode::Conflict))
+}
+
+/// Opens a webhook: the realm is to send the events of `kinds` to `url`.
+/// Returns it with the secret that will sign them: the one time it is shown.
+/// No name is resolved. Asked by an administrator of a tenant, a resolution
+/// would tell what the network of the deployment holds, and send a word of
+/// theirs out of it: what a name leads to is judged where it is called.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read
+/// the chain the webhook would send, [`ErrorCode::WebhookInvalid`] for a URL
+/// or kinds that cannot be read, [`ErrorCode::WebhookAddressRefused`] for a
+/// URL that leads where this deployment does not call,
+/// [`ErrorCode::WebhookLimitReached`], [`ErrorCode::Conflict`] when others
+/// take each place it aims at, or the failure of the storage, of the sealer
+/// or of the random source.
+pub async fn create_webhook(
+    app: &App,
+    caller: &AdminCaller,
+    url: &str,
+    kinds: &[String],
+) -> Result<(Webhook, Secret), Failure> {
+    check_capabilities_held(&caller.client.capabilities, &[Capability::AuditRead])?;
+    let (Some(destination), Some(kinds)) = (Destination::parse(url), read_kinds(kinds)) else {
+        return Err(Failure::new(ErrorCode::WebhookInvalid));
+    };
+    if !admits_host(&destination.host, &app.settings.egress) {
+        return Err(Failure::new(ErrorCode::WebhookAddressRefused));
+    }
+    let id = mint_id(app)?;
+    let secret = draw_secret(app)?;
+    let shown = std::str::from_utf8(secret.expose())
+        .map_err(|_| Failure::with_detail(ErrorCode::Internal, "a secret that is not text"))?;
+    let host = destination.describe();
+    let created_by = caller.client.client_id.as_str();
+    let mut work = app.storage.begin(caller.scope).await?;
+    refuse_past_the_last(work.as_mut()).await?;
+    let target = WebhookTarget { url, secret: shown };
+    let sealed_target = seal_target(app, work.as_mut(), id, &target).await?;
+    let written = NewWebhook {
+        id,
+        host: &host,
+        sealed_target: &sealed_target,
+        kinds: &kinds,
+        created_by,
+    };
+    let created_at = insert_at_a_place(work.as_mut(), &written).await?;
+    let told = json!({
+        "actor": describe_actor(caller),
+        "host": host,
+        "kinds": kinds,
+        "webhook_id": id.to_string(),
+    });
+    // Last: the head of the chain stays locked from the event to the commit,
+    // and every token of the realm waits for it.
+    record_event(app, work.as_mut(), EventKind::WebhookCreated, told).await?;
+    work.commit().await?;
+    let webhook = Webhook {
+        id,
+        kinds: kinds.into_iter().map(str::to_owned).collect(),
+        created_by: created_by.to_owned(),
+        created_at,
+        host,
+    };
+    Ok((webhook, secret))
+}
+
+/// Lists the webhooks of a realm, the oldest first.
+///
+/// # Errors
+///
+/// Returns the storage failure.
+pub async fn list_webhooks(app: &App, scope: RealmScope) -> Result<Vec<Webhook>, Failure> {
+    let mut work = app.storage.begin_snapshot(scope).await?;
+    Ok(work.list_webhooks().await?)
+}
+
+/// Closes a webhook. The chain says where it led.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::WebhookNotFound`] or the storage failure.
+pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> Result<(), Failure> {
+    let mut work = app.storage.begin(caller.scope).await?;
+    let host = work
+        .delete_webhook(webhook)
+        .await?
+        .ok_or_else(|| Failure::new(ErrorCode::WebhookNotFound))?;
+    let told = json!({
+        "actor": describe_actor(caller),
+        "host": host,
+        "webhook_id": webhook.to_string(),
+    });
+    record_event(app, work.as_mut(), EventKind::WebhookDeleted, told).await?;
+    work.commit().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    use super::{create_webhook, delete_webhook, list_webhooks};
+    use crate::audit::EventKind;
+    use crate::authz::admin::AdminCaller;
+    use crate::authz::capability::Capability;
+    use crate::egress::EgressRanges;
+    use crate::error::ErrorCode;
+    use crate::events::webhooks::{MOST_WEBHOOKS, Webhook, WebhookTarget};
+    use crate::oidc::scenario::Scenario;
+    use crate::ports::crypto::SealPlace;
+    use crate::ports::random::{Random, RandomUnavailable};
+    use crate::secret::Secret;
+    use crate::settings::AddressRange;
+    use crate::testkit::drive::complete;
+
+    const URL: &str =
+        "https://Hooks.saffui.github.io:8443/in/T0KEN-of-the-path?key=T0KEN-of-the-query";
+
+    /// The realm `acme`, and an administrator who opens webhooks in it.
+    fn start() -> (Scenario, AdminCaller) {
+        let scenario = Scenario::start();
+        let operator = scenario.name_operator(&[Capability::EgressWrite, Capability::AuditRead]);
+        (scenario, operator)
+    }
+
+    fn open(
+        scenario: &Scenario,
+        caller: &AdminCaller,
+        url: &str,
+        kinds: &[&str],
+    ) -> Result<(Webhook, Secret), ErrorCode> {
+        let kinds: Vec<String> = kinds.iter().map(|&kind| kind.to_owned()).collect();
+        complete(create_webhook(&scenario.app, caller, url, &kinds)).map_err(|failure| failure.code)
+    }
+
+    fn close(scenario: &Scenario, caller: &AdminCaller, webhook: Uuid) -> Result<(), ErrorCode> {
+        complete(delete_webhook(&scenario.app, caller, webhook)).map_err(|failure| failure.code)
+    }
+
+    fn list(scenario: &Scenario) -> Vec<Webhook> {
+        complete(list_webhooks(&scenario.app, scenario.scope)).expect("a list")
+    }
+
+    /// The events of webhooks in the chain of the realm, oldest first.
+    fn read_events(scenario: &Scenario) -> Vec<Value> {
+        scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .filter(|event| {
+                event["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("webhook."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_webhook_is_opened_under_a_secret_of_256_bits_shown_this_once() {
+        let (scenario, operator) = start();
+
+        let (webhook, secret) = open(
+            &scenario,
+            &operator,
+            URL,
+            &["webhook.deleted", "person.created"],
+        )
+        .expect("a webhook");
+
+        assert_eq!(webhook.host, "hooks.saffui.github.io:8443");
+        assert_eq!(webhook.kinds, ["person.created", "webhook.deleted"]);
+        assert_eq!(webhook.created_by, "operator");
+        let shown = std::str::from_utf8(secret.expose()).expect("text");
+        let drawn = shown.strip_prefix("whsec_").expect("its prefix");
+        assert_eq!(drawn.len(), 44, "padded");
+        assert_eq!(STANDARD.decode(drawn).expect("base64").len(), 32);
+        let (_, another) =
+            open(&scenario, &operator, URL, &["person.created"]).expect("another webhook");
+        assert_ne!(another.expose(), secret.expose(), "each its own");
+        assert!(list(&scenario).contains(&webhook));
+    }
+
+    #[test]
+    fn its_url_and_its_secret_are_sealed_together_for_its_own_row() {
+        let (scenario, operator) = start();
+        let app = &scenario.app;
+        let (webhook, secret) =
+            open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        let shown = std::str::from_utf8(secret.expose()).expect("text");
+
+        let sealed = scenario
+            .storage
+            .read_sealed_target(webhook.id)
+            .expect("what is sealed of it");
+        let key = complete(async {
+            let mut work = app.storage.begin(scenario.scope).await?;
+            work.read_data_key().await
+        })
+        .expect("a read")
+        .expect("the data key of the realm");
+        let place = SealPlace {
+            tenant: scenario.scope.tenant().as_uuid(),
+            realm: scenario.scope.realm().as_uuid(),
+            purpose: "webhook-target",
+            row: webhook.id,
+        };
+        let opened = app
+            .sealer
+            .open(&key, &place, &sealed)
+            .expect("sealed for its row");
+        let written = std::str::from_utf8(opened.expose()).expect("text");
+        assert_eq!(written, format!(r#"{{"url":"{URL}","secret":"{shown}"}}"#));
+        let read: WebhookTarget<'_> = serde_json::from_str(written).expect("a target");
+        assert_eq!((read.url, read.secret), (URL, shown));
+        let wider = written.replace('}', r#","then":"x"}"#);
+        assert!(
+            serde_json::from_str::<WebhookTarget<'_>>(&wider).is_err(),
+            "a member nobody knows is not passed over"
+        );
+        for moved in [
+            SealPlace {
+                row: Uuid::nil(),
+                ..place
+            },
+            SealPlace {
+                realm: Uuid::nil(),
+                ..place
+            },
+            SealPlace {
+                purpose: "outbox-message",
+                ..place
+            },
+        ] {
+            assert!(app.sealer.open(&key, &moved, &sealed).is_err(), "{moved:?}");
+        }
+    }
+
+    #[test]
+    fn the_chain_says_who_opened_and_closed_what_and_neither_its_url_nor_its_secret() {
+        let (scenario, operator) = start();
+        let (webhook, secret) = open(
+            &scenario,
+            &operator,
+            URL,
+            &["realm.created", "person.created"],
+        )
+        .expect("a webhook");
+        assert_eq!(close(&scenario, &operator, webhook.id), Ok(()));
+
+        let events = read_events(&scenario);
+
+        let [opened, closed] = &events[..] else {
+            panic!("two events: {events:?}");
+        };
+        assert_eq!(opened["kind"], "webhook.created");
+        assert_eq!(
+            opened["payload"],
+            json!({
+                "actor": { "client_id": "operator" },
+                "host": "hooks.saffui.github.io:8443",
+                "kinds": ["person.created", "realm.created"],
+                "webhook_id": webhook.id.to_string(),
+            })
+        );
+        assert_eq!(closed["kind"], "webhook.deleted");
+        assert_eq!(
+            closed["payload"],
+            json!({
+                "actor": { "client_id": "operator" },
+                "host": "hooks.saffui.github.io:8443",
+                "webhook_id": webhook.id.to_string(),
+            })
+        );
+        let shown = std::str::from_utf8(secret.expose()).expect("text");
+        for event in scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+        {
+            for kept in [URL, "T0KEN", shown, &shown["whsec_".len()..]] {
+                assert!(!event.to_string().contains(kept), "{event}");
+            }
+        }
+    }
+
+    /// A webhook sends the chain: whoever may not read it opens none.
+    #[test]
+    fn a_webhook_is_opened_by_whoever_reads_the_chain_and_closed_by_whoever_may_open_one() {
+        let scenario = Scenario::start();
+        let blind = scenario.name_operator(&[Capability::EgressWrite, Capability::RealmWrite]);
+
+        for url in [URL, "http://hooks.saffui.github.io/", "https://127.0.0.1/"] {
+            assert_eq!(
+                open(&scenario, &blind, url, &["person.created"]).map(|_| ()),
+                Err(ErrorCode::CapabilityMissing),
+                "{url}: nothing is said of what was asked"
+            );
+        }
+        assert!(list(&scenario).is_empty());
+        assert!(read_events(&scenario).is_empty());
+
+        let reader = AdminCaller {
+            client: crate::clients::Client {
+                capabilities: vec![Capability::EgressWrite, Capability::AuditRead],
+                ..blind.client.clone()
+            },
+            ..blind.clone()
+        };
+        let (webhook, _) = open(&scenario, &reader, URL, &["person.created"]).expect("a webhook");
+        assert_eq!(close(&scenario, &blind, webhook.id), Ok(()));
+        assert!(list(&scenario).is_empty());
+    }
+
+    #[test]
+    fn a_url_or_kinds_that_do_not_read_are_refused_and_what_leads_inside_is_refused_apart() {
+        let (scenario, operator) = start();
+        let kinds = &["person.created"][..];
+        let long = format!("https://hooks.saffui.github.io/{}", "a".repeat(1_970));
+        assert_eq!(long.len(), 2_001);
+
+        for (url, kinds) in [
+            ("http://hooks.saffui.github.io/", kinds),
+            ("https://a@hooks.saffui.github.io/", kinds),
+            ("https://2130706433/", kinds),
+            ("https://[::ffff:127.0.0.1]/", kinds),
+            (&long, kinds),
+            (URL, &[]),
+            (URL, &["person"]),
+            (URL, &["person.created", "person.created"]),
+            // Read whole before anything is judged.
+            ("https://127.0.0.1/", &["person"]),
+        ] {
+            assert_eq!(
+                open(&scenario, &operator, url, kinds).map(|_| ()),
+                Err(ErrorCode::WebhookInvalid),
+                "{url} {kinds:?}"
+            );
+        }
+        for url in [
+            "https://127.0.0.1/",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.7:8443/",
+            "https://[::1]/",
+            "https://[64:ff9b::a9fe:a9fe]/",
+            "https://localhost/",
+            "https://LOCALHOST/",
+            "https://hooks/",
+            "https://metadata.google.internal/",
+            "https://hooks.example/",
+            "https://hooks.onion/",
+        ] {
+            assert_eq!(
+                open(&scenario, &operator, url, kinds).map(|_| ()),
+                Err(ErrorCode::WebhookAddressRefused),
+                "{url}"
+            );
+        }
+        assert!(read_events(&scenario).is_empty());
+        assert!(list(&scenario).is_empty());
+        for url in ["https://8.8.8.8/", "https://[2a00:1450::1]/"] {
+            assert!(open(&scenario, &operator, url, kinds).is_ok(), "{url}");
+        }
+    }
+
+    /// 32 bytes that are each another, whatever else is drawn before.
+    struct Scripted;
+
+    impl Random for Scripted {
+        fn fill(&self, buffer: &mut [u8]) -> Result<(), RandomUnavailable> {
+            for (byte, value) in buffer.iter_mut().zip(1..) {
+                *byte = value;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_secret_shown_is_every_byte_that_was_drawn_for_it_in_order() {
+        let (mut scenario, operator) = start();
+        scenario.app.random = Arc::new(Scripted);
+
+        let (_, secret) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+
+        assert_eq!(
+            std::str::from_utf8(secret.expose()),
+            Ok("whsec_AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=")
+        );
+    }
+
+    #[test]
+    fn a_range_the_operator_opened_is_called_over_https_and_one_they_closed_is_not() {
+        let (mut scenario, operator) = start();
+        scenario.app.settings.egress = EgressRanges {
+            permit: vec![AddressRange::parse("10.1.0.0/16").expect("a range")],
+            refuse: vec![AddressRange::parse("8.8.8.0/24").expect("a range")],
+        };
+        let decide = |url: &str| {
+            open(&scenario, &operator, url, &["person.created"]).map(|(webhook, _)| webhook.host)
+        };
+
+        assert_eq!(
+            decide("https://10.1.2.3:8443/"),
+            Ok("10.1.2.3:8443".to_owned())
+        );
+        assert_eq!(decide("https://hooks/"), Ok("hooks".to_owned()));
+        assert_eq!(
+            decide("https://hooks.internal/"),
+            Ok("hooks.internal".to_owned())
+        );
+        for refused in [
+            "https://10.2.0.1/",
+            "https://127.0.0.1/",
+            "https://[64:ff9b::10.1.2.3]/",
+            "https://hooks.example/",
+            "https://8.8.8.8/",
+        ] {
+            assert_eq!(
+                decide(refused),
+                Err(ErrorCode::WebhookAddressRefused),
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            decide("http://10.1.2.3/"),
+            Err(ErrorCode::WebhookInvalid),
+            "the scheme is never lifted"
+        );
+    }
+
+    #[test]
+    fn a_realm_holds_twenty_webhooks_and_one_closed_gives_its_place() {
+        let (scenario, operator) = start();
+        let decide = || open(&scenario, &operator, URL, &["person.created"]);
+        let (first, _) = decide().expect("a webhook");
+        for _ in 1..MOST_WEBHOOKS {
+            decide().expect("a webhook");
+        }
+        let events = read_events(&scenario).len();
+        assert_eq!(events, 20);
+
+        assert_eq!(
+            decide().map(|_| ()),
+            Err(ErrorCode::WebhookLimitReached),
+            "and not one more"
+        );
+
+        assert_eq!(
+            read_events(&scenario).len(),
+            events,
+            "what was refused is in no chain"
+        );
+        assert_eq!(list(&scenario).len(), 20);
+        assert_eq!(close(&scenario, &operator, first.id), Ok(()));
+        assert!(decide().is_ok());
+    }
+
+    /// Twenty are read before anything is opened or sealed for one more.
+    #[test]
+    fn a_webhook_past_the_last_is_refused_before_the_key_of_the_realm_is_read() {
+        let (scenario, operator) = start();
+        let decide = || open(&scenario, &operator, URL, &["person.created"]).map(|_| ());
+        for _ in 0..MOST_WEBHOOKS {
+            decide().expect("a webhook");
+        }
+        let keys = scenario.storage.count_data_key_reads();
+
+        assert_eq!(decide(), Err(ErrorCode::WebhookLimitReached));
+
+        assert_eq!(scenario.storage.count_data_key_reads(), keys);
+    }
+
+    #[test]
+    fn a_webhook_takes_the_lowest_place_that_is_free() {
+        let (scenario, operator) = start();
+        let decide = || {
+            let (webhook, _) =
+                open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+            let place = scenario.storage.read_webhook_place(webhook.id);
+            (webhook.id, place.expect("a place"))
+        };
+        let opened: Vec<(Uuid, u64)> = (0..5).map(|_| decide()).collect();
+        let given: Vec<u64> = opened.iter().map(|(_, place)| *place).collect();
+        assert_eq!(given, [1, 2, 3, 4, 5]);
+
+        for closed in [3, 1] {
+            assert_eq!(close(&scenario, &operator, opened[closed].0), Ok(()));
+        }
+
+        assert_eq!([decide().1, decide().1, decide().1], [2, 4, 6]);
+    }
+
+    /// What another takes meanwhile is told by the storage alone, so that
+    /// the next place is aimed at: up to 64 times, and not one more.
+    #[test]
+    fn a_webhook_whose_place_is_taken_meanwhile_aims_at_the_next_sixty_four_times_at_most() {
+        for (taken, expected) in [
+            (0, Ok(())),
+            (1, Ok(())),
+            (63, Ok(())),
+            (64, Err(ErrorCode::Conflict)),
+            (65, Err(ErrorCode::Conflict)),
+        ] {
+            let (scenario, operator) = start();
+            scenario.storage.take_webhook_places(taken);
+
+            let outcome = open(&scenario, &operator, URL, &["person.created"]).map(|_| ());
+
+            assert_eq!(outcome, expected, "{taken}");
+            assert_eq!(read_events(&scenario).len(), usize::from(expected.is_ok()));
+            assert_eq!(list(&scenario).len(), usize::from(expected.is_ok()));
+        }
+    }
+
+    #[test]
+    fn a_webhook_is_there_with_its_event_and_never_without_it() {
+        let (scenario, operator) = start();
+        scenario
+            .storage
+            .refuse_commits_recording(EventKind::WebhookCreated);
+
+        assert_eq!(
+            open(&scenario, &operator, URL, &["person.created"]).map(|_| ()),
+            Err(ErrorCode::StorageUnavailable)
+        );
+
+        assert!(list(&scenario).is_empty());
+        assert!(read_events(&scenario).is_empty());
+        scenario
+            .storage
+            .refuse_commits_recording(EventKind::WebhookDeleted);
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        assert_eq!(
+            close(&scenario, &operator, webhook.id),
+            Err(ErrorCode::StorageUnavailable)
+        );
+        assert_eq!(list(&scenario), [webhook], "nor closed without");
+    }
+
+    #[test]
+    fn a_webhook_is_closed_once_and_in_its_realm() {
+        let (scenario, operator) = start();
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+
+        assert_eq!(
+            close(&scenario, &operator, Uuid::nil()),
+            Err(ErrorCode::WebhookNotFound)
+        );
+        assert_eq!(close(&scenario, &operator, webhook.id), Ok(()));
+        assert_eq!(
+            close(&scenario, &operator, webhook.id),
+            Err(ErrorCode::WebhookNotFound)
+        );
+        let kinds: Vec<Value> = read_events(&scenario)
+            .iter()
+            .map(|event| event["kind"].clone())
+            .collect();
+        assert_eq!(kinds, ["webhook.created", "webhook.deleted"]);
+    }
+
+    #[test]
+    fn webhooks_are_listed_the_oldest_first_in_a_snapshot() {
+        let (scenario, operator) = start();
+        let (older, _) = open(
+            &scenario,
+            &operator,
+            "https://a.saffui.github.io/",
+            &["person.created"],
+        )
+        .expect("a webhook");
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+        let (newer, _) = open(
+            &scenario,
+            &operator,
+            "https://b.saffui.github.io/",
+            &["person.created"],
+        )
+        .expect("a webhook");
+        let snapshots = scenario.storage.count_snapshots();
+
+        assert_eq!(list(&scenario), [older, newer]);
+
+        assert_eq!(scenario.storage.count_snapshots(), snapshots + 1);
+    }
+}

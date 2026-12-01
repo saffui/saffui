@@ -1122,6 +1122,40 @@ pub(crate) mod totp_authenticators {
     ];
 }
 
+pub(crate) mod webhooks {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "webhooks",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const WEBHOOK_ID: Column = Column("webhook_id");
+    /// smallint
+    pub(crate) const PLACE: Column = Column("place");
+    /// text
+    pub(crate) const HOST: Column = Column("host");
+    /// bytea
+    pub(crate) const SEALED_TARGET: Column = Column("sealed_target");
+    /// ARRAY
+    pub(crate) const KINDS: Column = Column("kinds");
+    /// text
+    pub(crate) const CREATED_BY: Column = Column("created_by");
+    /// timestamp with time zone
+    pub(crate) const CREATED_AT: Column = Column("created_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[
+        WEBHOOK_ID,
+        PLACE,
+        HOST,
+        SEALED_TARGET,
+        KINDS,
+        CREATED_BY,
+        CREATED_AT,
+    ];
+}
+
 /// Every table a statement of the builder can reach.
 pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (audit_chain_heads::TABLE, audit_chain_heads::ALL),
@@ -1166,6 +1200,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (signing_keys::TABLE, signing_keys::ALL),
     (tenants::TABLE, tenants::ALL),
     (totp_authenticators::TABLE, totp_authenticators::ALL),
+    (webhooks::TABLE, webhooks::ALL),
 ];
 
 // Without row security or a scope key, and so without a constant: realm_directory, schema_migrations.

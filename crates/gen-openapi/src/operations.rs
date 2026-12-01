@@ -10,12 +10,12 @@ use std::marker::PhantomData;
 
 use api::{
     AttributesView, ChainReport, ClientSortKey, ClientView, ConsentView, CreatedClient,
-    CreatedInitialToken, GrantTerms, GrantView, GroupSortKey, GroupView, HeldRoleView,
-    InitialTokenSortKey, InitialTokenView, Items, KeyView, ListParameters, MapperView,
-    NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey, NewMapper,
-    NewPolicy, NewRealmSettings, NewRelationSchema, NewRole, NewUser, Page, PolicyView,
-    RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView, RotatedSecret,
-    SortKey, UserSortKey, UserView, WrittenRelationSchema,
+    CreatedInitialToken, CreatedWebhook, GrantTerms, GrantView, GroupSortKey, GroupView,
+    HeldRoleView, InitialTokenSortKey, InitialTokenView, Items, KeyView, ListParameters,
+    MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey,
+    NewMapper, NewPolicy, NewRealmSettings, NewRelationSchema, NewRole, NewUser, NewWebhook, Page,
+    PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView,
+    RotatedSecret, SortKey, UserSortKey, UserView, WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -564,3 +564,29 @@ fn remove_mapper() {}
     responses((status = 200, description = "The verdict on the audit chain of the realm.", body = ChainReport))
 )]
 fn verify_audit_chain() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/webhooks",
+    security(("admin_token" = ["egress:write"])),
+    responses((status = 200, description = "Every webhook of the realm, twenty at most, the oldest first: never their URLs nor their secrets.", body = Items<WebhookView>), BadRequest)
+)]
+fn list_webhooks() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/webhooks",
+    request_body = NewWebhook,
+    description = "Creates a webhook. It requires `audit:read` beside `egress:write`: a webhook asks for what the audit chain of the realm holds.",
+    security(("admin_token" = ["egress:write", "audit:read"])),
+    responses((status = 201, description = "The webhook, and its secret shown this once. Nothing is sent to it yet.", body = CreatedWebhook), Conflict)
+)]
+fn create_webhook() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/webhooks/{webhook}",
+    security(("admin_token" = ["egress:write"])),
+    responses((status = 204, description = "The webhook is deleted."), NotFound)
+)]
+fn delete_webhook() {}

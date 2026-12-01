@@ -34,7 +34,7 @@ impl KeptMessage {
 }
 
 /// Read at the precision a database keeps an instant at.
-fn read_clock(clock: &FixedClock) -> OffsetDateTime {
+pub(super) fn read_clock(clock: &FixedClock) -> OffsetDateTime {
     let now = clock.now();
     now.replace_nanosecond(now.microsecond() * 1_000)
         .unwrap_or(now)

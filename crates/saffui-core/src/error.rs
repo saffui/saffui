@@ -52,6 +52,10 @@ pub enum ErrorCode {
     SigningKeyLimitReached = 131,
     KeyMakingBusy = 132,
     RealmSettingsInvalid = 133,
+    WebhookInvalid = 134,
+    WebhookAddressRefused = 135,
+    WebhookLimitReached = 136,
+    WebhookNotFound = 137,
     UsernameInvalid = 200,
     UsernameTaken = 201,
     EmailInvalid = 202,
@@ -148,7 +152,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 112] = [
+    pub const ALL: [Self; 116] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -261,6 +265,10 @@ impl ErrorCode {
         Self::EmailUnsupported,
         Self::EmailCodesSpent,
         Self::EmailRealmCodesSpent,
+        Self::WebhookInvalid,
+        Self::WebhookAddressRefused,
+        Self::WebhookLimitReached,
+        Self::WebhookNotFound,
     ];
 
     #[must_use]
@@ -305,6 +313,7 @@ impl ErrorCode {
             | Self::KeyStillActive
             | Self::SigningKeyLimitReached
             | Self::InitialTokenLimitReached
+            | Self::WebhookLimitReached
             | Self::ConsentPageOutdated
             | Self::ClientHasNoSecret => ErrorKind::Conflict,
             Self::RealmNotFound
@@ -323,6 +332,7 @@ impl ErrorCode {
             | Self::ConsentNotFound
             | Self::MapperNotFound
             | Self::InitialTokenNotFound
+            | Self::WebhookNotFound
             | Self::RegistrationNotFound
             | Self::KeyNotFound => ErrorKind::NotFound,
             Self::ClientAuthenticationFailed
@@ -376,6 +386,8 @@ impl ErrorCode {
             | Self::AlgorithmUnknown
             | Self::ClientJwksInvalid
             | Self::RealmSettingsInvalid
+            | Self::WebhookInvalid
+            | Self::WebhookAddressRefused
             | Self::ClientMetadataInvalid
             | Self::SoftwareStatementRefused
             | Self::ResponseTypesInvalid
@@ -413,6 +425,10 @@ impl ErrorCode {
             Self::SigningKeyLimitReached => "realm.signing_key_limit_reached",
             Self::KeyMakingBusy => "realm.key_making_busy",
             Self::RealmSettingsInvalid => "realm.settings_invalid",
+            Self::WebhookInvalid => "realm.webhook_invalid",
+            Self::WebhookAddressRefused => "realm.webhook_address_refused",
+            Self::WebhookLimitReached => "realm.webhook_limit_reached",
+            Self::WebhookNotFound => "realm.webhook_not_found",
             Self::UsernameInvalid => "user.username_invalid",
             Self::UsernameTaken => "user.username_taken",
             Self::EmailInvalid => "user.email_invalid",
@@ -714,6 +730,16 @@ impl ErrorCode {
             Self::EmailRealmCodesSpent => {
                 "As many codes as may be in a day were asked for here. Try again later, or ask an administrator."
             }
+            Self::WebhookInvalid => {
+                "A webhook is at least one kind of event, each known and named once, and an https URL of at most 2000 characters: a name of letters, digits and hyphens or an address, IPv4 as four decimal numbers and IPv6 between brackets, a port if need be, a path that starts with a slash and holds no segment of one or two dots, a query, both in the characters of RFC 3986, no user and no fragment."
+            }
+            Self::WebhookAddressRefused => {
+                "The URL leads to an address or a name this deployment does not call."
+            }
+            Self::WebhookLimitReached => {
+                "The realm holds as many webhooks as it may: one must be deleted first."
+            }
+            Self::WebhookNotFound => "No such webhook.",
         }
     }
 }
@@ -937,6 +963,10 @@ mod tests {
         EmailUnsupported => 109,
         EmailCodesSpent => 110,
         EmailRealmCodesSpent => 111,
+        WebhookInvalid => 112,
+        WebhookAddressRefused => 113,
+        WebhookLimitReached => 114,
+        WebhookNotFound => 115,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

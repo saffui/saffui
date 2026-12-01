@@ -15,6 +15,7 @@ mod outbox;
 mod refresh;
 mod roles;
 mod tenancy;
+mod webhooks;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +42,7 @@ use crate::clients::registration::InitialAccessToken;
 use crate::clients::store::ListDirection;
 use crate::consent::Consent;
 use crate::directory::Person;
+use crate::events::webhooks::Webhook;
 use crate::keys::SealedSigningKey;
 use crate::login::session::Session;
 use crate::oidc::code::{AuthorizationCode, PendingAuthorization};
@@ -123,6 +125,9 @@ pub(crate) struct State {
         HashMap<(Uuid, Uuid), (crate::directory::email::EmailChallenge, u32)>,
     /// What waits in the outbox, of every realm.
     pub(crate) outbox: Vec<outbox::KeptMessage>,
+    /// The webhooks of each realm, with what is sealed of them, by realm then
+    /// place.
+    pub(crate) webhooks: HashMap<Uuid, BTreeMap<u64, (Webhook, Vec<u8>)>>,
     /// The settings document of each realm, by realm.
     pub(crate) realm_settings: HashMap<Uuid, serde_json::Value>,
     /// The initial access tokens of each realm, with their digests, by realm.
@@ -192,6 +197,8 @@ pub struct MemoryStorage {
     reads: Arc<CountedReads>,
     /// A unit of work that records an event of this kind is refused its commit.
     refused_commits: Arc<Mutex<Option<EventKind>>>,
+    /// How many of the next webhooks written find their place taken.
+    lost_places: Arc<AtomicUsize>,
     /// The clock the outbox is written and judged by, as a database does by
     /// its own.
     clock: Arc<FixedClock>,
@@ -209,6 +216,7 @@ pub struct MemoryUnitOfWork {
     read_only: bool,
     live_units: Arc<AtomicUsize>,
     refused_commits: Arc<Mutex<Option<EventKind>>>,
+    lost_places: Arc<AtomicUsize>,
     clock: Arc<FixedClock>,
 }
 
@@ -299,6 +307,12 @@ impl MemoryStorage {
     /// `kind`, as a database that loses the link at that commit would.
     pub fn refuse_commits_recording(&self, kind: EventKind) {
         *lock(&self.refused_commits) = Some(kind);
+    }
+
+    /// Makes the next `count` writes of a webhook find the place they aim at
+    /// taken by another, as a database tells one that waited for it.
+    pub fn take_webhook_places(&self, count: usize) {
+        self.lost_places.store(count, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -466,6 +480,29 @@ impl MemoryStorage {
             .unwrap_or_default()
     }
 
+    /// What is sealed of a webhook, in whichever realm: no unit of work reads
+    /// it back.
+    #[must_use]
+    pub fn read_sealed_target(&self, webhook: Uuid) -> Option<Vec<u8>> {
+        lock(&self.state)
+            .webhooks
+            .values()
+            .flat_map(BTreeMap::values)
+            .find(|(kept, _)| kept.id == webhook)
+            .map(|(_, sealed)| sealed.clone())
+    }
+
+    /// The place of a webhook, in whichever realm.
+    #[must_use]
+    pub fn read_webhook_place(&self, webhook: Uuid) -> Option<u64> {
+        lock(&self.state)
+            .webhooks
+            .values()
+            .flatten()
+            .find(|(_, (kept, _))| kept.id == webhook)
+            .map(|(place, _)| *place)
+    }
+
     /// Until when the identifier `token_id` of an assertion of `client_id`
     /// is kept, in whichever realm.
     #[must_use]
@@ -511,6 +548,7 @@ impl MemoryStorage {
             live_units: Arc::clone(&self.live_units),
             read_only,
             refused_commits: Arc::clone(&self.refused_commits),
+            lost_places: Arc::clone(&self.lost_places),
             clock: Arc::clone(&self.clock),
         }))
     }
@@ -598,6 +636,7 @@ mod tests {
     use super::MemoryStorage;
     use crate::testkit::contract::email::check_email_contract;
     use crate::testkit::contract::outbox::check_outbox_contract;
+    use crate::testkit::contract::webhooks::check_webhooks_contract;
     use crate::testkit::contract::{
         check_audit_contract, check_authenticators_contract, check_claims_contract,
         check_client_grants_contract, check_clients_contract, check_codes_contract,
@@ -746,6 +785,12 @@ mod tests {
     fn the_double_passes_the_email_contract() {
         let (app, _storage) = MemoryStorage::wire();
         complete(check_email_contract(&app));
+    }
+
+    #[test]
+    fn the_double_passes_the_webhooks_contract() {
+        let (app, _storage, clock) = MemoryStorage::wire_with_clock();
+        complete(check_webhooks_contract(&app, clock.as_ref()));
     }
 
     #[test]

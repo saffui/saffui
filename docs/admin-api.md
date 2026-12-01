@@ -19,10 +19,11 @@ A route asks for an access token the realm issued to one of its clients
 for the client itself, never in a person's name, with the scope `admin`
 and the realm as its only audience, in the `Authorization` header
 (`Bearer`). Each route requires one capability of that client, such as
-`client:read`; the description writes it as the role of the route's
-security requirement. A test reads each verb macro it finds in the server,
-fails while one of the plane declares no capability, and refuses the other
-ways of mounting a route that it knows.
+`client:read`, but for one that requires two: to create a webhook takes
+`audit:read` beside `egress:write`. The description writes them as the
+roles of the route's security requirement. A test reads each verb macro it
+finds in the server, fails while one of the plane declares no capability,
+and refuses the other ways of mounting a route that it knows.
 
 ## What every route does alike
 
@@ -113,9 +114,69 @@ and never paged, and reads no parameter:
 { "items": [] }
 ```
 
-These are the signing keys of a realm (20 at most), the mappers of a client
-(50), its policies (200), and the roles a person holds (1000, past which the
-list is refused rather than cut).
+These are the signing keys of a realm (20 at most), its webhooks (20, the
+oldest first), the mappers of a client (50), its policies (200), and the
+roles a person holds (1000, past which the list is refused rather than cut).
+
+## Webhooks
+
+A webhook asks that the events of a realm be sent to a URL: those of the
+kinds it names, among the ones below, by their exact names. An event is what
+the audit chain of the realm says of a change, and a webhook asks for what
+happens after it was created, never for what happened before.
+
+Nothing is sent yet. What happens before a version of saffui that sends is
+not sent by that version either.
+
+- `realm.created`: the realm was made, before any webhook of it.
+- `realm.settings_changed`: the settings of the realm were replaced.
+- `key.created`: a signing key was made.
+- `key.retired`: a signing key no longer signs, and still verifies.
+- `key.deleted`: a signing key was removed, and no longer verifies.
+- `client.created`: an administrator or the operator made a client.
+- `client.registered`: a client registered itself.
+- `client.registration_updated`: a client that registered itself changed.
+- `client.registration_deleted`: the registration of a client, and it, ended.
+- `client.initial_token_created`: a token that lets clients register was made.
+- `client.initial_token_deleted`: such a token was taken back.
+- `client.capabilities_granted`: the operator gave a client more capabilities.
+- `client.secret_rotated`: a client was given another secret.
+- `client.auth_method_changed`: a client proves itself another way.
+- `client.mapper_created`: a client was given a mapper.
+- `client.mapper_deleted`: a client lost a mapper.
+- `policy.created`: a client was given a policy.
+- `policy.deleted`: a client lost a policy.
+- `person.created`: a person was made.
+- `person.unlocked`: the failures counted against a person are forgotten.
+- `person.attributes_written`: the attributes of a person were replaced.
+- `person.email_verified`: a person proved that their address is theirs.
+- `person.email_code_exhausted`: a code that proves an address has no try left.
+- `authenticator.enrolled`: a person was given a second factor.
+- `authenticator.removed`: a person lost a second factor.
+- `authenticator.codes_suspended`: the codes of a person are no longer read.
+- `authenticator.codes_resumed`: the codes of a person are read again.
+- `authenticator.key_copy_suspected`: a security key answered as a copy would.
+- `session.opened`: a person signed in.
+- `session.ended`: the session of a person ended.
+- `token.issued`: a client was given a token, or several at once.
+- `token.revoked`: the refresh tokens of one sign-in were revoked.
+- `consent.granted`: a person allowed a client something.
+- `consent.withdrawn`: what a person allowed a client was taken back.
+- `role.created`: a role was made.
+- `role.deleted`: a role was removed.
+- `role.granted`: a person or a group was given a role.
+- `role.revoked`: a person or a group lost a role.
+- `group.created`: a group was made.
+- `group.deleted`: a group was removed.
+- `group.member_added`: a person joined a group.
+- `group.member_removed`: a person left a group.
+- `relation.schema_written`: the schema of relations was replaced.
+- `relation.written`: a relation was written.
+- `relation.deleted`: a relation was removed.
+- `relation.guard_written`: a client guards a type of object.
+- `relation.guard_deleted`: a client no longer guards a type of object.
+- `webhook.created`: a webhook was created.
+- `webhook.deleted`: a webhook was deleted.
 
 ## What breaks a client
 

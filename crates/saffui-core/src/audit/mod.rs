@@ -61,6 +61,8 @@ pub enum EventKind {
     ClientRegistrationDeleted,
     PersonEmailVerified,
     PersonEmailCodeExhausted,
+    WebhookCreated,
+    WebhookDeleted,
 }
 
 impl EventKind {
@@ -114,6 +116,8 @@ impl EventKind {
             Self::ClientRegistrationDeleted => "client.registration_deleted",
             Self::PersonEmailVerified => "person.email_verified",
             Self::PersonEmailCodeExhausted => "person.email_code_exhausted",
+            Self::WebhookCreated => "webhook.created",
+            Self::WebhookDeleted => "webhook.deleted",
         }
     }
 }
@@ -152,5 +156,11 @@ mod tests {
             EventKind::PersonEmailCodeExhausted.name(),
             "person.email_code_exhausted"
         );
+    }
+
+    #[test]
+    fn a_webhook_opened_or_closed_is_named_as_every_chain_will_read_it() {
+        assert_eq!(EventKind::WebhookCreated.name(), "webhook.created");
+        assert_eq!(EventKind::WebhookDeleted.name(), "webhook.deleted");
     }
 }

@@ -16,6 +16,7 @@ const JSON_BODY_LIMIT: usize = 64 * 1024;
 
 /// Mounts the data plane. The probe paths are not on it: a probe is never
 /// reachable from where traffic is.
+#[expect(clippy::too_many_lines, reason = "one line per handler of the plane")]
 pub fn register_data_plane(
     product: web::Data<Product>,
 ) -> impl Fn(&mut web::ServiceConfig) + Clone + Send + 'static {
@@ -121,7 +122,10 @@ pub fn register_data_plane(
                     .service(admin::mapper::list_mappers)
                     .service(admin::mapper::add_mapper)
                     .service(admin::mapper::remove_mapper)
-                    .service(admin::audit::verify_audit_chain),
+                    .service(admin::audit::verify_audit_chain)
+                    .service(admin::webhook::list_webhooks)
+                    .service(admin::webhook::create_webhook)
+                    .service(admin::webhook::delete_webhook),
             );
     }
 }

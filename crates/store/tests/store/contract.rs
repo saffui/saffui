@@ -6,6 +6,7 @@ use pgcore::pool::PoolSettings;
 use saffui_core::consent::{Allowance, ConsentHold};
 use saffui_core::testkit::contract::email::check_email_contract;
 use saffui_core::testkit::contract::outbox::check_outbox_contract;
+use saffui_core::testkit::contract::webhooks::check_webhooks_contract;
 use saffui_core::testkit::contract::{
     check_authenticators_contract, check_claims_contract, check_client_grants_contract,
     check_clients_contract, check_codes_contract, check_consents_contract,
@@ -31,6 +32,13 @@ async fn postgres_passes_the_outbox_contract() {
     let relay = support::open_relay(&database, RELAY_ROLE);
 
     check_outbox_contract(&app, &relay, &support::AgedOutbox(&database)).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_the_webhooks_contract() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+
+    check_webhooks_contract(&app, &support::AgedWebhooks(&database)).await;
 }
 
 #[tokio::test]

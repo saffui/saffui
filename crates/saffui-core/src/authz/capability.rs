@@ -18,10 +18,13 @@ pub enum Capability {
     KeyRead,
     KeyWrite,
     RealmWrite,
+    /// Opens or closes a channel that sends what a realm knows out of the
+    /// deployment, to whoever an administrator names.
+    EgressWrite,
 }
 
 impl Capability {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::RealmRead,
         Self::ClientRead,
         Self::ClientWrite,
@@ -35,6 +38,7 @@ impl Capability {
         Self::KeyRead,
         Self::KeyWrite,
         Self::RealmWrite,
+        Self::EgressWrite,
     ];
 
     #[must_use]
@@ -53,6 +57,7 @@ impl Capability {
             Self::KeyRead => "key:read",
             Self::KeyWrite => "key:write",
             Self::RealmWrite => "realm:write",
+            Self::EgressWrite => "egress:write",
         }
     }
 

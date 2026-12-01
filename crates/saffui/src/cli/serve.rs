@@ -26,10 +26,12 @@ use crate::config::database::{
     RelaySettingError, RetentionPlan, RetentionSettingError, resolve_connection,
     resolve_pool_settings, resolve_relay, resolve_retention,
 };
+use crate::config::egress::{describe_egress, resolve_egress};
 use crate::config::hashing::{PASSWORD_HASHERS, PasswordHashersError, resolve_password_hashers};
 use crate::config::mail::{MailSettingsError, SMTP_URL, describe_service, resolve_mail};
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
-use crate::config::proxy::{TrustedProxiesError, resolve_trusted_proxies};
+use crate::config::proxy::resolve_trusted_proxies;
+use crate::config::ranges::RangesError;
 use crate::config::throttle::{
     BoundError, list_changed_bounds, resolve_address_bounds, resolve_email_codes_per_realm,
 };
@@ -114,7 +116,7 @@ pub(crate) fn run_command(options: &ServeOptions) -> ExitCode {
 enum ServeError {
     Settings(ServingSettingsError),
     Origin(PublicOriginSettingError),
-    Proxies(TrustedProxiesError),
+    Ranges(RangesError),
     Bounds(BoundError),
     Hashers(PasswordHashersError),
     Database(DatabaseSettingsError),
@@ -135,7 +137,7 @@ impl ServeError {
             // A setting that cannot be used is a usage error, option or variable alike.
             Self::Settings(_)
             | Self::Origin(_)
-            | Self::Proxies(_)
+            | Self::Ranges(_)
             | Self::Bounds(_)
             | Self::Hashers(_)
             | Self::Database(_)
@@ -156,7 +158,7 @@ impl fmt::Display for ServeError {
         match self {
             Self::Settings(error) => error.fmt(formatter),
             Self::Origin(error) => error.fmt(formatter),
-            Self::Proxies(error) => error.fmt(formatter),
+            Self::Ranges(error) => error.fmt(formatter),
             Self::Bounds(error) => error.fmt(formatter),
             Self::Hashers(error) => error.fmt(formatter),
             Self::Database(error) => error.fmt(formatter),
@@ -190,7 +192,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     let pool = resolve_pool_settings(options.database_pool_size.as_deref(), read_variable)
         .map_err(ServeError::Database)?;
     let root_key = resolve_root_key(read_variable).map_err(ServeError::RootKey)?;
-    let trusted_proxies = resolve_trusted_proxies(read_variable).map_err(ServeError::Proxies)?;
+    let trusted_proxies = resolve_trusted_proxies(read_variable).map_err(ServeError::Ranges)?;
+    let egress = resolve_egress(read_variable).map_err(ServeError::Ranges)?;
     let address_bounds = resolve_address_bounds(read_variable).map_err(ServeError::Bounds)?;
     let email_codes_per_realm =
         resolve_email_codes_per_realm(read_variable).map_err(ServeError::Bounds)?;
@@ -220,6 +223,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         address_bounds,
         mail: mail_service,
         email_codes_per_realm,
+        egress,
     };
     let wired = wire_product(
         settings_of_the_product,
@@ -261,11 +265,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
                 "listening"
             );
             // After the node said it listens: its first line is where it serves.
-            for (variable, bound, default) in
-                list_changed_bounds(address_bounds, email_codes_per_realm)
-            {
-                warn!("{variable} is {bound} in every realm of this node, where the default is {default}");
-            }
+            say_changed_settings(&wired.app.settings);
             let stopping = Arc::new(AtomicBool::new(false));
             let mail = mail_described.as_deref();
             let relaying = start_works(&wired, retention, relay, mail, &stopping);
@@ -285,6 +285,17 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
 
     info!("shutdown complete");
     Ok(())
+}
+
+/// Says what every realm of this node is held to that is not the default.
+fn say_changed_settings(settings: &Settings) {
+    let (bounds, codes) = (settings.address_bounds, settings.email_codes_per_realm);
+    for (variable, bound, default) in list_changed_bounds(bounds, codes) {
+        warn!("{variable} is {bound} in every realm of this node, where the default is {default}");
+    }
+    for said in describe_egress(&settings.egress) {
+        warn!("{said}");
+    }
 }
 
 /// Serves until a stop is asked for, then drains: the requests in flight and

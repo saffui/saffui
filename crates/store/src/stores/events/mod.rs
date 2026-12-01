@@ -1,5 +1,7 @@
 //! The outbox, as the role that serves writes it: it may do nothing more.
 
+mod webhooks;
+
 use async_trait::async_trait;
 use saffui_core::events::OutboxMessage;
 use saffui_core::events::store::OutboxStore;

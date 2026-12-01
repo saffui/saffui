@@ -2,7 +2,7 @@
 
 use api::{
     ClientView, ConsentView, GrantView, GroupView, HeldRoleView, InitialTokenView, KeyView,
-    MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, UserView,
+    MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, UserView, WebhookView,
 };
 use saffui_core::authz::grants::{Grant, HeldRole};
 use saffui_core::authz::policy::Policy;
@@ -12,6 +12,7 @@ use saffui_core::clients::Client;
 use saffui_core::clients::registration::InitialAccessToken;
 use saffui_core::consent::ListedConsent;
 use saffui_core::directory::Person;
+use saffui_core::events::webhooks::Webhook;
 use saffui_core::instant::write_instant;
 use saffui_core::keys::SigningKey;
 use saffui_core::tenancy::Realm;
@@ -188,5 +189,16 @@ pub(super) fn show_mapper(mapper: &Mapper) -> MapperView {
             .collect(),
         scope: mapper.scope.clone(),
         created_at: write_instant(mapper.created_at),
+    }
+}
+
+/// A webhook as an administrator sees it: neither its URL nor its secret.
+pub(super) fn show_webhook(webhook: &Webhook) -> WebhookView {
+    WebhookView {
+        id: webhook.id.to_string(),
+        host: webhook.host.clone(),
+        kinds: webhook.kinds.clone(),
+        created_at: write_instant(webhook.created_at),
+        created_by: webhook.created_by.clone(),
     }
 }

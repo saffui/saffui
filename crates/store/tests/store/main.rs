@@ -7,6 +7,7 @@ mod claims;
 mod clients;
 mod contract;
 mod directory;
+mod events;
 mod keys;
 mod login;
 mod relay;

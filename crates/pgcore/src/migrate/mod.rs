@@ -90,6 +90,9 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(66, "0066_data_key_bound"),
     embed!(67, "0067_signing_key_bounds"),
     embed!(68, "0068_signing_key_bounds_checked"),
+    embed!(69, "0069_webhooks"),
+    embed!(70, "0070_egress_capability"),
+    embed!(71, "0071_egress_capability_checked"),
 ];
 
 /// One numbered step of the schema, as SQL text.

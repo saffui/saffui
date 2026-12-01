@@ -3,6 +3,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::egress::EgressRanges;
 use crate::login::throttle::{
     MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_PENDING_SIGN_INS_PER_ADDRESS,
     MAX_RECENT_ATTEMPTS_PER_ADDRESS, MAX_RECENT_REGISTRATIONS_PER_ADDRESS,
@@ -87,12 +88,13 @@ pub enum AddressRangeError {
     Unreadable,
     #[error("the address has bits set past its prefix: write the start of the range")]
     NotItsStart,
-    #[error("a prefix shorter than 8 bits would hold callers from anywhere")]
+    #[error("a prefix shorter than 8 bits would hold addresses from anywhere")]
     TooWide,
 }
 
 /// The shortest prefix a range may have. Wider, it would believe the word
-/// of machines that are no proxy of the deployment.
+/// of machines that are no proxy of the deployment, or open to its calls
+/// machines that are none of its own.
 const SHORTEST_PREFIX: u8 = 8;
 
 impl AddressRange {
@@ -161,6 +163,12 @@ impl AddressRange {
     }
 }
 
+impl fmt::Display for AddressRange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.network, self.prefix)
+    }
+}
+
 fn to_bits(address: IpAddr) -> u128 {
     match address {
         IpAddr::V4(v4) => u128::from(u32::from(v4)),
@@ -206,11 +214,14 @@ pub struct Settings {
     pub mail: MailService,
     /// How many codes one realm may be sent in a day to prove addresses.
     pub email_codes_per_realm: u32,
+    /// What the operator opens and closes to the calls the administrators of
+    /// every realm ask for.
+    pub egress: EgressRanges,
 }
 
 impl Settings {
-    /// The settings of a deployment that nothing stands in front of, and
-    /// that sends no mail.
+    /// The settings of a deployment that nothing stands in front of, that
+    /// sends no mail, and that calls public addresses alone.
     #[must_use]
     pub fn reached_directly(public_origin: PublicOrigin) -> Self {
         Self {
@@ -219,6 +230,7 @@ impl Settings {
             address_bounds: AddressBounds::default(),
             mail: MailService::Off,
             email_codes_per_realm: MAX_DAILY_EMAIL_CODES_PER_REALM,
+            egress: EgressRanges::default(),
         }
     }
 }
@@ -263,7 +275,8 @@ fn read_host_name(name: &str) -> Option<Host<'_>> {
     (name.len() <= 253 && name.split('.').all(plain)).then_some(Host::Name(name))
 }
 
-fn read_port(text: &str) -> Option<u16> {
+/// A port from 1 to 65535, in its one spelling.
+pub(crate) fn read_port(text: &str) -> Option<u16> {
     // `u16::from_str` also takes a sign and leading zeros.
     if text.starts_with('0') || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -448,6 +461,14 @@ mod tests {
             ("proxy.internal", AddressRangeError::Unreadable),
         ] {
             assert_eq!(AddressRange::parse(written), Err(refused), "{written}");
+        }
+        for (written, shown) in [
+            ("10.0.0.0/8", "10.0.0.0/8"),
+            ("192.0.2.7", "192.0.2.7/32"),
+            ("2001:DB8:0::7", "2001:db8::7/128"),
+        ] {
+            let range = AddressRange::parse(written).expect("a range");
+            assert_eq!(range.to_string(), shown);
         }
         assert!(AddressRange::parse("fd00::/8").is_ok());
         assert!(AddressRange::parse("2001:db8::7/128").is_ok());

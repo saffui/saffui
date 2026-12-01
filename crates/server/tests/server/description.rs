@@ -10,8 +10,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use api::{ClientSortKey, GroupSortKey, InitialTokenSortKey, RoleSortKey, SortKey, UserSortKey};
+use saffui_core::audit::EventKind;
 use saffui_core::authz::capability::Capability;
 use saffui_core::clients::store::ListWindow;
+use saffui_core::events::webhooks::kinds::KINDS;
 use serde_json::{Value, json};
 
 use super::capabilities::{collect_handlers, read_mounted_path};
@@ -23,7 +25,7 @@ use super::mounted::{list_source_files, read_verb_macros};
 struct Route {
     /// The name of the handler, the one the description identifies it by.
     identifier: String,
-    capability: String,
+    capabilities: Vec<String>,
     /// The JSON body it reads, by the name of its type.
     body: Option<String>,
     /// Each parameter of its query string, with the values it takes when
@@ -34,6 +36,10 @@ struct Route {
 }
 
 type Routes = BTreeMap<(String, String), Route>;
+
+/// What a use case requires beside the capability of its route: no macro
+/// says it, so each is named here.
+const SECOND_CAPABILITIES: [(&str, Capability); 1] = [("create_webhook", Capability::AuditRead)];
 
 /// The values `sort` takes for each key: the key alone, or with its direction.
 fn write_sorts(keys: &[&str]) -> Vec<String> {
@@ -249,9 +255,16 @@ fn read_served_route(
         }
         Some(other) => panic!("{path}: a query string of {other}, which this test does not read"),
     }
+    let second = SECOND_CAPABILITIES
+        .iter()
+        .filter(|(named, _)| *named == name)
+        .map(|(_, second)| second.name().to_owned());
     let route = Route {
         identifier: name.to_owned(),
-        capability: read_capability(written),
+        capabilities: [read_capability(written)]
+            .into_iter()
+            .chain(second)
+            .collect(),
         body,
         query,
         answers: read_answers(function, shown),
@@ -353,10 +366,12 @@ fn read_described_routes() -> Routes {
                 .collect();
             let route = Route {
                 identifier: operation["operationId"].as_str().unwrap_or("").to_owned(),
-                capability: operation["security"][0]["admin_token"][0]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
+                capabilities: operation["security"][0]["admin_token"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|named| named.as_str().unwrap_or_default().to_owned())
+                    .collect(),
                 body: read_schema_name(
                     &operation["requestBody"]["content"]["application/json"]["schema"],
                 ),
@@ -371,10 +386,10 @@ fn read_described_routes() -> Routes {
 
 #[test]
 fn every_route_of_the_administration_plane_is_described_at_its_verb_and_path_with_its_capability() {
-    let listed = |routes: &Routes| -> BTreeSet<(String, String, String)> {
+    let listed = |routes: &Routes| -> BTreeSet<(String, String, Vec<String>)> {
         routes
             .iter()
-            .map(|((verb, path), route)| (verb.clone(), path.clone(), route.capability.clone()))
+            .map(|((verb, path), route)| (verb.clone(), path.clone(), route.capabilities.clone()))
             .collect()
     };
     let served = listed(&read_served_routes());
@@ -392,6 +407,34 @@ fn every_route_of_the_administration_plane_is_described_at_its_verb_and_path_wit
         served.difference(&described).collect::<Vec<_>>(),
         described.difference(&served).collect::<Vec<_>>()
     );
+}
+
+/// The page of the plane names every kind of event a webhook may ask for,
+/// with what it tells, and names no other: it is the one place they are in.
+#[test]
+fn every_kind_of_event_is_in_the_page_of_the_plane_once_and_no_other_is() {
+    let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/admin-api.md");
+    let page = fs::read_to_string(page).expect("the page of the plane is readable");
+    let (_, section) = page
+        .split_once("\n## Webhooks\n")
+        .expect("a section of the webhooks");
+    let section = section
+        .split_once("\n## ")
+        .map_or(section, |(section, _)| section);
+    let mut named: Vec<&str> = section
+        .lines()
+        .filter_map(|line| line.strip_prefix("- `"))
+        .map(|line| {
+            let (name, told) = line.split_once("`: ").expect("a kind, then what it tells");
+            assert!(told.len() > 10, "{name}: {told:?}");
+            name
+        })
+        .collect();
+    let mut kinds = KINDS.map(EventKind::name);
+    named.sort_unstable();
+    kinds.sort_unstable();
+
+    assert_eq!(named, kinds);
 }
 
 #[test]
@@ -536,7 +579,10 @@ pub(super) fn translate_initial_token_order(
         )
     );
     assert_eq!(
-        (list.identifier.as_str(), list.capability.as_str()),
+        (
+            list.identifier.as_str(),
+            list.capabilities.join(" ").as_str()
+        ),
         ("a_handler", "client:read")
     );
     assert_eq!(list.body, None);

@@ -710,6 +710,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0060_require_pkce",
         "0064_outbox",
         "0066_data_key_bound",
+        "0069_webhooks",
     ];
     let first = EMBEDDED
         .iter()
@@ -874,6 +875,7 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
                 "signing_keys_public_bounded",
             ],
         ),
+        ("0070_egress_capability", &["clients_capabilities_known"]),
     ] {
         let set_at = EMBEDDED
             .iter()

@@ -13,6 +13,7 @@ mod relay;
 mod retention;
 mod support;
 mod tenancy;
+mod webhooks;
 
 use std::path::Path;
 

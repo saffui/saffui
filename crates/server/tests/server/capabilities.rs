@@ -60,6 +60,37 @@ fn every_handler_of_the_administration_plane_declares_the_capability_it_requires
     );
 }
 
+/// What leaves a realm leaves through a channel that only one capability
+/// opens, shows and closes, and that no other does.
+#[test]
+fn every_handler_that_opens_shows_or_closes_a_channel_out_of_a_realm_requires_egress_write() {
+    const EGRESS: &str = "wrap = \"RequireCapability(Capability::EgressWrite)\"";
+    /// What a path names when it leads to a channel.
+    const CHANNELS: [&str; 1] = ["webhooks"];
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/rest/endpoints/admin");
+    let mut channels = Vec::new();
+    for entry in fs::read_dir(&folder).expect("the admin endpoints exist") {
+        let source = fs::read_to_string(entry.expect("a readable entry").path());
+        for (name, written) in collect_handlers(&source.expect("a readable source")) {
+            let mounted = read_mounted_path(&written).expect("a path");
+            let leads_out = mounted.split('/').any(|part| CHANNELS.contains(&part));
+            assert_eq!(
+                written.contains(EGRESS),
+                leads_out,
+                "{name} at {mounted}: a channel, or the right to one, without the other"
+            );
+            if leads_out {
+                channels.push(name);
+            }
+        }
+    }
+    channels.sort_unstable();
+    assert_eq!(
+        channels,
+        ["create_webhook", "delete_webhook", "list_webhooks"]
+    );
+}
+
 /// The path a verb macro mounts its handler at: its first string.
 pub(super) fn read_mounted_path(written: &str) -> Option<&str> {
     let (_, after) = written.split_once('"')?;

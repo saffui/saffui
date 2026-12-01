@@ -1,11 +1,13 @@
 //! What a realm says to the outside. A use case writes a message in the
 //! outbox, in the unit of work of the change that decided it, sealed; the
 //! relay sends it after. Nothing leaves for a change that did not commit, and
-//! no connection of the database waits on the network.
+//! no connection of the database waits on the network. Beside them, the
+//! webhooks of a realm, which its administrators keep.
 
 pub mod outbox;
 pub mod relay;
 pub mod store;
+pub mod webhooks;
 
 use serde::{Deserialize, Serialize};
 use time::Duration;

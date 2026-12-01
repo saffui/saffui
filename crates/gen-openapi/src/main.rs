@@ -113,6 +113,9 @@ the repository.";
         operations::add_mapper,
         operations::remove_mapper,
         operations::verify_audit_chain,
+        operations::list_webhooks,
+        operations::create_webhook,
+        operations::delete_webhook,
     ),
     components(schemas(api::Problem, api::ProblemWithFaults)),
     modifiers(&PlaneRules),
@@ -235,7 +238,7 @@ fn describe_token_scheme() -> SecurityScheme {
             .description(Some(
                 "An access token the realm issued to one of its clients for the client itself, \
                  never in a person's name, with the scope `admin` and the realm as its only \
-                 audience. The role an operation names is the capability the client must hold.",
+                 audience. Each role an operation names is a capability the client must hold.",
             ))
             .build(),
     )
@@ -270,6 +273,7 @@ fn describe_path_parameter(name: &str) -> Option<&'static str> {
         "mapper" => Some("The identifier of a mapper."),
         "token" => Some("The identifier of an initial access token."),
         "kid" => Some("The `kid` of a signing key of the realm."),
+        "webhook" => Some("The identifier of a webhook."),
         "object" => Some("An object, written `type:id`."),
         "relation" => Some("A relation of the type of the object."),
         "subject" => {

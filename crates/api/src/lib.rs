@@ -782,14 +782,79 @@ impl fmt::Debug for CreatedInitialToken {
     }
 }
 
+/// A webhook as an administrator sees it: neither its URL, which often
+/// carries a token of its own, nor its secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct WebhookView {
+    pub id: String,
+    /// Where its URL leads: a name in lower case or an address, with the
+    /// port when it is not 443.
+    pub host: String,
+    /// The kinds of events it is to be sent, by name, sorted.
+    pub kinds: Vec<String>,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
+    pub created_at: String,
+    /// The client of the administration plane that made it.
+    pub created_by: String,
+}
+
+/// A webhook to create. Its URL is used as it was written: its path, if any,
+/// starts with a slash, and no segment of it is one or two dots, even escaped.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewWebhook {
+    /// An https URL of at most 2000 characters, without a user or a fragment, to a public name
+    /// or address (IPv4 in decimals, IPv6 in brackets), path and query as in RFC 3986.
+    pub url: String,
+    /// The kinds of events it asks for, at least one, each by its exact name
+    /// and once: `docs/admin-api.md` tells what each is.
+    pub kinds: Vec<String>,
+}
+
+// Written by hand: a derived `Debug` would print the URL.
+impl fmt::Debug for NewWebhook {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NewWebhook")
+            .field("url", &"..")
+            .field("kinds", &self.kinds)
+            .finish()
+    }
+}
+
+/// A webhook that was just created, with the one showing of its secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CreatedWebhook {
+    #[serde(flatten)]
+    pub view: WebhookView,
+    /// `whsec_`, then 32 bytes in base64 with their padding.
+    #[cfg_attr(feature = "openapi", schema(format = Password))]
+    pub secret: String,
+}
+
+// Written by hand: a derived `Debug` would print the secret.
+impl fmt::Debug for CreatedWebhook {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CreatedWebhook")
+            .field("view", &self.view)
+            .field("secret", &"..")
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::{
-        AttributesView, ClientView, CreatedClient, CreatedInitialToken, InitialTokenView, Items,
-        ListParameters, NewAttributes, NewClient, NewUser, NoParameters, PROBLEM_TYPE_BASE, Page,
-        Problem, RoleSortKey, RotatedSecret, Sort, SortDirection, UnknownSort,
+        AttributesView, ClientView, CreatedClient, CreatedInitialToken, CreatedWebhook,
+        InitialTokenView, Items, ListParameters, NewAttributes, NewClient, NewUser, NewWebhook,
+        NoParameters, PROBLEM_TYPE_BASE, Page, Problem, RoleSortKey, RotatedSecret, Sort,
+        SortDirection, UnknownSort, WebhookView,
     };
 
     #[test]
@@ -1006,6 +1071,29 @@ mod tests {
 
         assert!(printed.contains("operator"), "{printed}");
         assert!(!printed.contains("hunter2"), "{printed}");
+    }
+
+    #[test]
+    fn a_webhook_to_create_does_not_print_its_url_nor_one_created_its_secret() {
+        let wanted = NewWebhook {
+            url: "https://hooks.saffui.github.io/hunter2".to_owned(),
+            kinds: vec!["person.created".to_owned()],
+        };
+        let created = CreatedWebhook {
+            view: WebhookView {
+                id: "0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a69".to_owned(),
+                host: "hooks.saffui.github.io".to_owned(),
+                kinds: vec!["person.created".to_owned()],
+                created_at: "2026-12-01T00:00:00Z".to_owned(),
+                created_by: "operator".to_owned(),
+            },
+            secret: "whsec_hunter2".to_owned(),
+        };
+
+        for printed in [format!("{wanted:?}"), format!("{created:?}")] {
+            assert!(printed.contains("person.created"), "{printed}");
+            assert!(!printed.contains("hunter2"), "{printed}");
+        }
     }
 
     #[test]

@@ -1,0 +1,1153 @@
+use async_trait::async_trait;
+use serde_json::json;
+use time::Duration;
+use uuid::Uuid;
+
+use super::outbox::Passage;
+use crate::app::App;
+use crate::audit::EventKind;
+use crate::audit::append::record_event;
+use crate::events::webhooks::deliver::{
+    Claimed, ClaimedWebhook, Examined, RealmHead, RealmKey, Settled, Settlement, WebhookClaim,
+    WebhookRelay,
+};
+use crate::events::webhooks::turns::WebhookKey;
+use crate::events::webhooks::{DeliveryState, Enabled, NewWebhook, StopReason, Webhook};
+use crate::ids::mint_id;
+use crate::ports::storage::StorageError;
+use crate::tenancy::RealmScope;
+use crate::testkit::fixtures::create_realm;
+
+const LEASE: Duration = Duration::seconds(75);
+/// More than a step of the contract takes on a database, whose clock runs.
+const MARGIN: Duration = Duration::seconds(20);
+
+/// How the sending to a webhook goes, as a storage holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryRow {
+    pub cursor: i64,
+    pub failures: u8,
+    /// The token of the last claim, until it is settled for good.
+    pub token: Option<Uuid>,
+    /// Whether that claim holds still.
+    pub held: bool,
+    pub stopped: Option<StopReason>,
+}
+
+/// What a test reads of a storage that no interface of the product shows.
+#[async_trait]
+pub trait Ledger: Send + Sync {
+    async fn read_row(&self, webhook: Uuid) -> Option<DeliveryRow>;
+
+    /// Disables a realm, as an operator does.
+    async fn disable_realm(&self, realm: Uuid);
+}
+
+/// A storage under test: what sends, what reads its rows and what has time
+/// pass in them.
+pub struct Deliveries<'a> {
+    pub app: &'a App,
+    pub relay: &'a dyn WebhookRelay,
+    pub ledger: &'a dyn Ledger,
+    pub passage: &'a dyn Passage,
+}
+
+fn locate(scope: RealmScope, webhook: Uuid) -> WebhookKey {
+    WebhookKey {
+        tenant: scope.tenant().as_uuid(),
+        realm: scope.realm().as_uuid(),
+        webhook,
+    }
+}
+
+fn taken(cursor: i64, on: bool) -> Settlement {
+    Settlement::Taken {
+        cursor,
+        status: 204,
+        held_for: on.then_some(LEASE),
+    }
+}
+
+/// The waits of a test: each told from the others.
+fn plan_waits() -> [Duration; 9] {
+    [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Duration::hours)
+}
+
+fn put_off(status: Option<u16>) -> Settlement {
+    Settlement::PutOff {
+        status,
+        waits: plan_waits(),
+        gone: false,
+    }
+}
+
+impl Deliveries<'_> {
+    /// Opens a webhook that asks for the people who are made.
+    async fn open(&self, scope: RealmScope) -> Uuid {
+        let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
+        let webhook = NewWebhook {
+            id: mint_id(self.app).expect("an identifier"),
+            host: "hooks.saffui.github.io",
+            sealed_target: b"sealed",
+            kinds: &["person.created", "role.created"],
+            created_by: "operator",
+        };
+        let written = work.insert_webhook(&webhook).await.expect("a write");
+        assert!(written.is_some(), "a place");
+        let started = work.start_webhook_delivery(webhook.id).await;
+        assert_eq!(started, Ok(()));
+        work.commit().await.expect("a commit");
+        webhook.id
+    }
+
+    async fn close(&self, scope: RealmScope, webhook: Uuid) {
+        let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
+        let closed = work.delete_webhook(webhook).await.expect("an answer");
+        assert!(closed.is_some(), "it was there");
+        work.commit().await.expect("a commit");
+    }
+
+    async fn enable(&self, scope: RealmScope, webhook: Uuid) -> Option<Enabled> {
+        let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
+        let enabled = work.enable_webhook(webhook).await.expect("an answer");
+        work.commit().await.expect("a commit");
+        enabled
+    }
+
+    async fn show(&self, scope: RealmScope, webhook: Uuid) -> DeliveryState {
+        let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
+        let listed: Vec<Webhook> = work.list_webhooks().await.expect("a list");
+        let found = listed.into_iter().find(|listed| listed.id == webhook);
+        found.expect("the webhook").delivery
+    }
+
+    /// Writes an event, and tells its rank.
+    async fn write(&self, scope: RealmScope, kind: EventKind) -> i64 {
+        let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
+        record_event(self.app, work.as_mut(), kind, json!({}))
+            .await
+            .expect("an event");
+        let head = work.read_audit_head().await.expect("a head");
+        work.commit().await.expect("a commit");
+        head.expect("an event").seq
+    }
+
+    async fn write_person(&self, scope: RealmScope) -> i64 {
+        self.write(scope, EventKind::PersonCreated).await
+    }
+
+    async fn try_claim(&self, key: WebhookKey) -> Option<ClaimedWebhook> {
+        let claim = WebhookClaim {
+            key,
+            token: mint_id(self.app).expect("an identifier"),
+            held_for: LEASE,
+        };
+        match self.relay.claim_webhook(&claim).await.expect("an answer") {
+            Claimed::Webhook(claimed) => {
+                assert_eq!((claimed.key, claimed.token), (key, claim.token));
+                Some(claimed)
+            }
+            Claimed::Nothing => None,
+            Claimed::Undecodable => panic!("a row it wrote and cannot decode"),
+        }
+    }
+
+    async fn claim(&self, key: WebhookKey) -> ClaimedWebhook {
+        self.try_claim(key).await.expect("a webhook that is due")
+    }
+
+    async fn settle(&self, claimed: &ClaimedWebhook, settlement: Settlement) -> Settled {
+        let settled = self.relay.settle_webhook(claimed, settlement).await;
+        settled.expect("an answer")
+    }
+
+    async fn write_taken(&self, claimed: &ClaimedWebhook, settlement: Settlement) {
+        let settled = self.settle(claimed, settlement).await;
+        assert!(matches!(settled, Settled::Written { .. }), "{settled:?}");
+    }
+
+    async fn row(&self, webhook: Uuid) -> DeliveryRow {
+        self.ledger.read_row(webhook).await.expect("a delivery")
+    }
+
+    async fn pass(&self, time: Duration) {
+        self.passage.let_pass(time).await;
+    }
+
+    /// The heads one look after another finds, whoever they are of.
+    async fn find_heads(&self, most: u32) -> Vec<RealmHead> {
+        let (mut found, mut after) = (Vec::new(), None);
+        loop {
+            let heads = self.relay.find_heads(after, most).await;
+            let heads = heads.expect("an answer");
+            assert!(heads.heads.len() <= usize::try_from(most).expect("a number"));
+            found.extend(heads.heads);
+            match heads.next {
+                Some(next) => after = Some(next),
+                None => return found,
+            }
+        }
+    }
+
+    async fn examine(&self, scope: RealmScope) -> Examined {
+        let examined = self.relay.examine_realm(locate_realm(scope)).await;
+        examined.expect("an answer")
+    }
+}
+
+fn locate_realm(scope: RealmScope) -> RealmKey {
+    RealmKey {
+        tenant: scope.tenant().as_uuid(),
+        realm: scope.realm().as_uuid(),
+    }
+}
+
+fn list_due(examined: &Examined) -> Vec<Uuid> {
+    examined.due.iter().map(|due| due.key.webhook).collect()
+}
+
+/// What every storage must answer to what sends to webhooks, and of it to who
+/// keeps them. No webhook is there yet.
+///
+/// # Panics
+///
+/// Panics at the first answer the contract does not allow.
+pub async fn check_deliveries_contract(storage: &Deliveries<'_>) {
+    check_that_a_webhook_is_there_with_its_delivery(storage).await;
+    check_that_a_claim_holds_until_it_ends(storage).await;
+    check_that_a_settlement_takes_the_token_of_the_claim(storage).await;
+    check_that_each_settlement_writes_what_it_says(storage).await;
+    check_that_failures_wait_then_stop(storage).await;
+    check_that_a_webhook_is_enabled_from_where_it_was(storage).await;
+    check_that_events_are_read_in_order_in_their_realm(storage).await;
+    check_that_heads_are_found_window_by_window(storage).await;
+    check_that_a_disabled_realm_counts_in_its_window_of_heads(storage).await;
+    check_that_a_look_moves_past_what_none_asks_for(storage).await;
+    check_that_a_look_tells_what_is_due_and_moves_no_claim(storage).await;
+    check_that_a_realm_is_sent_to_with_its_latest_key(storage).await;
+}
+
+async fn check_that_a_webhook_is_there_with_its_delivery(storage: &Deliveries<'_>) {
+    let app = storage.app;
+    let scope = create_realm(app, "contract-deliveries").await;
+    let other = create_realm(app, "contract-deliveries-other").await;
+    let describe = || NewWebhook {
+        id: mint_id(app).expect("an identifier"),
+        host: "hooks.saffui.github.io",
+        sealed_target: b"sealed",
+        kinds: &["person.created"],
+        created_by: "operator",
+    };
+    // As a node of the version before would: at the commit, and no sooner.
+    let alone = describe();
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.insert_webhook(&alone).await.expect("a write");
+    assert_eq!(work.count_webhooks().await, Ok(1));
+    assert!(work.commit().await.is_err(), "a webhook without a delivery");
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    assert_eq!(work.count_webhooks().await, Ok(0), "nor is it there");
+    drop(work);
+
+    let webhook = storage.open(scope).await;
+    for (scope, webhook) in [
+        (scope, webhook),
+        (scope, Uuid::nil()),
+        (scope, alone.id),
+        (other, webhook),
+    ] {
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let started = work.start_webhook_delivery(webhook).await;
+        assert!(started.is_err(), "{webhook}: not there, or started already");
+    }
+    let mut snapshot = app.storage.begin_snapshot(scope).await.expect("a snapshot");
+    assert!(snapshot.enable_webhook(webhook).await.is_err());
+    drop(snapshot);
+
+    // It starts after what its own unit of work wrote.
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let written = describe();
+    work.insert_webhook(&written).await.expect("a write");
+    record_event(app, work.as_mut(), EventKind::WebhookCreated, json!({}))
+        .await
+        .expect("an event");
+    work.start_webhook_delivery(written.id).await.expect("it");
+    work.commit().await.expect("a commit");
+    let started = storage.row(written.id).await;
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let head = work.read_audit_head().await.expect("a head");
+    drop(work);
+    assert_eq!(started.cursor, head.expect("an event").seq);
+    let fresh = DeliveryRow {
+        cursor: started.cursor,
+        failures: 0,
+        token: None,
+        held: false,
+        stopped: None,
+    };
+    assert_eq!(started, fresh);
+    let state = storage.show(scope, written.id).await;
+    assert_eq!(state, DeliveryState::default());
+
+    storage.close(scope, written.id).await;
+    assert_eq!(storage.ledger.read_row(written.id).await, None);
+    assert_eq!(storage.row(webhook).await.cursor, fresh.cursor - 1);
+}
+
+async fn check_that_a_claim_holds_until_it_ends(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-claims").await;
+    let other = create_realm(storage.app, "contract-claims-other").await;
+    let webhook = storage.open(scope).await;
+    let key = locate(scope, webhook);
+    let cursor = storage.row(webhook).await.cursor;
+    assert_eq!(storage.try_claim(key).await, None, "nothing came since");
+    let head = storage.write_person(scope).await;
+    let strangers = [
+        locate(scope, Uuid::nil()),
+        locate(other, webhook),
+        WebhookKey {
+            tenant: other.tenant().as_uuid(),
+            ..key
+        },
+        WebhookKey {
+            realm: other.realm().as_uuid(),
+            ..key
+        },
+    ];
+    for stranger in strangers {
+        assert_eq!(storage.try_claim(stranger).await, None, "{stranger:?}");
+    }
+
+    let claimed = storage.claim(key).await;
+
+    assert_eq!((claimed.cursor, claimed.head), (cursor, head));
+    assert_eq!(claimed.realm_name.as_str(), "contract-claims");
+    assert_eq!(claimed.sealed_target, b"sealed");
+    assert_eq!(claimed.kinds, ["person.created", "role.created"]);
+    let row = storage.row(webhook).await;
+    assert_eq!((row.token, row.held), (Some(claimed.token), true));
+    assert_eq!(storage.try_claim(key).await, None, "held");
+    storage.pass(LEASE - MARGIN).await;
+    assert_eq!(storage.try_claim(key).await, None, "to its end");
+    storage.pass(MARGIN).await;
+    let again = storage.claim(key).await;
+    assert_ne!(again.token, claimed.token);
+    assert_eq!(again.cursor, cursor);
+    // Renewed, it holds for as long again from then on.
+    storage.pass(LEASE - MARGIN).await;
+    let further = storage.write_person(scope).await;
+    storage.write_taken(&again, taken(head, true)).await;
+    storage.pass(LEASE - MARGIN).await;
+    assert_eq!(storage.try_claim(key).await, None, "renewed");
+    storage.write_taken(&again, taken(further, false)).await;
+    assert_eq!(storage.try_claim(key).await, None, "nothing is left");
+    storage.write_person(scope).await;
+    let last = storage.claim(key).await;
+    assert_eq!(last.cursor, further, "due at once");
+    storage.settle(&last, Settlement::Returned).await;
+}
+
+async fn check_that_a_settlement_takes_the_token_of_the_claim(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-tokens").await;
+    let webhook = storage.open(scope).await;
+    let key = locate(scope, webhook);
+    let head = storage.write_person(scope).await;
+    let lost = storage.claim(key).await;
+    storage.pass(LEASE).await;
+    let owned = storage.claim(key).await;
+    let before = storage.row(webhook).await;
+    let every = [
+        taken(head, true),
+        taken(head, false),
+        Settlement::Skipped { cursor: head },
+        put_off(Some(500)),
+        Settlement::PutOff {
+            status: Some(410),
+            waits: plan_waits(),
+            gone: true,
+        },
+        Settlement::Returned,
+    ];
+    let nobody = ClaimedWebhook {
+        token: Uuid::nil(),
+        ..owned.clone()
+    };
+    // Its token, under the key of another realm or another tenant.
+    let elsewhere = create_realm(storage.app, "contract-tokens-elsewhere").await;
+    let [of_another_tenant, of_another_realm] = [
+        WebhookKey {
+            tenant: elsewhere.tenant().as_uuid(),
+            ..key
+        },
+        WebhookKey {
+            realm: elsewhere.realm().as_uuid(),
+            ..key
+        },
+    ]
+    .map(|key| ClaimedWebhook {
+        key,
+        ..owned.clone()
+    });
+    for settlement in every {
+        for stranger in [&lost, &nobody, &of_another_tenant, &of_another_realm] {
+            let settled = storage.settle(stranger, settlement).await;
+            assert_eq!(settled, Settled::ClaimLost, "{settlement:?}");
+        }
+        assert_eq!(storage.row(webhook).await, before, "{settlement:?}");
+    }
+    // Run out, and taken by nobody since, it settles still.
+    storage.pass(LEASE).await;
+    storage.write_taken(&owned, taken(head, false)).await;
+    for settlement in every {
+        let settled = storage.settle(&owned, settlement).await;
+        assert_eq!(settled, Settled::ClaimLost, "once: {settlement:?}");
+    }
+    assert_eq!(storage.row(webhook).await.cursor, head);
+
+    // Gone, nothing of it settles, nor is it claimed.
+    storage.write_person(scope).await;
+    let claimed = storage.claim(key).await;
+    storage.close(scope, webhook).await;
+    for settlement in every {
+        let settled = storage.settle(&claimed, settlement).await;
+        assert_eq!(settled, Settled::ClaimLost, "{settlement:?}");
+    }
+    assert_eq!(storage.try_claim(key).await, None);
+}
+
+async fn check_that_each_settlement_writes_what_it_says(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-settlements").await;
+    let webhook = storage.open(scope).await;
+    let key = locate(scope, webhook);
+    let cursor = storage.row(webhook).await.cursor;
+    for _ in 0..5 {
+        storage.write_person(scope).await;
+    }
+    let free = DeliveryRow {
+        cursor,
+        failures: 0,
+        token: None,
+        held: false,
+        stopped: None,
+    };
+
+    let claimed = storage.claim(key).await;
+    storage.write_taken(&claimed, taken(cursor + 1, true)).await;
+    let on = DeliveryRow {
+        cursor: cursor + 1,
+        token: Some(claimed.token),
+        held: true,
+        ..free
+    };
+    assert_eq!(storage.row(webhook).await, on);
+    storage
+        .write_taken(&claimed, taken(cursor + 2, false))
+        .await;
+    let moved = DeliveryRow {
+        cursor: cursor + 2,
+        ..free
+    };
+    assert_eq!(storage.row(webhook).await, moved);
+    let state = storage.show(scope, webhook).await;
+    assert_eq!(state.last_status, Some(204));
+    assert_eq!((state.failures, state.next_attempt_at), (0, None));
+
+    let claimed = storage.claim(key).await;
+    let settled = storage.settle(&claimed, put_off(Some(503))).await;
+    let Settled::Written { due_at } = settled else {
+        panic!("it waits: {settled:?}");
+    };
+    let failed = DeliveryRow {
+        failures: 1,
+        ..moved
+    };
+    assert_eq!(storage.row(webhook).await, failed);
+    let state = storage.show(scope, webhook).await;
+    assert_eq!((state.failures, state.last_status), (1, Some(503)));
+    assert_eq!(state.next_attempt_at, Some(due_at));
+    assert_eq!(storage.try_claim(key).await, None, "it waits");
+    storage.pass(Duration::hours(1) - MARGIN).await;
+    assert_eq!(storage.try_claim(key).await, None, "to its end");
+    storage.pass(MARGIN).await;
+
+    // Given back, it is due at once, and as it was.
+    let claimed = storage.claim(key).await;
+    storage.write_taken(&claimed, Settlement::Returned).await;
+    assert_eq!(storage.row(webhook).await, failed);
+    assert_eq!(storage.show(scope, webhook).await.last_status, Some(503));
+    // Gone past without a call, it failed as often as before.
+    let claimed = storage.claim(key).await;
+    let skipped = Settlement::Skipped { cursor: cursor + 3 };
+    storage.write_taken(&claimed, skipped).await;
+    let further = DeliveryRow {
+        cursor: cursor + 3,
+        ..failed
+    };
+    assert_eq!(storage.row(webhook).await, further);
+    assert_eq!(storage.show(scope, webhook).await.last_status, Some(503));
+    let claimed = storage.claim(key).await;
+    storage.write_taken(&claimed, taken(cursor + 4, true)).await;
+    let state = storage.show(scope, webhook).await;
+    assert_eq!((state.failures, state.last_status), (0, Some(204)));
+    // An attempt that met nobody leaves no status.
+    let settled = storage.settle(&claimed, put_off(None)).await;
+    assert!(matches!(settled, Settled::Written { .. }), "{settled:?}");
+    let state = storage.show(scope, webhook).await;
+    assert_eq!((state.failures, state.last_status), (1, None));
+}
+
+async fn check_that_failures_wait_then_stop(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-failures").await;
+    let webhook = storage.open(scope).await;
+    let key = locate(scope, webhook);
+    storage.write_person(scope).await;
+    for (failures, wait) in (1..).zip(plan_waits()) {
+        let claimed = storage.claim(key).await;
+        let settled = storage.settle(&claimed, put_off(Some(500))).await;
+        assert!(matches!(settled, Settled::Written { .. }), "{settled:?}");
+        let row = storage.row(webhook).await;
+        assert_eq!((row.failures, row.stopped), (failures, None));
+        storage.pass(wait - MARGIN).await;
+        assert_eq!(storage.try_claim(key).await, None, "{failures}: it waits");
+        storage.pass(MARGIN).await;
+    }
+    let claimed = storage.claim(key).await;
+    let settled = storage.settle(&claimed, put_off(Some(502))).await;
+    assert_eq!(settled, Settled::Stopped(StopReason::Failures));
+    let stopped = DeliveryState {
+        stopped: Some(StopReason::Failures),
+        failures: 10,
+        last_status: Some(502),
+        next_attempt_at: None,
+    };
+    assert_eq!(storage.show(scope, webhook).await, stopped);
+    let row = storage.row(webhook).await;
+    assert_eq!((row.token, row.held), (None, false));
+    storage.pass(Duration::days(30)).await;
+    assert_eq!(storage.try_claim(key).await, None, "stopped");
+
+    // At whichever failure the receiver says that it is gone.
+    let gone = Settlement::PutOff {
+        status: Some(410),
+        waits: plan_waits(),
+        gone: true,
+    };
+    for failures in [0, 9] {
+        let webhook = storage.open(scope).await;
+        let key = locate(scope, webhook);
+        storage.write_person(scope).await;
+        for _ in 0..failures {
+            let claimed = storage.claim(key).await;
+            storage.settle(&claimed, put_off(None)).await;
+            storage.pass(Duration::hours(10)).await;
+        }
+        let claimed = storage.claim(key).await;
+        let settled = storage.settle(&claimed, gone).await;
+        assert_eq!(settled, Settled::Stopped(StopReason::Gone), "{failures}");
+        let state = storage.show(scope, webhook).await;
+        assert_eq!(state.stopped, Some(StopReason::Gone));
+        assert_eq!(
+            (state.failures, state.last_status),
+            (failures + 1, Some(410))
+        );
+        storage.pass(Duration::days(30)).await;
+        assert_eq!(storage.try_claim(key).await, None, "stopped");
+    }
+}
+
+async fn check_that_a_webhook_is_enabled_from_where_it_was(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-enabled").await;
+    let other = create_realm(storage.app, "contract-enabled-other").await;
+    let webhook = storage.open(scope).await;
+    let key = locate(scope, webhook);
+    let resumed = || Some(Enabled::Resumed("hooks.saffui.github.io".to_owned()));
+    let unchanged = Some(Enabled::Unchanged);
+    assert_eq!(storage.enable(scope, webhook).await, unchanged);
+    assert_eq!(storage.enable(scope, Uuid::nil()).await, None);
+    assert_eq!(storage.enable(other, webhook).await, None, "in its realm");
+    let cursor = storage.row(webhook).await.cursor;
+    let head = storage.write_person(scope).await;
+
+    // One that waits, then one that is stopped.
+    for gone in [false, true] {
+        let claimed = storage.claim(key).await;
+        let failed = Settlement::PutOff {
+            status: Some(410),
+            waits: plan_waits(),
+            gone,
+        };
+        storage.settle(&claimed, failed).await;
+        assert_eq!(storage.try_claim(key).await, None);
+        assert_eq!(storage.enable(other, webhook).await, None, "in its realm");
+        assert_eq!(storage.enable(scope, webhook).await, resumed());
+        assert_eq!(storage.enable(scope, webhook).await, unchanged, "once");
+        let state = storage.show(scope, webhook).await;
+        let resumed = DeliveryState {
+            last_status: Some(410),
+            ..DeliveryState::default()
+        };
+        assert_eq!(state, resumed);
+        assert_eq!(storage.row(webhook).await.cursor, cursor, "nothing is lost");
+    }
+    // While it is called, it is due once that ended, and failed once.
+    let claimed = storage.claim(key).await;
+    storage.settle(&claimed, put_off(None)).await;
+    storage.pass(Duration::hours(1)).await;
+    let claimed = storage.claim(key).await;
+    assert_eq!(storage.enable(scope, webhook).await, resumed());
+    assert_eq!(storage.try_claim(key).await, None, "held still");
+    storage.settle(&claimed, put_off(None)).await;
+    let row = storage.row(webhook).await;
+    assert_eq!((row.failures, row.stopped), (1, None));
+    storage.pass(Duration::hours(1)).await;
+    let claimed = storage.claim(key).await;
+    storage.write_taken(&claimed, taken(head, false)).await;
+
+    // What is abandoned changes nothing.
+    storage.write_person(scope).await;
+    let claimed = storage.claim(key).await;
+    storage.settle(&claimed, put_off(None)).await;
+    let mut work = storage.app.storage.begin(scope).await.expect("a unit");
+    assert_eq!(work.enable_webhook(webhook).await, Ok(resumed()));
+    drop(work);
+    assert_eq!(storage.row(webhook).await.failures, 1);
+}
+
+async fn check_that_events_are_read_in_order_in_their_realm(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-events").await;
+    let other = create_realm(storage.app, "contract-events-other").await;
+    let (webhook, twin) = (storage.open(scope).await, storage.open(other).await);
+    let base = storage.row(webhook).await.cursor;
+    assert_eq!(
+        storage.row(twin).await.cursor,
+        base,
+        "two realms at one rank"
+    );
+    for place in 0..12 {
+        let kind = match place % 4 {
+            0 => EventKind::RoleCreated,
+            3 => EventKind::TokenIssued,
+            _ => EventKind::PersonCreated,
+        };
+        storage.write(scope, kind).await;
+        storage.write(other, EventKind::PersonCreated).await;
+    }
+    let claimed = storage.claim(locate(scope, webhook)).await;
+    let read = async |claimed: &ClaimedWebhook, last: i64, most: u32| -> Vec<i64> {
+        let read = storage.relay.read_events(claimed, last, most).await;
+        let read = read.expect("events");
+        for event in &read {
+            let envelope = event.envelope.as_deref().expect("its envelope");
+            let realm = claimed.key.realm.to_string();
+            let told = String::from_utf8(envelope.to_vec()).expect("text");
+            assert!(told.contains(&realm), "of its realm: {told}");
+        }
+        read.iter().map(|event| event.seq - base).collect()
+    };
+    let wanted = [1, 2, 3, 5, 6, 7, 9, 10, 11];
+    assert_eq!(read(&claimed, claimed.head, 100).await, wanted);
+    assert_eq!(read(&claimed, claimed.head, 4).await, wanted[..4]);
+    assert_eq!(read(&claimed, base + 6, 100).await, wanted[..5]);
+    assert_eq!(read(&claimed, base, 100).await, Vec::<i64>::new());
+    let further = ClaimedWebhook {
+        cursor: base + 6,
+        ..claimed.clone()
+    };
+    assert_eq!(read(&further, claimed.head, 100).await, wanted[5..]);
+    let narrower = ClaimedWebhook {
+        kinds: vec!["role.created".to_owned()],
+        ..claimed.clone()
+    };
+    assert_eq!(read(&narrower, claimed.head, 100).await, [1, 5, 9]);
+    let of_nothing = ClaimedWebhook {
+        kinds: vec!["person".to_owned()],
+        ..claimed.clone()
+    };
+    let none = Vec::<i64>::new();
+    assert_eq!(read(&of_nothing, claimed.head, 100).await, none);
+    // Under a key that is of no one realm, nothing.
+    for stranger in [
+        WebhookKey {
+            tenant: other.tenant().as_uuid(),
+            ..claimed.key
+        },
+        WebhookKey {
+            realm: Uuid::nil(),
+            ..claimed.key
+        },
+    ] {
+        let stray = ClaimedWebhook {
+            key: stranger,
+            ..claimed.clone()
+        };
+        assert_eq!(read(&stray, i64::MAX, 100).await, none, "{stranger:?}");
+    }
+    let theirs = storage.claim(locate(other, twin)).await;
+    let all: Vec<i64> = (1..=12).collect();
+    assert_eq!(read(&theirs, theirs.head, 100).await, all);
+}
+
+async fn check_that_heads_are_found_window_by_window(storage: &Deliveries<'_>) {
+    let scopes = [
+        create_realm(storage.app, "contract-heads").await,
+        create_realm(storage.app, "contract-heads-two").await,
+        create_realm(storage.app, "contract-heads-three").await,
+    ];
+    let without = create_realm(storage.app, "contract-heads-without").await;
+    for scope in scopes {
+        storage.open(scope).await;
+    }
+    storage.open(scopes[0]).await;
+    storage.write_person(scopes[1]).await;
+    let mut expected = Vec::new();
+    for scope in scopes {
+        let head = storage.write(scope, EventKind::TokenIssued).await;
+        expected.push(RealmHead {
+            key: locate_realm(scope),
+            head,
+        });
+    }
+    expected.sort_unstable_by_key(|head| head.key);
+    // Those of the steps before are none of this one.
+    let mine = async |most: u32| {
+        let mut found = storage.find_heads(most).await;
+        let keys: Vec<RealmKey> = found.iter().map(|head| head.key).collect();
+        assert!(keys.is_sorted(), "in the order of their keys");
+        found.retain(|head| expected.iter().any(|mine| mine.key == head.key));
+        found
+    };
+    for most in [1, 2, 3, 1_000] {
+        assert_eq!(mine(most).await, expected, "each once, {most} at a time");
+    }
+    let all = storage.find_heads(1_000).await;
+    assert!(
+        all.iter().all(|head| head.key != locate_realm(without)),
+        "no webhook"
+    );
+}
+
+/// A window of heads is of the realms that have webhooks: one disabled counts
+/// in it, and is not told. A realm whose webhooks are all gone is told as one
+/// that is gone.
+async fn check_that_a_disabled_realm_counts_in_its_window_of_heads(storage: &Deliveries<'_>) {
+    let scopes = [
+        create_realm(storage.app, "contract-heads-disabled").await,
+        create_realm(storage.app, "contract-heads-enabled").await,
+    ];
+    let mut keys = scopes.map(locate_realm);
+    for scope in scopes {
+        storage.open(scope).await;
+    }
+    keys.sort_unstable();
+    let [first, second] = keys;
+    storage.ledger.disable_realm(first.realm).await;
+    // No realm has a key between this one and the first.
+    let before_first = RealmKey {
+        tenant: first.tenant,
+        realm: Uuid::from_u128(first.realm.as_u128() - 1),
+    };
+
+    let heads = storage.relay.find_heads(Some(before_first), 1).await;
+    let heads = heads.expect("an answer");
+    assert_eq!((heads.heads, heads.next), (Vec::new(), Some(first)));
+
+    let heads = storage.relay.find_heads(Some(first), 1_000).await;
+    let heads = heads.expect("an answer");
+    assert!(heads.heads.iter().any(|head| head.key == second));
+
+    let scope = create_realm(storage.app, "contract-heads-gone").await;
+    let webhook = storage.open(scope).await;
+    storage.write_person(scope).await;
+    storage.close(scope, webhook).await;
+    let examined = storage.examine(scope).await;
+    let told = (examined.head, examined.clean, examined.due, examined.moved);
+    assert_eq!(told, (None, false, Vec::new(), 0));
+}
+
+async fn check_that_a_look_moves_past_what_none_asks_for(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-look-moves").await;
+    let (one, two) = (storage.open(scope).await, storage.open(scope).await);
+    let first = storage.examine(scope).await;
+    assert_eq!(first.head, Some(storage.row(one).await.cursor));
+    assert!(first.clean, "nothing came since");
+    assert_eq!((first.moved, list_due(&first)), (0, Vec::new()));
+
+    let mut head = 0;
+    for _ in 0..3 {
+        head = storage.write(scope, EventKind::TokenIssued).await;
+    }
+    let before = storage.row(one).await;
+    let examined = storage.examine(scope).await;
+    assert_eq!((examined.head, examined.clean), (Some(head), true));
+    assert_eq!((examined.moved, list_due(&examined)), (2, Vec::new()));
+    for webhook in [one, two] {
+        let row = storage.row(webhook).await;
+        let moved = DeliveryRow {
+            cursor: head,
+            ..before
+        };
+        assert_eq!(row, moved, "to the head, and nothing else");
+    }
+    // Asked for by one: the other moves past it all the same.
+    let mut work = storage
+        .app
+        .storage
+        .begin(scope)
+        .await
+        .expect("a unit of work");
+    let narrower = NewWebhook {
+        id: mint_id(storage.app).expect("an identifier"),
+        host: "hooks.saffui.github.io",
+        sealed_target: b"sealed",
+        kinds: &["token.issued"],
+        created_by: "operator",
+    };
+    work.insert_webhook(&narrower).await.expect("a write");
+    work.start_webhook_delivery(narrower.id)
+        .await
+        .expect("a delivery");
+    work.commit().await.expect("a commit");
+    let opened_at = storage.row(narrower.id).await.cursor;
+    let head = storage.write_person(scope).await;
+    storage.write(scope, EventKind::TokenIssued).await;
+    let examined = storage.examine(scope).await;
+    assert!(!examined.clean);
+    let mut due = vec![one, two, narrower.id];
+    due.sort_unstable();
+    assert_eq!(
+        (examined.moved, list_due(&examined)),
+        (0, due),
+        "each has one"
+    );
+    assert_eq!(storage.row(narrower.id).await.cursor, opened_at);
+    assert_eq!(storage.row(one).await.cursor, head - 1);
+
+    // What came is asked for by one alone: each is judged by its own kinds.
+    let scope = create_realm(storage.app, "contract-look-kinds").await;
+    let person = storage.open(scope).await;
+    let mut work = storage
+        .app
+        .storage
+        .begin(scope)
+        .await
+        .expect("a unit of work");
+    let tokens = NewWebhook {
+        id: mint_id(storage.app).expect("an identifier"),
+        ..narrower
+    };
+    work.insert_webhook(&tokens).await.expect("a write");
+    work.start_webhook_delivery(tokens.id)
+        .await
+        .expect("a delivery");
+    work.commit().await.expect("a commit");
+    let head = storage.write(scope, EventKind::TokenIssued).await;
+    let examined = storage.examine(scope).await;
+    assert_eq!((examined.moved, list_due(&examined)), (1, vec![tokens.id]));
+    assert_eq!(storage.row(person).await.cursor, head);
+
+    // What its cursor is at was sent: only what comes after it counts.
+    let scope = create_realm(storage.app, "contract-look-sent").await;
+    let webhook = storage.open(scope).await;
+    let sent = storage.write_person(scope).await;
+    let claimed = storage.claim(locate(scope, webhook)).await;
+    storage.write_taken(&claimed, taken(sent, false)).await;
+    let head = storage.write(scope, EventKind::TokenIssued).await;
+    let examined = storage.examine(scope).await;
+    assert_eq!((examined.moved, list_due(&examined)), (1, Vec::new()));
+    assert_eq!(storage.row(webhook).await.cursor, head);
+}
+
+async fn check_that_a_look_tells_what_is_due_and_moves_no_claim(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-look-claims").await;
+    let mut opened = Vec::new();
+    for _ in 0..4 {
+        opened.push(locate(scope, storage.open(scope).await));
+    }
+    opened.sort_unstable();
+    let keys: [WebhookKey; 4] = opened.try_into().expect("four");
+    let [held, waits, gone, free] = keys.map(|key| key.webhook);
+    storage.write(scope, EventKind::TokenIssued).await;
+    // Held, a claim moves past what is not asked for: nothing else does.
+    let claimed = storage.claim(keys[0]).await;
+    let examined = storage.examine(scope).await;
+    assert_eq!((examined.moved, list_due(&examined)), (3, Vec::new()));
+    assert!(!examined.clean, "one is held");
+    assert_eq!(storage.row(held).await.cursor, claimed.cursor, "held");
+    // Its claim ran out, its node maybe gone: a claim takes it again.
+    storage.pass(LEASE).await;
+    let examined = storage.examine(scope).await;
+    assert_eq!((examined.moved, list_due(&examined)), (0, vec![held]));
+    assert!(!examined.clean);
+    assert_eq!(
+        storage.row(held).await.cursor,
+        claimed.cursor,
+        "never moved"
+    );
+    let taken_again = storage.claim(keys[0]).await;
+    storage
+        .write_taken(&taken_again, taken(taken_again.head, false))
+        .await;
+    let examined = storage.examine(scope).await;
+    assert!(examined.clean, "all at the head, none held");
+
+    // One fails and waits, one is stopped: the first is due once its wait is
+    // over, the second never, and it keeps no realm from being clean.
+    let latest = storage.write_person(scope).await;
+    let failed = storage.claim(keys[1]).await;
+    storage.settle(&failed, put_off(Some(500))).await;
+    let stopped = storage.claim(keys[2]).await;
+    let gone_for_good = Settlement::PutOff {
+        status: Some(410),
+        waits: plan_waits(),
+        gone: true,
+    };
+    storage.settle(&stopped, gone_for_good).await;
+    let examined = storage.examine(scope).await;
+    assert_eq!(list_due(&examined), vec![held, free]);
+    assert!(examined.due.iter().all(|due| !due.failing));
+    storage.pass(Duration::hours(1)).await;
+    let examined = storage.examine(scope).await;
+    assert_eq!(list_due(&examined), vec![held, waits, free]);
+    let failing: Vec<bool> = examined.due.iter().map(|due| due.failing).collect();
+    assert_eq!(failing, [false, true, false]);
+    for key in [keys[0], keys[1], keys[3]] {
+        let claimed = storage.claim(key).await;
+        storage.write_taken(&claimed, taken(latest, false)).await;
+    }
+    let examined = storage.examine(scope).await;
+    assert!(examined.clean, "but the stopped one, all at the head");
+    assert_eq!(storage.row(gone).await.cursor, latest - 1);
+
+    // Under a key that is of no one realm, nothing, and nothing changes.
+    let other = create_realm(storage.app, "contract-look-claims-other").await;
+    storage.write(scope, EventKind::TokenIssued).await;
+    let before = storage.row(free).await;
+    for stranger in [
+        RealmKey {
+            tenant: other.tenant().as_uuid(),
+            ..locate_realm(scope)
+        },
+        RealmKey {
+            realm: other.realm().as_uuid(),
+            ..locate_realm(scope)
+        },
+    ] {
+        let examined = storage.relay.examine_realm(stranger).await;
+        let examined = examined.expect("an answer");
+        assert_eq!((examined.moved, examined.due.len()), (0, 0), "{stranger:?}");
+        assert_eq!(storage.row(free).await, before, "{stranger:?}");
+    }
+}
+
+async fn check_that_a_realm_is_sent_to_with_its_latest_key(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-delivery-keys").await;
+    let mut work = storage.app.storage.begin(scope).await.expect("a unit");
+    let key = work.read_data_key().await.expect("an answer");
+    drop(work);
+    let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
+    assert!(key.is_some());
+    assert_eq!(storage.relay.read_data_key(tenant, realm).await, Ok(key));
+    let none = storage.relay.read_data_key(tenant, Uuid::nil()).await;
+    assert_eq!(none, Ok::<_, StorageError>(None));
+}
+
+/// The same numbers at each run.
+struct Draws(u64);
+
+impl Draws {
+    fn below(&mut self, most: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut word = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        usize::try_from((word ^ (word >> 31)) >> 33).unwrap_or(0) % most
+    }
+}
+
+/// What a node has at hand.
+#[derive(Clone)]
+enum Hand {
+    Idle,
+    /// A claim, and the event it is sending.
+    Calling(ClaimedWebhook, i64),
+    /// Taken by the receiver or not, and not settled yet.
+    Answered(ClaimedWebhook, i64, bool),
+}
+
+/// What a world of two nodes does in as many steps, whatever the order they
+/// come in: events come that the webhook asks for or not, a node looks at the
+/// realm, a claim runs out at any instant, a node freezes, dies, or answers
+/// late, and an administrator enables or closes the webhook. The receiver sees
+/// each event it asks for first in the order of the chain, without a hole;
+/// the cursor goes neither back nor past one it asks for that was not taken;
+/// a look moves no webhook that a claim holds or held; and only the token of
+/// the claim that the storage holds settles anything.
+///
+/// # Panics
+///
+/// Panics at the first step that breaks one of these.
+pub async fn check_that_no_order_of_two_nodes_loses_or_reorders_an_event(
+    storage: &Deliveries<'_>,
+    worlds: u64,
+    steps: usize,
+) {
+    for seed in 0..worlds {
+        let mut draws = Draws(seed);
+        let name = format!("contract-world-{seed}");
+        let scope = create_realm(storage.app, &name).await;
+        let mut world = World::open(storage, scope).await;
+        for step in 0..steps {
+            let told = format!("world {seed}, step {step}");
+            world.play(storage, draws.below(100), &told).await;
+        }
+    }
+}
+
+struct World {
+    scope: RealmScope,
+    webhook: Uuid,
+    nodes: [Hand; 2],
+    /// The last event the receiver took.
+    received: i64,
+    head: i64,
+    /// The ranks of the events the webhook asks for.
+    asked: Vec<i64>,
+    before: DeliveryRow,
+}
+
+impl World {
+    async fn open(storage: &Deliveries<'_>, scope: RealmScope) -> Self {
+        let webhook = storage.open(scope).await;
+        let before = storage.row(webhook).await;
+        Self {
+            scope,
+            webhook,
+            nodes: [Hand::Idle, Hand::Idle],
+            received: before.cursor,
+            head: before.cursor,
+            asked: Vec::new(),
+            before,
+        }
+    }
+
+    /// The first event it asks for after `after`, up to `last`.
+    fn find_asked(&self, after: i64, last: i64) -> Option<i64> {
+        let mut asked = self.asked.iter().copied();
+        asked.find(|seq| *seq > after && *seq <= last)
+    }
+
+    async fn play(&mut self, storage: &Deliveries<'_>, drawn: usize, told: &str) {
+        let node = drawn % 2;
+        match drawn {
+            0..12 => {
+                self.head = storage.write_person(self.scope).await;
+                self.asked.push(self.head);
+            }
+            12..20 => self.head = storage.write(self.scope, EventKind::TokenIssued).await,
+            20..30 => storage.pass(LEASE).await,
+            30..33 => {
+                storage.enable(self.scope, self.webhook).await;
+            }
+            33..35 => {
+                storage.close(self.scope, self.webhook).await;
+                for hand in self.nodes.clone() {
+                    self.settle_after_the_end(storage, hand, told).await;
+                }
+                *self = Self::open(storage, self.scope).await;
+                return;
+            }
+            35..40 => self.nodes[node] = Hand::Idle,
+            40..50 => {
+                let before = storage.row(self.webhook).await;
+                let examined = storage.examine(self.scope).await;
+                let after = storage.row(self.webhook).await;
+                if before.token.is_some() {
+                    assert_eq!(after.cursor, before.cursor, "{told}: a claim's, moved");
+                }
+                assert!(examined.due.len() <= 1, "{told}");
+            }
+            _ => self.move_on(storage, node, drawn, told).await,
+        }
+        let row = storage.row(self.webhook).await;
+        assert!(
+            row.cursor >= self.before.cursor,
+            "{told}: {row:?} went back"
+        );
+        let skipped = self.find_asked(self.received, row.cursor);
+        assert_eq!(skipped, None, "{told}: {row:?} past what was not taken");
+        self.before = row;
+    }
+
+    async fn settle_after_the_end(&self, storage: &Deliveries<'_>, hand: Hand, told: &str) {
+        if let Hand::Calling(claimed, _) | Hand::Answered(claimed, ..) = hand {
+            let settled = storage.settle(&claimed, taken(i64::MAX, true)).await;
+            assert_eq!(settled, Settled::ClaimLost, "{told}");
+        }
+    }
+
+    async fn move_on(&mut self, storage: &Deliveries<'_>, node: usize, drawn: usize, told: &str) {
+        let key = locate(self.scope, self.webhook);
+        let hand = std::mem::replace(&mut self.nodes[node], Hand::Idle);
+        self.nodes[node] = match hand {
+            Hand::Idle => {
+                let before = storage.row(self.webhook).await;
+                match storage.try_claim(key).await {
+                    Some(claimed) => {
+                        assert!(!before.held && before.stopped.is_none(), "{told}");
+                        assert_eq!(claimed.cursor, before.cursor, "{told}");
+                        assert_eq!(claimed.head, self.head, "{told}");
+                        if let Some(next) = self.find_asked(claimed.cursor, claimed.head) {
+                            Hand::Calling(claimed, next)
+                        } else {
+                            // Nothing it asks for: past it, under the claim.
+                            let skipped = Settlement::Skipped {
+                                cursor: claimed.head,
+                            };
+                            storage.settle(&claimed, skipped).await;
+                            Hand::Idle
+                        }
+                    }
+                    None => Hand::Idle,
+                }
+            }
+            Hand::Calling(claimed, seq) => {
+                // Refused, taken, or taken and answered too late.
+                let (reaches, answers) = match drawn % 5 {
+                    0 => (false, false),
+                    1 => (true, false),
+                    _ => (true, true),
+                };
+                if reaches {
+                    let before = self.find_asked(self.received, seq - 1);
+                    assert_eq!(before, None, "{told}: a hole before {seq}");
+                    self.received = self.received.max(seq);
+                }
+                Hand::Answered(claimed, seq, answers)
+            }
+            Hand::Answered(claimed, seq, answers) => {
+                let before = storage.row(self.webhook).await;
+                let holds = before.token == Some(claimed.token);
+                let next = self.find_asked(seq, claimed.head);
+                let goes_on = answers && next.is_some() && !drawn.is_multiple_of(3);
+                let settlement = if answers {
+                    taken(seq, goes_on)
+                } else {
+                    Settlement::PutOff {
+                        status: None,
+                        waits: [Duration::ZERO; 9],
+                        gone: false,
+                    }
+                };
+                let settled = storage.settle(&claimed, settlement).await;
+                if holds {
+                    assert_ne!(settled, Settled::ClaimLost, "{told}");
+                } else {
+                    assert_eq!(settled, Settled::ClaimLost, "{told}");
+                    assert_eq!(storage.row(self.webhook).await, before, "{told}");
+                }
+                match next {
+                    Some(next) if holds && goes_on => Hand::Calling(claimed, next),
+                    _ => Hand::Idle,
+                }
+            }
+        };
+    }
+}

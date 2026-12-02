@@ -38,6 +38,49 @@ async fn a_pass_under_a_role_that_is_not_the_one_of_the_relay_is_refused_and_sen
     assert_eq!(relay.verify_role().await, Ok(()));
 }
 
+/// Each is a right the relay does not hold, and has no use for.
+const BEYOND_RELAYING: &[(&str, &str)] = &[
+    ("SELECT", "persons"),
+    ("SELECT", "audit_events"),
+    ("SELECT", "signing_keys"),
+    ("SELECT", "email_challenges"),
+    ("SELECT (email)", "persons"),
+    ("UPDATE (email_verified)", "persons"),
+    ("INSERT", "outbox_messages"),
+    ("UPDATE", "outbox_messages"),
+    ("UPDATE (sealed_content)", "outbox_messages"),
+    ("UPDATE (expires_at)", "outbox_messages"),
+    ("SELECT (sealed_content)", "outbox_messages"),
+    ("SELECT (claim_token)", "outbox_messages"),
+    ("INSERT (attempts)", "outbox_messages"),
+    ("INSERT", "realm_data_keys"),
+    ("DELETE", "realm_data_keys"),
+    ("SELECT (hash)", "audit_events"),
+    ("SELECT (prev_hash)", "audit_events"),
+    ("SELECT (event_id)", "audit_events"),
+    ("INSERT", "audit_events"),
+    ("SELECT", "audit_chain_heads"),
+    ("SELECT (hash)", "audit_chain_heads"),
+    ("UPDATE (seq)", "audit_chain_heads"),
+    ("SELECT", "realms"),
+    ("SELECT (created_at)", "realms"),
+    ("UPDATE (enabled)", "realms"),
+    ("SELECT", "webhooks"),
+    ("SELECT (host)", "webhooks"),
+    ("SELECT (created_by)", "webhooks"),
+    ("UPDATE (kinds)", "webhooks"),
+    ("DELETE", "webhooks"),
+    ("INSERT", "webhook_deliveries"),
+    ("DELETE", "webhook_deliveries"),
+    ("UPDATE", "webhook_deliveries"),
+    ("UPDATE (webhook_id)", "webhook_deliveries"),
+    ("SELECT (cursor)", "webhook_deliveries"),
+    ("INSERT (cursor)", "webhook_deliveries"),
+    ("CREATE", "SCHEMA public"),
+    ("EXECUTE", "FUNCTION saffui_locate_realm(text)"),
+    ("EXECUTE", "FUNCTION saffui_append_audit_event(bytea)"),
+];
+
 #[tokio::test]
 async fn a_relay_role_with_any_right_beyond_relaying_is_refused() {
     let (_app, database) = support::wire_on_postgres(PoolSettings::default()).await;
@@ -52,12 +95,7 @@ async fn a_relay_role_with_any_right_beyond_relaying_is_refused() {
         "saffui_test_retention_creates_databases",
     ] {
         owner
-            .batch_execute(&format!(
-                "GRANT SELECT, DELETE,
-                       UPDATE (attempts, next_attempt_at, claimed_until, claim_token)
-                     ON outbox_messages TO {role};
-                 GRANT SELECT ON realm_data_keys TO {role};"
-            ))
+            .batch_execute(&support::write_relay_grants(role))
             .await
             .expect("the rights of the relay");
         let verified = support::open_relay(&database, role).verify_role().await;
@@ -65,26 +103,7 @@ async fn a_relay_role_with_any_right_beyond_relaying_is_refused() {
     }
     // The relay role itself, given one right more, then none.
     let relay = support::open_relay(&database, RELAY_ROLE);
-    for (right, on) in [
-        ("SELECT", "persons"),
-        ("SELECT", "audit_events"),
-        ("SELECT", "signing_keys"),
-        ("SELECT", "email_challenges"),
-        ("SELECT (email)", "persons"),
-        ("UPDATE (email_verified)", "persons"),
-        ("INSERT", "outbox_messages"),
-        ("UPDATE", "outbox_messages"),
-        ("UPDATE (sealed_content)", "outbox_messages"),
-        ("UPDATE (expires_at)", "outbox_messages"),
-        ("SELECT (sealed_content)", "outbox_messages"),
-        ("SELECT (claim_token)", "outbox_messages"),
-        ("INSERT (attempts)", "outbox_messages"),
-        ("INSERT", "realm_data_keys"),
-        ("DELETE", "realm_data_keys"),
-        ("CREATE", "SCHEMA public"),
-        ("EXECUTE", "FUNCTION saffui_locate_realm(text)"),
-        ("EXECUTE", "FUNCTION saffui_append_audit_event(bytea)"),
-    ] {
+    for (right, on) in BEYOND_RELAYING {
         owner
             .batch_execute(&format!("GRANT {right} ON {on} TO saffui_relay"))
             .await
@@ -100,10 +119,7 @@ async fn a_relay_role_with_any_right_beyond_relaying_is_refused() {
             .expect("the right taken back");
         // Taking back the whole right takes the same one back of each column.
         owner
-            .batch_execute(
-                "GRANT UPDATE (attempts, next_attempt_at, claimed_until, claim_token)
-                 ON outbox_messages TO saffui_relay",
-            )
+            .batch_execute(&support::write_relay_grants(RELAY_ROLE))
             .await
             .expect("the rights of the relay");
         assert_eq!(relay.verify_role().await, Ok(()), "{right} on {on}");
@@ -149,11 +165,9 @@ async fn a_relay_role_short_of_any_right_it_takes_is_refused() {
     assert_eq!(bare.verify_role().await, Err(StorageError::Failed));
     // It is given every right the relay takes, and row security binds it.
     owner
-        .batch_execute(
-            "GRANT SELECT, DELETE, UPDATE (attempts, next_attempt_at, claimed_until, claim_token)
-                 ON outbox_messages TO saffui_test_bound_by_row_security;
-             GRANT SELECT ON realm_data_keys TO saffui_test_bound_by_row_security;",
-        )
+        .batch_execute(&support::write_relay_grants(
+            "saffui_test_bound_by_row_security",
+        ))
         .await
         .expect("the rights of the relay");
     let bound = support::open_relay(&database, "saffui_test_bound_by_row_security");
@@ -167,6 +181,31 @@ async fn a_relay_role_short_of_any_right_it_takes_is_refused() {
         ("UPDATE (claimed_until)", "outbox_messages"),
         ("UPDATE (claim_token)", "outbox_messages"),
         ("SELECT", "realm_data_keys"),
+        ("SELECT", "webhook_deliveries"),
+        ("UPDATE (cursor)", "webhook_deliveries"),
+        ("UPDATE (failures)", "webhook_deliveries"),
+        ("UPDATE (due_at)", "webhook_deliveries"),
+        ("UPDATE (claimed_until)", "webhook_deliveries"),
+        ("UPDATE (claim_token)", "webhook_deliveries"),
+        ("UPDATE (last_status)", "webhook_deliveries"),
+        ("UPDATE (disabled_because)", "webhook_deliveries"),
+        ("SELECT (tenant_id)", "webhooks"),
+        ("SELECT (realm_id)", "webhooks"),
+        ("SELECT (webhook_id)", "webhooks"),
+        ("SELECT (sealed_target)", "webhooks"),
+        ("SELECT (kinds)", "webhooks"),
+        ("SELECT (tenant_id)", "audit_chain_heads"),
+        ("SELECT (realm_id)", "audit_chain_heads"),
+        ("SELECT (seq)", "audit_chain_heads"),
+        ("SELECT (tenant_id)", "audit_events"),
+        ("SELECT (realm_id)", "audit_events"),
+        ("SELECT (seq)", "audit_events"),
+        ("SELECT (kind)", "audit_events"),
+        ("SELECT (envelope)", "audit_events"),
+        ("SELECT (tenant_id)", "realms"),
+        ("SELECT (realm_id)", "realms"),
+        ("SELECT (name)", "realms"),
+        ("SELECT (enabled)", "realms"),
     ] {
         owner
             .batch_execute(&format!("REVOKE {right} ON {on} FROM saffui_relay"))
@@ -352,8 +391,7 @@ async fn a_relay_role_granted_anything_that_is_not_a_table_it_is_named_is_refuse
 #[tokio::test]
 async fn a_role_that_owns_anything_in_any_database_works_across_no_tenants() {
     const ROLE: &str = "saffui_test_owns_something";
-    const RIGHTS: &str = "SELECT, DELETE, UPDATE (attempts, next_attempt_at, claimed_until, \
-                          claim_token) ON outbox_messages";
+    let rights = support::write_relay_grants(ROLE);
     let (_app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let (_elsewhere, other) = support::wire_on_postgres(PoolSettings::default()).await;
     let superuser = async |statements: String| {
@@ -363,8 +401,7 @@ async fn a_role_that_owns_anything_in_any_database_works_across_no_tenants() {
         "CREATE FUNCTION saffui_test_function() RETURNS int LANGUAGE sql AS 'SELECT 1';
          CREATE SCHEMA saffui_test_owned;
          CREATE TYPE saffui_test_type AS ENUM ('a');
-         GRANT {RIGHTS} TO {ROLE};
-         GRANT SELECT ON realm_data_keys TO {ROLE};"
+         {rights}"
     ))
     .await;
     // A parameter is of the cluster, not of a database: were the test ever
@@ -381,12 +418,12 @@ async fn a_role_that_owns_anything_in_any_database_works_across_no_tenants() {
     superuser(format!(
         "ALTER TABLE outbox_messages OWNER TO {ROLE};
          REVOKE ALL ON outbox_messages FROM {ROLE};
-         GRANT {RIGHTS} TO {ROLE};"
+         {rights}"
     ))
     .await;
     refuse_relaying("a table").await;
     superuser(format!(
-        "ALTER TABLE outbox_messages OWNER TO saffui_owner; GRANT {RIGHTS} TO {ROLE};"
+        "ALTER TABLE outbox_messages OWNER TO saffui_owner; {rights}"
     ))
     .await;
     assert_eq!(
@@ -422,7 +459,8 @@ async fn a_role_that_owns_anything_in_any_database_works_across_no_tenants() {
 
     // Nor does retention purge under such a role.
     superuser(format!(
-        "REVOKE ALL ON outbox_messages, realm_data_keys FROM {ROLE};
+        "REVOKE ALL ON outbox_messages, realm_data_keys, webhook_deliveries, webhooks,
+             audit_chain_heads, audit_events, realms FROM {ROLE};
          GRANT SELECT, DELETE ON {} TO {ROLE};
          GRANT DELETE, SELECT (ctid, expires_at) ON outbox_messages TO {ROLE};",
         support::PURGED_TABLES

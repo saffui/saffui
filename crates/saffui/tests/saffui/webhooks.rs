@@ -23,20 +23,24 @@ use crate::support::product::wire_app;
 use crate::support::{self, database, http, node, read_json};
 
 const PATIENCE: Duration = Duration::from_secs(10);
-const OWNER: &str = "saffui_owner";
+pub(crate) const OWNER: &str = "saffui_owner";
 const WEBHOOKS: &str = "/admin/v1/realms/acme/webhooks";
 const URL: &str = "https://Hooks.saffui.github.io:8443/in/T0KEN-of-the-path?key=T0KEN-of-the-query";
 
-/// What `bootstrap` tells of the realm `acme` and its administrator `operator`.
-struct Bootstrapped {
+/// What `bootstrap` tells of a realm and its administrator `operator`.
+pub(crate) struct Bootstrapped {
     tenant: String,
-    realm: String,
-    secret: String,
+    pub(crate) realm: String,
+    pub(crate) secret: String,
 }
 
 fn bootstrap_with_administrator(database: &TestDatabase) -> Bootstrapped {
+    bootstrap_realm(database, "acme")
+}
+
+pub(crate) fn bootstrap_realm(database: &TestDatabase, realm: &str) -> Bootstrapped {
     let created = support::saffui_command()
-        .args(["bootstrap", "--tenant", "Acme", "--realm", "acme"])
+        .args(["bootstrap", "--tenant", "Acme", "--realm", realm])
         .args(["--client", "operator", "--admin"])
         .env("SAFFUI_DATABASE_URL", database.connection_string(APP_ROLE))
         .env("SAFFUI_PUBLIC_ORIGIN", node::PUBLIC_ORIGIN)
@@ -58,11 +62,15 @@ fn bootstrap_with_administrator(database: &TestDatabase) -> Bootstrapped {
 }
 
 fn get_token(node: &node::Node, secret: &str) -> String {
+    get_token_of(node, "acme", secret)
+}
+
+pub(crate) fn get_token_of(node: &node::Node, realm: &str, secret: &str) -> String {
     let basic = format!("Basic {}", STANDARD.encode(format!("operator:{secret}")));
     let answer = http::send_request(
         node.data,
         "POST",
-        "/realms/acme/oauth2/token",
+        &format!("/realms/{realm}/oauth2/token"),
         &[
             ("Authorization", &basic),
             ("Content-Type", "application/x-www-form-urlencoded"),
@@ -77,7 +85,13 @@ fn get_token(node: &node::Node, secret: &str) -> String {
         .to_owned()
 }
 
-fn call(node: &node::Node, method: &str, path: &str, token: &str, body: &str) -> http::Answer {
+pub(crate) fn call(
+    node: &node::Node,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> http::Answer {
     let bearer = format!("Bearer {token}");
     let head = [
         ("Content-Type", "application/json"),
@@ -98,7 +112,7 @@ fn read_refusal(answer: &http::Answer) -> (u16, String) {
     (answer.status, code.as_str().expect("a code").to_owned())
 }
 
-fn run<T>(work: impl Future<Output = T>) -> T {
+pub(crate) fn run<T>(work: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -108,7 +122,7 @@ fn run<T>(work: impl Future<Output = T>) -> T {
 
 /// Every row of every table of the product, each written as text, whatever
 /// the realm it is of: the owner lifts row security for the time of the read.
-fn read_every_row(database: &TestDatabase) -> Vec<String> {
+pub(crate) fn read_every_row(database: &TestDatabase) -> Vec<String> {
     run(async {
         let mut owner = database
             .plan(OWNER)
@@ -146,7 +160,7 @@ fn read_every_row(database: &TestDatabase) -> Vec<String> {
 
 /// A text as a row or a line would hold it: as it is, or its bytes in
 /// hexadecimal or in base64.
-fn list_written_forms(written: &[u8]) -> Vec<String> {
+pub(crate) fn list_written_forms(written: &[u8]) -> Vec<String> {
     use std::fmt::Write as _;
 
     let mut forms = vec![written.iter().fold(String::new(), |mut text, byte| {

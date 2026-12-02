@@ -37,6 +37,15 @@ const COLUMNS: [&str; 9] = [
     "created_at",
 ];
 
+/// What sending to a webhook takes of it.
+const READ_BY_THE_RELAY: [&str; 5] = [
+    "tenant_id",
+    "realm_id",
+    "webhook_id",
+    "sealed_target",
+    "kinds",
+];
+
 async fn prepare() -> (App, TestDatabase, AdminCaller) {
     prepare_over(PoolSettings::default()).await
 }
@@ -137,7 +146,8 @@ async fn list_calls_of_the_rules(owner: &Client) -> Vec<String> {
 }
 
 /// What each role holds on the table, column by column, and no more: the
-/// role that serves writes a target, and neither it nor any other reads one.
+/// role that serves writes a target and reads none back, and the one that
+/// sends reads what it sends with and writes nothing.
 async fn assert_held_by_each_role(owner: &Client) {
     for role in [APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE, RELAY_ROLE] {
         for column in COLUMNS {
@@ -150,16 +160,13 @@ async fn assert_held_by_each_role(owner: &Client) {
                     .await
                     .expect("a privilege")
                     .get(0);
-                let granted = match privilege {
-                    "SELECT" => column != "sealed_target",
-                    "INSERT" => column != "created_at",
+                let granted = match (role, privilege) {
+                    (APP_ROLE, "SELECT") => column != "sealed_target",
+                    (APP_ROLE, "INSERT") => column != "created_at",
+                    (RELAY_ROLE, "SELECT") => READ_BY_THE_RELAY.contains(&column),
                     _ => false,
                 };
-                assert_eq!(
-                    held,
-                    granted && role == APP_ROLE,
-                    "{role}: {privilege} ({column})"
-                );
+                assert_eq!(held, granted, "{role}: {privilege} ({column})");
             }
         }
         for privilege in [
@@ -186,8 +193,8 @@ async fn assert_held_by_each_role(owner: &Client) {
 }
 
 #[tokio::test]
-async fn the_role_that_serves_writes_a_webhook_and_reads_all_but_its_target_and_no_other_role_does()
-{
+async fn the_role_that_serves_writes_a_webhook_and_reads_all_but_its_target_which_the_relay_alone_does()
+ {
     let (_app, database, _caller) = prepare().await;
     let owner = connect(&database, OWNER).await;
 
@@ -275,8 +282,14 @@ async fn a_statement_beyond_what_its_role_holds_is_refused() {
     for role in [MAINTENANCE_ROLE, RETENTION_ROLE, RELAY_ROLE] {
         let session = connect(&database, role).await;
         for column in COLUMNS {
+            if role == RELAY_ROLE && READ_BY_THE_RELAY.contains(&column) {
+                let read = format!("SELECT {column} FROM webhooks");
+                assert_eq!(run(&session, caller.scope, &read).await, Ok(1), "{read}");
+            } else {
+                let read = format!("SELECT {column} FROM webhooks");
+                assert_eq!(run(&session, caller.scope, &read).await, refused, "{read}");
+            }
             for statement in [
-                format!("SELECT {column} FROM webhooks"),
                 format!("UPDATE webhooks SET {column} = {column}"),
                 format!("UPDATE webhooks SET {column} = DEFAULT"),
                 format!("INSERT INTO webhooks ({column}) VALUES (DEFAULT)"),
@@ -285,9 +298,15 @@ async fn a_statement_beyond_what_its_role_holds_is_refused() {
                 assert_eq!(outcome, refused, "{role}: {statement}");
             }
         }
+        if role != RELAY_ROLE {
+            for read in ["SELECT count(*) FROM webhooks", "SELECT FROM webhooks"] {
+                let outcome = run(&session, caller.scope, read).await;
+                assert_eq!(outcome, refused, "{role}: {read}");
+            }
+        }
         for statement in [
-            "SELECT count(*) FROM webhooks",
-            "SELECT FROM webhooks",
+            "SELECT * FROM webhooks",
+            "SELECT webhook_id FROM webhooks FOR KEY SHARE",
             "DELETE FROM webhooks",
             "TRUNCATE webhooks",
         ] {
@@ -296,6 +315,15 @@ async fn a_statement_beyond_what_its_role_holds_is_refused() {
         }
     }
     assert_eq!(count_kept(&database, caller.scope).await, 1, "as it was");
+}
+
+/// The statement that writes a webhook in a realm, for a hand in the database.
+fn plant(tenant: uuid::Uuid, realm: uuid::Uuid) -> String {
+    format!(
+        "INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target,
+                               kinds, created_by)
+         VALUES ('{tenant}', '{realm}', gen_random_uuid(), 1, 'h', '', '{{a.b}}', 'operator')"
+    )
 }
 
 /// The two walls: a session in a realm reads, writes and removes the webhooks
@@ -319,18 +347,14 @@ async fn a_statement_under_one_scope_reaches_no_webhook_of_another_realm_nor_of_
     open(&app, &acme).await.expect("a webhook");
     let theirs = open(&app, &globex).await.expect("a webhook of another");
     let owner = connect(&database, OWNER).await;
-    let plant = |tenant: uuid::Uuid, realm: uuid::Uuid| {
-        format!(
-            "INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target,
-                                   kinds, created_by)
-             VALUES ('{tenant}', '{realm}', gen_random_uuid(), 1, 'h', '', '{{a.b}}', 'operator')"
-        )
-    };
     owner
         .batch_execute(&format!(
             "BEGIN; SELECT set_config('saffui.tenant', '{tenant}', true),
                     set_config('saffui.realm', '{sibling}', true);
-             {}; COMMIT",
+             {};
+             INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor)
+                 SELECT tenant_id, realm_id, webhook_id, 0 FROM webhooks;
+             COMMIT",
             plant(tenant, sibling)
         ))
         .await

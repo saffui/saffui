@@ -1,0 +1,299 @@
+//! The link of a work that relays. With retention, the one place of this crate
+//! that works across tenants: it connects under the role of the relay, which
+//! row security does not bind and which may do nothing else, never under the
+//! role that serves.
+
+use std::time::{Duration, Instant};
+
+use pgcore::connect::ConnectionPlan;
+use pgcore::probe::describe_driver_error;
+use saffui_core::ports::crypto::WrappedDataKey;
+use saffui_core::ports::storage::{StorageError, StorageUnavailable};
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{Client, Row};
+use uuid::Uuid;
+
+use crate::fitness::{WorkRights, read_fitness};
+
+/// What the relay takes: the rows of the outbox and the deliveries of the
+/// webhooks, what a claim and a settlement change of them, the data keys that
+/// open both, and, of every realm, the events a webhook is sent.
+const RELAY_RIGHTS: WorkRights = WorkRights {
+    tables: &[
+        ("outbox_messages", "SELECT"),
+        ("outbox_messages", "DELETE"),
+        ("realm_data_keys", "SELECT"),
+        ("webhook_deliveries", "SELECT"),
+    ],
+    columns: &[
+        ("outbox_messages", "attempts", "UPDATE"),
+        ("outbox_messages", "next_attempt_at", "UPDATE"),
+        ("outbox_messages", "claimed_until", "UPDATE"),
+        ("outbox_messages", "claim_token", "UPDATE"),
+        ("webhook_deliveries", "cursor", "UPDATE"),
+        ("webhook_deliveries", "failures", "UPDATE"),
+        ("webhook_deliveries", "due_at", "UPDATE"),
+        ("webhook_deliveries", "claimed_until", "UPDATE"),
+        ("webhook_deliveries", "claim_token", "UPDATE"),
+        ("webhook_deliveries", "last_status", "UPDATE"),
+        ("webhook_deliveries", "disabled_because", "UPDATE"),
+        ("webhooks", "tenant_id", "SELECT"),
+        ("webhooks", "realm_id", "SELECT"),
+        ("webhooks", "webhook_id", "SELECT"),
+        ("webhooks", "sealed_target", "SELECT"),
+        ("webhooks", "kinds", "SELECT"),
+        ("audit_chain_heads", "tenant_id", "SELECT"),
+        ("audit_chain_heads", "realm_id", "SELECT"),
+        ("audit_chain_heads", "seq", "SELECT"),
+        ("audit_events", "tenant_id", "SELECT"),
+        ("audit_events", "realm_id", "SELECT"),
+        ("audit_events", "seq", "SELECT"),
+        ("audit_events", "kind", "SELECT"),
+        ("audit_events", "envelope", "SELECT"),
+        ("realms", "tenant_id", "SELECT"),
+        ("realms", "realm_id", "SELECT"),
+        ("realms", "name", "SELECT"),
+        ("realms", "enabled", "SELECT"),
+    ],
+};
+
+/// As the rule of the table, which a hand in the database may lift: a larger
+/// one is none, told by its length alone and never unfolded, and the key
+/// before it is read.
+const WRAPPED_KEY_MAX_BYTES: i32 = 1_024;
+
+const READ_DATA_KEY: &str = "
+    SELECT generation, wrapped FROM public.realm_data_keys
+    WHERE tenant_id = $1 AND realm_id = $2 AND octet_length(wrapped) <= $3
+    ORDER BY generation DESC
+    LIMIT 1";
+
+pub(crate) struct RelayLink {
+    plan: ConnectionPlan,
+    /// How long the link is waited for: to open, and at each statement.
+    patience: Duration,
+    /// One link, kept between passes and opened again once it failed. It is
+    /// apart from the pool that serves, and holds no transaction: each
+    /// statement is one.
+    link: Mutex<Option<Client>>,
+}
+
+impl RelayLink {
+    /// A link to the database by `plan`, under a name of its own, waited for
+    /// as long as `patience`. It is not opened yet.
+    pub(crate) fn new(plan: ConnectionPlan, name: &str, patience: Duration) -> Self {
+        Self {
+            plan: plan.named(name),
+            patience,
+            link: Mutex::new(None),
+        }
+    }
+
+    /// Checks, before a node serves, that the link may relay and do nothing
+    /// else: a node told to relay never serves under a link that cannot.
+    pub(crate) async fn verify_role(&self) -> Result<(), StorageError> {
+        *self.link.lock().await = None;
+        self.take_link().await.map(drop)
+    }
+
+    /// The link, opened and its role checked when there is none.
+    async fn take_link(&self) -> Result<MutexGuard<'_, Option<Client>>, StorageError> {
+        let mut link = self.link.lock().await;
+        if link.as_ref().is_none_or(Client::is_closed) {
+            *link = None;
+            let opened = tokio::time::timeout(self.patience, self.connect_as_relay()).await;
+            *link = Some(opened.map_err(|_| report_silence("the link does not open"))??);
+        }
+        Ok(link)
+    }
+
+    async fn connect_as_relay(&self) -> Result<Client, StorageError> {
+        let mut client = self.plan.connect_directly().await.map_err(|error| {
+            tracing::error!(%error, "the relay cannot reach the database");
+            StorageError::Unavailable(StorageUnavailable::Unreachable)
+        })?;
+        let (role, fits) = read_fitness(&mut client, &RELAY_RIGHTS)
+            .await
+            .map_err(|error| report_failure(&error))?;
+        if !fits {
+            tracing::error!(%role, "the role of the relay link cannot relay, or may do something else");
+            return Err(StorageError::Failed);
+        }
+        // A statement that runs longer is given up, and the next pass tries
+        // again; one that waits a second for a row another transaction holds,
+        // too: what is sent does not wait on it. A claim asks again of a row
+        // it locked whether it is still to take, which read committed alone
+        // does. Every name is qualified: nothing is found by a path an
+        // operator set.
+        client
+            .batch_execute(
+                "SET statement_timeout = '10s'; \
+                 SET lock_timeout = '1s'; \
+                 SET default_transaction_isolation = 'read committed'; \
+                 SET search_path = pg_catalog",
+            )
+            .await
+            .map_err(|error| report_failure(&error))?;
+        Ok(client)
+    }
+
+    /// Runs a statement and reads its rows. A link that failed or does not
+    /// answer is dropped: the next statement opens another, and checks its role.
+    pub(crate) async fn read_rows(
+        &self,
+        statement: &str,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, StorageError> {
+        self.read_rows_timed(statement, values)
+            .await
+            .map(|(rows, _)| rows)
+    }
+
+    /// As [`Self::read_rows`], and tells how long the statement took, from
+    /// when the link was at hand: neither what it waited for the link nor
+    /// what opening one took.
+    pub(crate) async fn read_rows_timed(
+        &self,
+        statement: &str,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<(Vec<Row>, Duration), StorageError> {
+        let mut link = self.take_link().await?;
+        let client = link.as_ref().ok_or(StorageError::Failed)?;
+        let started = Instant::now();
+        match tokio::time::timeout(self.patience, client.query(statement, values)).await {
+            Ok(Ok(rows)) => Ok((rows, started.elapsed())),
+            Ok(Err(error)) => {
+                *link = None;
+                Err(report_failure(&error))
+            }
+            Err(_) => {
+                *link = None;
+                Err(report_silence("a statement is not answered"))
+            }
+        }
+    }
+
+    /// The data key of a realm, at its latest generation.
+    pub(crate) async fn read_data_key(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+    ) -> Result<Option<WrappedDataKey>, StorageError> {
+        let read = self
+            .read_rows(READ_DATA_KEY, &[&tenant, &realm, &WRAPPED_KEY_MAX_BYTES])
+            .await?;
+        let decode = |row: &Row| -> Result<(i32, Vec<u8>), tokio_postgres::Error> {
+            Ok((row.try_get(0)?, row.try_get(1)?))
+        };
+        read.first()
+            .map(|row| {
+                let (generation, wrapped) = decode(row).map_err(|error| report_failure(&error))?;
+                Ok(WrappedDataKey {
+                    generation: u32::try_from(generation).map_err(|_| StorageError::Failed)?,
+                    wrapped,
+                })
+            })
+            .transpose()
+    }
+}
+
+/// A server that went away answers nothing: the link to it is given up.
+fn report_silence(what: &'static str) -> StorageError {
+    tracing::error!(what, "the relay gave its link to the database up");
+    StorageError::Unavailable(StorageUnavailable::TimedOut)
+}
+
+pub(crate) fn report_failure(error: &tokio_postgres::Error) -> StorageError {
+    // Not the detail: it quotes the values of the row.
+    tracing::error!(
+        cause = %describe_driver_error(error),
+        "a statement of the relay failed"
+    );
+    StorageError::Failed
+}
+
+#[cfg(test)]
+mod tests {
+    use pgcore::migrate::EMBEDDED;
+    use pgcore::testkit::TestDatabase;
+    use tokio_postgres::types::ToSql;
+    use uuid::Uuid;
+
+    use super::{READ_DATA_KEY, RelayLink, WRAPPED_KEY_MAX_BYTES};
+
+    /// A statement of the relay waits a second for a row another holds, and
+    /// no longer.
+    #[tokio::test]
+    async fn the_link_waits_a_second_for_a_row_and_no_longer() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let plan = database.plan(pgcore::RELAY_ROLE);
+        let link = RelayLink::new(plan, "saffui-test", std::time::Duration::from_secs(15));
+        let said = link.read_rows("SHOW lock_timeout", &[]).await;
+        let said: String = said.expect("an answer")[0].get(0);
+        assert_eq!(said, "1s");
+    }
+
+    /// A key is taken for one by its length, which is read where the row is:
+    /// one that is too long is never unfolded.
+    #[tokio::test]
+    async fn a_key_too_long_to_be_one_is_passed_over_without_being_read() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let mut owner = database
+            .plan("saffui_owner")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let (tenant, realm) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let planting = owner.transaction().await.expect("a transaction");
+        // Stored as it is: compressed, nothing would tell its pages apart.
+        planting
+            .batch_execute(&format!(
+                "SELECT set_config('saffui.tenant', '{tenant}', true),
+                        set_config('saffui.realm', '{realm}', true);
+                 INSERT INTO tenants VALUES ('{tenant}', 'acme', now());
+                 INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
+                 ALTER TABLE realm_data_keys
+                     DROP CONSTRAINT realm_data_keys_wrapped_bounded,
+                     ALTER COLUMN wrapped SET STORAGE EXTERNAL;
+                 INSERT INTO realm_data_keys VALUES
+                     ('{tenant}', '{realm}', 1, decode(repeat('00', 1024), 'hex')),
+                     ('{tenant}', '{realm}', 2, decode(repeat('00', 1025), 'hex')),
+                     ('{tenant}', '{realm}', 3, decode(repeat('00', 20000000), 'hex'));"
+            ))
+            .await
+            .expect("the keys of a realm");
+        planting.commit().await.expect("a commit");
+        let relay = database
+            .plan("saffui_relay")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let values: [&(dyn ToSql + Sync); 3] = [&tenant, &realm, &WRAPPED_KEY_MAX_BYTES];
+
+        let read = relay.query(READ_DATA_KEY, &values).await.expect("a read");
+        let generations: Vec<i32> = read.iter().map(|row| row.get(0)).collect();
+        assert_eq!(generations, [1], "to the byte");
+
+        let told: Vec<String> = relay
+            .query(
+                &format!("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) {READ_DATA_KEY}"),
+                &values,
+            )
+            .await
+            .expect("a plan")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        // The twenty megabytes are 2 500 pages.
+        let pages: u32 = told
+            .iter()
+            .filter(|line| !line.contains("Planning"))
+            .filter_map(|line| line.split_once("Buffers: shared "))
+            .flat_map(|(_, counts)| counts.split(' '))
+            .filter_map(|count| count.split_once('=')?.1.parse::<u32>().ok())
+            .max()
+            .expect("the pages that were read");
+        assert!(pages < 50, "{pages} pages: {told:#?}");
+    }
+}

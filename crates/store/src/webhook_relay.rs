@@ -1,0 +1,983 @@
+//! The sending to webhooks, on Postgres, over a link of its own: the one of
+//! the outbox is not waited for. Its SQL is constant, and whatever it reads of
+//! a realm it reads by the tenant and the realm of the claim: row security
+//! does not bind the role, and these are all that keep two realms apart.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use pgcore::connect::ConnectionPlan;
+use saffui_core::events::webhooks::StopReason;
+use saffui_core::events::webhooks::deliver::{
+    ChainEvent, Claimed, ClaimedWebhook, Examined, Heads, RealmHead, RealmKey, Settled, Settlement,
+    WINDOW_RANKS, WebhookClaim, WebhookRelay,
+};
+use saffui_core::events::webhooks::turns::{DueWebhook, WebhookKey};
+use saffui_core::ports::crypto::WrappedDataKey;
+use saffui_core::ports::storage::StorageError;
+use saffui_core::tenancy::RealmName;
+use time::OffsetDateTime;
+use tokio_postgres::Row;
+use tokio_postgres::types::ToSql;
+use uuid::Uuid;
+
+use crate::relay_link::{RelayLink, report_failure};
+
+/// The realms that have webhooks, after one of them, `$3` at most: each found
+/// by one step down the key of the deliveries, from the one before, and
+/// neither table read whole. Its head and whether it is enabled are asked
+/// for by its key. A realm without a head, or disabled, is told all the same:
+/// where the next look starts is the last one gone over.
+const FIND_HEADS: &str = "
+    WITH RECURSIVE found AS (
+        (SELECT delivery.tenant_id, delivery.realm_id FROM public.webhook_deliveries AS delivery
+         WHERE (delivery.tenant_id, delivery.realm_id) > ($1, $2)
+         ORDER BY delivery.tenant_id, delivery.realm_id LIMIT 1)
+        UNION ALL
+        SELECT next.tenant_id, next.realm_id FROM found CROSS JOIN LATERAL (
+            SELECT delivery.tenant_id, delivery.realm_id
+            FROM public.webhook_deliveries AS delivery
+            WHERE (delivery.tenant_id, delivery.realm_id) > (found.tenant_id, found.realm_id)
+            ORDER BY delivery.tenant_id, delivery.realm_id LIMIT 1
+        ) AS next
+    ), seen AS (SELECT tenant_id, realm_id FROM found LIMIT $3)
+    SELECT seen.tenant_id, seen.realm_id,
+        (SELECT head.seq FROM public.audit_chain_heads AS head
+         WHERE head.tenant_id = seen.tenant_id AND head.realm_id = seen.realm_id),
+        coalesce((SELECT realm.enabled FROM public.realms AS realm
+                  WHERE realm.tenant_id = seen.tenant_id AND realm.realm_id = seen.realm_id), false)
+    FROM seen";
+
+/// Looks at the deliveries of a realm, twenty at most, by the prefix of their
+/// key, in one statement. Those held by nobody, not stopped and behind the
+/// head share `$3` ranks, a rank each at least: the window of each is read
+/// apart, up to the first event it asks for, and a look reads `$3` ranks at
+/// most wherever the cursors are. Each moves less a look the more there are;
+/// one moved and still behind is told, and its claim goes on window after
+/// window. Each whose window holds none moves to the end of it, unless it was
+/// taken or moved meanwhile, the rows locked in the order of their webhook.
+/// Each row is told as it is after; none of a realm that is not enabled.
+const EXAMINE: &str = "
+    WITH realm AS (
+        SELECT head.seq AS head FROM public.audit_chain_heads AS head
+        WHERE head.tenant_id = $1 AND head.realm_id = $2
+          AND (SELECT realm.enabled FROM public.realms AS realm
+               WHERE realm.tenant_id = $1 AND realm.realm_id = $2)
+    ), delivery AS MATERIALIZED (
+        SELECT delivery.webhook_id, delivery.cursor, delivery.failures, delivery.due_at,
+            delivery.due_at <= now() AS due, delivery.claim_token IS NOT NULL AS claimed,
+            coalesce(delivery.claimed_until > now(), false) AS held,
+            delivery.disabled_because IS NOT NULL AS stopped,
+            count(*) FILTER (WHERE delivery.claim_token IS NULL
+                AND delivery.disabled_because IS NULL AND delivery.cursor < realm.head) OVER ()
+                AS behind,
+            webhook.kinds, realm.head
+        FROM realm, public.webhook_deliveries AS delivery, public.webhooks AS webhook
+        WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2
+          AND webhook.tenant_id = $1 AND webhook.realm_id = $2
+          AND webhook.webhook_id = delivery.webhook_id
+    ), windowed AS (
+        SELECT delivery.*, least(
+            delivery.cursor + greatest($3 / greatest(delivery.behind, 1), 1), delivery.head
+        ) AS window_end
+        FROM delivery
+    ), judged AS (
+        SELECT windowed.*,
+            CASE WHEN NOT windowed.stopped AND NOT windowed.claimed AND windowed.cursor < windowed.head
+                THEN EXISTS (
+                    SELECT FROM public.audit_events AS event
+                    WHERE event.tenant_id = $1 AND event.realm_id = $2
+                      AND event.seq > windowed.cursor AND event.seq <= windowed.window_end
+                      AND event.kind = ANY (windowed.kinds))
+                ELSE false
+            END AS asks
+        FROM windowed
+    ), moved AS (
+        UPDATE public.webhook_deliveries AS row SET cursor = judged.window_end
+        FROM (SELECT * FROM judged ORDER BY judged.webhook_id) AS judged
+        WHERE row.tenant_id = $1 AND row.realm_id = $2 AND row.webhook_id = judged.webhook_id
+          AND NOT judged.stopped AND NOT judged.claimed AND NOT judged.asks
+          AND judged.cursor < judged.window_end
+          AND row.claim_token IS NULL AND row.disabled_because IS NULL
+          AND row.cursor = judged.cursor
+        RETURNING row.webhook_id, row.cursor
+    )
+    SELECT judged.webhook_id, coalesce(moved.cursor, judged.cursor), moved.cursor IS NOT NULL,
+        judged.head, judged.failures, judged.due_at, judged.due, judged.claimed, judged.held,
+        judged.stopped, judged.asks
+    FROM judged LEFT JOIN moved ON moved.webhook_id = judged.webhook_id";
+
+/// Takes a webhook that is due, by its key. Of two that take it at once the
+/// second waits for the first, and its row is asked again: it finds none. The
+/// head is the one this statement sees: every rank up to it committed.
+const CLAIM: &str = "
+    UPDATE public.webhook_deliveries AS delivery
+    SET claimed_until = now() + make_interval(secs => $5), claim_token = $4
+    FROM public.audit_chain_heads AS head, public.webhooks AS webhook, public.realms AS realm
+    WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
+      AND head.tenant_id = $1 AND head.realm_id = $2
+      AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
+      AND realm.tenant_id = $1 AND realm.realm_id = $2 AND realm.enabled
+      AND delivery.disabled_because IS NULL AND delivery.due_at <= now()
+      AND (delivery.claimed_until IS NULL OR delivery.claimed_until <= now())
+      AND delivery.cursor < head.seq
+    RETURNING delivery.cursor, head.seq, realm.name, webhook.sealed_target, webhook.kinds";
+
+/// An envelope longer than any the product writes is told by its length, and
+/// never unfolded.
+const ENVELOPE_MAX_BYTES: i32 = 1_048_576;
+
+const READ_EVENTS: &str = "
+    SELECT seq, CASE WHEN octet_length(envelope) <= $7 THEN envelope END
+    FROM public.audit_events
+    WHERE tenant_id = $1 AND realm_id = $2 AND seq > $3 AND seq <= $4 AND kind = ANY ($5::text[])
+    ORDER BY seq
+    LIMIT $6";
+
+/// Each settles a delivery as long as it is held under the token of the claim,
+/// whether or not it ran out.
+const TAKE_AND_HOLD: &str = "
+    UPDATE public.webhook_deliveries
+    SET cursor = $5, failures = 0, last_status = $6,
+        claimed_until = now() + make_interval(secs => $7)
+    WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
+    RETURNING due_at, disabled_because";
+
+const TAKE_AND_LET_GO: &str = "
+    UPDATE public.webhook_deliveries
+    SET cursor = $5, failures = 0, last_status = $6, due_at = now(),
+        claimed_until = NULL, claim_token = NULL
+    WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
+    RETURNING due_at, disabled_because";
+
+const SKIP: &str = "
+    UPDATE public.webhook_deliveries
+    SET cursor = $5, due_at = now(), claimed_until = NULL, claim_token = NULL
+    WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
+    RETURNING due_at, disabled_because";
+
+/// The row tells which failure this is, and so how long it waits: whoever
+/// enabled it meanwhile has it count from the first. Past the last wait, it
+/// is stopped.
+const PUT_OFF: &str = "
+    UPDATE public.webhook_deliveries
+    SET failures = LEAST(failures, 9) + 1, last_status = $5,
+        due_at = now() + make_interval(secs => COALESCE(($6::float8[])[failures + 1], 0)),
+        disabled_because = CASE WHEN $7 THEN 'gone' WHEN failures >= 9 THEN 'failures' END,
+        claimed_until = NULL, claim_token = NULL
+    WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
+    RETURNING due_at, disabled_because";
+
+const RETURN: &str = "
+    UPDATE public.webhook_deliveries
+    SET due_at = now(), claimed_until = NULL, claim_token = NULL
+    WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
+    RETURNING due_at, disabled_because";
+
+pub struct PgWebhookRelay {
+    link: RelayLink,
+}
+
+impl PgWebhookRelay {
+    /// One that reaches the database by `plan`, and waits for it for
+    /// `patience`, as the relay does. No link is opened yet.
+    #[must_use]
+    pub fn new(plan: ConnectionPlan, patience: Duration) -> Self {
+        Self {
+            link: RelayLink::new(plan, "saffui-webhooks", patience),
+        }
+    }
+
+    /// Checks, before a node serves, that the link may relay and do nothing
+    /// else.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of the link, or `Failed` for a role that is not
+    /// the one of the relay.
+    pub async fn verify_role(&self) -> Result<(), StorageError> {
+        self.link.verify_role().await
+    }
+
+    /// Runs a statement that settles one delivery, and tells how it stands.
+    async fn settle_row(
+        &self,
+        statement: &str,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Settled, StorageError> {
+        let settled = self.link.read_rows(statement, values).await?;
+        let Some(row) = settled.first() else {
+            return Ok(Settled::ClaimLost);
+        };
+        let decode =
+            |row: &Row| -> Result<(OffsetDateTime, Option<String>), tokio_postgres::Error> {
+                Ok((row.try_get(0)?, row.try_get(1)?))
+            };
+        let (due_at, stopped) = decode(row).map_err(|error| report_failure(&error))?;
+        match stopped {
+            None => Ok(Settled::Written { due_at }),
+            Some(name) => StopReason::parse(&name)
+                .map(Settled::Stopped)
+                .ok_or(StorageError::Failed),
+        }
+    }
+}
+
+/// Reads the heads a look found. Every column is read as what it may hold,
+/// not as what it should.
+fn decode_heads(rows: &[Row], most: u32) -> Result<Heads, tokio_postgres::Error> {
+    let mut seen = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = RealmKey {
+            tenant: row.try_get(0)?,
+            realm: row.try_get(1)?,
+        };
+        let head: Option<i64> = row.try_get(2)?;
+        let enabled: bool = row.try_get(3)?;
+        seen.push((key, head.filter(|_| enabled)));
+    }
+    seen.sort_unstable_by_key(|(key, _)| *key);
+    let whole = usize::try_from(most).is_ok_and(|most| seen.len() >= most);
+    let next = seen.last().map(|(key, _)| *key).filter(|_| whole);
+    let heads = seen.into_iter().filter_map(|(key, head)| {
+        let head = head?;
+        Some(RealmHead { key, head })
+    });
+    Ok(Heads {
+        heads: heads.collect(),
+        next,
+        spent: Duration::ZERO,
+    })
+}
+
+/// Who holds a delivery, as a look found it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Stopped,
+    Free,
+    Held,
+    /// Held by a claim that ran out, its node maybe gone.
+    RanOut,
+}
+
+/// A delivery as a look left it.
+struct Looked {
+    webhook: Uuid,
+    cursor: i64,
+    moved: bool,
+    head: i64,
+    failures: i16,
+    due_at: OffsetDateTime,
+    due: bool,
+    hold: Hold,
+    asks: bool,
+}
+
+fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
+    let found: (bool, bool, bool) = (row.try_get(9)?, row.try_get(7)?, row.try_get(8)?);
+    let hold = match found {
+        (true, _, _) => Hold::Stopped,
+        (false, false, _) => Hold::Free,
+        (false, true, true) => Hold::Held,
+        (false, true, false) => Hold::RanOut,
+    };
+    Ok(Looked {
+        webhook: row.try_get(0)?,
+        cursor: row.try_get(1)?,
+        moved: row.try_get(2)?,
+        head: row.try_get(3)?,
+        failures: row.try_get(4)?,
+        due_at: row.try_get(5)?,
+        due: row.try_get(6)?,
+        hold,
+        asks: row.try_get(10)?,
+    })
+}
+
+/// What a look at a realm found: those held by nobody that have an event to
+/// send or were just moved and are still behind, and those whose claim ran
+/// out, when they are due; and whether every one that is not stopped is at
+/// the head and held by nobody.
+fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
+    let Some(head) = rows.first().map(|row| row.head) else {
+        return Examined::default();
+    };
+    let due = rows.iter().filter(|row| {
+        let to_send = match row.hold {
+            Hold::Stopped | Hold::Held => false,
+            // Moved and still behind: its claim goes on, window after window.
+            Hold::Free => row.asks || row.moved,
+            // A claim takes it again, and moves past what is not asked for.
+            Hold::RanOut => true,
+        };
+        to_send && row.cursor < head && row.due
+    });
+    let mut due: Vec<DueWebhook> = due
+        .map(|row| DueWebhook {
+            key: WebhookKey {
+                tenant: realm.tenant,
+                realm: realm.realm,
+                webhook: row.webhook,
+            },
+            failing: row.failures > 0,
+            due_at: row.due_at,
+        })
+        .collect();
+    due.sort_unstable_by_key(|due| due.key);
+    let clean = rows
+        .iter()
+        .all(|row| row.hold == Hold::Stopped || (row.hold == Hold::Free && row.cursor == head));
+    let moved = rows.iter().filter(|row| row.moved).count();
+    Examined {
+        head: Some(head),
+        clean,
+        due,
+        moved: u32::try_from(moved).unwrap_or(u32::MAX),
+        spent: Duration::ZERO,
+    }
+}
+
+/// Reads the webhook a claim took, unless it holds what does not decode.
+fn decode_claimed(row: &Row, claim: &WebhookClaim) -> Result<ClaimedWebhook, &'static str> {
+    let read = |row: &Row| -> Result<_, tokio_postgres::Error> {
+        let name: String = row.try_get(2)?;
+        let claimed = (row.try_get(0)?, row.try_get(1)?);
+        Ok((claimed, name, row.try_get(3)?, row.try_get(4)?))
+    };
+    let ((cursor, head), name, sealed_target, kinds) =
+        read(row).map_err(|_| "a column that does not decode")?;
+    Ok(ClaimedWebhook {
+        key: claim.key,
+        token: claim.token,
+        cursor,
+        head,
+        realm_name: RealmName::parse(&name).map_err(|_| "the name of its realm")?,
+        sealed_target,
+        kinds,
+    })
+}
+
+#[async_trait]
+impl WebhookRelay for PgWebhookRelay {
+    async fn find_heads(&self, after: Option<RealmKey>, most: u32) -> Result<Heads, StorageError> {
+        // No realm has an identifier of nothing but zeros.
+        let after = after.unwrap_or(RealmKey {
+            tenant: Uuid::nil(),
+            realm: Uuid::nil(),
+        });
+        let limit = i64::from(most);
+        let (rows, spent) = self
+            .link
+            .read_rows_timed(FIND_HEADS, &[&after.tenant, &after.realm, &limit])
+            .await?;
+        let heads = decode_heads(&rows, most).map_err(|error| report_failure(&error))?;
+        Ok(Heads { spent, ..heads })
+    }
+
+    async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError> {
+        let (rows, spent) = self
+            .link
+            .read_rows_timed(EXAMINE, &[&realm.tenant, &realm.realm, &WINDOW_RANKS])
+            .await?;
+        let looked: Vec<Looked> = rows
+            .iter()
+            .map(decode_looked)
+            .collect::<Result<_, _>>()
+            .map_err(|error| report_failure(&error))?;
+        Ok(Examined {
+            spent,
+            ..judge_realm(realm, &looked)
+        })
+    }
+
+    async fn claim_webhook(&self, claim: &WebhookClaim) -> Result<Claimed, StorageError> {
+        let key = claim.key;
+        let held_for = claim.held_for.as_seconds_f64();
+        let claimed = self
+            .link
+            .read_rows(
+                CLAIM,
+                &[
+                    &key.tenant,
+                    &key.realm,
+                    &key.webhook,
+                    &claim.token,
+                    &held_for,
+                ],
+            )
+            .await?;
+        let Some(row) = claimed.first() else {
+            return Ok(Claimed::Nothing);
+        };
+        Ok(match decode_claimed(row, claim) {
+            Ok(claimed) => Claimed::Webhook(claimed),
+            Err(what) => {
+                tracing::error!(
+                    realm = %key.realm,
+                    webhook = %key.webhook,
+                    what,
+                    "a webhook cannot be read: it is left held"
+                );
+                Claimed::Undecodable
+            }
+        })
+    }
+
+    async fn read_events(
+        &self,
+        claimed: &ClaimedWebhook,
+        last: i64,
+        most: u32,
+    ) -> Result<Vec<ChainEvent>, StorageError> {
+        let (key, most) = (claimed.key, i64::from(most));
+        let rows = self
+            .link
+            .read_rows(
+                READ_EVENTS,
+                &[
+                    &key.tenant,
+                    &key.realm,
+                    &claimed.cursor,
+                    &last,
+                    &claimed.kinds,
+                    &most,
+                    &ENVELOPE_MAX_BYTES,
+                ],
+            )
+            .await?;
+        let decode = |row: &Row| -> Result<ChainEvent, tokio_postgres::Error> {
+            Ok(ChainEvent {
+                seq: row.try_get(0)?,
+                envelope: row.try_get(1)?,
+            })
+        };
+        rows.iter()
+            .map(decode)
+            .collect::<Result<_, _>>()
+            .map_err(|error| report_failure(&error))
+    }
+
+    async fn settle_webhook(
+        &self,
+        claimed: &ClaimedWebhook,
+        settlement: Settlement,
+    ) -> Result<Settled, StorageError> {
+        let WebhookKey {
+            tenant,
+            realm,
+            webhook,
+        } = claimed.key;
+        let held: [&(dyn ToSql + Sync); 4] = [&tenant, &realm, &webhook, &claimed.token];
+        let store = |status: u16| i16::try_from(status).map_err(|_| StorageError::Failed);
+        match settlement {
+            Settlement::Taken {
+                cursor,
+                status,
+                held_for: Some(held_for),
+            } => {
+                let (status, held_for) = (store(status)?, held_for.as_seconds_f64());
+                let values = [&held[..], &[&cursor, &status, &held_for]].concat();
+                self.settle_row(TAKE_AND_HOLD, &values).await
+            }
+            Settlement::Taken {
+                cursor,
+                status,
+                held_for: None,
+            } => {
+                let status = store(status)?;
+                let values = [&held[..], &[&cursor, &status]].concat();
+                self.settle_row(TAKE_AND_LET_GO, &values).await
+            }
+            Settlement::Skipped { cursor } => {
+                let values = [&held[..], &[&cursor]].concat();
+                self.settle_row(SKIP, &values).await
+            }
+            Settlement::PutOff {
+                status,
+                waits,
+                gone,
+            } => {
+                let status = status.map(store).transpose()?;
+                let waits = waits.map(time::Duration::as_seconds_f64).to_vec();
+                let values = [&held[..], &[&status, &waits, &gone]].concat();
+                self.settle_row(PUT_OFF, &values).await
+            }
+            Settlement::Returned => self.settle_row(RETURN, &held).await,
+        }
+    }
+
+    async fn read_data_key(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+    ) -> Result<Option<WrappedDataKey>, StorageError> {
+        self.link.read_data_key(tenant, realm).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use pgcore::migrate::EMBEDDED;
+    use pgcore::testkit::TestDatabase;
+    use tokio::task::JoinHandle;
+    use tokio_postgres::types::ToSql;
+    use tokio_postgres::{Client, SimpleQueryMessage};
+    use uuid::Uuid;
+
+    use super::{
+        CLAIM, ENVELOPE_MAX_BYTES, EXAMINE, FIND_HEADS, PUT_OFF, READ_EVENTS, RETURN, SKIP,
+        TAKE_AND_HOLD, TAKE_AND_LET_GO, WINDOW_RANKS,
+    };
+
+    fn read(statement: &str) -> String {
+        statement.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Row security binds none of them: each names the tenant and the realm,
+    /// and each settlement the token.
+    #[test]
+    fn every_statement_on_one_webhook_names_its_tenant_its_realm_and_every_table_whole() {
+        for statement in [
+            CLAIM,
+            TAKE_AND_HOLD,
+            TAKE_AND_LET_GO,
+            SKIP,
+            PUT_OFF,
+            RETURN,
+            READ_EVENTS,
+            EXAMINE,
+        ] {
+            let statement = read(statement);
+            assert!(statement.contains("tenant_id = $1"), "{statement}");
+            assert!(statement.contains("realm_id = $2"), "{statement}");
+        }
+        for statement in [TAKE_AND_HOLD, TAKE_AND_LET_GO, SKIP, PUT_OFF, RETURN] {
+            let key = "WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 \
+                       AND claim_token = $4 RETURNING due_at, disabled_because";
+            let statement = read(statement);
+            assert!(statement.ends_with(key), "{statement}");
+        }
+        let claim = read(CLAIM);
+        for table in ["head", "webhook", "realm", "delivery"] {
+            let named = format!("{table}.tenant_id = $1 AND {table}.realm_id = $2");
+            assert!(claim.contains(&named), "{table}: {claim}");
+        }
+        let examine = read(EXAMINE);
+        for table in ["head", "realm", "delivery", "webhook", "event", "row"] {
+            let named = format!("{table}.tenant_id = $1 AND {table}.realm_id = $2");
+            assert!(examine.contains(&named), "{table}: {examine}");
+        }
+        for statement in [FIND_HEADS, EXAMINE, CLAIM, READ_EVENTS, PUT_OFF] {
+            let statement = read(statement);
+            for word in statement.split(' ') {
+                for table in ["webhooks", "webhook_deliveries", "realms", "audit_events"] {
+                    assert_ne!(word, table, "{statement}");
+                }
+            }
+        }
+    }
+
+    /// What is read comes in the order of the chain, and the realms one after
+    /// the other: no plan is trusted with it.
+    #[test]
+    fn what_is_read_in_an_order_says_which() {
+        assert!(read(READ_EVENTS).contains("ORDER BY seq LIMIT $6"));
+        let look = read(FIND_HEADS);
+        let steps = look.matches("ORDER BY delivery.tenant_id, delivery.realm_id LIMIT 1");
+        assert_eq!(steps.count(), 2, "the first and each next");
+        // The rows a look moves are locked in the order of their webhook.
+        let sorted = "FROM (SELECT * FROM judged ORDER BY judged.webhook_id) AS judged";
+        assert!(read(EXAMINE).contains(sorted));
+    }
+
+    /// Ten thousand webhooks of five hundred realms, and the events of some of
+    /// them, with statistics or without.
+    async fn fill(analyzed: bool) -> TestDatabase {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let superuser = database
+            .plan("postgres")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let analyze = if analyzed { "ANALYZE" } else { "SELECT 1" };
+        superuser
+            .batch_execute(&format!(
+                "SET session_replication_role = replica;
+                 ALTER TABLE webhook_deliveries SET (autovacuum_enabled = off);
+                 ALTER TABLE audit_events SET (autovacuum_enabled = off);
+                 ALTER TABLE audit_chain_heads SET (autovacuum_enabled = off);
+                 ALTER TABLE realms SET (autovacuum_enabled = off);
+                 ALTER TABLE webhooks SET (autovacuum_enabled = off);
+                 INSERT INTO realms SELECT '00000000-0000-0000-0000-000000000001',
+                     ('00000000-0000-0000-0001-' || lpad(n::text, 12, '0'))::uuid, 'r-' || n, true,
+                     now() FROM generate_series(1, 500) AS n;
+                 INSERT INTO audit_chain_heads
+                     SELECT tenant_id, realm_id, 10000, sha256('') FROM realms;
+                 INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target,
+                                       kinds, created_by)
+                     SELECT tenant_id, realm_id, gen_random_uuid(), n, 'h', '', '{{a.b}}', 'o'
+                     FROM realms, generate_series(1, 20) AS n;
+                 INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor)
+                     SELECT tenant_id, realm_id, webhook_id, 10000 FROM webhooks;
+                 INSERT INTO audit_events (tenant_id, realm_id, seq, prev_hash, hash, envelope)
+                     SELECT tenant_id, realm_id, n, '', '', convert_to(
+                         '{{\"id\":\"00000000-0000-0000-0000-000000000000\",\"kind\":\"token.issued\",'
+                         || '\"ts\":\"2026-01-01T00:00:00Z\"}}', 'UTF8')
+                     FROM realms, generate_series(1, 400) AS n WHERE name < 'r-2';
+                 {analyze};"
+            ))
+            .await
+            .expect("webhooks, and a chain");
+        drop(superuser);
+        database
+    }
+
+    /// The plan of a statement, as the role of the relay is given it.
+    async fn explain(
+        database: &TestDatabase,
+        statement: &str,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> String {
+        let relay = database
+            .plan("saffui_relay")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let rows = relay
+            .query(&format!("EXPLAIN {statement}"), values)
+            .await
+            .expect("the plan of a statement");
+        let lines: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+        lines.join("\n")
+    }
+
+    /// A node asks for these at each event, or at each webhook: each is found
+    /// by its key, whatever is known of the tables.
+    #[tokio::test]
+    async fn every_statement_on_one_webhook_finds_its_rows_by_their_key() {
+        for analyzed in [true, false] {
+            let database = fill(analyzed).await;
+            let (tenant, id) = (Uuid::from_u128(1), Uuid::from_u128(9));
+            let realm: Uuid = "00000000-0000-0000-0001-000000000017"
+                .parse()
+                .expect("a realm");
+            let (hold, cursor, status) = (75_f64, 5_i64, 204_i16);
+            let (none, gone, waits) = (None::<i16>, false, vec![1_f64; 9]);
+            let owned: [&(dyn ToSql + Sync); 4] = [&tenant, &realm, &id, &id];
+            let claim: [&(dyn ToSql + Sync); 5] = [&tenant, &realm, &id, &id, &hold];
+            for (statement, more) in [
+                (
+                    TAKE_AND_HOLD,
+                    &[&cursor as &(dyn ToSql + Sync), &status, &hold][..],
+                ),
+                (TAKE_AND_LET_GO, &[&cursor, &status]),
+                (SKIP, &[&cursor]),
+                (PUT_OFF, &[&none, &waits, &gone]),
+                (RETURN, &[]),
+            ] {
+                let plan = explain(&database, statement, &[&owned[..], more].concat()).await;
+                assert!(plan.contains("webhook_deliveries_pkey"), "{plan}");
+                assert!(!plan.contains("Seq Scan"), "{plan}");
+            }
+            let plan = explain(&database, CLAIM, &claim).await;
+            for key in ["webhook_deliveries_pkey", "audit_chain_heads_pkey"] {
+                assert!(plan.contains(key), "{analyzed}: {plan}");
+            }
+            assert!(!plan.contains("Seq Scan"), "{analyzed}: {plan}");
+            let kinds = vec!["person.created".to_owned()];
+            let (last, most) = (cursor + 10_000, 10_i64);
+            let plan = explain(
+                &database,
+                READ_EVENTS,
+                &[
+                    &tenant,
+                    &realm,
+                    &cursor,
+                    &last,
+                    &kinds,
+                    &most,
+                    &ENVELOPE_MAX_BYTES,
+                ],
+            )
+            .await;
+            assert!(plan.contains("audit_events_pkey"), "{analyzed}: {plan}");
+            assert!(plan.contains("seq > "), "{analyzed}: {plan}");
+            assert!(!plan.contains("Seq Scan"), "{analyzed}: {plan}");
+        }
+    }
+
+    /// The rows of a table a plan read, those it kept and those its filters
+    /// let go, in every loop.
+    fn count_rows_read(node: &serde_json::Value, table: &str) -> f64 {
+        let own = if node["Relation Name"] == table {
+            let kept = node["Actual Rows"].as_f64().unwrap_or_default();
+            let dropped = node["Rows Removed by Filter"].as_f64().unwrap_or_default();
+            (kept + dropped) * node["Actual Loops"].as_f64().unwrap_or_default()
+        } else {
+            0.0
+        };
+        let plans = node["Plans"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        own + plans
+            .iter()
+            .map(|plan| count_rows_read(plan, table))
+            .sum::<f64>()
+    }
+
+    const TENANT: &str = "00000000-0000-0000-0000-000000000001";
+    const REALM: &str = "00000000-0000-0000-0001-000000000001";
+
+    /// A realm whose chain is `head` long, all `token.issued` but the second,
+    /// a `person.created`; a webhook asks for that at each of `cursors`, in
+    /// places from 1; `change` is done after.
+    async fn fill_realm(head: i64, cursors: &[i64], change: &str) -> TestDatabase {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let superuser = database
+            .plan("postgres")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let written: Vec<String> = cursors.iter().map(i64::to_string).collect();
+        superuser
+            .batch_execute(&format!(
+                "SET session_replication_role = replica;
+                 INSERT INTO realms VALUES ('{TENANT}', '{REALM}', 'r', true, now());
+                 INSERT INTO audit_chain_heads
+                     SELECT tenant_id, realm_id, {head}, sha256('') FROM realms;
+                 INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target,
+                                       kinds, created_by)
+                     SELECT tenant_id, realm_id, gen_random_uuid(), n, 'h', '',
+                         '{{person.created}}', 'o'
+                     FROM realms, generate_series(1, {count}) AS n;
+                 INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor)
+                     SELECT tenant_id, realm_id, webhook_id, (ARRAY[{cursors}])[place]
+                     FROM webhooks;
+                 INSERT INTO audit_events (tenant_id, realm_id, seq, prev_hash, hash, envelope)
+                     SELECT tenant_id, realm_id, n, '', '', convert_to(
+                         '{{\"id\":\"00000000-0000-0000-0000-000000000000\",\"kind\":\"'
+                         || CASE n WHEN 2 THEN 'person.created' ELSE 'token.issued' END
+                         || '\",\"ts\":\"2026-01-01T00:00:00Z\"}}', 'UTF8')
+                     FROM realms, generate_series(1, {head}) AS n;
+                 {change};
+                 ANALYZE;",
+                count = cursors.len(),
+                cursors = written.join(", "),
+            ))
+            .await
+            .expect("webhooks, and a chain");
+        drop(superuser);
+        database
+    }
+
+    /// How many events a look at the realm `fill_realm` writes reads.
+    async fn count_events_a_look_reads(head: i64, cursors: &[i64], change: &str) -> f64 {
+        let database = fill_realm(head, cursors, change).await;
+        let relay = database
+            .plan("saffui_relay")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let examine = EXAMINE
+            .replace("$1", &format!("'{TENANT}'::uuid"))
+            .replace("$2", &format!("'{REALM}'::uuid"))
+            .replace("$3", &format!("{WINDOW_RANKS}::int8"));
+        let said = relay
+            .simple_query(&format!(
+                "BEGIN; EXPLAIN (ANALYZE, FORMAT JSON) {examine}; ROLLBACK"
+            ))
+            .await
+            .expect("the plan of a look");
+        let plan = said.iter().find_map(|message| match message {
+            SimpleQueryMessage::Row(row) => row.get(0),
+            _ => None,
+        });
+        let plan: serde_json::Value =
+            serde_json::from_str(plan.expect("a plan")).expect("a plan in JSON");
+        count_rows_read(&plan[0]["Plan"], "audit_events")
+    }
+
+    /// The place of a webhook, in a change of its delivery.
+    const AT_PLACE: &str = "FROM webhooks AS webhook
+        WHERE webhook.webhook_id = webhook_deliveries.webhook_id AND webhook.place";
+
+    /// One webhook far behind, failing, whose next event is one it asks for,
+    /// and another near a head two hundred thousand ranks on: a look reads
+    /// the events of each window apart, and none of those between them.
+    #[tokio::test]
+    async fn a_look_reads_the_window_of_each_webhook_apart() {
+        let failing = format!(
+            "UPDATE webhook_deliveries SET failures = 1, due_at = now() + interval '1 hour'
+             {AT_PLACE} = 1"
+        );
+        let read = count_events_a_look_reads(200_010, &[1, 190_010], &failing).await;
+        // The first event of one, the window of ten thousand of the other.
+        assert!(read <= 20_000.0, "{read}");
+        assert!(read >= 1.0, "{read}");
+    }
+
+    /// Twenty webhooks whose cursors lie ten thousand ranks apart, none
+    /// asking for anything there: a look reads `WINDOW_RANKS` ranks in all, a
+    /// row more for each webhook at most, as the plan tells what it read per
+    /// loop rounded.
+    #[tokio::test]
+    async fn a_look_reads_as_many_ranks_whatever_its_webhooks() {
+        let cursors: Vec<i64> = (1..=20).map(|place| 10_000 * place).collect();
+        let read = count_events_a_look_reads(210_000, &cursors, "SELECT 1").await;
+        let most = i32::try_from(WINDOW_RANKS + 20).map(f64::from);
+        assert!(read <= most.expect("a few"), "{read}");
+        assert!(read >= 1.0, "{read}");
+    }
+
+    /// Waits until a session of the relay waits on a lock, for as long as a
+    /// machine under load takes, or until the look is done.
+    async fn wait_for_look_to_wait<T>(observer: &Client, look: &JoinHandle<T>) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !look.is_finished() && Instant::now() < deadline {
+            let waiting: i64 = observer
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .expect("a count")
+                .get(0);
+            if waiting > 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// A look, on a link of its own that waits half a minute for a row; and
+    /// the cursor of the one delivery after it.
+    async fn race_a_look(change: &str) -> (Vec<bool>, i64) {
+        let database = fill_realm(20_010, &[10], "SELECT 1").await;
+        let plan = database.plan("saffui_relay");
+        let mut other_node = plan.connect_directly().await.expect("a connection");
+        let unsettled = other_node.transaction().await.expect("a transaction");
+        unsettled
+            .batch_execute(change)
+            .await
+            .expect("a row changed, and not yet for good");
+        let looker = plan.connect_directly().await.expect("a connection");
+        looker
+            .batch_execute("SET lock_timeout = '30s'; SET search_path = pg_catalog")
+            .await
+            .expect("a patient link");
+        let looking = tokio::spawn(async move {
+            let tenant: Uuid = TENANT.parse().expect("a tenant");
+            let realm: Uuid = REALM.parse().expect("a realm");
+            let rows = looker
+                .query(EXAMINE, &[&tenant, &realm, &WINDOW_RANKS])
+                .await;
+            let rows = rows.expect("a look");
+            rows.iter()
+                .map(|row| row.get::<_, bool>(2))
+                .collect::<Vec<bool>>()
+        });
+        let observer = plan.connect_directly().await.expect("a connection");
+        let waited = wait_for_look_to_wait(&observer, &looking).await;
+        unsettled.commit().await.expect("the change");
+
+        assert!(waited, "{change}: the look waits for the row");
+        let moved = looking.await.expect("a look");
+        let cursor = observer
+            .query_one("SELECT cursor FROM public.webhook_deliveries", &[])
+            .await
+            .expect("a delivery")
+            .get(0);
+        (moved, cursor)
+    }
+
+    /// A settlement takes the row and moves it to the head, while a look that
+    /// read it before would move it ten thousand ranks: what it read is not
+    /// written over what was settled since.
+    #[tokio::test]
+    async fn a_look_never_moves_back_past_a_settlement_it_waited_for() {
+        let settled = "UPDATE public.webhook_deliveries SET cursor = 20010";
+        let (moved, cursor) = race_a_look(settled).await;
+        assert_eq!((moved, cursor), (vec![false], 20_010), "never back");
+    }
+
+    /// A row another node claims or stops while a look waits for it is not
+    /// moved: what the look read of it before no longer holds.
+    #[tokio::test]
+    async fn a_look_moves_no_row_claimed_or_stopped_while_it_waited() {
+        for change in [
+            "UPDATE public.webhook_deliveries SET claim_token = gen_random_uuid(),
+                 claimed_until = now() + interval '75 seconds'",
+            "UPDATE public.webhook_deliveries SET disabled_because = 'failures'",
+        ] {
+            let (moved, cursor) = race_a_look(change).await;
+            assert_eq!((moved, cursor), (vec![false], 10), "{change}");
+        }
+    }
+
+    /// One behind with others stopped, held or at the head takes the whole
+    /// window: they take no share of it.
+    #[tokio::test]
+    async fn a_look_shares_its_window_among_those_behind_alone() {
+        let change = format!(
+            "UPDATE webhook_deliveries SET disabled_because = 'failures' {AT_PLACE} = 1;
+             UPDATE webhook_deliveries SET claim_token = gen_random_uuid(),
+                 claimed_until = now() + interval '1 minute' {AT_PLACE} = 2;
+             UPDATE webhook_deliveries SET claim_token = gen_random_uuid(),
+                 claimed_until = now() - interval '1 minute' {AT_PLACE} = 3"
+        );
+        let cursors = [1, 1, 1, 30_003, 3];
+        let read = count_events_a_look_reads(30_003, &cursors, &change).await;
+        let window = i32::try_from(WINDOW_RANKS).map(f64::from);
+        assert!((read - window.expect("a few")).abs() < 1.0, "{read}");
+    }
+
+    /// A webhook that is stopped, or held, is sent nothing by a look: its
+    /// window is not read.
+    #[tokio::test]
+    async fn a_look_reads_no_window_of_a_webhook_stopped_or_held() {
+        let change = format!(
+            "UPDATE webhook_deliveries SET disabled_because = 'failures' {AT_PLACE} = 1;
+             UPDATE webhook_deliveries SET claim_token = gen_random_uuid(),
+                 claimed_until = now() + interval '1 minute' {AT_PLACE} = 2;
+             UPDATE webhook_deliveries SET claim_token = gen_random_uuid(),
+                 claimed_until = now() - interval '1 minute' {AT_PLACE} = 3"
+        );
+        let read = count_events_a_look_reads(10_001, &[1, 1, 1, 10_001], &change).await;
+        assert!(read < 1.0, "{read}");
+    }
+
+    /// A look goes down the key of the deliveries from a realm to the next,
+    /// and asks for each head and realm by its key: no table is read whole.
+    #[tokio::test]
+    async fn a_look_reads_no_table_whole() {
+        for analyzed in [true, false] {
+            let database = fill(analyzed).await;
+            let (nil, most) = (Uuid::nil(), 1_000_i64);
+            let plan = explain(&database, FIND_HEADS, &[&nil, &nil, &most]).await;
+            assert!(!plan.contains("Seq Scan"), "{analyzed}: {plan}");
+            assert!(!plan.contains("Hash Join"), "{analyzed}: {plan}");
+            for key in ["webhook_deliveries_pkey", "audit_chain_heads_pkey"] {
+                assert!(plan.contains(key), "{analyzed}: {plan}");
+            }
+            let tenant = Uuid::from_u128(1);
+            let realm: Uuid = "00000000-0000-0000-0001-000000000017"
+                .parse()
+                .expect("a realm");
+            let plan = explain(&database, EXAMINE, &[&tenant, &realm, &WINDOW_RANKS]).await;
+            assert!(!plan.contains("Seq Scan"), "{analyzed}: {plan}");
+            for key in [
+                "webhook_deliveries_pkey",
+                "audit_chain_heads_pkey",
+                "audit_events_pkey",
+                "webhooks_pkey",
+            ] {
+                assert!(plan.contains(key), "{analyzed}: {plan}");
+            }
+        }
+    }
+}

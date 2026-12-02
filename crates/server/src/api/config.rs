@@ -125,7 +125,8 @@ pub fn register_data_plane(
                     .service(admin::audit::verify_audit_chain)
                     .service(admin::webhook::list_webhooks)
                     .service(admin::webhook::create_webhook)
-                    .service(admin::webhook::delete_webhook),
+                    .service(admin::webhook::delete_webhook)
+                    .service(admin::webhook::enable_webhook),
             );
     }
 }

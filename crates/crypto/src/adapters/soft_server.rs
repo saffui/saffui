@@ -594,6 +594,12 @@ impl SoftStream {
         name.map(str::to_owned)
     }
 
+    /// Whether the other end took up a session it kept of another link.
+    #[must_use]
+    pub fn was_resumed(&self) -> bool {
+        self.0.ssl().session_reused()
+    }
+
     /// Says that nothing more comes.
     pub fn end(&mut self) {
         let _ = self.0.shutdown();

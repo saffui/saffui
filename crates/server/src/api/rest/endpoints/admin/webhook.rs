@@ -73,3 +73,24 @@ pub async fn delete_webhook(
         Err(failure) => render_failure(&failure),
     }
 }
+
+/// Has a webhook that was stopped, or whose last attempts failed, sent to
+/// again from the event it was at.
+#[post(
+    "/admin/v1/realms/{realm}/webhooks/{webhook}/enable",
+    wrap = "RequireCapability(Capability::EgressWrite)"
+)]
+pub async fn enable_webhook(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let (_realm, webhook) = path.into_inner();
+    let Ok(webhook) = Uuid::parse_str(&webhook) else {
+        return render_failure(&Failure::new(ErrorCode::WebhookNotFound));
+    };
+    match manage::enable_webhook(&product, &caller, webhook).await {
+        Ok(()) => HttpResponse::NoContent().finish(),
+        Err(failure) => render_failure(&failure),
+    }
+}

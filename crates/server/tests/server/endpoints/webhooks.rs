@@ -2,6 +2,7 @@
 //! list and close one, what each answer says, and what none repeats.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use actix_web::http::{Method, StatusCode};
@@ -9,8 +10,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use saffui_core::app::App;
 use saffui_core::authz::capability::Capability;
+use saffui_core::events::webhooks::deliver::{Courier, Turn};
+use saffui_core::events::webhooks::turns::Lane;
+use saffui_core::ports::delivery::CallFailure;
+use saffui_core::ports::transport::HandshakeFailure;
 use saffui_core::settings::AddressRange;
+use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::clock::FixedClock;
+use saffui_core::testkit::delivery::RecordingCaller;
 use saffui_core::testkit::fixtures::{create_administrator, create_realm};
 use saffui_core::testkit::memory::MemoryStorage;
 use serde_json::{Value, json};
@@ -95,6 +102,7 @@ async fn every_route_of_webhooks_asks_for_a_token_and_for_egress_write() {
         (Method::POST, WEBHOOKS, Some(wanted.as_str())),
         (Method::GET, WEBHOOKS, None),
         (Method::DELETE, one.as_str(), None),
+        (Method::POST, &*format!("{one}/enable"), None),
     ] {
         let anonymous = call(&product, method.clone(), path, None, body).await;
         assert_refused(
@@ -108,9 +116,10 @@ async fn every_route_of_webhooks_asks_for_a_token_and_for_egress_write() {
     }
 }
 
-/// The right to open a channel is not the right to read what it would send.
+/// The right to open a channel is not the right to read what it would send,
+/// and what has it sent again has it sent.
 #[actix_web::test]
-async fn egress_write_without_audit_read_lists_and_closes_and_opens_nothing() {
+async fn egress_write_without_audit_read_lists_and_closes_and_neither_opens_nor_enables() {
     let (product, token) = start(&[Capability::EgressWrite]).await;
 
     for body in [
@@ -124,6 +133,9 @@ async fn egress_write_without_audit_read_lists_and_closes_and_opens_nothing() {
     assert_eq!(count_listed(&product, &token).await, 0);
 
     let acme = format!("{WEBHOOKS}/0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a69");
+    let enable = format!("{acme}/enable");
+    let enabled = send(&product, &token, Method::POST, &enable, None).await;
+    assert_refused(&enabled, StatusCode::FORBIDDEN, "auth.capability_missing");
     let closed = send(&product, &token, Method::DELETE, &acme, None).await;
     assert_refused(&closed, StatusCode::NOT_FOUND, "realm.webhook_not_found");
 }
@@ -146,7 +158,16 @@ async fn a_webhook_is_opened_with_its_secret_shown_this_once_listed_without_it_a
     );
     assert_eq!(
         name_members(&opened.body),
-        ["created_at", "created_by", "host", "id", "kinds", "secret"]
+        [
+            "created_at",
+            "created_by",
+            "enabled",
+            "failures",
+            "host",
+            "id",
+            "kinds",
+            "secret"
+        ]
     );
     assert_eq!(opened.body["host"], "hooks.saffui.github.io:8443");
     assert_eq!(
@@ -154,6 +175,8 @@ async fn a_webhook_is_opened_with_its_secret_shown_this_once_listed_without_it_a
         json!(["person.created", "webhook.deleted"])
     );
     assert_eq!(opened.body["created_by"], "operator");
+    assert_eq!(opened.body["enabled"], true);
+    assert_eq!(opened.body["failures"], 0);
     let secret = opened.body["secret"]
         .as_str()
         .expect("the secret")
@@ -184,8 +207,13 @@ async fn a_webhook_is_opened_with_its_secret_shown_this_once_listed_without_it_a
         format!("{WEBHOOKS}/not-an-id"),
         format!("{WEBHOOKS}/00000000-0000-0000-0000-000000000000"),
     ] {
-        let refused = send(&product, &token, Method::DELETE, &gone, None).await;
-        assert_refused(&refused, StatusCode::NOT_FOUND, "realm.webhook_not_found");
+        for (method, gone) in [
+            (Method::DELETE, gone.clone()),
+            (Method::POST, format!("{gone}/enable")),
+        ] {
+            let refused = send(&product, &token, method, &gone, None).await;
+            assert_refused(&refused, StatusCode::NOT_FOUND, "realm.webhook_not_found");
+        }
     }
     assert_eq!(read(&product, &token, "").await.body["items"], json!([]));
 }
@@ -350,8 +378,11 @@ async fn the_webhooks_of_one_realm_are_none_of_another() {
     let listed = send(&product, &stranger, Method::GET, theirs, None).await;
     assert_eq!(listed.body["items"], json!([]));
     let path = format!("{theirs}/{id}");
-    let closed = send(&product, &stranger, Method::DELETE, &path, None).await;
-    assert_refused(&closed, StatusCode::NOT_FOUND, "realm.webhook_not_found");
+    let enable = format!("{path}/enable");
+    for (method, path) in [(Method::DELETE, &path), (Method::POST, &enable)] {
+        let refused = send(&product, &stranger, method, path, None).await;
+        assert_refused(&refused, StatusCode::NOT_FOUND, "realm.webhook_not_found");
+    }
     let reached = read(&product, &stranger, "").await;
     assert_refused(
         &reached,
@@ -359,4 +390,115 @@ async fn the_webhooks_of_one_realm_are_none_of_another() {
         "auth.admin_authentication_failed",
     );
     assert_eq!(count_listed(&product, &token).await, 1);
+}
+
+/// A day and an hour later, what an administrator is shown of the one webhook
+/// of `acme`, and the token they come with.
+struct Watched {
+    product: App,
+    scope: RealmScope,
+    clock: Arc<FixedClock>,
+    courier: Courier,
+    came: usize,
+}
+
+impl Watched {
+    async fn watch(&mut self) -> (Value, String) {
+        self.came += 1;
+        // The token of who came before expired.
+        let name = format!("operator-{}", self.came);
+        let token = create_administrator(&self.product, "acme", self.scope, &name, OPENS).await;
+        let listed = read(&self.product, &token, "").await;
+        let [shown] = &listed.body["items"].as_array().expect("items")[..] else {
+            panic!("one webhook: {}", listed.body);
+        };
+        (shown.clone(), token)
+    }
+
+    /// Makes the next attempt, and tells what is shown after it.
+    async fn attempt(&mut self) -> Value {
+        self.clock.advance(Duration::from_hours(25));
+        let stopping = AtomicBool::new(false);
+        self.courier.look(None).await.expect("a look");
+        let turn = self.courier.send_next(Lane::Any, &stopping).await;
+        assert_eq!(turn, Ok(Turn::Taken));
+        self.watch().await.0
+    }
+}
+
+/// Why a call failed is a word on the network of the deployment: the same is
+/// shown of an address refused, of a name nobody knows, of a certificate and
+/// of a silence.
+#[actix_web::test]
+async fn the_list_tells_the_attempts_that_failed_and_nothing_of_why_one_was_not_answered() {
+    let (product, storage, clock) = MemoryStorage::wire_with_clock();
+    let scope = create_realm(&product, "acme").await;
+    let token = create_administrator(&product, "acme", scope, "operator", OPENS).await;
+    let opened = open(&product, &token, &ask(URL, &["client.created"])).await;
+    let id = opened.body["id"].as_str().expect("an identifier");
+    let caller = Arc::new(RecordingCaller::default());
+    let courier = Courier::new(product.clone(), storage, caller.clone());
+    let mut watched = Watched {
+        product,
+        scope,
+        clock,
+        courier,
+        came: 0,
+    };
+    watched.watch().await;
+
+    let mut shown_alike = Vec::new();
+    for (failures, ended) in [
+        (1, CallFailure::AddressRefused),
+        (2, CallFailure::NameUnknown),
+        (3, CallFailure::Handshake(HandshakeFailure::Untrusted)),
+        (4, CallFailure::TimedOut),
+    ] {
+        caller.end_next(Err(ended));
+        let mut shown = watched.attempt().await;
+        assert_eq!(shown["failures"], failures, "{shown}");
+        assert_eq!(shown["enabled"], true);
+        let members = shown.as_object_mut().expect("an object");
+        members.remove("failures");
+        let next = members.remove("next_attempt_at").expect("an instant");
+        assert!(next.as_str().is_some_and(|it| it.ends_with('Z')), "{next}");
+        shown_alike.push(shown);
+    }
+    for shown in &shown_alike {
+        assert_eq!(shown, &shown_alike[0]);
+        assert_eq!(
+            name_members(shown),
+            ["created_at", "created_by", "enabled", "host", "id", "kinds"]
+        );
+    }
+
+    // What its receiver answers is its own to tell.
+    caller.answer_next(503);
+    let shown = watched.attempt().await;
+    assert_eq!(shown["last_status"], 503, "{shown}");
+    assert_eq!(shown["failures"], 5);
+    assert!(shown.get("next_attempt_at").is_some(), "{shown}");
+    assert!(shown.get("disabled_because").is_none(), "{shown}");
+
+    caller.answer_next(410);
+    let shown = watched.attempt().await;
+    assert_eq!(shown["enabled"], false, "{shown}");
+    assert_eq!(shown["disabled_because"], "gone");
+    assert_eq!(shown["last_status"], 410);
+    assert!(shown.get("next_attempt_at").is_none(), "{shown}");
+
+    let enable = format!("{WEBHOOKS}/{id}/enable");
+    for _ in 0..2 {
+        let (_, token) = watched.watch().await;
+        let enabled = send(&watched.product, &token, Method::POST, &enable, None).await;
+        assert_eq!(enabled.status, StatusCode::NO_CONTENT, "{}", enabled.body);
+        let (shown, _) = watched.watch().await;
+        assert_eq!(shown["enabled"], true, "{shown}");
+        assert_eq!(shown["failures"], 0);
+        assert!(shown.get("disabled_because").is_none(), "{shown}");
+        assert!(shown.get("next_attempt_at").is_none(), "{shown}");
+    }
+    let shown = watched.attempt().await;
+    assert_eq!(shown["failures"], 0, "{shown}");
+    assert_eq!(shown["last_status"], 204);
 }

@@ -126,6 +126,27 @@ mod tests {
         );
     }
 
+    /// The example of Standard Webhooks 1.0.0, under its own secret.
+    #[test]
+    fn the_signature_of_a_webhook_is_the_one_its_standard_publishes() {
+        use saffui_core::events::webhooks::request::sign_content;
+
+        let digester = ProviderDigester::new(open_provider().expect("a provider"));
+        let key = data_encoding::BASE64.decode(b"MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw");
+
+        assert_eq!(
+            sign_content(
+                &digester,
+                &Secret::new(key.expect("a key")),
+                "msg_p5jXN8AQM9LWM0D4loKWxJek",
+                "1614265330",
+                br#"{"test": 2432232314}"#,
+            )
+            .expect("a signature"),
+            "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+        );
+    }
+
     #[test]
     fn hmac_sha256_answers_its_published_vectors() {
         let digester = ProviderDigester::new(open_provider().expect("a provider"));

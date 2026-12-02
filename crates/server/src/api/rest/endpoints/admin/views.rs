@@ -192,13 +192,20 @@ pub(super) fn show_mapper(mapper: &Mapper) -> MapperView {
     }
 }
 
-/// A webhook as an administrator sees it: neither its URL nor its secret.
+/// A webhook as an administrator sees it: neither its URL nor its secret, and
+/// of an attempt that failed nothing but what its receiver answered.
 pub(super) fn show_webhook(webhook: &Webhook) -> WebhookView {
+    let delivery = &webhook.delivery;
     WebhookView {
         id: webhook.id.to_string(),
         host: webhook.host.clone(),
         kinds: webhook.kinds.clone(),
         created_at: write_instant(webhook.created_at),
         created_by: webhook.created_by.clone(),
+        enabled: delivery.stopped.is_none(),
+        disabled_because: delivery.stopped.map(|reason| reason.name().to_owned()),
+        failures: delivery.failures,
+        last_status: delivery.last_status,
+        next_attempt_at: delivery.next_attempt_at.map(write_instant),
     }
 }

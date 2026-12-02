@@ -3244,7 +3244,7 @@
         },
         "responses": {
           "201": {
-            "description": "The webhook, and its secret shown this once. Nothing is sent to it yet.",
+            "description": "The webhook, and its secret shown this once. What happens from then on, of the kinds it asks for, is sent to it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3329,6 +3329,57 @@
           {
             "admin_token": [
               "egress:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/admin/v1/realms/{realm}/webhooks/{webhook}/enable": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "webhook",
+          "in": "path",
+          "description": "The identifier of a webhook.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "description": "Has a webhook that was stopped, or whose last attempts failed, sent to again at once, from the event it was at: nothing is lost. It requires `audit:read` beside `egress:write`, as its creation does.",
+        "operationId": "enable_webhook",
+        "responses": {
+          "204": {
+            "description": "The webhook is enabled, and no attempt counts as failed."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "egress:write",
+              "audit:read"
             ]
           }
         ]
@@ -4301,7 +4352,7 @@
           },
           "url": {
             "type": "string",
-            "description": "An https URL of at most 2000 characters, without a user or a fragment, to a public name\nor address (IPv4 in decimals, IPv6 in brackets), path and query as in RFC 3986."
+            "description": "An https URL of at most 2000 characters, without a user or a fragment, to a public name\nor address (IPv4 in decimals, IPv6 in brackets), path and query as in RFC 3986. Its host\nis shown, audited and sent to webhooks: a token goes in the path or the query."
           }
         },
         "additionalProperties": false
@@ -4843,7 +4894,9 @@
           "host",
           "kinds",
           "created_at",
-          "created_by"
+          "created_by",
+          "enabled",
+          "failures"
         ],
         "properties": {
           "created_at": {
@@ -4853,6 +4906,20 @@
           "created_by": {
             "type": "string",
             "description": "The client of the administration plane that made it."
+          },
+          "disabled_because": {
+            "type": "string",
+            "description": "Why it is stopped, when it is: `gone`, its receiver answered 410, or\n`failures`, ten attempts in a row failed."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether it is sent what it asks for: not once it is stopped, until it\nis enabled."
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many attempts failed since one last did not.",
+            "minimum": 0
           },
           "host": {
             "type": "string",
@@ -4867,6 +4934,17 @@
               "type": "string"
             },
             "description": "The kinds of events it is to be sent, by name, sorted."
+          },
+          "last_status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The status its last attempt was answered with: absent before the first\nand after one that was not answered.",
+            "minimum": 0
+          },
+          "next_attempt_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next attempt is made, at the earliest: absent unless the last\none failed and others follow."
           }
         }
       },

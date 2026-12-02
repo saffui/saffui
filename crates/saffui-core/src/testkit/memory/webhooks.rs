@@ -5,10 +5,11 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::MemoryUnitOfWork;
+use super::deliveries::KeptDelivery;
 use super::outbox::read_clock;
 use crate::clients::check_client_identifier;
 use crate::events::store::WebhookStore;
-use crate::events::webhooks::{MOST_WEBHOOKS, NewWebhook, Webhook};
+use crate::events::webhooks::{DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, Webhook};
 use crate::ports::storage::StorageError;
 
 /// As the rules of the table: each text within its bound, and the kinds
@@ -33,10 +34,31 @@ impl MemoryUnitOfWork {
             .map(|webhooks| {
                 webhooks
                     .values()
-                    .map(|(webhook, _)| webhook.clone())
+                    .map(|(webhook, _)| Webhook {
+                        delivery: self.show_delivery(webhook.id),
+                        ..webhook.clone()
+                    })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn show_delivery(&self, webhook: Uuid) -> DeliveryState {
+        self.working
+            .webhook_deliveries
+            .get(&(self.scope.realm().as_uuid(), webhook))
+            .map(KeptDelivery::show)
+            .unwrap_or_default()
+    }
+
+    /// As the rule of the table that is checked at the commit: a webhook of
+    /// the realm is there with its delivery.
+    pub(super) fn lacks_a_delivery(&self) -> bool {
+        let realm = self.scope.realm().as_uuid();
+        let deliveries = &self.working.webhook_deliveries;
+        self.list_kept_webhooks()
+            .iter()
+            .any(|webhook| !deliveries.contains_key(&(realm, webhook.id)))
     }
 
     /// Whether a place the test gave to another is lost to this unit of work.
@@ -78,9 +100,53 @@ impl WebhookStore for MemoryUnitOfWork {
             kinds: webhook.kinds.iter().map(|&kind| kind.to_owned()).collect(),
             created_by: webhook.created_by.to_owned(),
             created_at,
+            delivery: DeliveryState::default(),
         };
         kept.insert(place, (written, webhook.sealed_target.to_vec()));
         Ok(Some(created_at))
+    }
+
+    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<(), StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let (tenant, realm) = (self.scope.tenant().as_uuid(), self.scope.realm().as_uuid());
+        let known = self
+            .working
+            .webhook_deliveries
+            .contains_key(&(realm, webhook));
+        let there = self
+            .list_kept_webhooks()
+            .iter()
+            .any(|kept| kept.id == webhook);
+        let (Some(cursor), true, false) = (self.working.find_head(realm), there, known) else {
+            return self.record_refusal(Err(StorageError::Failed));
+        };
+        let started = KeptDelivery::start(tenant, cursor, read_clock(&self.clock));
+        self.working
+            .webhook_deliveries
+            .insert((realm, webhook), started);
+        Ok(())
+    }
+
+    async fn enable_webhook(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let webhooks = self.list_kept_webhooks();
+        let Some(kept) = webhooks.into_iter().find(|kept| kept.id == webhook) else {
+            return Ok(None);
+        };
+        let now = read_clock(&self.clock);
+        let key = (self.scope.realm().as_uuid(), webhook);
+        let delivery = self.working.webhook_deliveries.get_mut(&key);
+        Ok(Some(match delivery {
+            Some(held) if held.failures > 0 || held.stopped.is_some() => {
+                held.failures = 0;
+                held.stopped = None;
+                held.due_at = now;
+                Enabled::Resumed(kept.host)
+            }
+            _ => Enabled::Unchanged,
+        }))
     }
 
     async fn list_webhooks(&mut self) -> Result<Vec<Webhook>, StorageError> {
@@ -101,6 +167,8 @@ impl WebhookStore for MemoryUnitOfWork {
         };
         let held = kept.iter().find(|(_, (other, _))| other.id == webhook);
         let place = held.map(|(place, _)| *place);
+        let realm = self.scope.realm().as_uuid();
+        self.working.webhook_deliveries.remove(&(realm, webhook));
         Ok(place
             .and_then(|place| kept.remove(&place))
             .map(|(removed, _)| removed.host))

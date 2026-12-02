@@ -3,7 +3,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::OutboxMessage;
-use super::webhooks::{NewWebhook, Webhook};
+use super::webhooks::{Enabled, NewWebhook, Webhook};
 use crate::ports::storage::StorageError;
 
 #[async_trait]
@@ -24,6 +24,15 @@ pub trait WebhookStore {
         &mut self,
         webhook: &NewWebhook<'_>,
     ) -> Result<Option<OffsetDateTime>, StorageError>;
+
+    /// Writes where the sending to a webhook of the realm starts: after the
+    /// head of its chain, as this unit of work sees it. No unit commits a
+    /// webhook without it.
+    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<(), StorageError>;
+
+    /// Forgets what failed at a webhook and what stopped it, and makes it due
+    /// at once, from the event it was at. `None` when there is no such one.
+    async fn enable_webhook(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError>;
 
     /// Every webhook of the realm, the oldest first, then by identifier.
     async fn list_webhooks(&mut self) -> Result<Vec<Webhook>, StorageError>;

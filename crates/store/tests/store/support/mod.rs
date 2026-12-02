@@ -12,8 +12,10 @@ use pgcore::migrate::window::SchemaWindow;
 use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
+use saffui_core::events::webhooks::StopReason;
 use saffui_core::settings::{PublicOrigin, Settings};
 use saffui_core::testkit::clock::{FixedClock, MachineClock};
+use saffui_core::testkit::contract::deliveries::{DeliveryRow, Ledger};
 use saffui_core::testkit::contract::outbox::Passage;
 use saffui_core::testkit::crypto::{
     InstantHasher, PredictableCodes, TransparentSealer, TrustingKeys, WeakSigner,
@@ -22,6 +24,7 @@ use saffui_core::testkit::digest::WeakDigester;
 use saffui_core::testkit::random::CountingRandom;
 use store::PgStorage;
 use store::relay::PgRelay;
+use store::webhook_relay::PgWebhookRelay;
 use tokio_postgres::Client;
 
 pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
@@ -107,6 +110,97 @@ impl Passage for AgedWebhooks<'_> {
     }
 }
 
+/// Every delivery is moved back, as [`AgedOutbox`] moves what waits.
+pub struct AgedDeliveries<'a>(pub &'a TestDatabase);
+
+#[async_trait::async_trait]
+impl Passage for AgedDeliveries<'_> {
+    async fn let_pass(&self, time: time::Duration) {
+        connect(self.0, "saffui_owner")
+            .await
+            .batch_execute(&format!(
+                "BEGIN;
+                 ALTER TABLE webhook_deliveries NO FORCE ROW LEVEL SECURITY;
+                 UPDATE webhook_deliveries
+                 SET due_at = due_at - make_interval(secs => {0}),
+                     claimed_until = claimed_until - make_interval(secs => {0});
+                 ALTER TABLE webhook_deliveries FORCE ROW LEVEL SECURITY;
+                 COMMIT;",
+                time.as_seconds_f64()
+            ))
+            .await
+            .expect("deliveries that waited");
+    }
+}
+
+/// Reads the deliveries as the role that relays sees them, whole, and changes
+/// a realm as the maintenance role does.
+pub struct PgLedger {
+    relay: Client,
+    maintenance: Client,
+}
+
+impl PgLedger {
+    pub async fn open(database: &TestDatabase) -> Self {
+        Self {
+            relay: connect(database, pgcore::RELAY_ROLE).await,
+            maintenance: connect(database, pgcore::MAINTENANCE_ROLE).await,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Ledger for PgLedger {
+    async fn read_row(&self, webhook: uuid::Uuid) -> Option<DeliveryRow> {
+        let row = self
+            .relay
+            .query_opt(
+                "SELECT cursor, failures, claim_token, coalesce(claimed_until > now(), false),
+                        disabled_because
+                 FROM webhook_deliveries WHERE webhook_id = $1",
+                &[&webhook],
+            )
+            .await
+            .expect("a delivery, or none")?;
+        let stopped: Option<&str> = row.get(4);
+        Some(DeliveryRow {
+            cursor: row.get(0),
+            failures: u8::try_from(row.get::<_, i16>(1)).expect("a few"),
+            token: row.get(2),
+            held: row.get(3),
+            stopped: stopped.map(|name| StopReason::parse(name).expect("a reason")),
+        })
+    }
+
+    async fn disable_realm(&self, realm: uuid::Uuid) {
+        let disabled = self
+            .maintenance
+            .execute(
+                "UPDATE realms SET enabled = false WHERE realm_id = $1",
+                &[&realm],
+            )
+            .await;
+        assert_eq!(disabled.expect("a change"), 1);
+    }
+}
+
+/// What the relay is granted, and nothing else, as a migration would write it
+/// for `role`.
+pub fn write_relay_grants(role: &str) -> String {
+    format!(
+        "GRANT SELECT, DELETE, UPDATE (attempts, next_attempt_at, claimed_until, claim_token)
+             ON outbox_messages TO {role};
+         GRANT SELECT ON realm_data_keys TO {role};
+         GRANT SELECT, UPDATE (cursor, failures, due_at, claimed_until, claim_token, last_status,
+                               disabled_because)
+             ON webhook_deliveries TO {role};
+         GRANT SELECT (tenant_id, realm_id, webhook_id, sealed_target, kinds) ON webhooks TO {role};
+         GRANT SELECT (tenant_id, realm_id, seq) ON audit_chain_heads TO {role};
+         GRANT SELECT (tenant_id, realm_id, seq, kind, envelope) ON audit_events TO {role};
+         GRANT SELECT (tenant_id, realm_id, name, enabled) ON realms TO {role};"
+    )
+}
+
 /// The tables retention reads and removes the rows of, whole.
 pub const PURGED_TABLES: &str = "authorization_requests, authorization_codes, refresh_tokens, session_clients, sessions, \
      known_browsers, login_failures, security_key_enrollments, email_challenges, \
@@ -115,6 +209,11 @@ pub const PURGED_TABLES: &str = "authorization_requests, authorization_codes, re
 /// A relay under `role`, as patient as the one of a node.
 pub fn open_relay(database: &TestDatabase, role: &str) -> PgRelay {
     PgRelay::new(database.plan(role), Duration::from_secs(15))
+}
+
+/// What sends to webhooks under `role`, over a link of its own.
+pub fn open_webhook_relay(database: &TestDatabase, role: &str) -> PgWebhookRelay {
+    PgWebhookRelay::new(database.plan(role), Duration::from_secs(15))
 }
 
 /// Runs statements as the superuser of the cluster, in a session of their

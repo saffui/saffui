@@ -87,7 +87,12 @@ fn every_handler_that_opens_shows_or_closes_a_channel_out_of_a_realm_requires_eg
     channels.sort_unstable();
     assert_eq!(
         channels,
-        ["create_webhook", "delete_webhook", "list_webhooks"]
+        [
+            "create_webhook",
+            "delete_webhook",
+            "enable_webhook",
+            "list_webhooks"
+        ]
     );
 }
 

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use actix_rt::System;
 use actix_rt::signal::unix::{SignalKind, signal};
-use actix_rt::task::JoinHandle;
 use clap::Args;
+use saffui_core::events::webhooks::deliver::Courier;
 use saffui_core::settings::{MailService, Settings};
 use server::serve::{
     BindError, BoundPlanes, DEFAULT_DRAIN_TIMEOUT_SECONDS, PlaneAddresses, ShutdownOptions,
@@ -36,7 +36,7 @@ use crate::config::throttle::{
     BoundError, list_changed_bounds, resolve_address_bounds, resolve_email_codes_per_realm,
 };
 use crate::config::trust::{TrustRootsError, resolve_trust_roots};
-use crate::jobs;
+use crate::jobs::{self, Relaying};
 use store::retention::PgRetention;
 use tracing::{info, warn};
 
@@ -233,7 +233,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         password_hashers,
     )
     .map_err(ServeError::Wiring)?;
-    let relay = wire_relay(relay, mail, &trust_roots).map_err(ServeError::Wiring)?;
+    let relay =
+        wire_relay(relay, mail, &trust_roots, &wired.app.settings).map_err(ServeError::Wiring)?;
 
     // Both are bound before anything is announced: an address already taken
     // fails here, not after the journal says the process listens.
@@ -299,13 +300,13 @@ fn say_changed_settings(settings: &Settings) {
 }
 
 /// Serves until a stop is asked for, then drains: the requests in flight and
-/// the message the relay has at hand have until the end of it, counted from
-/// when the stop was asked for. The relay claims nothing more from then on.
+/// what the relay has at hand have until the end of it, counted from when the
+/// stop was asked for. The relay claims nothing more from then on.
 async fn serve_then_drain(
     planes: BoundPlanes,
     shutdown_requested: impl Future<Output = ()>,
     stopping: &AtomicBool,
-    relaying: Option<JoinHandle<()>>,
+    relaying: Option<Relaying>,
     drain: Duration,
 ) -> io::Result<()> {
     let mut asked_at = Instant::now();
@@ -324,26 +325,30 @@ async fn serve_then_drain(
 
 /// Starts what a node does beside answering, and says what it does not, and
 /// where mail goes, as `mail` describes it. The relay claims nothing more
-/// once `stopping` is raised: what is returned ends with the message it has
-/// at hand.
+/// once `stopping` is raised: what is returned ends with the message and the
+/// calls it has at hand.
 fn start_works(
     wired: &Wired,
     retention: Option<PgRetention>,
     relay: Option<WiredRelay>,
     mail: Option<&str>,
     stopping: &Arc<AtomicBool>,
-) -> Option<JoinHandle<()>> {
+) -> Option<Relaying> {
     if let Some(retention) = retention {
         jobs::start_retention(Arc::new(retention), Arc::clone(&wired.app.clock));
     } else {
         warn!("{RETENTION} is off: expired rows are not purged");
     }
     let relaying = relay.map(|relay| {
-        let (app, stopping) = (wired.app.clone(), Arc::clone(stopping));
-        jobs::start_relay(app, relay.outbox, relay.mailer, stopping)
+        let (app, random) = (wired.app.clone(), Arc::clone(&wired.app.random));
+        let courier = Courier::new(app.clone(), relay.webhooks, relay.caller);
+        Relaying {
+            mail: jobs::start_relay(app, relay.outbox, relay.mailer, Arc::clone(stopping)),
+            webhooks: jobs::webhooks::start_webhooks(courier, random, Arc::clone(stopping)),
+        }
     });
     if relaying.is_none() {
-        warn!("{RELAY} is off: this node sends nothing of the outbox");
+        warn!("{RELAY} is off: this node sends nothing of the outbox, and nothing to webhooks");
     }
     if let Some(mail) = mail {
         info!("{mail}");
@@ -375,6 +380,8 @@ async fn refuse_unfit_node(
     }
     if let Some(relay) = relay {
         let verified = relay.outbox.verify_role().await;
+        verified.map_err(|_| StartupRefusal::RelayRole)?;
+        let verified = relay.webhooks.verify_role().await;
         verified.map_err(|_| StartupRefusal::RelayRole)?;
     }
     Ok(())

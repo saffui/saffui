@@ -1,5 +1,6 @@
-//! What leaves the deployment for a person. No use case calls it: one writes
-//! a row in the outbox, in its unit of work, and the relay sends it after.
+//! What leaves the deployment, for a person or for the receiver of a webhook.
+//! No use case calls it: one writes a row in the outbox or an event in the
+//! chain, in its unit of work, and the relay sends it after.
 
 use std::fmt;
 use std::io;
@@ -10,6 +11,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::transport::{HandshakeFailure, is_label};
+use crate::secret::Secret;
 
 /// The longest local part (RFC 5321, section 4.5.3.1.1), and the longest
 /// address that fits a path.
@@ -215,6 +217,58 @@ pub trait Mailer: Send + Sync {
     ///
     /// Returns why it was not taken.
     async fn send_mail(&self, mail: Mail) -> Result<(), DeliveryFailure>;
+}
+
+/// What one attempt posts to a webhook, whole.
+#[derive(Debug)]
+pub struct WebhookRequest {
+    /// It often carries a token of its own.
+    pub url: Secret,
+    /// Every header but those of the protocol itself, each once.
+    pub headers: [(&'static str, String); 5],
+    pub body: Vec<u8>,
+}
+
+/// What the receiver of a webhook answered: nothing of its body is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebhookAnswer {
+    pub status: u16,
+    /// As it was written, whatever it holds.
+    pub retry_after: Option<String>,
+}
+
+/// Why a call was not answered. It is written in the journal, and nothing of
+/// it names a host, an address or a URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CallFailure {
+    #[error("its URL is not one this node reads")]
+    Unreadable,
+    #[error("it leads where this deployment does not call")]
+    AddressRefused,
+    #[error("its name leads nowhere")]
+    NameUnknown,
+    #[error("it is not reached: {0}")]
+    Link(io::ErrorKind),
+    #[error("it did not prove who it is: {0}")]
+    Handshake(HandshakeFailure),
+    #[error("what it answered is no answer this node reads")]
+    Protocol,
+    #[error("it did not answer in time")]
+    TimedOut,
+    #[error("this node asks as many names as it may already")]
+    Busy,
+    #[error("this node gave the call up")]
+    Abandoned,
+}
+
+/// Who posts to webhooks.
+#[async_trait]
+pub trait WebhookCaller: Send + Sync {
+    /// How long a call may take, from its name to the head of its answer.
+    fn budget(&self) -> Duration;
+
+    /// Posts a request, once and to nobody else: no redirection is followed.
+    async fn post_webhook(&self, request: WebhookRequest) -> Result<WebhookAnswer, CallFailure>;
 }
 
 #[cfg(test)]

@@ -132,7 +132,8 @@ pub(crate) fn resolve_retention(
     }
 }
 
-/// Whether a node sends what waits in the outbox, and under which link.
+/// Whether a node sends what waits in the outbox and to webhooks, and under
+/// which link.
 #[derive(Debug)]
 pub(crate) enum RelayPlan {
     Relay(Box<ConnectionPlan>),
@@ -142,7 +143,7 @@ pub(crate) enum RelayPlan {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RelaySettingError {
     #[error(
-        "{RELAY_DATABASE_URL} is required: a node sends what waits in the outbox under the relay role. {RELAY}=off serves without relaying"
+        "{RELAY_DATABASE_URL} is required: a node sends what waits in the outbox, and to webhooks, under the relay role. {RELAY}=off serves without relaying"
     )]
     Missing,
     #[error("{RELAY}: expected on or off")]

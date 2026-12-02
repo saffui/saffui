@@ -39,7 +39,10 @@ type Routes = BTreeMap<(String, String), Route>;
 
 /// What a use case requires beside the capability of its route: no macro
 /// says it, so each is named here.
-const SECOND_CAPABILITIES: [(&str, Capability); 1] = [("create_webhook", Capability::AuditRead)];
+const SECOND_CAPABILITIES: [(&str, Capability); 2] = [
+    ("create_webhook", Capability::AuditRead),
+    ("enable_webhook", Capability::AuditRead),
+];
 
 /// The values `sort` takes for each key: the key alone, or with its direction.
 fn write_sorts(keys: &[&str]) -> Vec<String> {

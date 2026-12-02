@@ -797,6 +797,26 @@ pub struct WebhookView {
     pub created_at: String,
     /// The client of the administration plane that made it.
     pub created_by: String,
+    /// Whether it is sent what it asks for: not once it is stopped, until it
+    /// is enabled.
+    pub enabled: bool,
+    /// Why it is stopped, when it is: `gone`, its receiver answered 410, or
+    /// `failures`, ten attempts in a row failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub disabled_because: Option<String>,
+    /// How many attempts failed since one last did not.
+    pub failures: u8,
+    /// The status its last attempt was answered with: absent before the first
+    /// and after one that was not answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub last_status: Option<u16>,
+    /// When the next attempt is made, at the earliest: absent unless the last
+    /// one failed and others follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(format = DateTime, nullable = false))]
+    pub next_attempt_at: Option<String>,
 }
 
 /// A webhook to create. Its URL is used as it was written: its path, if any,
@@ -806,7 +826,8 @@ pub struct WebhookView {
 #[serde(deny_unknown_fields)]
 pub struct NewWebhook {
     /// An https URL of at most 2000 characters, without a user or a fragment, to a public name
-    /// or address (IPv4 in decimals, IPv6 in brackets), path and query as in RFC 3986.
+    /// or address (IPv4 in decimals, IPv6 in brackets), path and query as in RFC 3986. Its host
+    /// is shown, audited and sent to webhooks: a token goes in the path or the query.
     pub url: String,
     /// The kinds of events it asks for, at least one, each by its exact name
     /// and once: `docs/admin-api.md` tells what each is.
@@ -1086,6 +1107,11 @@ mod tests {
                 kinds: vec!["person.created".to_owned()],
                 created_at: "2026-12-01T00:00:00Z".to_owned(),
                 created_by: "operator".to_owned(),
+                enabled: true,
+                disabled_because: None,
+                failures: 0,
+                last_status: None,
+                next_attempt_at: None,
             },
             secret: "whsec_hunter2".to_owned(),
         };

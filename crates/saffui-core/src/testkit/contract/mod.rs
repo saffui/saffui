@@ -1,6 +1,7 @@
 //! What every storage adapter must do, written once and played on the double
 //! and on Postgres: they must answer alike.
 
+pub mod deliveries;
 pub mod email;
 pub mod outbox;
 pub mod webhooks;

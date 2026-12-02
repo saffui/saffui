@@ -12,7 +12,7 @@ type Reread = fn(Value) -> Result<Value, serde_json::Error>;
 
 /// The operations that ask for a second capability beside the one of their
 /// route: no other does.
-const SECOND_CAPABILITY: [&str; 1] = ["create_webhook"];
+const SECOND_CAPABILITY: [&str; 2] = ["create_webhook", "enable_webhook"];
 
 /// Each type of the contract, read from JSON and written back.
 macro_rules! list_types {
@@ -511,8 +511,9 @@ fn an_instant_and_a_secret_are_told_by_their_format() {
     let schemas = description["components"]["schemas"]
         .as_object()
         .expect("schemas");
-    let instants =
-        name_all("created_at expires_at granted_at until valid_from valid_until written_at");
+    let instants = name_all(
+        "created_at expires_at granted_at next_attempt_at until valid_from valid_until written_at",
+    );
     let secrets = name_all("client_secret initial_access_token password secret");
     let (mut told, mut hidden) = (0, 0);
 
@@ -650,10 +651,10 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         name_all(
             "add_group_member add_mapper change_client_auth_method create_policy create_role \
              delete_group delete_guard delete_initial_token delete_policy delete_relation \
-             delete_role delete_webhook end_registration grant_group_role grant_user_role \
-             list_mappers list_policies list_user_consents list_user_roles read_client \
-             read_user_attributes remove_authenticator remove_group_member remove_key \
-             remove_mapper remove_user_security_keys replace_user_attributes \
+             delete_role delete_webhook enable_webhook end_registration grant_group_role \
+             grant_user_role list_mappers list_policies list_user_consents list_user_roles \
+             read_client read_user_attributes remove_authenticator remove_group_member \
+             remove_key remove_mapper remove_user_security_keys replace_user_attributes \
              resume_person_codes revoke_group_role revoke_user_role rotate_client_secret \
              unlock_user withdraw_user_consent write_guard"
         )
@@ -674,11 +675,11 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
             .collect::<BTreeSet<_>>(),
         name_all(
             "delete_group delete_guard delete_initial_token delete_policy delete_relation \
-             delete_role delete_webhook end_registration read_client read_realm read_schema \
-             read_settings read_user_attributes remove_authenticator remove_group_member \
-             remove_key remove_mapper remove_user_security_keys resume_person_codes \
-             revoke_group_role revoke_user_role rotate_client_secret unlock_user \
-             verify_audit_chain withdraw_user_consent"
+             delete_role delete_webhook enable_webhook end_registration read_client read_realm \
+             read_schema read_settings read_user_attributes remove_authenticator \
+             remove_group_member remove_key remove_mapper remove_user_security_keys \
+             resume_person_codes revoke_group_role revoke_user_role rotate_client_secret \
+             unlock_user verify_audit_chain withdraw_user_consent"
         )
     );
     assert_eq!(

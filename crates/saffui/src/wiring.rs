@@ -15,7 +15,9 @@ use crypto::adapters::sign::JoseSigner;
 use crypto::adapters::tls::OpensslTransport;
 use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
 use deadpool_postgres::Pool;
+use outbound::egress::{Egress, EgressTransports};
 use outbound::mail::SmtpMailer;
+use outbound::webhook::HttpsCaller;
 use pgcore::connect::ConnectionPlan;
 use pgcore::migrate::EMBEDDED;
 use pgcore::migrate::window::SchemaWindow;
@@ -27,12 +29,14 @@ use saffui_core::authz::shares::DecisionShares;
 use saffui_core::login::fairness::HashingShares;
 use saffui_core::ports::clock::Clock;
 use saffui_core::ports::crypto::Sealer;
-use saffui_core::ports::delivery::Mailer;
+use saffui_core::ports::delivery::{Mailer, WebhookCaller};
 use saffui_core::ports::storage::StorageUnavailable;
+use saffui_core::ports::transport::SecureTransport;
 use saffui_core::secret::Secret;
 use saffui_core::settings::Settings;
 use store::PgStorage;
 use store::relay::PgRelay;
+use store::webhook_relay::PgWebhookRelay;
 use time::OffsetDateTime;
 
 use crate::config::database::RelayPlan;
@@ -73,7 +77,7 @@ pub(crate) enum WiringError {
     RootKey,
     #[error("the password hasher cannot be set up")]
     Hasher,
-    #[error("the TLS of the link to the mail relay cannot be set up")]
+    #[error("the TLS of the links this node opens to send cannot be set up")]
     Transport,
 }
 
@@ -92,7 +96,7 @@ pub(crate) enum StartupRefusal {
     )]
     RetentionRole,
     #[error(
-        "the relay link cannot relay: it must reach the database under the relay role, which bypasses row security, is no superuser, and may only send what waits in the outbox"
+        "the relay link cannot relay: it must reach the database under the relay role, which bypasses row security, is no superuser, and may only send what waits in the outbox and what webhooks ask for"
     )]
     RelayRole,
 }
@@ -148,48 +152,67 @@ pub(crate) fn wire_product(
 }
 
 /// What a node relays with: the outbox, and who its messages are handed to,
-/// when the deployment sends mail.
+/// when the deployment sends mail; the webhooks, and who posts to them.
 pub(crate) struct WiredRelay {
     pub(crate) outbox: Arc<PgRelay>,
     pub(crate) mailer: Option<Arc<dyn Mailer>>,
+    pub(crate) webhooks: Arc<PgWebhookRelay>,
+    pub(crate) caller: Arc<dyn WebhookCaller>,
 }
 
 /// How long the relay waits for its link to the database, each time: longer
 /// than the ten seconds the server gives a statement. Once claimed, a message
 /// waits for it four times at worst, to open the link, read a key, open it
-/// again and settle: the whole of the minute a claim is held beyond it.
+/// again and settle: the whole of the minute a claim is held beyond it. A
+/// webhook may wait more often: a claim that runs out costs a duplicate.
 const RELAY_LINK_PATIENCE: Duration = Duration::from_secs(15);
 const _: () =
     assert!(RELAY_LINK_PATIENCE.as_secs() > 10 && 4 * RELAY_LINK_PATIENCE.as_secs() <= 60);
 
-/// Wires the relay of a node that has one. No connection is opened yet: a
-/// mail relay that is down keeps no node from serving.
+/// Wires the relay of a node that has one, over two links to the database: a
+/// mail relay that is slow keeps no webhook waiting. No connection is opened
+/// yet: a mail relay that is down keeps no node from serving.
 pub(crate) fn wire_relay(
     plan: RelayPlan,
     mail: Option<MailSettings>,
     roots: &TrustRoots,
+    settings: &Settings,
 ) -> Result<Option<WiredRelay>, WiringError> {
     let link = match plan {
         RelayPlan::Relay(link) => *link,
         RelayPlan::Off => return Ok(None),
     };
-    let mailer = mail.map(|mail| wire_mailer(mail, roots)).transpose()?;
+    // The authorities of the deployment vouch for its mail relay, and for what
+    // it opened to webhooks: for nobody of the public network.
+    let opened = wire_transport(&roots.0)?;
+    let transports = EgressTransports {
+        public: wire_transport(&[])?,
+        opened: Arc::clone(&opened),
+    };
+    let origin = settings.public_origin.clone();
+    let egress = Egress::new(settings.egress.clone(), origin, transports);
     Ok(Some(WiredRelay {
-        outbox: Arc::new(PgRelay::new(link, RELAY_LINK_PATIENCE)),
-        mailer,
+        outbox: Arc::new(PgRelay::new(link.clone(), RELAY_LINK_PATIENCE)),
+        mailer: mail.map(|mail| wire_mailer(mail, opened)),
+        webhooks: Arc::new(PgWebhookRelay::new(link, RELAY_LINK_PATIENCE)),
+        caller: Arc::new(HttpsCaller::new(egress)),
     }))
 }
 
-fn wire_mailer(mail: MailSettings, roots: &TrustRoots) -> Result<Arc<dyn Mailer>, WiringError> {
+/// TLS that trusts the authorities of the system, and these.
+fn wire_transport(authorities: &[Vec<u8>]) -> Result<Arc<dyn SecureTransport>, WiringError> {
+    let transport = OpensslTransport::trusting(authorities).map_err(|_| WiringError::Transport)?;
+    Ok(Arc::new(transport))
+}
+
+fn wire_mailer(mail: MailSettings, transport: Arc<dyn SecureTransport>) -> Arc<dyn Mailer> {
     let (from, patience) = (mail.from, mail.patience);
-    Ok(Arc::new(match mail.route {
+    Arc::new(match mail.route {
         MailRoute::Loopback(relay) => SmtpMailer::over_loopback(relay, from, patience),
         MailRoute::Secured { relay, credentials } => {
-            let transport =
-                OpensslTransport::trusting(&roots.0).map_err(|_| WiringError::Transport)?;
-            SmtpMailer::over_tls(relay, Arc::new(transport), credentials, from, patience)
+            SmtpMailer::over_tls(relay, transport, credentials, from, patience)
         }
-    }))
+    })
 }
 
 /// What an operator is told when no security key is served.

@@ -3,7 +3,9 @@
 
 use async_trait::async_trait;
 use saffui_core::events::store::WebhookStore;
-use saffui_core::events::webhooks::{MOST_WEBHOOKS, NewWebhook, Webhook};
+use saffui_core::events::webhooks::{
+    DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, StopReason, Webhook,
+};
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
@@ -30,12 +32,42 @@ const INSERT_WEBHOOK: &str = "
     ON CONFLICT ON CONSTRAINT webhooks_place_taken DO NOTHING
     RETURNING created_at";
 
-/// Constant SQL: a realm holds twenty at most, by the rules of the table.
+/// Constant SQL: the head this statement sees is the one its own unit of work
+/// wrote last, and holds.
+const START_DELIVERY: &str = "
+    INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor)
+    SELECT $1, $2, $3, head.seq
+    FROM audit_chain_heads AS head
+    WHERE head.tenant_id = $1 AND head.realm_id = $2";
+
+/// Constant SQL: of two that ask at once, the second waits for the first, then
+/// finds nothing to change.
+const RESUME_DELIVERY: &str = "
+    UPDATE webhook_deliveries AS delivery
+    SET failures = 0, due_at = now(), disabled_because = NULL
+    FROM webhooks AS webhook
+    WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
+      AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
+      AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL)
+    RETURNING webhook.host";
+
+/// Constant SQL: asked after the other, so that one closed meanwhile is not
+/// there for either.
+const FIND_WEBHOOK: &str = "
+    SELECT FROM webhooks WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3";
+
+/// Constant SQL: a realm holds twenty at most, by the rules of the table, and
+/// each has its delivery, by a rule as well.
 const LIST_WEBHOOKS: &str = "
-    SELECT webhook_id, host, kinds, created_by, created_at
-    FROM webhooks
-    WHERE tenant_id = $1 AND realm_id = $2
-    ORDER BY created_at, webhook_id";
+    SELECT webhook.webhook_id, webhook.host, webhook.kinds, webhook.created_by,
+        webhook.created_at, delivery.failures, delivery.due_at, delivery.last_status,
+        delivery.disabled_because
+    FROM webhooks AS webhook
+    JOIN webhook_deliveries AS delivery
+        ON delivery.tenant_id = $1 AND delivery.realm_id = $2
+        AND delivery.webhook_id = webhook.webhook_id
+    WHERE webhook.tenant_id = $1 AND webhook.realm_id = $2
+    ORDER BY webhook.created_at, webhook.webhook_id";
 
 /// Constant SQL: of two that remove one webhook, the second waits for the
 /// first, then finds none.
@@ -48,12 +80,24 @@ const DELETE_WEBHOOK: &str = "
 /// the list of its realm, and nothing else.
 fn read_webhook(row: &Row) -> Result<Webhook, StorageError> {
     let unreadable = |_| StorageError::Failed;
+    let failures: i16 = row.try_get(5).map_err(unreadable)?;
+    let due_at: OffsetDateTime = row.try_get(6).map_err(unreadable)?;
+    let status: Option<i16> = row.try_get(7).map_err(unreadable)?;
+    let stopped: Option<&str> = row.try_get(8).map_err(unreadable)?;
+    let known = |name| StopReason::parse(name).ok_or(StorageError::Failed);
+    let stopped = stopped.map(known).transpose()?;
     Ok(Webhook {
         id: row.try_get(0).map_err(unreadable)?,
         host: row.try_get(1).map_err(unreadable)?,
         kinds: row.try_get(2).map_err(unreadable)?,
         created_by: row.try_get(3).map_err(unreadable)?,
         created_at: row.try_get(4).map_err(unreadable)?,
+        delivery: DeliveryState {
+            stopped,
+            failures: u8::try_from(failures).map_err(|_| StorageError::Failed)?,
+            last_status: status.and_then(|status| u16::try_from(status).ok()),
+            next_attempt_at: (failures > 0 && stopped.is_none()).then_some(due_at),
+        },
     })
 }
 
@@ -86,6 +130,33 @@ impl WebhookStore for PgUnitOfWork {
             .transpose()
     }
 
+    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<(), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let written = self
+            .execute_raw(START_DELIVERY, &[&tenant, &realm, &webhook])
+            .await?;
+        if written == 1 {
+            Ok(())
+        } else {
+            Err(StorageError::Failed)
+        }
+    }
+
+    async fn enable_webhook(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let resumed = self
+            .read_raw(RESUME_DELIVERY, &[&tenant, &realm, &webhook])
+            .await?;
+        if let Some(row) = resumed.first() {
+            let host = row.try_get(0).map_err(|_| StorageError::Failed)?;
+            return Ok(Some(Enabled::Resumed(host)));
+        }
+        let there = self
+            .read_raw(FIND_WEBHOOK, &[&tenant, &realm, &webhook])
+            .await?;
+        Ok((!there.is_empty()).then_some(Enabled::Unchanged))
+    }
+
     async fn list_webhooks(&mut self) -> Result<Vec<Webhook>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         self.read_raw(LIST_WEBHOOKS, &[&tenant, &realm])
@@ -111,7 +182,10 @@ impl WebhookStore for PgUnitOfWork {
 
 #[cfg(test)]
 mod tests {
-    use super::{DELETE_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS};
+    use super::{
+        DELETE_WEBHOOK, FIND_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS, RESUME_DELIVERY,
+        START_DELIVERY,
+    };
 
     fn read(statement: &str) -> String {
         statement.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -119,7 +193,7 @@ mod tests {
 
     /// Whole: the security of rows would hide a scope left out.
     #[test]
-    fn a_webhook_is_written_listed_and_removed_by_one_statement_inside_the_scope() {
+    fn a_webhook_is_written_started_listed_resumed_and_removed_by_statements_inside_the_scope() {
         assert_eq!(
             read(INSERT_WEBHOOK),
             "INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target, \
@@ -134,8 +208,33 @@ mod tests {
         );
         assert_eq!(
             read(LIST_WEBHOOKS),
-            "SELECT webhook_id, host, kinds, created_by, created_at FROM webhooks \
-             WHERE tenant_id = $1 AND realm_id = $2 ORDER BY created_at, webhook_id"
+            "SELECT webhook.webhook_id, webhook.host, webhook.kinds, webhook.created_by, \
+             webhook.created_at, delivery.failures, delivery.due_at, delivery.last_status, \
+             delivery.disabled_because FROM webhooks AS webhook \
+             JOIN webhook_deliveries AS delivery \
+             ON delivery.tenant_id = $1 AND delivery.realm_id = $2 \
+             AND delivery.webhook_id = webhook.webhook_id \
+             WHERE webhook.tenant_id = $1 AND webhook.realm_id = $2 \
+             ORDER BY webhook.created_at, webhook.webhook_id"
+        );
+        assert_eq!(
+            read(START_DELIVERY),
+            "INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor) \
+             SELECT $1, $2, $3, head.seq FROM audit_chain_heads AS head \
+             WHERE head.tenant_id = $1 AND head.realm_id = $2"
+        );
+        assert_eq!(
+            read(RESUME_DELIVERY),
+            "UPDATE webhook_deliveries AS delivery \
+             SET failures = 0, due_at = now(), disabled_because = NULL FROM webhooks AS webhook \
+             WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
+             AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3 \
+             AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL) \
+             RETURNING webhook.host"
+        );
+        assert_eq!(
+            read(FIND_WEBHOOK),
+            "SELECT FROM webhooks WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3"
         );
         assert_eq!(
             read(DELETE_WEBHOOK),

@@ -418,6 +418,7 @@ mod tests {
     struct Heard {
         version: &'static str,
         server_name: Option<String>,
+        resumed: bool,
         bytes: Vec<u8>,
         told_the_end: bool,
     }
@@ -435,6 +436,7 @@ mod tests {
             Some(Heard {
                 version: stream.version(),
                 server_name: stream.read_server_name(),
+                resumed: stream.was_resumed(),
                 bytes,
                 told_the_end: stream.was_told_the_end(),
             })
@@ -914,6 +916,27 @@ mod tests {
         assert!(context.options().contains(off));
         assert!(!context.options().intersects(LEGACY));
         assert_eq!(context.build().security_level(), 2);
+    }
+
+    /// A receiver could tell by a session taken up that two webhooks of two
+    /// realms come from one node, and one would be vouched for by the other.
+    #[test]
+    fn the_links_of_one_transport_to_one_server_resume_nothing() {
+        for speech in [Speech::Tls12, Speech::Tls13] {
+            let authority = SoftAuthority::make("an authority");
+            let server = authority.certify(&Certified::by_names(&[NAME]), speech);
+            let transport = OpensslTransport::trusting(&[authority.write_der()]);
+            let transport = transport.expect("a transport");
+            for _ in 0..3 {
+                let (address, heard) = start(server.clone());
+                let met = transport.shake_hands(Bounded::open(address, PATIENCE), &named(NAME));
+                let mut stream = met.expect("a link");
+                stream.read_exact(&mut [0; 5]).expect("a greeting");
+                drop(stream);
+                let heard = heard.join().expect("a server").expect("a link");
+                assert!(!heard.resumed, "{}", heard.version);
+            }
+        }
     }
 
     #[test]

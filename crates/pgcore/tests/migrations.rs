@@ -711,6 +711,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0064_outbox",
         "0066_data_key_bound",
         "0069_webhooks",
+        "0072_webhook_deliveries",
     ];
     let first = EMBEDDED
         .iter()

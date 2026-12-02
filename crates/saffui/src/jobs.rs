@@ -1,5 +1,7 @@
 //! The timers of a node. Each calls a pass of the core and says what it did.
 
+pub(crate) mod webhooks;
+
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -258,12 +260,31 @@ async fn wait_unless_stopping(rest: Duration, stopping: &AtomicBool) {
     }
 }
 
-/// Waits for the timer of the relay to end, as long as `patience`: past it,
-/// the message at hand is cut short, and another node takes it once its claim
-/// runs out.
-pub(crate) async fn wait_for_relay(timer: JoinHandle<()>, patience: Duration) {
-    if actix_rt::time::timeout(patience, timer).await.is_err() {
-        warn!("the relay was still in a pass when the node stopped");
+/// What sends on a node: the mail of the outbox, and the webhooks.
+pub(crate) struct Relaying {
+    pub(crate) mail: JoinHandle<()>,
+    pub(crate) webhooks: JoinHandle<()>,
+}
+
+/// Waits for what sends to end, as long as `patience` for both: past it, the
+/// message or the call at hand is cut short, and another node takes it once
+/// its claim runs out.
+pub(crate) async fn wait_for_relay(relaying: Relaying, patience: Duration) {
+    let ends_at = Instant::now() + patience;
+    for (timer, late) in [
+        (
+            relaying.mail,
+            "the relay was still in a pass when the node stopped",
+        ),
+        (
+            relaying.webhooks,
+            "a webhook was still being sent to when the node stopped",
+        ),
+    ] {
+        let left = ends_at.saturating_duration_since(Instant::now());
+        if actix_rt::time::timeout(left, timer).await.is_err() {
+            warn!("{late}");
+        }
     }
 }
 
@@ -316,8 +337,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        LONGEST_STRETCH, Outages, RELAY_RESTS, count_outages, draw_rest, is_followed_at_once,
-        start_relay_resting, start_retention_every, stretch_rest, wait_for_relay,
+        LONGEST_STRETCH, Outages, RELAY_RESTS, Relaying, count_outages, draw_rest,
+        is_followed_at_once, start_relay_resting, start_retention_every, stretch_rest,
+        wait_for_relay,
     };
 
     /// A work whose first pass panics, and whose others take `pass`.
@@ -873,13 +895,37 @@ mod tests {
                 let drain = Duration::from_millis(if in_time { 20_000 } else { 200 });
                 let started = Instant::now();
 
-                let waited = wait_for_relay(timer, drain);
+                let webhooks = actix_rt::spawn(async {});
+                let relaying = Relaying {
+                    mail: timer,
+                    webhooks,
+                };
+                let waited = wait_for_relay(relaying, drain);
                 let waited = actix_rt::time::timeout(Duration::from_secs(30), waited);
                 assert!(waited.await.is_ok(), "{in_time}: for ever");
 
                 assert_eq!(node.count_settled(), usize::from(in_time), "{in_time}");
                 assert_eq!(started.elapsed() >= drain, !in_time, "{in_time}");
             }
+        });
+    }
+
+    /// The drain is one wait, whatever is late: not one for each.
+    #[test]
+    fn a_node_that_stops_waits_for_what_sends_as_long_as_it_drains_in_all() {
+        actix_rt::System::new().block_on(async {
+            let stuck = || actix_rt::spawn(std::future::pending::<()>());
+            let relaying = Relaying {
+                mail: stuck(),
+                webhooks: stuck(),
+            };
+            let drain = Duration::from_secs(1);
+            let started = Instant::now();
+
+            wait_for_relay(relaying, drain).await;
+
+            let waited = started.elapsed();
+            assert!(waited >= drain && waited < drain * 2, "{waited:?}");
         });
     }
 

@@ -6,8 +6,11 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::kinds::read_kinds;
+use super::request::{KEY_BYTES, SECRET_PREFIX};
 use super::target::Destination;
-use super::{MOST_WEBHOOKS, NewWebhook, Webhook, WebhookTarget, locate_target};
+use super::{
+    DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, Webhook, WebhookTarget, locate_target,
+};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
@@ -25,12 +28,9 @@ use crate::tenancy::RealmScope;
 /// aimed at.
 const MOST_TRIES: u32 = 64;
 
-/// What a secret starts with, so that whoever finds one knows what it is.
-const SECRET_PREFIX: &str = "whsec_";
-
 /// Draws the secret of a webhook, 256 bits in base64 after its prefix.
 fn draw_secret(app: &App) -> Result<Secret, Failure> {
-    let mut drawn = Zeroizing::new([0_u8; 32]);
+    let mut drawn = Zeroizing::new([0_u8; KEY_BYTES]);
     app.random
         .fill(&mut drawn[..])
         .map_err(|_| Failure::new(ErrorCode::RandomUnavailable))?;
@@ -94,7 +94,7 @@ async fn insert_at_a_place(
 /// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read
 /// the chain the webhook would send, [`ErrorCode::WebhookInvalid`] for a URL
 /// or kinds that cannot be read, [`ErrorCode::WebhookAddressRefused`] for a
-/// URL that leads where this deployment does not call,
+/// URL that leads where this deployment does not call, or to itself,
 /// [`ErrorCode::WebhookLimitReached`], [`ErrorCode::Conflict`] when others
 /// take each place it aims at, or the failure of the storage, of the sealer
 /// or of the random source.
@@ -108,7 +108,10 @@ pub async fn create_webhook(
     let (Some(destination), Some(kinds)) = (Destination::parse(url), read_kinds(kinds)) else {
         return Err(Failure::new(ErrorCode::WebhookInvalid));
     };
-    if !admits_host(&destination.host, &app.settings.egress) {
+    let settings = &app.settings;
+    if !admits_host(&destination.host, &settings.egress)
+        || destination.is_of_origin(&settings.public_origin)
+    {
         return Err(Failure::new(ErrorCode::WebhookAddressRefused));
     }
     let id = mint_id(app)?;
@@ -135,9 +138,11 @@ pub async fn create_webhook(
         "kinds": kinds,
         "webhook_id": id.to_string(),
     });
-    // Last: the head of the chain stays locked from the event to the commit,
-    // and every token of the realm waits for it.
+    // Last, but for the one statement that reads what it wrote: the head of
+    // the chain stays locked from the event to the commit, and every token of
+    // the realm waits for it.
     record_event(app, work.as_mut(), EventKind::WebhookCreated, told).await?;
+    work.start_webhook_delivery(id).await?;
     work.commit().await?;
     let webhook = Webhook {
         id,
@@ -145,6 +150,7 @@ pub async fn create_webhook(
         created_by: created_by.to_owned(),
         created_at,
         host,
+        delivery: DeliveryState::default(),
     };
     Ok((webhook, secret))
 }
@@ -180,6 +186,32 @@ pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
     Ok(())
 }
 
+/// Has a webhook sent to again, from the event it was at: nothing is lost, and
+/// all that came since goes. Nothing is written of one that nothing holds.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read the
+/// chain the webhook sends, [`ErrorCode::WebhookNotFound`] or the storage
+/// failure.
+pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> Result<(), Failure> {
+    check_capabilities_held(&caller.client.capabilities, &[Capability::AuditRead])?;
+    let mut work = app.storage.begin(caller.scope).await?;
+    let host = match work.enable_webhook(webhook).await? {
+        None => return Err(Failure::new(ErrorCode::WebhookNotFound)),
+        Some(Enabled::Unchanged) => return Ok(()),
+        Some(Enabled::Resumed(host)) => host,
+    };
+    let told = json!({
+        "actor": describe_actor(caller),
+        "host": host,
+        "webhook_id": webhook.to_string(),
+    });
+    record_event(app, work.as_mut(), EventKind::WebhookEnabled, told).await?;
+    work.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -189,18 +221,20 @@ mod tests {
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use super::{create_webhook, delete_webhook, list_webhooks};
+    use super::{create_webhook, delete_webhook, enable_webhook, list_webhooks};
     use crate::audit::EventKind;
     use crate::authz::admin::AdminCaller;
     use crate::authz::capability::Capability;
     use crate::egress::EgressRanges;
     use crate::error::ErrorCode;
-    use crate::events::webhooks::{MOST_WEBHOOKS, Webhook, WebhookTarget};
+    use crate::events::webhooks::deliver::{Claimed, Settlement, WebhookClaim, WebhookRelay};
+    use crate::events::webhooks::turns::WebhookKey;
+    use crate::events::webhooks::{MOST_WEBHOOKS, StopReason, Webhook, WebhookTarget};
     use crate::oidc::scenario::Scenario;
     use crate::ports::crypto::SealPlace;
     use crate::ports::random::{Random, RandomUnavailable};
     use crate::secret::Secret;
-    use crate::settings::AddressRange;
+    use crate::settings::{AddressRange, PublicOrigin};
     use crate::testkit::drive::complete;
 
     const URL: &str =
@@ -514,6 +548,185 @@ mod tests {
             Err(ErrorCode::WebhookInvalid),
             "the scheme is never lifted"
         );
+    }
+
+    /// Whatever the operator opened: it would call itself for each call.
+    #[test]
+    fn a_url_that_leads_back_to_this_deployment_is_refused_as_one_that_leads_inside() {
+        let (mut scenario, operator) = start();
+        let kinds = &["person.created"][..];
+        let decide = |scenario: &Scenario, url: &str| {
+            open(scenario, &operator, url, kinds).map(|(webhook, _)| webhook.host)
+        };
+        for (origin, own, other) in [
+            (
+                "https://id.saffui.github.io",
+                "https://ID.saffui.github.io:443/in",
+                "https://id.saffui.github.io:8443/in",
+            ),
+            (
+                "http://localhost:8080",
+                "https://localhost:8080/",
+                "https://localhost/",
+            ),
+        ] {
+            scenario.app.settings.public_origin = PublicOrigin::parse(origin).expect("an origin");
+            scenario.app.settings.egress.permit =
+                vec![AddressRange::parse("127.0.0.0/8").expect("a range")];
+            assert_eq!(
+                decide(&scenario, own),
+                Err(ErrorCode::WebhookAddressRefused),
+                "{own}"
+            );
+            assert!(decide(&scenario, other).is_ok(), "{other}");
+        }
+    }
+
+    /// Has the next attempt at a webhook fail, for good if it is told so.
+    fn fail(scenario: &Scenario, webhook: Uuid, gone: bool) {
+        let scope = scenario.scope;
+        complete(async {
+            let mut work = scenario.app.storage.begin(scope).await.expect("a unit");
+            let told = json!({});
+            let kind = EventKind::PersonCreated;
+            crate::audit::append::record_event(&scenario.app, work.as_mut(), kind, told)
+                .await
+                .expect("an event");
+            work.commit().await.expect("a commit");
+            let claim = WebhookClaim {
+                key: WebhookKey {
+                    tenant: scope.tenant().as_uuid(),
+                    realm: scope.realm().as_uuid(),
+                    webhook,
+                },
+                token: Uuid::from_u128(7),
+                held_for: time::Duration::minutes(1),
+            };
+            let claimed = scenario.storage.claim_webhook(&claim).await;
+            let Ok(Claimed::Webhook(claimed)) = claimed else {
+                panic!("a webhook that is due: {claimed:?}");
+            };
+            let failed = Settlement::PutOff {
+                status: Some(500),
+                waits: [time::Duration::ZERO; 9],
+                gone,
+            };
+            let settled = scenario.storage.settle_webhook(&claimed, failed).await;
+            settled.expect("a settlement");
+        });
+    }
+
+    fn enable(scenario: &Scenario, caller: &AdminCaller, webhook: Uuid) -> Result<(), ErrorCode> {
+        complete(enable_webhook(&scenario.app, caller, webhook)).map_err(|failure| failure.code)
+    }
+
+    #[test]
+    fn a_webhook_that_failed_or_was_stopped_is_enabled_and_the_chain_says_by_whom() {
+        let (scenario, operator) = start();
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        let state = |scenario: &Scenario| list(scenario)[0].delivery;
+        for gone in [false, true] {
+            fail(&scenario, webhook.id, gone);
+            assert_eq!(state(&scenario).failures, 1);
+            let events = read_events(&scenario).len();
+
+            assert_eq!(enable(&scenario, &operator, webhook.id), Ok(()));
+
+            assert_eq!(
+                (state(&scenario).failures, state(&scenario).stopped),
+                (0, None)
+            );
+            let written = read_events(&scenario);
+            assert_eq!(written.len(), events + 1);
+            let said = written.last().expect("an event");
+            assert_eq!(said["kind"], "webhook.enabled");
+            assert_eq!(
+                said["payload"],
+                json!({
+                    "actor": { "client_id": "operator" },
+                    "host": "hooks.saffui.github.io:8443",
+                    "webhook_id": webhook.id.to_string(),
+                })
+            );
+            // Nothing is left to change: nothing more is written.
+            assert_eq!(enable(&scenario, &operator, webhook.id), Ok(()));
+            assert_eq!(read_events(&scenario).len(), events + 1);
+        }
+    }
+
+    #[test]
+    fn a_webhook_is_enabled_with_its_event_and_never_without_it() {
+        let (scenario, operator) = start();
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        fail(&scenario, webhook.id, true);
+        scenario
+            .storage
+            .refuse_commits_recording(EventKind::WebhookEnabled);
+
+        assert_eq!(
+            enable(&scenario, &operator, webhook.id),
+            Err(ErrorCode::StorageUnavailable)
+        );
+
+        let state = list(&scenario)[0].delivery;
+        assert_eq!(state.stopped, Some(StopReason::Gone));
+    }
+
+    /// It sends the chain from then on: whoever may not read it enables none.
+    #[test]
+    fn a_webhook_is_enabled_by_whoever_reads_the_chain_in_its_realm() {
+        let (scenario, operator) = start();
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        fail(&scenario, webhook.id, true);
+        let blind = AdminCaller {
+            client: crate::clients::Client {
+                capabilities: vec![Capability::EgressWrite],
+                ..operator.client.clone()
+            },
+            ..operator.clone()
+        };
+
+        for id in [webhook.id, Uuid::nil()] {
+            assert_eq!(
+                enable(&scenario, &blind, id),
+                Err(ErrorCode::CapabilityMissing)
+            );
+        }
+        assert_eq!(
+            enable(&scenario, &operator, Uuid::nil()),
+            Err(ErrorCode::WebhookNotFound)
+        );
+        let events = read_events(&scenario);
+        assert!(
+            events
+                .iter()
+                .all(|event| event["kind"] != "webhook.enabled")
+        );
+        assert_eq!(list(&scenario)[0].delivery.stopped, Some(StopReason::Gone));
+        assert_eq!(enable(&scenario, &operator, webhook.id), Ok(()));
+    }
+
+    /// The last thing a creation writes: what its own event says of it is
+    /// never sent to it.
+    #[test]
+    fn a_webhook_is_sent_what_comes_after_the_event_that_opened_it() {
+        let (scenario, operator) = start();
+        let (webhook, _) =
+            open(&scenario, &operator, URL, &["webhook.created"]).expect("a webhook");
+
+        let cursor = scenario
+            .storage
+            .read_delivery(webhook.id)
+            .expect("a delivery")
+            .cursor;
+
+        let events = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm());
+        assert_eq!(usize::try_from(cursor), Ok(events.len()));
+        let last = events.last().expect("an event");
+        assert_eq!(last["kind"], "webhook.created");
+        assert_eq!(last["payload"]["webhook_id"], webhook.id.to_string());
     }
 
     #[test]

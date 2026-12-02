@@ -1122,6 +1122,43 @@ pub(crate) mod totp_authenticators {
     ];
 }
 
+pub(crate) mod webhook_deliveries {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "webhook_deliveries",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const WEBHOOK_ID: Column = Column("webhook_id");
+    /// bigint
+    pub(crate) const CURSOR: Column = Column("cursor");
+    /// smallint
+    pub(crate) const FAILURES: Column = Column("failures");
+    /// timestamp with time zone
+    pub(crate) const DUE_AT: Column = Column("due_at");
+    /// timestamp with time zone, nullable
+    pub(crate) const CLAIMED_UNTIL: Column = Column("claimed_until");
+    /// uuid, nullable
+    pub(crate) const CLAIM_TOKEN: Column = Column("claim_token");
+    /// smallint, nullable
+    pub(crate) const LAST_STATUS: Column = Column("last_status");
+    /// text, nullable
+    pub(crate) const DISABLED_BECAUSE: Column = Column("disabled_because");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[
+        WEBHOOK_ID,
+        CURSOR,
+        FAILURES,
+        DUE_AT,
+        CLAIMED_UNTIL,
+        CLAIM_TOKEN,
+        LAST_STATUS,
+        DISABLED_BECAUSE,
+    ];
+}
+
 pub(crate) mod webhooks {
     use super::{Column, ScopeKeys, Table};
 
@@ -1200,6 +1237,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (signing_keys::TABLE, signing_keys::ALL),
     (tenants::TABLE, tenants::ALL),
     (totp_authenticators::TABLE, totp_authenticators::ALL),
+    (webhook_deliveries::TABLE, webhook_deliveries::ALL),
     (webhooks::TABLE, webhooks::ALL),
 ];
 

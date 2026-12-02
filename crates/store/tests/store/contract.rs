@@ -4,6 +4,10 @@
 use pgcore::RELAY_ROLE;
 use pgcore::pool::PoolSettings;
 use saffui_core::consent::{Allowance, ConsentHold};
+use saffui_core::testkit::contract::deliveries::{
+    Deliveries, check_deliveries_contract,
+    check_that_no_order_of_two_nodes_loses_or_reorders_an_event,
+};
 use saffui_core::testkit::contract::email::check_email_contract;
 use saffui_core::testkit::contract::outbox::check_outbox_contract;
 use saffui_core::testkit::contract::webhooks::check_webhooks_contract;
@@ -32,6 +36,38 @@ async fn postgres_passes_the_outbox_contract() {
     let relay = support::open_relay(&database, RELAY_ROLE);
 
     check_outbox_contract(&app, &relay, &support::AgedOutbox(&database)).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_the_deliveries_contract() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+    let ledger = support::PgLedger::open(&database).await;
+
+    check_deliveries_contract(&Deliveries {
+        app: &app,
+        relay: &relay,
+        ledger: &ledger,
+        passage: &support::AgedDeliveries(&database),
+    })
+    .await;
+}
+
+/// What the lease of a webhook holds whatever two nodes do, on the storage
+/// that holds it: a row lock and one statement at a time.
+#[tokio::test]
+async fn no_order_of_two_nodes_over_postgres_loses_or_reorders_an_event() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+    let ledger = support::PgLedger::open(&database).await;
+    let deliveries = Deliveries {
+        app: &app,
+        relay: &relay,
+        ledger: &ledger,
+        passage: &support::AgedDeliveries(&database),
+    };
+
+    check_that_no_order_of_two_nodes_loses_or_reorders_an_event(&deliveries, 8, 150).await;
 }
 
 #[tokio::test]

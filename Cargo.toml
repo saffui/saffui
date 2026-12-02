@@ -57,7 +57,8 @@ tokio-postgres = { version = "0.7.18", default-features = false, features = ["ru
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 # The command line talks to a node: plain HTTP to a loopback address, no TLS yet.
-ureq = { version = "3.4.2", default-features = false }
+# Exact: what posts to webhooks is made of its `unversioned` parts, which any release may change.
+ureq = { version = "=3.5.2", default-features = false }
 # Exact: a release of either can change the description committed in crates/api/openapi.json.
 utoipa = { version = "=6.0.0", default-features = false, features = ["macros"] }
 utoipa-gen = { version = "=6.0.1", default-features = false }

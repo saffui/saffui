@@ -5,13 +5,14 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::ports::transport::{HostName, ServerName};
-use crate::settings::read_port;
+use crate::settings::{PublicOrigin, read_port};
 
 /// The longest URL, in bytes.
 const LONGEST_URL: usize = 2_000;
 
-/// The port of `https`, written or left out.
+/// The port of `https`, written or left out, and the one of `http`.
 const HTTPS_PORT: u16 = 443;
+const HTTP_PORT: u16 = 80;
 
 /// Where a URL leads: nothing of its path nor of its query.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,8 +34,24 @@ impl Destination {
         let end = rest.find('/').unwrap_or(rest.len());
         let (authority, path_and_query) = rest.split_at(end);
         is_path_and_query(path_and_query)
-            .then(|| read_authority(authority))
+            .then(|| read_authority(authority, HTTPS_PORT))
             .flatten()
+    }
+
+    /// Whether the public reaches this deployment there, in clear or not: a
+    /// webhook of its own would have it call itself for each of its calls.
+    #[must_use]
+    pub fn is_of_origin(&self, origin: &PublicOrigin) -> bool {
+        let (scheme, authority) = origin
+            .as_str()
+            .split_once("://")
+            .unwrap_or(("", origin.as_str()));
+        let port = if scheme == "http" {
+            HTTP_PORT
+        } else {
+            HTTPS_PORT
+        };
+        read_authority(authority, port).is_some_and(|own| own.describe() == self.describe())
     }
 
     /// The host as it is shown and audited: in one spelling, with its port
@@ -53,7 +70,8 @@ impl Destination {
     }
 }
 
-fn read_authority(authority: &str) -> Option<Destination> {
+/// Reads a host and its port, `default` when none is written.
+fn read_authority(authority: &str, default: u16) -> Option<Destination> {
     let (host, after) = if let Some(rest) = authority.strip_prefix('[') {
         let (inside, after) = rest.split_once(']')?;
         (read_v6(inside)?, after)
@@ -63,7 +81,7 @@ fn read_authority(authority: &str) -> Option<Destination> {
         (read_host(host)?, after)
     };
     let port = if after.is_empty() {
-        HTTPS_PORT
+        default
     } else {
         read_port(after.strip_prefix(':')?)?
     };
@@ -119,6 +137,7 @@ fn is_path_and_query(written: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::Destination;
+    use crate::settings::PublicOrigin;
 
     /// What is shown of where a URL leads, when it is read.
     fn read(url: &str) -> Option<String> {
@@ -393,6 +412,71 @@ mod tests {
             "https://hooks.saffui.github.io/?%0g",
             "https://hooks.saffui.github.io/%%41",
         ]);
+    }
+
+    /// The same host and the same port, whatever the scheme and the spelling.
+    #[test]
+    fn a_url_that_leads_where_the_public_reaches_this_deployment_is_told() {
+        for (origin, urls, others) in [
+            (
+                "https://id.saffui.github.io",
+                &[
+                    "https://id.saffui.github.io",
+                    "https://id.saffui.github.io/in?a",
+                    "https://ID.saffui.github.io:443/",
+                ][..],
+                &[
+                    "https://id.saffui.github.io:8443/",
+                    "https://id.saffui.github.io:80/",
+                    "https://hooks.saffui.github.io/",
+                    "https://saffui.github.io/",
+                    "https://in.id.saffui.github.io/",
+                ][..],
+            ),
+            (
+                "https://id.saffui.github.io:8443",
+                &["https://id.saffui.github.io:8443/"],
+                &["https://id.saffui.github.io/"],
+            ),
+            (
+                "https://8.8.8.8",
+                &["https://8.8.8.8/", "https://8.8.8.8:443/"],
+                &["https://8.8.4.4/", "https://8.8.8.8:8443/"],
+            ),
+            (
+                "https://[2a00:1450::1]:8443",
+                &["https://[2A00:1450:0:0::1]:8443/"],
+                &["https://[2a00:1450::1]/", "https://[2a00:1450::2]:8443/"],
+            ),
+            (
+                "http://localhost:8080",
+                &["https://localhost:8080/", "https://LOCALHOST:8080/"],
+                &["https://localhost/", "https://localhost:80/"],
+            ),
+            (
+                "http://localhost",
+                &["https://localhost:80/"],
+                &["https://localhost/", "https://localhost:443/"],
+            ),
+            (
+                "http://127.0.0.1:443",
+                &["https://127.0.0.1/", "https://127.0.0.1:443/"],
+                &["https://127.0.0.1:80/", "https://127.0.0.2/"],
+            ),
+            ("http://[::1]", &["https://[::1]:80/"], &["https://[::1]/"]),
+        ] {
+            let own = PublicOrigin::parse(origin).expect("an origin");
+            let is_own = |url: &&str| {
+                let destination = Destination::parse(url).expect("a URL");
+                destination.is_of_origin(&own)
+            };
+            for url in urls {
+                assert!(is_own(url), "{origin} {url}");
+            }
+            for url in others {
+                assert!(!is_own(url), "{origin} {url}");
+            }
+        }
     }
 
     #[test]

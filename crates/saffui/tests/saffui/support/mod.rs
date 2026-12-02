@@ -5,6 +5,7 @@ pub mod jws;
 pub mod mail;
 pub mod node;
 pub mod product;
+pub mod receiver;
 
 use std::process::Command;
 

@@ -118,35 +118,59 @@ async fn the_role_that_serves_writes_the_outbox_of_its_realm_and_reads_none_of_i
 }
 
 /// What the relay role reads, and all it reads: what its work takes.
+const READ_BY_THE_RELAY: [(&str, &[&str]); 5] = [
+    ("audit_chain_heads", &["tenant_id", "realm_id", "seq"]),
+    (
+        "audit_events",
+        &["tenant_id", "realm_id", "seq", "kind", "envelope"],
+    ),
+    ("realms", &["tenant_id", "realm_id", "name", "enabled"]),
+    (
+        "webhooks",
+        &[
+            "tenant_id",
+            "realm_id",
+            "webhook_id",
+            "sealed_target",
+            "kinds",
+        ],
+    ),
+    // Whole.
+    ("outbox_messages realm_data_keys webhook_deliveries", &[]),
+];
+
 #[tokio::test]
-async fn the_relay_role_reads_the_outbox_and_the_data_keys_and_nothing_else() {
+async fn the_relay_role_reads_what_it_sends_and_the_keys_it_opens_it_with_and_nothing_else() {
     let (_app, database, _scope) = prepare(1).await;
     let owner = connect(&database, OWNER).await;
-    let tables: Vec<String> = owner
+    let columns: Vec<(String, String)> = owner
         .query(
-            "SELECT relname::text FROM pg_class
-             WHERE relkind IN ('r', 'p', 'v', 'm') AND relnamespace = 'public'::regnamespace
-             ORDER BY relname",
+            "SELECT class.relname::text, attribute.attname::text
+             FROM pg_class AS class JOIN pg_attribute AS attribute ON attrelid = class.oid
+             WHERE class.relkind IN ('r', 'p', 'v', 'm') AND attribute.attnum > 0
+               AND NOT attribute.attisdropped AND class.relnamespace = 'public'::regnamespace
+             ORDER BY class.relname, attribute.attnum",
             &[],
         )
         .await
-        .expect("the tables")
+        .expect("the columns of every table")
         .iter()
-        .map(|row| row.get(0))
+        .map(|row| (row.get(0), row.get(1)))
         .collect();
-    assert!(tables.len() > 30, "the scan reads nothing: {tables:?}");
+    assert!(columns.len() > 200, "the scan reads {}", columns.len());
     let relay = connect(&database, RELAY_ROLE).await;
-    let mut read = Vec::new();
-    for table in &tables {
-        if relay
-            .query(&format!("SELECT count(*) FROM {table}"), &[])
-            .await
-            .is_ok()
-        {
-            read.push(table.as_str());
-        }
+    for (table, column) in &columns {
+        let named = |held: &&(&str, &[&str])| held.0.split(' ').any(|name| name == table);
+        let held = READ_BY_THE_RELAY.iter().find(named);
+        let reads =
+            held.is_some_and(|(_, some)| some.is_empty() || some.contains(&column.as_str()));
+        let read = relay
+            .query(&format!("SELECT \"{column}\" FROM {table} LIMIT 1"), &[])
+            .await;
+        assert_eq!(read.is_ok(), reads, "{table}.{column}");
         for statement in [
             format!("INSERT INTO {table} DEFAULT VALUES"),
+            format!("INSERT INTO {table} (\"{column}\") VALUES (DEFAULT)"),
             format!("TRUNCATE {table}"),
         ] {
             let refused = relay.execute(&statement, &[]).await.expect_err("a write");
@@ -157,7 +181,6 @@ async fn the_relay_role_reads_the_outbox_and_the_data_keys_and_nothing_else() {
             );
         }
     }
-    assert_eq!(read, ["outbox_messages", "realm_data_keys"]);
     let appended = relay
         .query("SELECT saffui_append_audit_event('')", &[])
         .await

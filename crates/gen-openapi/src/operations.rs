@@ -579,7 +579,7 @@ fn list_webhooks() {}
     request_body = NewWebhook,
     description = "Creates a webhook. It requires `audit:read` beside `egress:write`: a webhook asks for what the audit chain of the realm holds.",
     security(("admin_token" = ["egress:write", "audit:read"])),
-    responses((status = 201, description = "The webhook, and its secret shown this once. Nothing is sent to it yet.", body = CreatedWebhook), Conflict)
+    responses((status = 201, description = "The webhook, and its secret shown this once. What happens from then on, of the kinds it asks for, is sent to it.", body = CreatedWebhook), Conflict)
 )]
 fn create_webhook() {}
 
@@ -590,3 +590,12 @@ fn create_webhook() {}
     responses((status = 204, description = "The webhook is deleted."), NotFound)
 )]
 fn delete_webhook() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/webhooks/{webhook}/enable",
+    description = "Has a webhook that was stopped, or whose last attempts failed, sent to again at once, from the event it was at: nothing is lost. It requires `audit:read` beside `egress:write`, as its creation does.",
+    security(("admin_token" = ["egress:write", "audit:read"])),
+    responses((status = 204, description = "The webhook is enabled, and no attempt counts as failed."), NotFound)
+)]
+fn enable_webhook() {}

@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use super::outbox::Passage;
 use crate::app::App;
-use crate::events::webhooks::{MOST_WEBHOOKS, NewWebhook, Webhook};
+use crate::events::webhooks::{DeliveryState, MOST_WEBHOOKS, NewWebhook, Webhook};
 use crate::ids::mint_id;
 use crate::ports::storage::StorageError;
 use crate::tenancy::RealmScope;
@@ -28,6 +28,7 @@ fn show(webhook: &NewWebhook<'_>, created_at: OffsetDateTime) -> Webhook {
         kinds: webhook.kinds.iter().map(|&kind| kind.to_owned()).collect(),
         created_by: webhook.created_by.to_owned(),
         created_at,
+        delivery: DeliveryState::default(),
     }
 }
 
@@ -38,6 +39,9 @@ async fn write(app: &App, scope: RealmScope, webhooks: &[&NewWebhook<'_>]) -> Ve
     for webhook in webhooks {
         let created_at = work.insert_webhook(webhook).await.expect("a write");
         written.push(show(webhook, created_at.expect("a place")));
+        work.start_webhook_delivery(webhook.id)
+            .await
+            .expect("a delivery");
     }
     work.commit().await.expect("a commit");
     written
@@ -165,9 +169,13 @@ async fn check_that_a_realm_has_twenty_places(app: &App) {
     let closed = delete(app, scope, written[6]).await;
     assert_eq!(closed, Ok(Some("hooks.saffui.github.io".to_owned())));
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    let given = work.insert_webhook(&blank()).await;
+    let webhook = blank();
+    let given = work.insert_webhook(&webhook).await;
     assert!(matches!(given, Ok(Some(_))), "{given:?}");
     assert_eq!(work.insert_webhook(&blank()).await, Ok(None));
+    work.start_webhook_delivery(webhook.id)
+        .await
+        .expect("a delivery");
     work.commit().await.expect("a commit");
     assert_eq!(count(app, scope).await, MOST_WEBHOOKS);
 }

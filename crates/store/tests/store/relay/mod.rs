@@ -184,7 +184,7 @@ async fn share_the_messages(app: &App, database: &TestDatabase) {
     assert_eq!(count_waiting(database).await, 0);
 }
 
-/// A table held by an operator holds a pass for a while, not for as long as
+/// A table held by an operator holds a pass for a second, not for as long as
 /// the operator does.
 #[tokio::test]
 async fn a_statement_that_waits_too_long_is_given_up() {
@@ -197,11 +197,15 @@ async fn a_statement_that_waits_too_long_is_given_up() {
         .await
         .expect("the table held");
 
+    let started = std::time::Instant::now();
     let given_up = tokio::time::timeout(std::time::Duration::from_secs(20), claim(&app, &relay))
         .await
         .expect("a claim given up while the table is still held");
+    let waited = started.elapsed();
 
     assert_eq!(given_up, Err(StorageError::Failed));
+    let second = std::time::Duration::from_secs(1);
+    assert!(waited >= second && waited < second * 5, "{waited:?}");
     operator
         .batch_execute("ROLLBACK")
         .await

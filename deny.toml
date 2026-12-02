@@ -33,7 +33,7 @@ allow-wildcard-paths = true
 skip = [
     { crate = "syn@2", reason = "derive_more, which actix-web builds on, and tracing-attributes still ask for syn 2. It only runs at compile time." },
     { crate = "wasi@0.11", reason = "mio and whoami, which the PostgreSQL driver builds on, ask for two versions of the WASI bindings. Neither is built for a target this product ships on." },
-    { crate = "http@0.2", reason = "actix-web 4 is built on http 0.2, and ureq, which the command line talks to a node with, on http 1." },
+    { crate = "http@0.2", reason = "actix-web 4 is built on http 0.2, and ureq, which the command line and outbound call with, on http 1." },
     { crate = "base64@0.21", reason = "The webauthn-rs stack, which the crypto crate verifies security keys with, still asks for base64 0.21." },
     { crate = "thiserror@1", reason = "The webauthn-rs stack and the X.509 parser it reads attestations with still ask for thiserror 1." },
     { crate = "thiserror-impl@1", reason = "The derive of thiserror 1, for the same crates." },
@@ -72,7 +72,7 @@ deny = [
     { crate = "utoipa", wrappers = ["api", "gen-openapi"], reason = "The schemas of the description are derived from the types of api, under a feature only gen-openapi turns on, which writes the description." },
     { crate = "utoipa-gen", wrappers = ["gen-openapi", "utoipa"], reason = "The derive of utoipa, which gen-openapi names to hold it at one release. It only runs at compile time." },
     # A call over the network leaves from one place.
-    { crate = "ureq", wrappers = ["saffui"], reason = "Only the command line calls a node; a call the product itself makes will have its own builder." },
+    { crate = "ureq", wrappers = ["outbound", "saffui"], reason = "The command line calls a node with it, and a call the product itself makes is built by outbound alone, which judges where it goes." },
 ]
 
 [sources]

@@ -100,30 +100,53 @@ fn is_in_any(ranges: &[AddressRange], address: IpAddr) -> bool {
     ranges.iter().any(|range| range.contains(address))
 }
 
-/// Whether an address may be called: it is public, or in a range the operator
-/// opened, and in none they closed. An IPv4 address written in IPv6
-/// (`::ffff:a.b.c.d`) is judged as itself. One a gateway carries is closed by
-/// what closes it or what carries it, and takes a range for each to be opened.
+/// Why an address may be called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// It is of the public network, whether or not a range opens it too.
+    Public,
+    /// It is not, and the operator opened it.
+    Opened,
+}
+
+/// Judges whether an address may be called, and why: it is public, or in a
+/// range the operator opened, and in none they closed. An IPv4 address written
+/// in IPv6 (`::ffff:a.b.c.d`) is judged as itself. One a gateway carries is
+/// closed by what closes it or what carries it, and takes a range for each to
+/// be opened.
 #[must_use]
-pub fn admits_address(address: IpAddr, ranges: &EgressRanges) -> bool {
+pub fn judge_address(address: IpAddr, ranges: &EgressRanges) -> Option<Reach> {
     let (opened, closed) = (
         |address| is_in_any(&ranges.permit, address),
         |address| is_in_any(&ranges.refuse, address),
     );
     let address = address.to_canonical();
-    if closed(address) {
-        return false;
+    let carried = match address {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(itself) => read_carried(itself).map(IpAddr::V4),
+    };
+    // Where the call ends.
+    let reached = carried.unwrap_or(address);
+    if closed(address) || closed(reached) {
+        return None;
     }
-    match address {
-        IpAddr::V4(itself) => opened(address) || is_public_v4(itself),
-        IpAddr::V6(itself) => match read_carried(itself) {
-            None => opened(address) || is_public_v6(itself),
-            Some(carried) => {
-                !closed(carried.into())
-                    && (is_public_v4(carried) || (opened(address) && opened(carried.into())))
-            }
-        },
+    let public = match reached {
+        IpAddr::V4(itself) => is_public_v4(itself),
+        IpAddr::V6(itself) => is_public_v6(itself),
+    };
+    if public {
+        Some(Reach::Public)
+    } else if opened(address) && opened(reached) {
+        Some(Reach::Opened)
+    } else {
+        None
     }
+}
+
+/// Whether an address may be called, whyever it may.
+#[must_use]
+pub fn admits_address(address: IpAddr, ranges: &EgressRanges) -> bool {
+    judge_address(address, ranges).is_some()
 }
 
 /// Whether `name`, in lower case, is one of `names` or under one of them.
@@ -160,7 +183,7 @@ pub fn admits_host(host: &ServerName, ranges: &EgressRanges) -> bool {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    use super::{EgressRanges, admits_address, admits_name};
+    use super::{EgressRanges, Reach, admits_address, admits_name, judge_address};
     use crate::ports::transport::HostName;
     use crate::settings::AddressRange;
 
@@ -466,6 +489,54 @@ mod tests {
                 judge(address, permit, refuse),
                 admitted,
                 "{address}, {permit:?} opened and {refuse:?} closed"
+            );
+        }
+    }
+
+    /// Which authorities vouch for a receiver depends on it: one that is
+    /// public is not let in by those a deployment adds because a range holds it.
+    #[test]
+    fn an_address_is_public_though_a_range_opens_it_and_opened_only_where_it_is_not_public() {
+        let judge = |written: &str, permit: &[&str], refuse: &[&str]| {
+            let address = written.parse().expect("an address");
+            judge_address(address, &read_ranges(permit, refuse))
+        };
+        for (address, permit, refuse, reach) in [
+            ("8.8.8.8", &[][..], &[][..], Some(Reach::Public)),
+            ("8.8.8.8", &["8.0.0.0/8"], &[], Some(Reach::Public)),
+            ("::ffff:8.8.8.8", &["8.0.0.0/8"], &[], Some(Reach::Public)),
+            ("2a00:1450::1", &["2a00::/16"], &[], Some(Reach::Public)),
+            (
+                "64:ff9b::8.8.8.8",
+                &["64:ff9b::/96", "8.0.0.0/8"],
+                &[],
+                Some(Reach::Public),
+            ),
+            ("10.1.2.3", &["10.1.0.0/16"], &[], Some(Reach::Opened)),
+            (
+                "::ffff:10.1.2.3",
+                &["10.1.0.0/16"],
+                &[],
+                Some(Reach::Opened),
+            ),
+            ("::1", &["::1"], &[], Some(Reach::Opened)),
+            (
+                "64:ff9b::10.1.0.1",
+                &["64:ff9b::/96", "10.1.0.0/16"],
+                &[],
+                Some(Reach::Opened),
+            ),
+            ("10.1.2.3", &[], &[], None),
+            ("64:ff9b::10.1.0.1", &["10.1.0.0/16"], &[], None),
+            ("64:ff9b::10.1.0.1", &["64:ff9b::/96"], &[], None),
+            ("8.8.8.8", &["8.8.8.8"], &["8.8.8.8"], None),
+            ("10.1.2.3", &["10.1.0.0/16"], &["10.1.2.0/24"], None),
+            ("64:ff9b::8.8.8.8", &[], &["8.8.8.8"], None),
+        ] {
+            assert_eq!(
+                judge(address, permit, refuse),
+                reach,
+                "{address} {permit:?}"
             );
         }
     }

@@ -67,6 +67,7 @@ list_kinds! {
     46 => PersonEmailCodeExhausted,
     47 => WebhookCreated,
     48 => WebhookDeleted,
+    49 => WebhookEnabled,
 }
 
 /// Each kind is where the list says.

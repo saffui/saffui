@@ -1,19 +1,16 @@
-//! The addresses of a relay that is named, in the order they are tried. The
-//! resolver of the system cannot be bounded nor stopped: it is asked on a
-//! thread of its own, which is left behind when it does not answer, and no
-//! other is started until it does.
+//! The addresses of a relay that is named, in the order they are tried. One
+//! thread asks for them, which is left behind when nothing answers it, and no
+//! other is started until it is.
 
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::net::SocketAddr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use saffui_core::ports::transport::HostName;
 
 use crate::link::Waits;
+use crate::lookup::{Lookups, alternate_families};
 
 /// The most addresses of a relay that are tried for one message.
 const MOST_ADDRESSES: usize = 4;
@@ -26,8 +23,6 @@ const MOST_FAILED: usize = 16;
 /// it refuses: a mailbox that is full is no reason to leave it for everybody,
 /// a minute of nothing but refusals is.
 const REFUSALS_PATIENCE: Duration = Duration::from_mins(1);
-
-type Lookup = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 
 /// What became of a message at the last of the addresses it was tried at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,35 +64,29 @@ struct Known {
 }
 
 pub(crate) struct Resolver {
-    lookup: Arc<Lookup>,
-    /// Held by the thread that asks, until it was answered.
-    asking: Arc<AtomicBool>,
+    lookups: Lookups,
     /// Of addresses that stay the same, where one takes mail and sixteen at
     /// most do not, no more messages fail in a row than there are others.
     known: Mutex<Known>,
 }
 
-/// Frees the place of the thread that asks, however it ends.
-struct Asking(Arc<AtomicBool>);
-
-impl Drop for Asking {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 impl Resolver {
     /// The resolver of the system.
     pub(crate) fn of_the_system() -> Self {
-        Self::asking(|name, port| Ok((name, port).to_socket_addrs()?.collect()))
+        Self::over(Lookups::of_the_system(1))
     }
 
+    /// One whose answers a test decides.
+    #[cfg(test)]
     pub(crate) fn asking(
         lookup: impl Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
     ) -> Self {
+        Self::over(Lookups::asking(lookup, 1))
+    }
+
+    fn over(lookups: Lookups) -> Self {
         Self {
-            lookup: Arc::new(lookup),
-            asking: Arc::default(),
+            lookups,
             known: Mutex::default(),
         }
     }
@@ -121,33 +110,8 @@ impl Resolver {
         port: u16,
         waits: &Waits,
     ) -> io::Result<Vec<SocketAddr>> {
-        if self.asking.swap(true, Ordering::Acquire) {
-            return Err(io::ErrorKind::ResourceBusy.into());
-        }
-        let asking = Asking(Arc::clone(&self.asking));
-        let (lookup, name) = (Arc::clone(&self.lookup), name.clone());
-        let (answer, answered) = mpsc::channel();
-        thread::Builder::new()
-            .name("saffui-resolver".to_owned())
-            .spawn(move || {
-                let found = lookup(name.as_str(), port);
-                // Before it answers: whoever reads the answer may ask again.
-                drop(asking);
-                let _ = answer.send(found);
-            })?;
-        loop {
-            match answered.recv_timeout(waits.take_slice()?) {
-                Ok(found) => {
-                    // Why is in the text alone, which quotes the name.
-                    let found = found.map_err(|_| io::ErrorKind::NotFound)?;
-                    return Ok(order_addresses(found, &self.lock_known()));
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(io::ErrorKind::NotFound.into());
-                }
-            }
-        }
+        let found = self.lookups.find(name.as_str().to_owned(), port, waits)?;
+        Ok(order_addresses(found, &self.lock_known()))
     }
 }
 
@@ -218,20 +182,6 @@ fn order_addresses(found: Vec<SocketAddr>, known: &Known) -> Vec<SocketAddr> {
     ordered.extend(known.failed.iter().filter(|failed| late.contains(failed)));
     ordered.truncate(MOST_ADDRESSES);
     ordered
-}
-
-/// Alternates the two families (RFC 8305, section 4), each in its order: from
-/// IPv6 or not as `leads` says, or else from that of the first.
-fn alternate_families(addresses: Vec<SocketAddr>, leads: Option<bool>) -> Vec<SocketAddr> {
-    let leads = leads.or(addresses.first().map(SocketAddr::is_ipv6));
-    let (first, second): (Vec<_>, Vec<_>) = addresses
-        .into_iter()
-        .partition(|address| Some(address.is_ipv6()) == leads);
-    (0..first.len().max(second.len()))
-        .flat_map(|turn| [first.get(turn), second.get(turn)])
-        .flatten()
-        .copied()
-        .collect()
 }
 
 #[cfg(test)]

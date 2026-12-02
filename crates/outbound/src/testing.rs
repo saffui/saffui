@@ -1,10 +1,12 @@
-//! A relay that takes one message, for the tests of this crate, and the veil
-//! it speaks under in place of TLS, which no crate but one links.
+//! A relay that takes one message and a receiver of webhooks, for the tests of
+//! this crate, and the veil they speak under in place of TLS, which no crate
+//! but one links.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -160,6 +162,78 @@ impl Served {
         );
         None
     }
+}
+
+/// What a receiver of webhooks says and hears under the veil.
+pub(crate) struct VeiledEnd(TcpStream);
+
+impl VeiledEnd {
+    /// Shakes hands with whoever connected, or not.
+    fn accept(mut stream: TcpStream) -> Option<Self> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("a setting");
+        let mut hello = [0; VEIL_HELLO.len() + 2];
+        stream.read_exact(&mut hello).ok()?;
+        (hello == *format!("{VEIL_HELLO}\r\n").as_bytes()).then_some(())?;
+        stream.write_all(VEIL_ANSWER).ok()?;
+        Some(Self(stream))
+    }
+
+    /// Says as much, or tells that nobody hears any more.
+    pub(crate) fn say(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let veiled: Vec<u8> = bytes.iter().map(|byte| byte ^ VEIL).collect();
+        self.0.write_all(&veiled)
+    }
+
+    /// Reads a request whole: its head, then as many bytes as it says.
+    pub(crate) fn hear_request(&mut self) -> String {
+        let mut heard = Vec::new();
+        let mut piece = [0; 4_096];
+        while !is_whole(&heard) {
+            match self.0.read(&mut piece) {
+                Ok(read) if read > 0 => heard.extend(piece[..read].iter().map(|byte| byte ^ VEIL)),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&heard).into_owned()
+    }
+
+    /// Waits until the other end leaves.
+    pub(crate) fn wait_for_the_end(&mut self) {
+        let _ = self.0.read_to_end(&mut Vec::new());
+    }
+}
+
+fn is_whole(request: &[u8]) -> bool {
+    let request = String::from_utf8_lossy(request);
+    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "));
+    length.and_then(|length| length.parse().ok()) == Some(body.len())
+}
+
+/// A receiver that treats each who connects and shakes hands as it is told,
+/// and how many connected.
+pub(crate) fn start_receiver(
+    treat: impl Fn(VeiledEnd) + Send + Sync + 'static,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("an address");
+    let connected = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connected);
+    let treat = Arc::new(treat);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let treat = Arc::clone(&treat);
+            thread::spawn(move || VeiledEnd::accept(stream).map(|end| treat(end)));
+        }
+    });
+    (address, connected)
 }
 
 /// Shakes hands as the relay of these tests does, or fails as it is told.

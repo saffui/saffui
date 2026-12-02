@@ -9,6 +9,7 @@ mod audit;
 mod claims;
 mod clients;
 mod consents;
+mod deliveries;
 mod keys;
 mod login;
 mod outbox;
@@ -128,6 +129,8 @@ pub(crate) struct State {
     /// The webhooks of each realm, with what is sealed of them, by realm then
     /// place.
     pub(crate) webhooks: HashMap<Uuid, BTreeMap<u64, (Webhook, Vec<u8>)>>,
+    /// How the sending to each webhook goes, by realm then webhook.
+    pub(crate) webhook_deliveries: HashMap<(Uuid, Uuid), deliveries::KeptDelivery>,
     /// The settings document of each realm, by realm.
     pub(crate) realm_settings: HashMap<Uuid, serde_json::Value>,
     /// The initial access tokens of each realm, with their digests, by realm.
@@ -616,6 +619,9 @@ impl UnitOfWork for MemoryUnitOfWork {
         if self.failed {
             return Err(StorageError::Failed);
         }
+        if self.lacks_a_delivery() {
+            return Err(StorageError::Failed);
+        }
         let refused = *lock(&self.refused_commits);
         if refused.is_some_and(|kind| self.records_event(kind)) {
             return Err(StorageError::Unavailable(StorageUnavailable::Unreachable));
@@ -634,6 +640,10 @@ impl Drop for MemoryUnitOfWork {
 #[cfg(test)]
 mod tests {
     use super::MemoryStorage;
+    use crate::testkit::contract::deliveries::{
+        Deliveries, check_deliveries_contract,
+        check_that_no_order_of_two_nodes_loses_or_reorders_an_event,
+    };
     use crate::testkit::contract::email::check_email_contract;
     use crate::testkit::contract::outbox::check_outbox_contract;
     use crate::testkit::contract::webhooks::check_webhooks_contract;
@@ -791,6 +801,33 @@ mod tests {
     fn the_double_passes_the_webhooks_contract() {
         let (app, _storage, clock) = MemoryStorage::wire_with_clock();
         complete(check_webhooks_contract(&app, clock.as_ref()));
+    }
+
+    #[test]
+    fn the_double_passes_the_deliveries_contract() {
+        let (app, storage, clock) = MemoryStorage::wire_with_clock();
+        complete(check_deliveries_contract(&Deliveries {
+            app: &app,
+            relay: storage.as_ref(),
+            ledger: storage.as_ref(),
+            passage: clock.as_ref(),
+        }));
+    }
+
+    #[test]
+    fn no_order_of_two_nodes_over_the_double_loses_or_reorders_an_event() {
+        let (app, storage, clock) = MemoryStorage::wire_with_clock();
+        let deliveries = Deliveries {
+            app: &app,
+            relay: storage.as_ref(),
+            ledger: storage.as_ref(),
+            passage: clock.as_ref(),
+        };
+        complete(check_that_no_order_of_two_nodes_loses_or_reorders_an_event(
+            &deliveries,
+            40,
+            300,
+        ));
     }
 
     #[test]

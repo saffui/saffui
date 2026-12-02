@@ -1,6 +1,7 @@
-//! The connection to a relay. Each of its waits ends: at the deadline it was
-//! last given, or once nobody waits for the message any more. It bounds them
-//! itself, under TLS as in clear: a handshake reads as often as it likes.
+//! The connection to a relay or to the receiver of a webhook. Each of its
+//! waits ends: at the deadline it was last given, or once nobody waits for
+//! what is sent any more. It bounds them itself, under TLS as in clear: a
+//! handshake reads as often as it likes.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};

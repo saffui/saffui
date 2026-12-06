@@ -102,20 +102,22 @@ impl SecurityKeyStore for PgUnitOfWork {
 
     async fn write_key_enrollment(
         &mut self,
+        session: Uuid,
         person: Uuid,
         state: &[u8],
         expires_at: OffsetDateTime,
     ) -> Result<(), StorageError> {
         let (tenant, realm) = self.scope_keys();
-        // One statement keeps what was started, in place of what an earlier
-        // start left.
+        // One statement keeps what the session started, in place of what an
+        // earlier start in it left.
         self.execute_raw(
-            "INSERT INTO security_key_enrollments
-                 (tenant_id, realm_id, person_id, state, expires_at)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (tenant_id, realm_id, person_id) DO UPDATE
-                 SET state = EXCLUDED.state, expires_at = EXCLUDED.expires_at",
-            &[&tenant, &realm, &person, &state, &expires_at],
+            "INSERT INTO key_enrollments
+                 (tenant_id, realm_id, session_id, person_id, state, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (tenant_id, realm_id, session_id) DO UPDATE
+                 SET state = EXCLUDED.state, expires_at = EXCLUDED.expires_at
+                 WHERE key_enrollments.person_id = EXCLUDED.person_id",
+            &[&tenant, &realm, &session, &person, &state, &expires_at],
         )
         .await
         .map(|_| ())
@@ -123,18 +125,20 @@ impl SecurityKeyStore for PgUnitOfWork {
 
     async fn take_key_enrollment(
         &mut self,
+        session: Uuid,
         person: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        // One statement finds what was started and removes it. Of two answers
-        // to one challenge, the second finds no row.
+        // One statement finds what the session started and removes it. Of two
+        // answers to one challenge, the second finds no row.
         let rows = self
             .read_raw(
-                "DELETE FROM security_key_enrollments
-                 WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND expires_at > $4
+                "DELETE FROM key_enrollments
+                 WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND person_id = $4
+                   AND expires_at > $5
                  RETURNING state",
-                &[&tenant, &realm, &person, &now],
+                &[&tenant, &realm, &session, &person, &now],
             )
             .await?;
         Ok(rows.first().map(|row| row.get(0)))

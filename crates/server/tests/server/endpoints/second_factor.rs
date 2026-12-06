@@ -1127,3 +1127,46 @@ async fn an_account_with_two_security_keys_is_told_how_many_it_holds() {
         page.body
     );
 }
+
+/// A key set up for `ada` after her password was read, as her sign-in locks
+/// her to open her session: the page asks for the password again, and says
+/// why, then for the key. No session cookie is given.
+#[actix_web::test]
+async fn a_factor_set_up_during_a_sign_in_is_asked_for_after_the_password_again() {
+    let (product, storage) = MemoryStorage::wire();
+    let scope = create_realm(&product, "acme").await;
+    let ada = create_person(&product, scope, "ada", PASSWORD).await;
+    create_application(&product, scope, "portal", CALLBACK, true).await;
+    let sent_to_login = get(&product, &write_authorize_path(&product), &[]).await;
+    let request = sent_to_login
+        .read_location_parameter("request")
+        .expect("a pending request");
+    let flow = sent_to_login
+        .read_cookie("__Host-saffui_flow_")
+        .expect("a flow cookie");
+    let cookie = [(COOKIE.as_str(), flow.as_str())];
+    let form = format!("request={request}&username=ada&password=correct+horse+battery");
+    storage.give_key_as_person_is_locked(scope.realm(), ada.id);
+
+    let refused = post(&product, LOGIN, &cookie, &form).await;
+
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    assert!(
+        refused.body.contains("A second factor was just set up"),
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body.contains("name=\"password\""),
+        "{}",
+        refused.body
+    );
+    assert!(refused.read_cookie("__Host-saffui_session_acme=").is_none());
+    let asked = post(&product, LOGIN, &cookie, &form).await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.body);
+    assert!(
+        asked.body.contains("data-ceremony=\"get\""),
+        "the key is asked for: {}",
+        asked.body
+    );
+}

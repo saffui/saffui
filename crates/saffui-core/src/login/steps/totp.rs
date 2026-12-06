@@ -13,7 +13,7 @@ use crate::audit::append::record_event;
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::login::device::{DeviceMark, find_known_browser, prove_device_marks};
-use crate::login::store::TotpUse;
+use crate::login::store::PendingTotp;
 use crate::login::throttle::Brake;
 use crate::ports::crypto::{SealPlace, WrappedDataKey};
 use crate::ports::storage::UnitOfWork;
@@ -90,26 +90,19 @@ fn compare_code(
     Ok(step.and_then(|step| i64::try_from(step).ok()))
 }
 
-/// Tells whether `code` is a code of the sealed secret of `person`, and
-/// confirms that secret with it, as long as it is still the one kept. Nothing
-/// is counted here: whoever confirms a secret was shown it.
-pub(crate) async fn accept_first_code(
+/// The step `code` is the code of at `now`, of the secret that waits in a
+/// session, if it is one. Nothing is counted: the password was asked again
+/// and braked just before, and a count of the person would let another of
+/// their sessions keep this one from ever setting the application up.
+pub(crate) async fn judge_first_code(
     app: &App,
     work: &mut dyn UnitOfWork,
-    person: Uuid,
-    sealed_secret: &[u8],
+    pending: &PendingTotp,
     code: &str,
-) -> Result<bool, Failure> {
-    let secret = open_totp_secret(app, work, person, sealed_secret).await?;
-    let now = app.now();
-    let Some(step) = compare_code(app, &secret, code, now)? else {
-        return Ok(false);
-    };
-    // One operation: a code of a secret replaced or confirmed since it was
-    // read is refused.
-    Ok(work
-        .accept_totp_step(person, sealed_secret, step, TotpUse::Confirmation, now)
-        .await?)
+    now: OffsetDateTime,
+) -> Result<Option<i64>, Failure> {
+    let secret = open_totp_secret(app, work, pending.person, &pending.sealed_secret).await?;
+    compare_code(app, &secret, code, now)
 }
 
 /// Writes a refused code under the name, and the suspension when `counted` is
@@ -211,8 +204,7 @@ pub(crate) async fn verify_code(
         // request or by one that ran beside it, is refused, and so is a code
         // of a secret replaced since it was read.
         Some(step) => {
-            let sign_in = TotpUse::SignIn;
-            work.accept_totp_step(person.id, &known.sealed_secret, step, sign_in, now)
+            work.accept_totp_step(person.id, &known.sealed_secret, step)
                 .await?
         }
         None => false,

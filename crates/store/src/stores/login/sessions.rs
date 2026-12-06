@@ -210,6 +210,23 @@ const END_SESSIONS: &str = "
     WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($3) AND state = $4
     RETURNING session_id";
 
+/// Constant SQL: ends the sessions of the person `$3` that are `$4`, proven
+/// by the methods `$6` alone, and returns each with its kind. Their rows are
+/// locked in the order of their identifiers, each another request holds
+/// waited for: one it ended meanwhile is read again, and left out.
+const END_EVERY_SESSION_PROVEN_ONLY_BY: &str = "
+    WITH taken AS (
+        SELECT session_id, kind FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          AND state = $4 AND methods = $6
+        ORDER BY session_id
+        FOR NO KEY UPDATE)
+    UPDATE sessions AS session SET state = $5
+    FROM taken
+    WHERE session.tenant_id = $1 AND session.realm_id = $2
+      AND session.session_id = taken.session_id
+    RETURNING session.session_id, taken.kind";
+
 /// Constant SQL: the person `$3`, locked until the commit, or refused at
 /// once, busy, while another holds her: a sign-in never waits for one. What
 /// reads the person or refers to it does not take the lock; a change of her
@@ -218,6 +235,13 @@ const LOCK_PERSON_SESSIONS: &str = "
     SELECT 1 FROM persons
     WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
     FOR NO KEY UPDATE NOWAIT";
+
+/// Constant SQL: the person `$3`, locked as [`LOCK_PERSON_SESSIONS`] locks
+/// her, waiting for whoever holds her.
+const WAIT_FOR_PERSON_SESSIONS: &str = "
+    SELECT 1 FROM persons
+    WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+    FOR NO KEY UPDATE";
 
 /// Constant SQL: ends the active browser sessions of the person `$3` but
 /// `$9`, unexpired at `$7`, past the `$6` opened last of them, and returns
@@ -350,6 +374,37 @@ impl SessionStore for PgUnitOfWork {
             .read_raw(END_SESSIONS, &[&tenant, &realm, &sessions, &active, &ended])
             .await?;
         Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn end_every_session_proven_only_by(
+        &mut self,
+        person: Uuid,
+        methods: &[AuthenticationMethod],
+    ) -> Result<Vec<(Uuid, SessionKind)>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
+        let methods: Vec<&str> = methods.iter().map(|method| method.name()).collect();
+        let rows = self
+            .read_raw(
+                END_EVERY_SESSION_PROVEN_ONLY_BY,
+                &[&tenant, &realm, &person, &active, &ended, &methods],
+            )
+            .await?;
+        let mut ended = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let kind: String = row.get(1);
+            let kind = SessionKind::parse(&kind).ok_or(StorageError::Failed)?;
+            ended.push((row.get(0), kind));
+        }
+        ended.sort_unstable_by_key(|(session, _)| *session);
+        Ok(ended)
+    }
+
+    async fn lock_person_sessions(&mut self, person: Uuid) -> Result<(), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        self.read_raw(WAIT_FOR_PERSON_SESSIONS, &[&tenant, &realm, &person])
+            .await
+            .map(drop)
     }
 
     async fn record_served_client(
@@ -526,7 +581,21 @@ mod tests {
     use serde_json::Value;
     use uuid::Uuid;
 
-    use super::END_BROWSER_SESSIONS_PAST;
+    use super::{END_BROWSER_SESSIONS_PAST, END_EVERY_SESSION_PROVEN_ONLY_BY};
+
+    /// The removal of the last factor locks the sessions it waits for in the
+    /// order of their identifiers: no plan is trusted with it.
+    #[test]
+    fn the_sessions_a_removal_waits_for_are_locked_in_the_order_of_their_identifiers() {
+        let words: Vec<&str> = END_EVERY_SESSION_PROVEN_ONLY_BY
+            .split_whitespace()
+            .collect();
+        let statement = words.join(" ");
+        assert!(
+            statement.contains("ORDER BY session_id FOR NO KEY UPDATE)"),
+            "{statement}"
+        );
+    }
 
     /// A scan of a plan: its kind, its table and its index when it names
     /// them, and the rows it read, those it gave and those its filter removed.

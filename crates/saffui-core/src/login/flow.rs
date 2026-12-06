@@ -128,7 +128,8 @@ async fn open_session_for(
 ///
 /// As [`verify_password`], [`ErrorCode::SecurityKeysNotServed`] after the
 /// right password of a person whose only factor is a key where keys are not
-/// served, or the storage failure.
+/// served, [`ErrorCode::SecondFactorNowRequired`] when a factor was set up
+/// since her factors were read, or the storage failure.
 pub async fn sign_in_with_password(
     app: &App,
     scope: RealmScope,
@@ -348,6 +349,40 @@ mod tests {
                 AuthenticationMethod::Password,
                 AuthenticationMethod::OneTimeCode
             ]
+        );
+    }
+
+    /// A factor committed after her password was read, as her sign-in locks
+    /// her to open her session: the password alone opens nothing, and the
+    /// next sign-in asks for the factor.
+    #[test]
+    fn a_factor_set_up_since_the_password_was_read_opens_no_session() {
+        use crate::testkit::fixtures::{create_person, create_realm};
+
+        let (app, storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let person = complete(create_person(&app, scope, "ada", PASSWORD)).id;
+        storage.give_key_as_person_is_locked(scope.realm(), person);
+        let sign_in = || {
+            let password = Secret::new(PASSWORD.as_bytes().to_vec());
+            complete(sign_in_with_password(
+                &app,
+                scope,
+                "ada",
+                password,
+                None,
+                &[],
+            ))
+        };
+
+        let refused = sign_in().map(|_| ()).map_err(|failure| failure.code);
+
+        assert_eq!(refused, Err(ErrorCode::SecondFactorNowRequired));
+        assert_eq!(storage.count_active_sessions(person), 0, "nothing written");
+        let next = sign_in().expect("a right password");
+        assert!(
+            matches!(next, FirstStep::SecondFactorRequired(_)),
+            "{next:?}"
         );
     }
 

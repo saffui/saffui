@@ -2216,57 +2216,29 @@ pub async fn check_known_browsers_contract(app: &App) {
     work.commit().await.expect("a commit");
 }
 
-/// The first accepted step confirms the very secret it was judged against,
-/// and a confirmed one signs in. A step is accepted once, and never one at
-/// or before the last.
+/// The secret a confirmation kept signs in: a step is accepted once, never
+/// one at or before the last, and only against the secret it was judged with.
 async fn check_that_a_step_is_accepted_once(
     work: &mut dyn crate::ports::storage::UnitOfWork,
     person: Uuid,
     judged: &[u8],
-    now: time::OffsetDateTime,
 ) {
-    use time::Duration;
-
-    use crate::login::store::TotpUse;
-
-    let (confirm, sign_in) = (TotpUse::Confirmation, TotpUse::SignIn);
     assert_eq!(
-        work.accept_totp_step(person, &[1; 24], 10, confirm, now)
-            .await,
+        work.accept_totp_step(person, &[1; 24], 12).await,
         Ok(false),
         "the secret was replaced since it was judged"
     );
     assert_eq!(
-        work.accept_totp_step(person, judged, 10, sign_in, now)
-            .await,
+        work.accept_totp_step(person, judged, 10).await,
         Ok(false),
-        "a secret nobody confirmed signs nobody in"
+        "the step of the confirmation"
     );
+    assert_eq!(work.accept_totp_step(person, judged, 9).await, Ok(false));
+    assert_eq!(work.accept_totp_step(person, judged, 11).await, Ok(true));
     assert_eq!(
-        work.accept_totp_step(person, judged, 10, confirm, now)
-            .await,
-        Ok(true)
-    );
-    assert_eq!(
-        work.accept_totp_step(person, judged, 11, confirm, now)
-            .await,
+        work.accept_totp_step(person, judged, 11).await,
         Ok(false),
-        "a secret is confirmed once"
-    );
-    assert_eq!(
-        work.accept_totp_step(person, judged, 10, sign_in, now)
-            .await,
-        Ok(false)
-    );
-    assert_eq!(
-        work.accept_totp_step(person, judged, 9, sign_in, now).await,
-        Ok(false)
-    );
-    let later = now + Duration::seconds(30);
-    assert_eq!(
-        work.accept_totp_step(person, judged, 11, sign_in, later)
-            .await,
-        Ok(true)
+        "a step is accepted once"
     );
 }
 
@@ -2296,13 +2268,12 @@ async fn check_that_code_attempts_are_forgotten_below_a_bound(
     );
 }
 
-/// Asks twice whether `person` holds a second factor: alone, and with a
-/// session of theirs written in `work` and read back.
-async fn ask_whether_holder(
+/// Writes a session of `person` the password alone opened, and returns it.
+async fn write_password_session(
     app: &App,
     work: &mut dyn crate::ports::storage::UnitOfWork,
     person: Uuid,
-) -> [bool; 2] {
+) -> Uuid {
     use time::Duration;
 
     use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
@@ -2319,8 +2290,19 @@ async fn ask_whether_holder(
         expires_at: now + Duration::hours(1),
     };
     work.insert_session(&session).await.expect("a session");
+    session.id
+}
+
+/// Asks twice whether `person` holds a second factor: alone, and with a
+/// session of theirs written in `work` and read back.
+async fn ask_whether_holder(
+    app: &App,
+    work: &mut dyn crate::ports::storage::UnitOfWork,
+    person: Uuid,
+) -> [bool; 2] {
+    let session = write_password_session(app, work, person).await;
     let read = work
-        .read_session(session.id)
+        .read_session(session)
         .await
         .expect("a read")
         .expect("the session");
@@ -2328,50 +2310,84 @@ async fn ask_whether_holder(
     [alone, read.person_holds_factor]
 }
 
-/// What any storage owes to the authenticator of a person: a secret that
-/// was never confirmed can be replaced and a confirmed one cannot, a time
-/// step is accepted once and never one before it, it is a second factor
-/// once confirmed, and nothing of it is reachable from another realm.
+/// What any storage owes to the authenticator of a person: a secret waits in
+/// the session it was shown to, replaced there and nowhere else, and is
+/// confirmed once, from that session while it is active and for its person
+/// alone; one that waits for a person who holds an application is removed as
+/// it is confirmed. A time step is accepted once and never one before it, the
+/// application is a second factor, and nothing of it is reachable from
+/// another realm.
 ///
 /// # Panics
 ///
 /// Panics when the storage breaks the contract.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario, read from top to bottom"
+)]
 pub async fn check_authenticators_contract(app: &App) {
-    use crate::login::store::{TotpAuthenticator, TotpUse};
+    use crate::login::store::{PendingTotp, TotpConfirmation, TotpStanding};
     use crate::testkit::fixtures::{create_person, create_realm};
 
     let scope = create_realm(app, "contract-authenticators").await;
     let other = create_realm(app, "contract-authenticators-other").await;
     let ada = create_person(app, scope, "ada", "correct horse battery").await;
+    let bob = create_person(app, scope, "bob", "correct horse battery").await;
     let now = app.now();
-    let offer = |secret: u8| TotpAuthenticator {
+    let offer = |session: Uuid, secret: u8| PendingTotp {
+        session,
         person: ada.id,
         sealed_secret: vec![secret; 24],
-        confirmed_at: None,
-        last_step: None,
         created_at: now,
     };
-
-    let confirm = TotpUse::Confirmation;
-    let judged = vec![2_u8; 24];
+    let (nothing, confirmed, held) = (
+        Ok(TotpConfirmation::NothingWaits),
+        Ok(TotpConfirmation::Confirmed),
+        Ok(TotpConfirmation::AlreadyEnrolled),
+    );
+    let standing = |enrolled, pending| Ok(TotpStanding { enrolled, pending });
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let first = write_password_session(app, work.as_mut(), ada.id).await;
+    let second = write_password_session(app, work.as_mut(), ada.id).await;
+    let third = write_password_session(app, work.as_mut(), ada.id).await;
     assert_eq!(work.read_totp(ada.id).await, Ok(None));
-    assert_eq!(
-        work.accept_totp_step(ada.id, &judged, 10, confirm, now)
-            .await,
-        Ok(false)
-    );
+    assert_eq!(work.read_pending_totp(first).await, Ok(None));
+    assert_eq!(work.confirm_totp(&offer(first, 1), 10, now).await, nothing);
+    assert_eq!(work.accept_totp_step(ada.id, &[2; 24], 10).await, Ok(false));
     assert_eq!(work.delete_totp(ada.id).await, Ok(false));
 
-    // A secret nobody confirmed is replaced by the next one.
-    assert_eq!(work.write_pending_totp(&offer(1)).await, Ok(true));
+    // Each session its own secret: a later start replaces its own alone.
+    assert_eq!(work.write_pending_totp(&offer(first, 1)).await, Ok(true));
+    assert_eq!(work.write_pending_totp(&offer(second, 3)).await, Ok(true));
     assert_eq!(
-        work.write_pending_totp(&offer(2)).await,
+        work.write_pending_totp(&offer(first, 2)).await,
         Ok(true),
-        "a secret in place of one never confirmed"
+        "in place of the secret it was shown"
     );
-    assert_eq!(work.read_totp(ada.id).await, Ok(Some(offer(2))));
+    assert_eq!(
+        work.read_pending_totp(first).await,
+        Ok(Some(offer(first, 2)))
+    );
+    assert_eq!(
+        work.read_pending_totp(second).await,
+        Ok(Some(offer(second, 3))),
+        "the secret of another session stays"
+    );
+    assert_eq!(
+        work.delete_totp(ada.id).await,
+        Ok(false),
+        "a secret only shown is no application to remove"
+    );
+    assert_eq!(
+        work.read_pending_totp(first).await,
+        Ok(Some(offer(first, 2))),
+        "it still waits"
+    );
+    let read = work.read_totp_standing(ada.id, first).await;
+    assert_eq!(read, standing(false, true));
+    let read = work.read_totp_standing(ada.id, third).await;
+    assert_eq!(read, standing(false, false));
     assert_eq!(
         ask_whether_holder(app, work.as_mut(), ada.id).await,
         [false; 2],
@@ -2381,49 +2397,102 @@ pub async fn check_authenticators_contract(app: &App) {
 
     // Unknown from another realm.
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
-    assert_eq!(elsewhere.read_totp(ada.id).await, Ok(None));
+    assert_eq!(elsewhere.read_pending_totp(first).await, Ok(None));
     assert_eq!(
-        elsewhere
-            .accept_totp_step(ada.id, &judged, 10, confirm, now)
-            .await,
-        Ok(false)
+        elsewhere.confirm_totp(&offer(first, 2), 10, now).await,
+        nothing
     );
+    assert_eq!(elsewhere.read_totp(ada.id).await, Ok(None));
+    let read = elsewhere.read_totp_standing(ada.id, first).await;
+    assert_eq!(read, standing(false, false));
     assert_eq!(elsewhere.delete_totp(ada.id).await, Ok(false));
     drop(elsewhere);
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    check_that_a_step_is_accepted_once(work.as_mut(), ada.id, &judged, now).await;
-    let confirmed = work
+    assert_eq!(
+        work.confirm_totp(&offer(first, 1), 10, now).await,
+        nothing,
+        "a secret replaced since it was judged"
+    );
+    assert_eq!(
+        work.confirm_totp(&offer(third, 2), 10, now).await,
+        nothing,
+        "from a session it was not shown to"
+    );
+    let of_bob = PendingTotp {
+        person: bob.id,
+        ..offer(first, 2)
+    };
+    assert_eq!(work.confirm_totp(&of_bob, 10, now).await, nothing);
+    let stray = write_password_session(app, work.as_mut(), ada.id).await;
+    let for_bob = PendingTotp {
+        person: bob.id,
+        ..offer(stray, 5)
+    };
+    assert_eq!(work.write_pending_totp(&for_bob).await, Ok(true));
+    assert_eq!(
+        work.confirm_totp(&for_bob, 10, now).await,
+        nothing,
+        "for the person of its session alone"
+    );
+    let ended = write_password_session(app, work.as_mut(), ada.id).await;
+    assert_eq!(work.write_pending_totp(&offer(ended, 2)).await, Ok(true));
+    assert_eq!(work.end_session(ended).await, Ok(true));
+    assert_eq!(
+        work.confirm_totp(&offer(ended, 2), 10, now).await,
+        nothing,
+        "from a session ended since it was shown the secret"
+    );
+    assert_eq!(
+        work.confirm_totp(&offer(first, 2), 10, now).await,
+        confirmed
+    );
+    assert_eq!(
+        work.read_pending_totp(first).await,
+        Ok(None),
+        "it waits no more"
+    );
+    assert_eq!(
+        work.confirm_totp(&offer(first, 2), 11, now).await,
+        nothing,
+        "of two confirmations, one finds it"
+    );
+    let kept = work
         .read_totp(ada.id)
         .await
         .expect("a read")
         .expect("the authenticator");
     assert_eq!(
-        (confirmed.confirmed_at, confirmed.last_step),
-        (Some(now), Some(11)),
-        "the instant of the confirmation is the one of the first code"
+        (kept.sealed_secret, kept.confirmed_at, kept.last_step),
+        (vec![2; 24], Some(now), Some(10)),
+        "the secret judged, at the instant and the step of its first code"
     );
+    check_that_a_step_is_accepted_once(work.as_mut(), ada.id, &[2; 24]).await;
+    let read = work.read_totp_standing(ada.id, second).await;
+    assert_eq!(read, standing(true, true), "confirmed by another session");
     assert_eq!(
         ask_whether_holder(app, work.as_mut(), ada.id).await,
         [true; 2]
     );
 
-    // A confirmed authenticator is not replaced.
-    assert_eq!(work.write_pending_totp(&offer(3)).await, Ok(false));
+    // She holds one: no secret is kept for her, and one that waited goes.
+    assert_eq!(work.write_pending_totp(&offer(third, 4)).await, Ok(false));
+    assert_eq!(work.read_pending_totp(third).await, Ok(None));
+    assert_eq!(work.confirm_totp(&offer(second, 3), 12, now).await, held);
     assert_eq!(
-        work.read_totp(ada.id)
-            .await
-            .expect("a read")
-            .map(|known| known.sealed_secret),
-        Some(vec![2; 24])
+        work.read_pending_totp(second).await,
+        Ok(None),
+        "removed all the same"
     );
+    let kept = work.read_totp(ada.id).await.expect("a read");
+    assert_eq!(kept.map(|known| known.sealed_secret), Some(vec![2; 24]));
     work.commit().await.expect("a commit");
 
     // Removed, it is gone, and a new one can be offered.
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     assert_eq!(work.delete_totp(ada.id).await, Ok(true));
     assert_eq!(work.read_totp(ada.id).await, Ok(None));
-    assert_eq!(work.write_pending_totp(&offer(4)).await, Ok(true));
+    assert_eq!(work.write_pending_totp(&offer(third, 4)).await, Ok(true));
     work.commit().await.expect("a commit");
 
     // The codes a person typed are counted across units of work, and
@@ -3078,7 +3147,9 @@ pub async fn check_browser_sessions_past_contract(app: &App) {
 /// What any storage owes to the sessions of a person a factor ends: every
 /// active one proven by exactly the methods named ends in one go, but the one
 /// kept, and their refresh tokens with them; no other, nor any of another realm.
-/// Each is told with its kind.
+/// Each is told with its kind. The removal of a factor ends every one, the
+/// one kept before and the offline ones included, told in the order of their
+/// identifiers.
 ///
 /// # Panics
 ///
@@ -3159,6 +3230,12 @@ pub async fn check_ended_sessions_contract(app: &App) {
             .await,
         Ok(EndedOrHeld::default())
     );
+    assert_eq!(
+        elsewhere
+            .end_every_session_proven_only_by(ada.id, &password)
+            .await,
+        Ok(Vec::new())
+    );
     drop(elsewhere);
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
@@ -3206,6 +3283,40 @@ pub async fn check_ended_sessions_contract(app: &App) {
         "of those named, the active ones alone"
     );
     assert_eq!(work.end_sessions(&[proven.id]).await, Ok(vec![]));
+
+    // Every one, the one kept before included and one offline, in the order
+    // of their identifiers; none of bob, nor one proven otherwise.
+    let mut later = [open(ada.id, &password), open(ada.id, &password)];
+    later[1].kind = SessionKind::Offline;
+    later[1].secret_digest = Vec::new();
+    let proven = open(ada.id, &proven.methods);
+    for session in later.iter().chain([&proven]) {
+        work.insert_session(session).await.expect("a session");
+    }
+    let mut every: Vec<(Uuid, SessionKind)> = later
+        .iter()
+        .chain([&kept])
+        .map(|session| (session.id, session.kind))
+        .collect();
+    every.sort_unstable_by_key(|(session, _)| *session);
+    assert_eq!(
+        work.end_every_session_proven_only_by(ada.id, &password)
+            .await,
+        Ok(every)
+    );
+    assert_eq!(
+        work.end_every_session_proven_only_by(ada.id, &password)
+            .await,
+        Ok(Vec::new()),
+        "an ended session is not ended twice"
+    );
+    for session in [&of_bob, &proven] {
+        let read = work.read_session(session.id).await.expect("a read");
+        assert_eq!(
+            read.map(|read| read.session.state),
+            Some(SessionState::Active)
+        );
+    }
     work.commit().await.expect("a commit");
 }
 
@@ -3225,13 +3336,17 @@ async fn check_that_a_key_is_a_factor_of_its_person(
 
 /// What any storage owes to the security keys of a person: a key is enrolled
 /// once in a realm and is a second factor of its person only, a use is kept
-/// only against the record it was judged with, an enrollment is taken once
-/// and not after it expired, and nothing of it is reachable from another
-/// realm.
+/// only against the record it was judged with, an enrollment is the one of
+/// its session, taken once and not after it expired, and nothing of it is
+/// reachable from another realm.
 ///
 /// # Panics
 ///
 /// Panics when the storage breaks the contract.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario, read from top to bottom"
+)]
 pub async fn check_security_keys_contract(app: &App) {
     use time::Duration;
 
@@ -3319,22 +3434,37 @@ pub async fn check_security_keys_contract(app: &App) {
     assert_eq!(elsewhere.delete_security_keys(ada.id).await, Ok(0));
     drop(elsewhere);
 
-    // An enrollment is replaced by a later start, taken once, and not after
+    // An enrollment is the one of its session: replaced by a later start in
+    // it alone, taken once, by that session for its person, and not after
     // it expired.
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let first = write_password_session(app, work.as_mut(), ada.id).await;
+    let second = write_password_session(app, work.as_mut(), ada.id).await;
     let soon = now + Duration::minutes(5);
-    work.write_key_enrollment(ada.id, b"first", soon)
-        .await
-        .expect("an enrollment");
-    work.write_key_enrollment(ada.id, b"second", soon)
-        .await
-        .expect("a later start");
-    assert_eq!(work.take_key_enrollment(ada.id, soon).await, Ok(None));
+    for (session, state) in [(first, b"first"), (second, b"other"), (first, b"later")] {
+        work.write_key_enrollment(session, ada.id, state, soon)
+            .await
+            .expect("an enrollment");
+    }
     assert_eq!(
-        work.take_key_enrollment(ada.id, now).await,
-        Ok(Some(b"second".to_vec()))
+        work.take_key_enrollment(first, ada.id, soon).await,
+        Ok(None)
     );
-    assert_eq!(work.take_key_enrollment(ada.id, now).await, Ok(None));
+    assert_eq!(
+        work.take_key_enrollment(first, bob.id, now).await,
+        Ok(None),
+        "the person of the session alone"
+    );
+    assert_eq!(
+        work.take_key_enrollment(first, ada.id, now).await,
+        Ok(Some(b"later".to_vec()))
+    );
+    assert_eq!(work.take_key_enrollment(first, ada.id, now).await, Ok(None));
+    assert_eq!(
+        work.take_key_enrollment(second, ada.id, now).await,
+        Ok(Some(b"other".to_vec())),
+        "what another session started stays"
+    );
     assert_eq!(work.delete_security_keys(ada.id).await, Ok(2));
     assert_eq!(work.list_security_keys(ada.id).await, Ok(vec![]));
     assert_eq!(work.holds_second_factor(ada.id).await, Ok(false));

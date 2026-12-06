@@ -97,12 +97,15 @@ pub(crate) struct State {
     pub(crate) refresh_tokens: HashMap<Uuid, Vec<StoredRefreshToken>>,
     /// The authenticator of each person, by realm then person.
     pub(crate) totp: HashMap<(Uuid, Uuid), crate::login::store::TotpAuthenticator>,
+    /// The secret that waits for its first code, by realm then session.
+    pub(crate) totp_enrollments: HashMap<(Uuid, Uuid), crate::login::store::PendingTotp>,
     /// The codes a person typed since their last right one, by realm then person.
     pub(crate) code_attempts: HashMap<(Uuid, Uuid), u32>,
     /// The security keys of each realm, by realm.
     pub(crate) security_keys: HashMap<Uuid, Vec<crate::login::store::SecurityKey>>,
-    /// What finishes an enrollment, and when it expires, by realm then person.
-    pub(crate) key_enrollments: HashMap<(Uuid, Uuid), (Vec<u8>, OffsetDateTime)>,
+    /// What finishes an enrollment, its person, and when it expires, by realm
+    /// then session.
+    pub(crate) key_enrollments: HashMap<(Uuid, Uuid), (Uuid, Vec<u8>, OffsetDateTime)>,
     /// The roles of each realm and of its clients, by realm.
     pub(crate) roles: HashMap<Uuid, Vec<Role>>,
     /// The groups of each realm, by realm.
@@ -223,6 +226,8 @@ pub struct MemoryStorage {
     /// The clock the outbox is written and judged by, as a database does by
     /// its own.
     clock: Arc<FixedClock>,
+    /// A person of a realm given a key as a sign-in locks her.
+    key_at_lock: Arc<Mutex<Option<(RealmId, Uuid)>>>,
 }
 
 pub struct MemoryUnitOfWork {
@@ -239,6 +244,7 @@ pub struct MemoryUnitOfWork {
     refused_commits: Arc<Mutex<Option<EventKind>>>,
     lost_places: Arc<AtomicUsize>,
     clock: Arc<FixedClock>,
+    key_at_lock: Arc<Mutex<Option<(RealmId, Uuid)>>>,
 }
 
 impl MemoryUnitOfWork {
@@ -334,6 +340,13 @@ impl MemoryStorage {
     /// taken by another, as a database tells one that waited for it.
     pub fn take_webhook_places(&self, count: usize) {
         self.lost_places.store(count, Ordering::Relaxed);
+    }
+
+    /// Gives `person` of `realm` a security key as a sign-in locks her,
+    /// before it reads anything after the lock: what a setting up commits
+    /// just before the lock is taken.
+    pub fn give_key_as_person_is_locked(&self, realm: RealmId, person: Uuid) {
+        *lock(&self.key_at_lock) = Some((realm, person));
     }
 
     #[must_use]
@@ -571,6 +584,7 @@ impl MemoryStorage {
             refused_commits: Arc::clone(&self.refused_commits),
             lost_places: Arc::clone(&self.lost_places),
             clock: Arc::clone(&self.clock),
+            key_at_lock: Arc::clone(&self.key_at_lock),
         }))
     }
 

@@ -1230,8 +1230,10 @@ async fn prove_answer(
 /// Returns [`ErrorCode::AuthorizationRequestExpired`] when the request is
 /// unknown, expired, was started by another browser, or is given a code
 /// before any password: all answer alike. Returns [`ErrorCode::SignInFailed`]
-/// or [`ErrorCode::CodeRejected`] when the person is refused: the request
-/// then still waits. Returns the storage failure otherwise.
+/// or [`ErrorCode::CodeRejected`] when the person is refused, and
+/// [`ErrorCode::SecondFactorNowRequired`] when a factor was set up since
+/// her password was read: the request then still waits. Returns the storage
+/// failure otherwise.
 pub async fn finish_sign_in(
     app: &App,
     realm: &str,

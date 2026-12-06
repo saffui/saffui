@@ -1,42 +1,143 @@
-//! The authenticator applications of people, in constant SQL.
+//! The authenticator applications of people, and the secrets that wait in
+//! a session for their first code, in constant SQL.
 
 use async_trait::async_trait;
-use saffui_core::login::store::{AuthenticatorStore, TotpAuthenticator, TotpUse};
+use saffui_core::login::session::SessionState;
+use saffui_core::login::store::{
+    AuthenticatorStore, PendingTotp, TotpAuthenticator, TotpConfirmation, TotpStanding,
+};
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::work::PgUnitOfWork;
 
+/// Constant SQL: removes the secret `$5` that waits in the session `$3` of
+/// the person `$4` while the session, hers, is `$8`, and keeps it as her
+/// application, confirmed at `$7` with the step `$6`, unless she holds one.
+/// Answers whether it waited, and whether it was kept.
+const CONFIRM_TOTP: &str = "
+    WITH taken AS (
+        DELETE FROM totp_enrollments
+        WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND person_id = $4
+          AND sealed_secret = $5
+          AND EXISTS (SELECT 1 FROM sessions AS session
+                      WHERE session.tenant_id = $1 AND session.realm_id = $2
+                        AND session.session_id = $3 AND session.person_id = $4
+                        AND session.state = $8)
+        RETURNING created_at),
+    kept AS (
+        INSERT INTO totp_authenticators
+            (tenant_id, realm_id, person_id, sealed_secret, confirmed_at, last_step, created_at)
+        SELECT $1, $2, $4, $5, $7, $6, created_at FROM taken
+        ON CONFLICT (tenant_id, realm_id, person_id) DO NOTHING
+        RETURNING 1)
+    SELECT EXISTS (SELECT 1 FROM taken), EXISTS (SELECT 1 FROM kept)";
+
 #[async_trait]
 impl AuthenticatorStore for PgUnitOfWork {
-    async fn write_pending_totp(
-        &mut self,
-        authenticator: &TotpAuthenticator,
-    ) -> Result<bool, StorageError> {
+    async fn write_pending_totp(&mut self, pending: &PendingTotp) -> Result<bool, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        // One statement writes the secret, or replaces one that was never
-        // confirmed. Over a confirmed authenticator it writes nothing.
+        // One statement writes the secret of the session, or replaces the one
+        // it was shown before. For a person who holds an application it
+        // writes nothing.
         let written = self
             .execute_raw(
-                "INSERT INTO totp_authenticators
-                     (tenant_id, realm_id, person_id, sealed_secret, created_at)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (tenant_id, realm_id, person_id) DO UPDATE
+                "INSERT INTO totp_enrollments
+                     (tenant_id, realm_id, session_id, person_id, sealed_secret, created_at)
+                 SELECT $1, $2, $3, $4, $5, $6
+                 WHERE NOT EXISTS (SELECT 1 FROM totp_authenticators
+                                   WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $4
+                                     AND confirmed_at IS NOT NULL)
+                 ON CONFLICT (tenant_id, realm_id, session_id) DO UPDATE
                      SET sealed_secret = EXCLUDED.sealed_secret,
-                         created_at = EXCLUDED.created_at,
-                         last_step = NULL
-                     WHERE totp_authenticators.confirmed_at IS NULL",
+                         created_at = EXCLUDED.created_at
+                     WHERE totp_enrollments.person_id = EXCLUDED.person_id",
                 &[
                     &tenant,
                     &realm,
-                    &authenticator.person,
-                    &authenticator.sealed_secret,
-                    &authenticator.created_at,
+                    &pending.session,
+                    &pending.person,
+                    &pending.sealed_secret,
+                    &pending.created_at,
                 ],
             )
             .await?;
         Ok(written == 1)
+    }
+
+    async fn read_pending_totp(
+        &mut self,
+        session: Uuid,
+    ) -> Result<Option<PendingTotp>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(
+                "SELECT person_id, sealed_secret, created_at FROM totp_enrollments
+                 WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3",
+                &[&tenant, &realm, &session],
+            )
+            .await?;
+        Ok(rows.first().map(|row| PendingTotp {
+            session,
+            person: row.get(0),
+            sealed_secret: row.get(1),
+            created_at: row.get(2),
+        }))
+    }
+
+    async fn confirm_totp(
+        &mut self,
+        judged: &PendingTotp,
+        step: i64,
+        now: OffsetDateTime,
+    ) -> Result<TotpConfirmation, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let active = SessionState::Active.name();
+        let rows = self
+            .read_raw(
+                CONFIRM_TOTP,
+                &[
+                    &tenant,
+                    &realm,
+                    &judged.session,
+                    &judged.person,
+                    &judged.sealed_secret,
+                    &step,
+                    &now,
+                    &active,
+                ],
+            )
+            .await?;
+        let row = rows.first().ok_or(StorageError::Failed)?;
+        Ok(match (row.get(0), row.get(1)) {
+            (false, _) => TotpConfirmation::NothingWaits,
+            (true, true) => TotpConfirmation::Confirmed,
+            (true, false) => TotpConfirmation::AlreadyEnrolled,
+        })
+    }
+
+    async fn read_totp_standing(
+        &mut self,
+        person: Uuid,
+        session: Uuid,
+    ) -> Result<TotpStanding, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(
+                "SELECT EXISTS (SELECT 1 FROM totp_authenticators
+                                WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+                                  AND confirmed_at IS NOT NULL),
+                        EXISTS (SELECT 1 FROM totp_enrollments
+                                WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $4)",
+                &[&tenant, &realm, &person, &session],
+            )
+            .await?;
+        let row = rows.first().ok_or(StorageError::Failed)?;
+        Ok(TotpStanding {
+            enrolled: row.get(0),
+            pending: row.get(1),
+        })
     }
 
     async fn read_totp(&mut self, person: Uuid) -> Result<Option<TotpAuthenticator>, StorageError> {
@@ -63,23 +164,19 @@ impl AuthenticatorStore for PgUnitOfWork {
         person: Uuid,
         judged: &[u8],
         step: i64,
-        used_for: TotpUse,
-        now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        let confirming = used_for == TotpUse::Confirmation;
-        // One statement compares the step to the last one, the secret to the
-        // one the code was judged against and the state to the use, and
-        // records the step. Of two uses of one code, the second waits for the
-        // first, then matches no row; a secret replaced meanwhile matches none.
+        // One statement compares the step to the last one and the secret to
+        // the one the code was judged against, and records the step. Of two
+        // uses of one code, the second waits for the first, then matches no
+        // row; a secret replaced meanwhile matches none.
         let accepted = self
             .execute_raw(
-                "UPDATE totp_authenticators
-                 SET last_step = $4, confirmed_at = coalesce(confirmed_at, $5)
+                "UPDATE totp_authenticators SET last_step = $4
                  WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-                   AND sealed_secret = $6 AND (confirmed_at IS NULL) = $7
+                   AND sealed_secret = $5 AND confirmed_at IS NOT NULL
                    AND (last_step IS NULL OR last_step < $4)",
-                &[&tenant, &realm, &person, &step, &now, &judged, &confirming],
+                &[&tenant, &realm, &person, &step, &judged],
             )
             .await?;
         Ok(accepted == 1)

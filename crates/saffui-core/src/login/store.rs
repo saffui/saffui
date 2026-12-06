@@ -128,13 +128,32 @@ pub trait SessionStore {
     /// them is done in an instant.
     async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError>;
 
+    /// Ends every active session of a person proven by exactly `methods`, in
+    /// the order of their identifiers, waiting for a request that holds one,
+    /// and returns each with its kind: none is passed over, and one another
+    /// request ended meanwhile is not returned. The bound the unit of work
+    /// sets on a wait for a lock holds for each row held, one after the
+    /// other; past it, the end is refused as busy.
+    async fn end_every_session_proven_only_by(
+        &mut self,
+        person: Uuid,
+        methods: &[AuthenticationMethod],
+    ) -> Result<Vec<(Uuid, SessionKind)>, StorageError>;
+
+    /// Locks a person until the commit, waiting for whoever holds her, as
+    /// [`Self::end_browser_sessions_past`] locks her without waiting: a
+    /// factor set up or taken away takes it first, so that of it and a
+    /// sign-in, either the sign-in reads the factor or the factor finds the
+    /// session it opened.
+    async fn lock_person_sessions(&mut self, person: Uuid) -> Result<(), StorageError>;
+
     /// Ends the active browser sessions of a person but `opened` past the
     /// `kept` latest of them all, the oldest first, and returns their
-    /// identifiers: `opened` is always kept, and so is one another request
-    /// holds at that instant, for the next sign-in. It takes first a lock of
-    /// the person held until the commit, or is refused as busy while another
-    /// holds it: two sign-ins at once leave `kept` sessions at most, and
-    /// those held.
+    /// identifiers: `opened` is always kept, written yet or not, and so is
+    /// one another request holds at that instant, for the next sign-in. It
+    /// takes first a lock of the person held until the commit, or is refused
+    /// as busy while another holds it: two sign-ins at once leave `kept`
+    /// sessions at most, and those held.
     async fn end_browser_sessions_past(
         &mut self,
         person: Uuid,
@@ -224,44 +243,93 @@ pub trait ThrottleStore {
     -> Result<(), StorageError>;
 }
 
-/// The authenticator application of a person, as it is kept.
+/// The authenticator application of a person, as it is kept once a first
+/// code confirmed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TotpAuthenticator {
     pub person: Uuid,
     /// The shared secret, sealed for this person in this realm.
     pub sealed_secret: Vec<u8>,
-    /// Empty until a first code proved the application holds the secret.
+    /// When a first code proved the application holds the secret. The schema
+    /// keeps none without it; it is read, and asked for, all the same.
     pub confirmed_at: Option<OffsetDateTime>,
     /// The last time step a code was accepted for.
     pub last_step: Option<i64>,
     pub created_at: OffsetDateTime,
 }
 
-/// What a code is accepted for: the first code of a secret confirms it, the
-/// later ones sign in.
+/// A secret shown to a person, waiting for its first code in the session
+/// that began the setting up, and in no other. It goes with its session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingTotp {
+    pub session: Uuid,
+    pub person: Uuid,
+    /// Sealed for the row of its person, as the application it becomes.
+    pub sealed_secret: Vec<u8>,
+    pub created_at: OffsetDateTime,
+}
+
+/// What a first code made of the secret that waited for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TotpUse {
-    Confirmation,
-    SignIn,
+pub enum TotpConfirmation {
+    /// The secret is the application of its person from now on.
+    Confirmed,
+    /// Nothing waits in the session, a secret other than the one judged
+    /// does, or the session ended.
+    NothingWaits,
+    /// The person holds an application already: what waited is removed.
+    AlreadyEnrolled,
+}
+
+/// Where a person stands with her application, as one read finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TotpStanding {
+    /// She holds a confirmed application.
+    pub enrolled: bool,
+    /// A secret waits in the session asked about.
+    pub pending: bool,
 }
 
 #[async_trait]
 pub trait AuthenticatorStore {
-    /// Keeps an authenticator that is not confirmed yet, in place of one
-    /// that never was. Answers whether it was kept: a confirmed one is not
-    /// replaced.
-    async fn write_pending_totp(
+    /// Keeps the secret shown to a session, in place of the one it was shown
+    /// before, in one operation. Answers whether it was kept: none is for a
+    /// person who holds an application. What waits in another session of the
+    /// person stays as it is.
+    async fn write_pending_totp(&mut self, pending: &PendingTotp) -> Result<bool, StorageError>;
+
+    /// The secret that waits in a session, if one does.
+    async fn read_pending_totp(
         &mut self,
-        authenticator: &TotpAuthenticator,
-    ) -> Result<bool, StorageError>;
+        session: Uuid,
+    ) -> Result<Option<PendingTotp>, StorageError>;
+
+    /// Confirms `judged`, the secret a first code was judged against, with
+    /// `step`, the step of that code, in one operation: removes it from its
+    /// session as long as it is the one that waits there and the session is
+    /// active, and keeps it as the application of its person unless she
+    /// holds one. Of two confirmations of one secret, one finds it.
+    async fn confirm_totp(
+        &mut self,
+        judged: &PendingTotp,
+        step: i64,
+        now: OffsetDateTime,
+    ) -> Result<TotpConfirmation, StorageError>;
+
+    /// Whether `person` holds a confirmed application, and whether a secret
+    /// waits in `session`, in one read that opens no secret.
+    async fn read_totp_standing(
+        &mut self,
+        person: Uuid,
+        session: Uuid,
+    ) -> Result<TotpStanding, StorageError>;
 
     async fn read_totp(&mut self, person: Uuid) -> Result<Option<TotpAuthenticator>, StorageError>;
 
-    /// Accepts a time step, in one operation: records it, confirms the
-    /// authenticator for a confirmation, and answers `true`, only when the
-    /// authenticator still holds `judged`, the sealed secret the code was
-    /// judged against, is unconfirmed for a confirmation and confirmed for a
-    /// sign-in, and no step at or after it was accepted before. Of two uses
+    /// Accepts the time step of a code that signs in, in one operation:
+    /// records it, and answers `true`, only when the application is confirmed
+    /// and still holds `judged`, the sealed secret the code was judged
+    /// against, and no step at or after it was accepted before. Of two uses
     /// of one code, exactly one is accepted; a secret replaced meanwhile
     /// accepts nothing.
     async fn accept_totp_step(
@@ -269,8 +337,6 @@ pub trait AuthenticatorStore {
         person: Uuid,
         judged: &[u8],
         step: i64,
-        used_for: TotpUse,
-        now: OffsetDateTime,
     ) -> Result<bool, StorageError>;
 
     /// Removes the authenticator of a person. Answers whether there was one.
@@ -366,19 +432,23 @@ pub trait SecurityKeyStore {
     /// Removes every key of a person. Answers how many there were.
     async fn delete_security_keys(&mut self, person: Uuid) -> Result<u64, StorageError>;
 
-    /// Keeps what finishes the enrollment a person started, in place of
-    /// what an earlier start left.
+    /// Keeps what finishes the enrollment `session` started for `person`, in
+    /// place of what an earlier start in that session left. What another
+    /// session started stays as it is.
     async fn write_key_enrollment(
         &mut self,
+        session: Uuid,
         person: Uuid,
         state: &[u8],
         expires_at: OffsetDateTime,
     ) -> Result<(), StorageError>;
 
-    /// Takes what finishes the enrollment of a person: returns it and
-    /// removes it, in one operation. Expired at `now`, it is not returned.
+    /// Takes what finishes the enrollment `session` started for `person`:
+    /// returns it and removes it, in one operation. Expired at `now`, it is
+    /// not returned. What another session started is not reached.
     async fn take_key_enrollment(
         &mut self,
+        session: Uuid,
         person: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<Vec<u8>>, StorageError>;

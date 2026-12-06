@@ -42,7 +42,8 @@ async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: 
         enabled: true,
         created_at: now,
     };
-    // An enrollment is kept per person: the second one is of another person.
+    // A code sent to an address is kept per person: the second one is of
+    // another person.
     let other = Person {
         id: identify(),
         username: "bob".to_owned(),
@@ -76,7 +77,7 @@ async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: 
             .await;
         assert_eq!(served, Ok(ServedRecord::Written));
         let enrolling = if digest == 1 { person.id } else { other.id };
-        work.write_key_enrollment(enrolling, &[digest; 8], expires_at)
+        work.write_key_enrollment(session.id, person.id, &[digest; 8], expires_at)
             .await
             .expect("an enrollment");
         let challenge = EmailChallenge {
@@ -251,7 +252,7 @@ const TABLES: [&str; 12] = [
     "sessions",
     "known_browsers",
     "login_failures",
-    "security_key_enrollments",
+    "key_enrollments",
     "email_challenges",
     "outbox_messages",
     "client_assertions",
@@ -1816,4 +1817,87 @@ async fn retention_removes_a_client_whose_registration_ended_and_no_other() {
             "{table}: gone with their client, kept for the other"
         );
     }
+}
+
+/// The secret shown for an application goes with its session once the
+/// session expired, under the role that purges, which is granted no right on
+/// it. A challenge of a key goes once it expires, whatever its session.
+#[tokio::test]
+async fn a_secret_shown_goes_with_its_session_and_a_challenge_when_it_expires() {
+    use saffui_core::login::store::PendingTotp;
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let now = app.now();
+    let scope = create_realm(&app, "retention-waiting").await;
+    let person = Person {
+        id: mint_id(&app).expect("an identifier"),
+        username: "ada".to_owned(),
+        email: None,
+        email_verified: false,
+        display_name: None,
+        enabled: true,
+        created_at: now,
+    };
+    let open = |digest: u8, expires_at: OffsetDateTime| Session {
+        id: mint_id(&app).expect("an identifier"),
+        person: person.id,
+        secret_digest: vec![digest; 32],
+        state: SessionState::Active,
+        kind: SessionKind::Browser,
+        methods: vec![AuthenticationMethod::Password],
+        authenticated_at: now - Duration::hours(12),
+        expires_at,
+    };
+    let (expired, live) = (
+        open(1, now - Duration::minutes(1)),
+        open(2, now + Duration::hours(1)),
+    );
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.insert_person(&person).await.expect("a person");
+    for (session, challenge_expires_at) in [
+        (&expired, now + Duration::minutes(5)),
+        (&live, now - Duration::minutes(1)),
+    ] {
+        work.insert_session(session).await.expect("a session");
+        let shown = PendingTotp {
+            session: session.id,
+            person: person.id,
+            sealed_secret: vec![3; 24],
+            created_at: now - Duration::hours(1),
+        };
+        assert_eq!(work.write_pending_totp(&shown).await, Ok(true));
+        work.write_key_enrollment(session.id, person.id, &[4; 8], challenge_expires_at)
+            .await
+            .expect("a challenge");
+    }
+    work.commit().await.expect("a commit");
+    let retention = PgRetention::new(database.plan(RETENTION_ROLE));
+
+    let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
+
+    let report = report.expect("a pass").expect("the lock of the pass");
+    assert!(
+        report
+            .list_tables()
+            .iter()
+            .all(|(_, table)| table.outcome == DONE),
+        "{report:?}"
+    );
+    assert_eq!(report.sessions.removed, 1);
+    assert_eq!(
+        report.key_enrollments.removed, 1,
+        "the challenge that expired"
+    );
+    let superuser = support::connect(&database, "postgres").await;
+    let left = async |table: &str| -> Vec<uuid::Uuid> {
+        let statement = format!("SELECT session_id FROM {table}");
+        let rows = superuser.query(&statement, &[]).await.expect("a read");
+        rows.iter().map(|row| row.get(0)).collect()
+    };
+    assert_eq!(left("totp_enrollments").await, [live.id]);
+    assert_eq!(
+        left("key_enrollments").await,
+        [expired.id],
+        "a challenge not expired yet, whatever its session"
+    );
 }

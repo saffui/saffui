@@ -17,9 +17,10 @@ use uuid::Uuid;
 use crate::fitness::{WorkRights, read_fitness};
 
 /// What the relay takes: the rows of the outbox and the deliveries of the
-/// webhooks, what a claim and a settlement change of them, the data keys that
-/// open both, of every realm, the events a webhook is sent, and which realms
-/// keep pairs of a session and its client to be signed later.
+/// webhooks, what a claim and a settlement change of them, a replay a claim
+/// takes included, the data keys that open both, of every realm, the events a
+/// webhook is sent, and which realms keep pairs of a session and its client
+/// to be signed later.
 const RELAY_RIGHTS: WorkRights = WorkRights {
     tables: &[
         ("outbox_messages", "SELECT"),
@@ -39,6 +40,7 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
         ("webhook_deliveries", "claim_token", "UPDATE"),
         ("webhook_deliveries", "last_status", "UPDATE"),
         ("webhook_deliveries", "disabled_because", "UPDATE"),
+        ("webhook_deliveries", "replay_after", "UPDATE"),
         ("webhooks", "tenant_id", "SELECT"),
         ("webhooks", "realm_id", "SELECT"),
         ("webhooks", "webhook_id", "SELECT"),

@@ -104,6 +104,8 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(80, "0080_confirmed_authenticators"),
     embed!(81, "0081_confirmed_authenticators_checked"),
     embed!(82, "0082_key_enrollments_of_session"),
+    embed!(83, "0083_webhook_replay"),
+    embed!(84, "0084_webhook_replay_checked"),
 ];
 
 /// One numbered step of the schema, as SQL text.

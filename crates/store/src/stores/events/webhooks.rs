@@ -1,6 +1,8 @@
 //! The webhooks of a realm, as the role that serves keeps them: what is
 //! sealed of one is written, and no statement here reads it back.
 
+use std::ops::RangeInclusive;
+
 use async_trait::async_trait;
 use saffui_core::events::store::WebhookStore;
 use saffui_core::events::webhooks::{
@@ -33,10 +35,10 @@ const INSERT_WEBHOOK: &str = "
     RETURNING created_at";
 
 /// Constant SQL: the head this statement sees is the one its own unit of work
-/// wrote last, and holds.
+/// wrote last, and holds. The sending starts after it, and so does a replay.
 const START_DELIVERY: &str = "
-    INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor)
-    SELECT $1, $2, $3, head.seq
+    INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank)
+    SELECT $1, $2, $3, head.seq, head.seq
     FROM audit_chain_heads AS head
     WHERE head.tenant_id = $1 AND head.realm_id = $2";
 
@@ -49,6 +51,23 @@ const RESUME_DELIVERY: &str = "
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
       AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
       AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL)
+    RETURNING webhook.host";
+
+/// Constant SQL: from where the sending started to the head, in one read.
+const READ_REPLAY_SPAN: &str = "
+    SELECT delivery.start_rank, head.seq
+    FROM webhook_deliveries AS delivery, audit_chain_heads AS head
+    WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
+      AND head.tenant_id = $1 AND head.realm_id = $2";
+
+/// Constant SQL: a rank before its start breaks the rule of the table. The
+/// cursor and the claim are the relay's: the next claim takes the replay.
+const REQUEST_REPLAY: &str = "
+    UPDATE webhook_deliveries AS delivery
+    SET replay_after = $4, failures = 0, due_at = now(), disabled_because = NULL
+    FROM webhooks AS webhook
+    WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
+      AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
     RETURNING webhook.host";
 
 /// Constant SQL: asked after the other, so that one closed meanwhile is not
@@ -157,6 +176,34 @@ impl WebhookStore for PgUnitOfWork {
         Ok((!there.is_empty()).then_some(Enabled::Unchanged))
     }
 
+    async fn read_replay_span(
+        &mut self,
+        webhook: Uuid,
+    ) -> Result<Option<RangeInclusive<i64>>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let read = |row: &Row| -> Result<RangeInclusive<i64>, tokio_postgres::Error> {
+            Ok(row.try_get(0)?..=row.try_get(1)?)
+        };
+        self.read_raw(READ_REPLAY_SPAN, &[&tenant, &realm, &webhook])
+            .await?
+            .first()
+            .map(|row| read(row).map_err(|_| StorageError::Failed))
+            .transpose()
+    }
+
+    async fn request_replay(
+        &mut self,
+        webhook: Uuid,
+        after: i64,
+    ) -> Result<Option<String>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        self.read_raw(REQUEST_REPLAY, &[&tenant, &realm, &webhook, &after])
+            .await?
+            .first()
+            .map(|row| row.try_get(0).map_err(|_| StorageError::Failed))
+            .transpose()
+    }
+
     async fn list_webhooks(&mut self) -> Result<Vec<Webhook>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         self.read_raw(LIST_WEBHOOKS, &[&tenant, &realm])
@@ -183,8 +230,8 @@ impl WebhookStore for PgUnitOfWork {
 #[cfg(test)]
 mod tests {
     use super::{
-        DELETE_WEBHOOK, FIND_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS, RESUME_DELIVERY,
-        START_DELIVERY,
+        DELETE_WEBHOOK, FIND_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS, READ_REPLAY_SPAN,
+        REQUEST_REPLAY, RESUME_DELIVERY, START_DELIVERY,
     };
 
     fn read(statement: &str) -> String {
@@ -193,7 +240,7 @@ mod tests {
 
     /// Whole: the security of rows would hide a scope left out.
     #[test]
-    fn a_webhook_is_written_started_listed_resumed_and_removed_by_statements_inside_the_scope() {
+    fn a_webhook_is_written_started_listed_resumed_replayed_and_removed_inside_the_scope() {
         assert_eq!(
             read(INSERT_WEBHOOK),
             "INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target, \
@@ -219,8 +266,8 @@ mod tests {
         );
         assert_eq!(
             read(START_DELIVERY),
-            "INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor) \
-             SELECT $1, $2, $3, head.seq FROM audit_chain_heads AS head \
+            "INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank) \
+             SELECT $1, $2, $3, head.seq, head.seq FROM audit_chain_heads AS head \
              WHERE head.tenant_id = $1 AND head.realm_id = $2"
         );
         assert_eq!(
@@ -230,6 +277,22 @@ mod tests {
              WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
              AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3 \
              AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL) \
+             RETURNING webhook.host"
+        );
+        assert_eq!(
+            read(READ_REPLAY_SPAN),
+            "SELECT delivery.start_rank, head.seq \
+             FROM webhook_deliveries AS delivery, audit_chain_heads AS head \
+             WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
+             AND head.tenant_id = $1 AND head.realm_id = $2"
+        );
+        assert_eq!(
+            read(REQUEST_REPLAY),
+            "UPDATE webhook_deliveries AS delivery \
+             SET replay_after = $4, failures = 0, due_at = now(), disabled_because = NULL \
+             FROM webhooks AS webhook \
+             WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
+             AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3 \
              RETURNING webhook.host"
         );
         assert_eq!(

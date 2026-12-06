@@ -4,7 +4,7 @@
 
 use actix_web::http::header::{CACHE_CONTROL, PRAGMA};
 use actix_web::{HttpResponse, delete, get, post, web};
-use api::{CreatedWebhook, NewWebhook, NoParameters};
+use api::{CreatedWebhook, NewWebhook, NoParameters, WebhookReplay};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::error::{ErrorCode, Failure};
@@ -90,6 +90,27 @@ pub async fn enable_webhook(
         return render_failure(&Failure::new(ErrorCode::WebhookNotFound));
     };
     match manage::enable_webhook(&product, &caller, webhook).await {
+        Ok(()) => HttpResponse::NoContent().finish(),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+/// Has a webhook sent again each event it asks for after a rank of the chain.
+#[post(
+    "/admin/v1/realms/{realm}/webhooks/{webhook}/replay",
+    wrap = "RequireCapability(Capability::EgressWrite)"
+)]
+pub async fn replay_webhook(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String)>,
+    wanted: web::Json<WebhookReplay>,
+) -> HttpResponse {
+    let (_realm, webhook) = path.into_inner();
+    let Ok(webhook) = Uuid::parse_str(&webhook) else {
+        return render_failure(&Failure::new(ErrorCode::WebhookNotFound));
+    };
+    match manage::replay_webhook(&product, &caller, webhook, wanted.after).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }

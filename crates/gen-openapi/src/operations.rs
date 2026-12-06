@@ -15,7 +15,8 @@ use api::{
     MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey,
     NewMapper, NewPolicy, NewRealmSettings, NewRelationSchema, NewRole, NewUser, NewWebhook, Page,
     PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView,
-    RotatedSecret, SortKey, UserSortKey, UserView, WebhookView, WrittenRelationSchema,
+    RotatedSecret, SortKey, UserSortKey, UserView, WebhookReplay, WebhookView,
+    WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -594,8 +595,18 @@ fn delete_webhook() {}
 #[utoipa::path(
     post,
     path = "/admin/v1/realms/{realm}/webhooks/{webhook}/enable",
-    description = "Has a webhook that was stopped, or whose last attempts failed, sent to again at once, from the event it was at: nothing is lost. It requires `audit:read` beside `egress:write`, as its creation does.",
+    description = "Has a webhook that was stopped, or whose last attempts failed, sent to again at once, from the event it was at, or after the rank of a replay no attempt took yet if that is before: nothing is lost. It requires `audit:read` beside `egress:write`, as its creation does.",
     security(("admin_token" = ["egress:write", "audit:read"])),
-    responses((status = 204, description = "The webhook is enabled, and no attempt counts as failed."), NotFound)
+    responses((status = 204, description = "The webhook is enabled, and no attempt counts as failed but one under way."), NotFound)
 )]
 fn enable_webhook() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/webhooks/{webhook}/replay",
+    request_body = WebhookReplay,
+    description = "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on: never one from before its sending started, and none it was not sent yet is passed over. A webhook that was stopped is enabled, and no attempt counts as failed but one under way. It requires `audit:read` beside `egress:write`, as its creation does.",
+    security(("admin_token" = ["egress:write", "audit:read"])),
+    responses((status = 204, description = "The replay is asked for: the claim after the one under way, due at once unless that one fails, starts after the rank, or from where it was if that is before."), NotFound)
+)]
+fn replay_webhook() {}

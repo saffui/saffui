@@ -64,6 +64,7 @@ pub enum EventKind {
     WebhookCreated,
     WebhookDeleted,
     WebhookEnabled,
+    WebhookReplayed,
 }
 
 impl EventKind {
@@ -120,6 +121,7 @@ impl EventKind {
             Self::WebhookCreated => "webhook.created",
             Self::WebhookDeleted => "webhook.deleted",
             Self::WebhookEnabled => "webhook.enabled",
+            Self::WebhookReplayed => "webhook.replayed",
         }
     }
 }

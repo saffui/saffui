@@ -117,6 +117,7 @@ the repository.";
         operations::create_webhook,
         operations::delete_webhook,
         operations::enable_webhook,
+        operations::replay_webhook,
     ),
     components(schemas(api::Problem, api::ProblemWithFaults)),
     modifiers(&PlaneRules),

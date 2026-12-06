@@ -412,8 +412,8 @@ async fn a_statement_under_one_scope_reaches_no_webhook_of_another_realm_nor_of_
             "BEGIN; SELECT set_config('saffui.tenant', '{tenant}', true),
                     set_config('saffui.realm', '{sibling}', true);
              {};
-             INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor)
-                 SELECT tenant_id, realm_id, webhook_id, 0 FROM webhooks;
+             INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank)
+                 SELECT tenant_id, realm_id, webhook_id, 0, 0 FROM webhooks;
              COMMIT",
             plant(tenant, sibling)
         ))

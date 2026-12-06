@@ -20,6 +20,10 @@ use crate::testkit::contract::deliveries::{DeliveryRow, Ledger};
 pub(crate) struct KeptDelivery {
     pub(crate) tenant: Uuid,
     pub(crate) cursor: i64,
+    /// Where its cursor started, which it never goes back past.
+    pub(crate) start_rank: i64,
+    /// A replay asked for, until a claim takes it.
+    pub(crate) replay_after: Option<i64>,
     pub(crate) failures: u8,
     pub(crate) due_at: OffsetDateTime,
     /// Until when, and under which token.
@@ -33,6 +37,8 @@ impl KeptDelivery {
         Self {
             tenant,
             cursor,
+            start_rank: cursor,
+            replay_after: None,
             failures: 0,
             due_at: now,
             claim: None,
@@ -113,7 +119,7 @@ impl State {
     }
 
     /// Whether more was written in the chain of an enabled realm than what a
-    /// webhook of it was sent.
+    /// webhook of it was sent, or a replay of it waits.
     fn has_more(&self, key: WebhookKey, kept: &KeptDelivery) -> bool {
         let enabled = self
             .realms
@@ -122,7 +128,7 @@ impl State {
         enabled
             && self
                 .find_head(key.realm)
-                .is_some_and(|head| kept.cursor < head)
+                .is_some_and(|head| kept.cursor < head || kept.replay_after.is_some())
     }
 
     /// The delivery of a webhook, as long as its token is this one.
@@ -203,6 +209,7 @@ impl MemoryStorage {
                 token: kept.claim.map(|(_, token)| token),
                 held: kept.claim.is_some_and(|(until, _)| until > now),
                 stopped: kept.stopped,
+                replay_after: kept.replay_after,
             })
     }
 }
@@ -317,7 +324,8 @@ impl WebhookRelay for MemoryStorage {
             if *realm != key.realm || kept.tenant != key.tenant {
                 continue;
             }
-            if kept.stopped.is_some() || kept.cursor >= head {
+            let replaying = kept.replay_after.is_some();
+            if kept.stopped.is_some() || (kept.cursor >= head && !replaying) {
                 continue;
             }
             let end = kept.cursor.saturating_add(share).min(head);
@@ -340,10 +348,11 @@ impl WebhookRelay for MemoryStorage {
             };
             match kept.claim {
                 None if !asked => {
-                    kept.cursor = end;
-                    examined.moved += 1;
-                    // Still behind: its claim goes on, window after window.
-                    if end < head && due {
+                    examined.moved += u32::from(kept.cursor < end);
+                    kept.cursor = kept.cursor.max(end);
+                    // Still behind, its claim goes on window after window; at
+                    // the head, a replay waits for one.
+                    if (end < head || replaying) && due {
                         examined.due.push(told);
                     }
                 }
@@ -357,7 +366,8 @@ impl WebhookRelay for MemoryStorage {
             .iter()
             .filter(|((realm, _), kept)| *realm == key.realm && kept.tenant == key.tenant)
             .all(|(_, kept)| {
-                kept.stopped.is_some() || (kept.cursor == head && kept.claim.is_none())
+                let free = kept.claim.is_none() && kept.replay_after.is_none();
+                kept.stopped.is_some() || (kept.cursor == head && free)
             });
         examined.due.sort_by_key(|due| due.key);
         Ok(examined)
@@ -388,10 +398,14 @@ impl WebhookRelay for MemoryStorage {
         ) else {
             return Ok(Claimed::Nothing);
         };
+        // Back to a replay that waits, never forward, and it is taken.
+        let cursor = kept
+            .replay_after
+            .map_or(kept.cursor, |after| after.min(kept.cursor));
         let claimed = ClaimedWebhook {
             key,
             token: claim.token,
-            cursor: kept.cursor,
+            cursor,
             head,
             realm_name: realm.name.clone(),
             sealed_target: sealed.clone(),
@@ -399,6 +413,8 @@ impl WebhookRelay for MemoryStorage {
         };
         if let Some(kept) = state.webhook_deliveries.get_mut(&(key.realm, key.webhook)) {
             kept.claim = Some((now + claim.held_for, claim.token));
+            kept.cursor = cursor;
+            kept.replay_after = None;
         }
         Ok(Claimed::Webhook(claimed))
     }

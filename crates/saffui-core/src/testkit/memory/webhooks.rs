@@ -1,3 +1,4 @@
+use std::ops::RangeInclusive;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
@@ -147,6 +148,45 @@ impl WebhookStore for MemoryUnitOfWork {
             }
             _ => Enabled::Unchanged,
         }))
+    }
+
+    async fn read_replay_span(
+        &mut self,
+        webhook: Uuid,
+    ) -> Result<Option<RangeInclusive<i64>>, StorageError> {
+        let realm = self.scope.realm().as_uuid();
+        let delivery = self.working.webhook_deliveries.get(&(realm, webhook));
+        let start = delivery.map(|kept| kept.start_rank);
+        Ok(start
+            .zip(self.working.find_head(realm))
+            .map(|(start, head)| start..=head))
+    }
+
+    async fn request_replay(
+        &mut self,
+        webhook: Uuid,
+        after: i64,
+    ) -> Result<Option<String>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let webhooks = self.list_kept_webhooks();
+        let Some(kept) = webhooks.into_iter().find(|kept| kept.id == webhook) else {
+            return Ok(None);
+        };
+        let now = read_clock(&self.clock);
+        let key = (self.scope.realm().as_uuid(), webhook);
+        let Some(held) = self.working.webhook_deliveries.get_mut(&key) else {
+            return Ok(None);
+        };
+        // As the rule of the table: no replay before its start.
+        if after < held.start_rank {
+            return self.record_refusal(Err(StorageError::Failed));
+        }
+        held.replay_after = Some(after);
+        held.failures = 0;
+        held.stopped = None;
+        held.due_at = now;
+        Ok(Some(kept.host))
     }
 
     async fn list_webhooks(&mut self) -> Result<Vec<Webhook>, StorageError> {

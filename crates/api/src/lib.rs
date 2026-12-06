@@ -877,6 +877,19 @@ impl fmt::Debug for CreatedWebhook {
     }
 }
 
+/// A replay of a webhook: each event it asks for after a rank of the chain of
+/// its realm is sent to it again, in order. The rank is no earlier than where
+/// the sending to the webhook started: the event that created it or, for a
+/// webhook created before saffui could replay, the rank its sending had
+/// reached at the upgrade. It is no later than the last event of the chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WebhookReplay {
+    /// A rank of the chain, the number `chainseq` writes as text.
+    pub after: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

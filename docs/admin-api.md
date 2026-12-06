@@ -19,8 +19,8 @@ A route asks for an access token the realm issued to one of its clients
 for the client itself, never in a person's name, with the scope `admin`
 and the realm as its only audience, in the `Authorization` header
 (`Bearer`). Each route requires one capability of that client, such as
-`client:read`, but for two that require two: to create a webhook and to
-enable one take `audit:read` beside `egress:write`. The description writes
+`client:read`, but for three that require two: to create, enable or replay
+a webhook takes `audit:read` beside `egress:write`. The description writes
 them as the roles of the route's security requirement. An administrator who
 creates a client with a [back-channel logout address](#back-channel-logout)
 takes `egress:write` beside `client:write`, which the route requires. A test reads each
@@ -133,9 +133,9 @@ happens from the upgrade on.
 
 The host of its URL is no secret: it is shown in clear in the list, written
 in the audit chain, and sent to every webhook of the realm that asks for
-`webhook.created`, `webhook.deleted` or `webhook.enabled`. A token the
-receiver checks goes in the path or the query, which are sealed, never in
-the host.
+`webhook.created`, `webhook.deleted`, `webhook.enabled` or
+`webhook.replayed`. A token the receiver checks goes in the path or the
+query, which are sealed, never in the host.
 
 - `realm.created`: the realm was made, before any webhook of it.
 - `realm.settings_changed`: the settings of the realm were replaced.
@@ -189,6 +189,8 @@ the host.
 - `webhook.created`: a webhook was created.
 - `webhook.deleted`: a webhook was deleted.
 - `webhook.enabled`: a webhook that failed or was stopped was enabled.
+- `webhook.replayed`: a webhook is to be sent again what came after a rank,
+  `after`.
 
 ## What a webhook is sent
 
@@ -243,7 +245,8 @@ is for the receiver to escape as any text it is sent:
   values;
 - `relation.written` and `relation.deleted`: the identifiers of the object
   and the subject, and `relation.schema_written` the schema whole;
-- `webhook.created`, `webhook.deleted` and `webhook.enabled`: the host.
+- `webhook.created`, `webhook.deleted`, `webhook.enabled` and
+  `webhook.replayed`: the host.
 
 ### What a receiver checks
 
@@ -282,8 +285,10 @@ webhook, and its `disabled_because` says `failures`.
 
 Events are sent in the order of the chain, and none goes before one that was
 not taken: an event a receiver always refuses holds what follows it until the
-webhook stops. A receiver answers 2xx to an event it does not read, or cannot
-use, rather than an error: anything else holds the events that follow.
+webhook stops. A replay starts that order again after its rank, or from where
+it was if that is before, once what a node is sending at that moment is done.
+A receiver answers 2xx to an event it does not read, or cannot use, rather
+than an error: anything else holds the events that follow.
 
 The list of the webhooks says how each goes: `enabled`, `disabled_because`,
 `failures`, `last_status` and `next_attempt_at`. Why an attempt was not
@@ -293,13 +298,42 @@ takes tells an address that answers from one that is mute. A target a node
 cannot open, or whose realm has lost its data key, is given back and tried
 again without end: it counts as no failure and does not show in the list,
 and the journal of the node alone says it.
+
 `POST /admin/v1/realms/{realm}/webhooks/{webhook}/enable` starts a webhook
 that was stopped again, and one whose last attempts failed: it goes on from
-the event it was at, and all that came since is sent.
+the event it was at, and all that came since is sent. A replay that no
+attempt took yet waits through a stop: the webhook then goes on after its
+rank, or from where it was if that is before.
+
+`POST /admin/v1/realms/{realm}/webhooks/{webhook}/replay`, with
+`{"after": 41}`, has a webhook sent again what its receiver lost: each event
+it asks for whose `chainseq` is past 41, in the order of the chain. The
+claim after the one under way starts there, due at once unless that one
+fails: the webhook goes back to the rank, never forward, so an event it was
+not sent yet is sent all the same. A replay asked before that claim takes
+the place of one that waits. A replay asked again before the one before it
+reached the head it read starts over, and holds back what came after while
+it is asked again. What a node is sending at that moment goes on, and may
+come before the replay or, from a node that lost its claim, during it or
+after, out of its order. That attempt settles as it would: one that fails
+puts the next off, and a 410 stops the webhook again, the replay waiting
+until it is enabled. Each event comes under the `id` it had the first time,
+with a signature of the attempt, and with the same body as long as the
+public origin of the deployment did not change: a receiver that drops an
+`id` it has seen forgets first the ones it wants again. The rank is at least
+where the sending to the webhook started, the event that created it or, for
+a webhook created before saffui could replay, the rank its sending had
+reached at the upgrade, and at most the last of the chain; another is
+refused with `realm.webhook_replay_invalid`. A webhook that was stopped is
+enabled, and no attempt counts as failed but one under way. Each replay is
+written in the audit chain, with the rank. A node of the version before
+sends no replay: its relay stops at its next link to the database, and the
+replay waits for a node that does.
 
 ### What is never sent
 
-- What happened before the webhook was created, its own creation included.
+- What happened before the webhook was created, its own creation included,
+  even by a replay.
 - The `webhook.deleted` of the webhook that is deleted: what was not sent to
   it by then is not sent.
 - An event of another realm, whatever its rank.

@@ -159,6 +159,11 @@ impl<'a> Operator<'a> {
         let enabled = self.ask("POST", &format!("webhooks/{id}/enable"), "");
         assert_eq!(enabled.status, 204, "{}", enabled.body);
     }
+
+    fn replay(&self, id: &str, after: i64) -> http::Answer {
+        let wanted = json!({ "after": after }).to_string();
+        self.ask("POST", &format!("webhooks/{id}/replay"), &wanted)
+    }
 }
 
 /// SHA-256 (FIPS 180-4), by another hand than the one that signs.
@@ -672,6 +677,58 @@ fn a_webhook_that_is_gone_or_dead_is_stopped_and_one_that_is_enabled_is_sent_all
         "{}",
         verified.body
     );
+}
+
+/// What a receiver lost is sent again from a rank, each event as it was the
+/// first time, and the replay is said after them; what happened before the
+/// webhook is never sent.
+#[test]
+fn a_webhook_replayed_is_sent_again_what_came_after_the_rank_as_it_was_and_never_before() {
+    let database = database::create_database(EMBEDDED);
+    let acme = bootstrap_realm(&database, "acme");
+    let receiver = Receiver::start();
+    let node = receiver.start_node(&database);
+    let here = Operator::sign_in(&node, "acme", &acme.secret);
+    here.make_person("before");
+    let kinds = ["person.created", "webhook.replayed"];
+    let (id, secret) = here.open(&receiver.write_url("/T0KEN"), &kinds);
+    here.make_person("ada");
+    here.make_person("bob");
+    let first = [receiver.take(), receiver.take()];
+    let chain = read_chain(&database, &acme.realm);
+    let opened = chain
+        .iter()
+        .find(|(_, event)| event["kind"] == "webhook.created");
+    let start = opened.map(|(rank, _)| *rank).expect("its creation");
+
+    let refused = here.replay(&id, start - 1);
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let code = read_json(&refused.body)["code"].clone();
+    assert_eq!(code, "realm.webhook_replay_invalid");
+    receiver.take_nothing();
+    let replayed = here.replay(&id, start);
+    assert_eq!(replayed.status, 204, "{}", replayed.body);
+
+    let again = [receiver.take(), receiver.take()];
+    for (first, again) in first.iter().zip(&again) {
+        assert_eq!(again.body, first.body, "as it was");
+        let id = |request: &TakenRequest| request.read_header("webhook-id").to_owned();
+        assert_eq!(id(again), id(first));
+        verify(again, &secret);
+    }
+    let said = verify(&receiver.take(), &secret);
+    assert_eq!(said["type"], "webhook.replayed");
+    assert_eq!(
+        said["data"],
+        json!({
+            "actor": { "client_id": "operator" },
+            "after": start,
+            "host": receiver.address.to_string(),
+            "webhook_id": id,
+        })
+    );
+    receiver.take_nothing();
+    assert_eq!(node.count_journal_lines(&["T0KEN"]), 0);
 }
 
 /// Where a webhook leads is judged each time: one that was opened while a

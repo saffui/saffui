@@ -1210,6 +1210,10 @@ pub(crate) mod webhook_deliveries {
     pub(crate) const LAST_STATUS: Column = Column("last_status");
     /// text, nullable
     pub(crate) const DISABLED_BECAUSE: Column = Column("disabled_because");
+    /// bigint, nullable
+    pub(crate) const START_RANK: Column = Column("start_rank");
+    /// bigint, nullable
+    pub(crate) const REPLAY_AFTER: Column = Column("replay_after");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -1221,6 +1225,8 @@ pub(crate) mod webhook_deliveries {
         CLAIM_TOKEN,
         LAST_STATUS,
         DISABLED_BECAUSE,
+        START_RANK,
+        REPLAY_AFTER,
     ];
 }
 

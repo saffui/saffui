@@ -186,8 +186,10 @@ pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
     Ok(())
 }
 
-/// Has a webhook sent to again, from the event it was at: nothing is lost, and
-/// all that came since goes. Nothing is written of one that nothing holds.
+/// Has a webhook sent to again, from the event it was at, or after the rank of
+/// a replay no claim took yet if that is before: a stop does not forget it.
+/// Nothing is lost, and all that came since goes. Nothing is written of one
+/// that nothing holds.
 ///
 /// # Errors
 ///
@@ -212,6 +214,49 @@ pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
     Ok(())
 }
 
+/// Has a webhook sent again, in order, every event it asks for after rank
+/// `after` of the chain, from its next claim on: what its receiver lost, or
+/// all it was sent since its sending started. Its cursor goes back there and
+/// never forward, so that what was not sent yet is sent all the same. One
+/// that was stopped is enabled, its failures forgotten. Each replay is in the
+/// chain, which also has every node look at the realm again.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read the
+/// chain the webhook sends, [`ErrorCode::WebhookNotFound`],
+/// [`ErrorCode::WebhookReplayInvalid`] for a rank before where its sending
+/// started or past the last of the chain, or the storage failure.
+pub async fn replay_webhook(
+    app: &App,
+    caller: &AdminCaller,
+    webhook: Uuid,
+    after: i64,
+) -> Result<(), Failure> {
+    check_capabilities_held(&caller.client.capabilities, &[Capability::AuditRead])?;
+    let mut work = app.storage.begin(caller.scope).await?;
+    let span = work
+        .read_replay_span(webhook)
+        .await?
+        .ok_or_else(|| Failure::new(ErrorCode::WebhookNotFound))?;
+    if !span.contains(&after) {
+        return Err(Failure::new(ErrorCode::WebhookReplayInvalid));
+    }
+    let host = work
+        .request_replay(webhook, after)
+        .await?
+        .ok_or_else(|| Failure::new(ErrorCode::WebhookNotFound))?;
+    let told = json!({
+        "actor": describe_actor(caller),
+        "after": after,
+        "host": host,
+        "webhook_id": webhook.to_string(),
+    });
+    record_event(app, work.as_mut(), EventKind::WebhookReplayed, told).await?;
+    work.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -221,21 +266,25 @@ mod tests {
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use super::{create_webhook, delete_webhook, enable_webhook, list_webhooks};
+    use super::{create_webhook, delete_webhook, enable_webhook, list_webhooks, replay_webhook};
     use crate::audit::EventKind;
-    use crate::authz::admin::AdminCaller;
+    use crate::authz::admin::{AdminCaller, authorize_admin_call};
     use crate::authz::capability::Capability;
     use crate::egress::EgressRanges;
     use crate::error::ErrorCode;
-    use crate::events::webhooks::deliver::{Claimed, Settlement, WebhookClaim, WebhookRelay};
-    use crate::events::webhooks::turns::WebhookKey;
+    use crate::events::webhooks::deliver::{
+        Claimed, ClaimedWebhook, Courier, Looked, Settlement, Turn, WebhookClaim, WebhookRelay,
+    };
+    use crate::events::webhooks::turns::{Lane, WebhookKey};
     use crate::events::webhooks::{MOST_WEBHOOKS, StopReason, Webhook, WebhookTarget};
     use crate::oidc::scenario::Scenario;
     use crate::ports::crypto::SealPlace;
     use crate::ports::random::{Random, RandomUnavailable};
     use crate::secret::Secret;
     use crate::settings::{AddressRange, PublicOrigin};
+    use crate::testkit::delivery::RecordingCaller;
     use crate::testkit::drive::complete;
+    use crate::testkit::fixtures::{create_administrator, create_realm};
 
     const URL: &str =
         "https://Hooks.saffui.github.io:8443/in/T0KEN-of-the-path?key=T0KEN-of-the-query";
@@ -882,5 +931,258 @@ mod tests {
         assert_eq!(list(&scenario), [older, newer]);
 
         assert_eq!(scenario.storage.count_snapshots(), snapshots + 1);
+    }
+
+    fn replay(
+        scenario: &Scenario,
+        caller: &AdminCaller,
+        webhook: Uuid,
+        after: i64,
+    ) -> Result<(), ErrorCode> {
+        let replayed = replay_webhook(&scenario.app, caller, webhook, after);
+        complete(replayed).map_err(|failure| failure.code)
+    }
+
+    /// The rank of the last event a webhook was sent, or that opened it.
+    fn read_cursor(scenario: &Scenario, webhook: Uuid) -> i64 {
+        let delivery = scenario.storage.read_delivery(webhook);
+        delivery.expect("a delivery").cursor
+    }
+
+    fn read_head(scenario: &Scenario) -> i64 {
+        let head = scenario.storage.read_head(scenario.scope.realm().as_uuid());
+        head.expect("a chain")
+    }
+
+    /// Claims a webhook that is due, as a node does.
+    fn claim(scenario: &Scenario, webhook: Uuid) -> ClaimedWebhook {
+        let claim = WebhookClaim {
+            key: WebhookKey {
+                tenant: scenario.scope.tenant().as_uuid(),
+                realm: scenario.scope.realm().as_uuid(),
+                webhook,
+            },
+            token: Uuid::from_u128(8),
+            held_for: time::Duration::minutes(1),
+        };
+        match complete(scenario.storage.claim_webhook(&claim)) {
+            Ok(Claimed::Webhook(claimed)) => claimed,
+            other => panic!("a webhook that is due: {other:?}"),
+        }
+    }
+
+    /// Writes that a person was made, under a name.
+    fn make_person(scenario: &Scenario, name: &str) {
+        complete(async {
+            let mut work = scenario.app.storage.begin(scenario.scope).await?;
+            let told = json!({ "username": name });
+            crate::audit::append::record_event(
+                &scenario.app,
+                work.as_mut(),
+                EventKind::PersonCreated,
+                told,
+            )
+            .await?;
+            work.commit().await?;
+            Ok::<(), crate::error::Failure>(())
+        })
+        .expect("an event");
+    }
+
+    #[test]
+    fn a_webhook_is_replayed_from_a_rank_and_the_chain_says_by_whom_and_from_where() {
+        let (scenario, operator) = start();
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        let start = read_cursor(&scenario, webhook.id);
+        make_person(&scenario, "ada");
+        let claimed = claim(&scenario, webhook.id);
+        let taken = Settlement::Taken {
+            cursor: claimed.head,
+            status: 204,
+            held_for: None,
+        };
+        let settled = complete(scenario.storage.settle_webhook(&claimed, taken));
+        assert!(settled.is_ok(), "{settled:?}");
+        let sent = read_cursor(&scenario, webhook.id);
+        assert!(sent > start, "an event taken");
+        fail(&scenario, webhook.id, true);
+        let events = read_events(&scenario).len();
+
+        assert_eq!(replay(&scenario, &operator, webhook.id, start), Ok(()));
+
+        let row = scenario.storage.read_delivery(webhook.id);
+        let row = row.expect("a delivery");
+        let asked = (row.cursor, row.failures, row.stopped, row.token);
+        assert_eq!(asked, (sent, 0, None, None), "enabled, and nothing moved");
+        assert_eq!(row.replay_after, Some(start), "for the next claim");
+        let written = read_events(&scenario);
+        assert_eq!(written.len(), events + 1);
+        let said = written.last().expect("an event");
+        assert_eq!(said["kind"], "webhook.replayed");
+        assert_eq!(
+            said["payload"],
+            json!({
+                "actor": { "client_id": "operator" },
+                "after": start,
+                "host": "hooks.saffui.github.io:8443",
+                "webhook_id": webhook.id.to_string(),
+            })
+        );
+        // Each is said, whatever it changes.
+        assert_eq!(replay(&scenario, &operator, webhook.id, start), Ok(()));
+        assert_eq!(read_events(&scenario).len(), events + 2);
+    }
+
+    /// What happened before it was opened is never sent to it, a rank the
+    /// chain has not reached yet is no rank, and a replay moves no cursor
+    /// forward: the event that failed is sent all the same.
+    #[test]
+    fn a_replay_from_before_its_webhook_or_past_the_chain_is_refused_and_writes_nothing() {
+        let (scenario, operator) = start();
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        let start = read_cursor(&scenario, webhook.id);
+        fail(&scenario, webhook.id, false);
+        let head = read_head(&scenario);
+        let before = scenario.storage.read_delivery(webhook.id);
+        let events = read_events(&scenario).len();
+
+        for after in [start - 1, head + 1, 0, -1, i64::MIN, i64::MAX] {
+            assert_eq!(
+                replay(&scenario, &operator, webhook.id, after),
+                Err(ErrorCode::WebhookReplayInvalid),
+                "{after}"
+            );
+        }
+
+        assert_eq!(scenario.storage.read_delivery(webhook.id), before);
+        assert_eq!(read_events(&scenario).len(), events);
+        for after in [head, start] {
+            assert_eq!(replay(&scenario, &operator, webhook.id, after), Ok(()));
+            let claimed = claim(&scenario, webhook.id);
+            assert_eq!(claimed.cursor, start, "{after}");
+            let returned = complete(
+                scenario
+                    .storage
+                    .settle_webhook(&claimed, Settlement::Returned),
+            );
+            assert!(returned.is_ok(), "{after}: {returned:?}");
+        }
+    }
+
+    /// It sends the chain again: whoever may not read it replays none, and a
+    /// webhook of another realm is none.
+    #[test]
+    fn a_webhook_is_replayed_by_whoever_reads_the_chain_in_its_realm() {
+        let (scenario, operator) = start();
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        let start = read_cursor(&scenario, webhook.id);
+        let blind = AdminCaller {
+            client: crate::clients::Client {
+                capabilities: vec![Capability::EgressWrite],
+                ..operator.client.clone()
+            },
+            ..operator.clone()
+        };
+        let capabilities = [Capability::EgressWrite, Capability::AuditRead];
+        let globex = complete(create_realm(&scenario.app, "globex"));
+        let stranger = complete(async {
+            let app = &scenario.app;
+            let token = create_administrator(app, "globex", globex, "operator", &capabilities);
+            let token = token.await;
+            authorize_admin_call(app, "globex", Some(&token), Capability::EgressWrite).await
+        })
+        .expect("an administrator of another realm");
+
+        for after in [start, -1] {
+            for id in [webhook.id, Uuid::nil()] {
+                let refused = replay(&scenario, &blind, id, after);
+                assert_eq!(refused, Err(ErrorCode::CapabilityMissing), "{after}");
+            }
+            for (caller, id) in [(&operator, Uuid::nil()), (&stranger, webhook.id)] {
+                let refused = replay(&scenario, caller, id, after);
+                assert_eq!(refused, Err(ErrorCode::WebhookNotFound), "{after}");
+            }
+        }
+
+        assert!(
+            read_events(&scenario)
+                .iter()
+                .all(|event| event["kind"] != "webhook.replayed")
+        );
+        assert_eq!(replay(&scenario, &operator, webhook.id, start), Ok(()));
+    }
+
+    #[test]
+    fn a_webhook_is_replayed_with_its_event_and_never_without_it() {
+        let (scenario, operator) = start();
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        let start = read_cursor(&scenario, webhook.id);
+        fail(&scenario, webhook.id, true);
+        let stopped = scenario.storage.read_delivery(webhook.id);
+        scenario
+            .storage
+            .refuse_commits_recording(EventKind::WebhookReplayed);
+
+        assert_eq!(
+            replay(&scenario, &operator, webhook.id, start),
+            Err(ErrorCode::StorageUnavailable)
+        );
+
+        assert_eq!(scenario.storage.read_delivery(webhook.id), stopped);
+    }
+
+    /// What the receiver lost is sent as it was the first time: the same
+    /// events in the same order, each under its identifier and with its body.
+    /// A node that found the realm clean looks at it again.
+    #[test]
+    fn a_webhook_replayed_is_sent_again_each_event_it_asks_for_after_the_rank_as_it_was() {
+        let (scenario, operator) = start();
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        let start = read_cursor(&scenario, webhook.id);
+        let caller = Arc::new(RecordingCaller::default());
+        let courier = Courier::new(
+            scenario.app.clone(),
+            scenario.storage.clone(),
+            caller.clone(),
+        );
+        let go_round = || {
+            assert_eq!(complete(courier.look(None)), Ok(Looked::Round));
+            let stopping = std::sync::atomic::AtomicBool::new(false);
+            while complete(courier.send_next(Lane::Any, &stopping)) != Ok(Turn::Nothing) {}
+            caller.take_posted()
+        };
+        make_person(&scenario, "ada");
+        make_person(&scenario, "bob");
+        let first = go_round();
+        assert_eq!(first.len(), 2);
+        for _ in 0..2 {
+            assert!(go_round().is_empty(), "clean, and kept so");
+        }
+        let id = |request: &crate::ports::delivery::WebhookRequest| {
+            let found = request
+                .headers
+                .iter()
+                .find(|(name, _)| *name == "webhook-id");
+            found.map(|(_, value)| value.clone())
+        };
+        let rank = |request: &crate::ports::delivery::WebhookRequest| {
+            let body: Value = serde_json::from_slice(&request.body).expect("JSON");
+            body["chainseq"].as_str().expect("a rank").parse::<i64>()
+        };
+
+        assert_eq!(replay(&scenario, &operator, webhook.id, start), Ok(()));
+
+        let again = go_round();
+        assert_eq!(again.len(), 2);
+        for (first, again) in first.iter().zip(&again) {
+            assert_eq!(first.body, again.body);
+            assert_eq!(id(first), id(again));
+        }
+        assert!(go_round().is_empty(), "once");
+        let ada = rank(&first[0]).expect("a rank");
+        assert_eq!(replay(&scenario, &operator, webhook.id, ada), Ok(()));
+        let after_ada = go_round();
+        assert_eq!(after_ada.len(), 1);
+        assert_eq!(after_ada[0].body, first[1].body, "bob alone");
     }
 }

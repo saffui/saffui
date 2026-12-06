@@ -56,6 +56,7 @@ pub enum ErrorCode {
     WebhookAddressRefused = 135,
     WebhookLimitReached = 136,
     WebhookNotFound = 137,
+    WebhookReplayInvalid = 138,
     UsernameInvalid = 200,
     UsernameTaken = 201,
     EmailInvalid = 202,
@@ -153,7 +154,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 117] = [
+    pub const ALL: [Self; 118] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -271,6 +272,7 @@ impl ErrorCode {
         Self::WebhookLimitReached,
         Self::WebhookNotFound,
         Self::SecondFactorNowRequired,
+        Self::WebhookReplayInvalid,
     ];
 
     #[must_use]
@@ -391,6 +393,7 @@ impl ErrorCode {
             | Self::RealmSettingsInvalid
             | Self::WebhookInvalid
             | Self::WebhookAddressRefused
+            | Self::WebhookReplayInvalid
             | Self::ClientMetadataInvalid
             | Self::SoftwareStatementRefused
             | Self::ResponseTypesInvalid
@@ -432,6 +435,7 @@ impl ErrorCode {
             Self::WebhookAddressRefused => "realm.webhook_address_refused",
             Self::WebhookLimitReached => "realm.webhook_limit_reached",
             Self::WebhookNotFound => "realm.webhook_not_found",
+            Self::WebhookReplayInvalid => "realm.webhook_replay_invalid",
             Self::UsernameInvalid => "user.username_invalid",
             Self::UsernameTaken => "user.username_taken",
             Self::EmailInvalid => "user.email_invalid",
@@ -747,6 +751,9 @@ impl ErrorCode {
                 "The realm holds as many webhooks as it may: one must be deleted first."
             }
             Self::WebhookNotFound => "No such webhook.",
+            Self::WebhookReplayInvalid => {
+                "A replay starts no earlier than where the sending to the webhook started, and no later than the last event of the chain."
+            }
         }
     }
 }
@@ -975,6 +982,7 @@ mod tests {
         WebhookLimitReached => 114,
         WebhookNotFound => 115,
         SecondFactorNowRequired => 116,
+        WebhookReplayInvalid => 117,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

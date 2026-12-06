@@ -893,6 +893,13 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
             "0080_confirmed_authenticators",
             &["totp_authenticators_confirmed"],
         ),
+        (
+            "0083_webhook_replay",
+            &[
+                "webhook_deliveries_start_kept",
+                "webhook_deliveries_replay_after_start",
+            ],
+        ),
     ] {
         let set_at = EMBEDDED
             .iter()

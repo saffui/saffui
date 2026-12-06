@@ -56,7 +56,9 @@ const FIND_HEADS: &str = "
 /// one moved and still behind is told, and its claim goes on window after
 /// window. Each whose window holds none moves to the end of it, unless it was
 /// taken or moved meanwhile, the rows locked in the order of their webhook.
-/// Each row is told as it is after; none of a realm that is not enabled.
+/// What a window adds is bounded by the head before it is added. Each row is
+/// told as it is after, with the replay that waits for it; none of a realm
+/// that is not enabled.
 const EXAMINE: &str = "
     WITH realm AS (
         SELECT head.seq AS head FROM public.audit_chain_heads AS head
@@ -68,6 +70,7 @@ const EXAMINE: &str = "
             delivery.due_at <= now() AS due, delivery.claim_token IS NOT NULL AS claimed,
             coalesce(delivery.claimed_until > now(), false) AS held,
             delivery.disabled_because IS NOT NULL AS stopped,
+            delivery.replay_after,
             count(*) FILTER (WHERE delivery.claim_token IS NULL
                 AND delivery.disabled_because IS NULL AND delivery.cursor < realm.head) OVER ()
                 AS behind,
@@ -77,9 +80,11 @@ const EXAMINE: &str = "
           AND webhook.tenant_id = $1 AND webhook.realm_id = $2
           AND webhook.webhook_id = delivery.webhook_id
     ), windowed AS (
-        SELECT delivery.*, least(
-            delivery.cursor + greatest($3 / greatest(delivery.behind, 1), 1), delivery.head
-        ) AS window_end
+        SELECT delivery.*, CASE WHEN delivery.cursor < delivery.head
+            THEN delivery.cursor + least(
+                greatest($3 / greatest(delivery.behind, 1), 1), delivery.head - delivery.cursor)
+            ELSE delivery.head
+        END AS window_end
         FROM delivery
     ), judged AS (
         SELECT windowed.*,
@@ -104,15 +109,19 @@ const EXAMINE: &str = "
     )
     SELECT judged.webhook_id, coalesce(moved.cursor, judged.cursor), moved.cursor IS NOT NULL,
         judged.head, judged.failures, judged.due_at, judged.due, judged.claimed, judged.held,
-        judged.stopped, judged.asks
+        judged.stopped, judged.asks, judged.replay_after
     FROM judged LEFT JOIN moved ON moved.webhook_id = judged.webhook_id";
 
-/// Takes a webhook that is due, by its key. Of two that take it at once the
-/// second waits for the first, and its row is asked again: it finds none. The
-/// head is the one this statement sees: every rank up to it committed.
+/// Takes a webhook that is due, by its key. A row another transaction holds,
+/// the claim of another node or a change an administrator has not committed,
+/// is passed over at once and taken at a later pass: the link, which every
+/// realm shares, waits for none. The head is the one this statement sees:
+/// every rank up to it committed. A replay that waits is taken with it: the
+/// cursor goes back to it, never forward, and it is forgotten.
 const CLAIM: &str = "
     UPDATE public.webhook_deliveries AS delivery
-    SET claimed_until = now() + make_interval(secs => $5), claim_token = $4
+    SET claimed_until = now() + make_interval(secs => $5), claim_token = $4,
+        cursor = least(delivery.cursor, delivery.replay_after), replay_after = NULL
     FROM public.audit_chain_heads AS head, public.webhooks AS webhook, public.realms AS realm
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
       AND head.tenant_id = $1 AND head.realm_id = $2
@@ -120,7 +129,11 @@ const CLAIM: &str = "
       AND realm.tenant_id = $1 AND realm.realm_id = $2 AND realm.enabled
       AND delivery.disabled_because IS NULL AND delivery.due_at <= now()
       AND (delivery.claimed_until IS NULL OR delivery.claimed_until <= now())
-      AND delivery.cursor < head.seq
+      AND (delivery.cursor < head.seq OR delivery.replay_after IS NOT NULL)
+      AND delivery.webhook_id = (
+          SELECT free.webhook_id FROM public.webhook_deliveries AS free
+          WHERE free.tenant_id = $1 AND free.realm_id = $2 AND free.webhook_id = $3
+          FOR NO KEY UPDATE SKIP LOCKED)
     RETURNING delivery.cursor, head.seq, realm.name, webhook.sealed_target, webhook.kinds";
 
 /// An envelope longer than any the product writes is told by its length, and
@@ -271,6 +284,8 @@ struct Looked {
     due: bool,
     hold: Hold,
     asks: bool,
+    /// The rank a replay waits to go back to.
+    replay_after: Option<i64>,
 }
 
 fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
@@ -291,13 +306,14 @@ fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
         due: row.try_get(6)?,
         hold,
         asks: row.try_get(10)?,
+        replay_after: row.try_get(11)?,
     })
 }
 
 /// What a look at a realm found: those held by nobody that have an event to
-/// send or were just moved and are still behind, and those whose claim ran
-/// out, when they are due; and whether every one that is not stopped is at
-/// the head and held by nobody.
+/// send, were just moved and are still behind, or have a replay waiting, and
+/// those whose claim ran out, when they are due; and whether every one that is
+/// not stopped is at the head, held by nobody and has no replay waiting.
 fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
     let Some(head) = rows.first().map(|row| row.head) else {
         return Examined::default();
@@ -306,11 +322,11 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
         let to_send = match row.hold {
             Hold::Stopped | Hold::Held => false,
             // Moved and still behind: its claim goes on, window after window.
-            Hold::Free => row.asks || row.moved,
+            Hold::Free => row.asks || row.moved || row.replay_after.is_some(),
             // A claim takes it again, and moves past what is not asked for.
             Hold::RanOut => true,
         };
-        to_send && row.cursor < head && row.due
+        to_send && (row.cursor < head || row.replay_after.is_some()) && row.due
     });
     let mut due: Vec<DueWebhook> = due
         .map(|row| DueWebhook {
@@ -324,9 +340,10 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
         })
         .collect();
     due.sort_unstable_by_key(|due| due.key);
-    let clean = rows
-        .iter()
-        .all(|row| row.hold == Hold::Stopped || (row.hold == Hold::Free && row.cursor == head));
+    let clean = rows.iter().all(|row| {
+        let free = row.hold == Hold::Free && row.replay_after.is_none();
+        row.hold == Hold::Stopped || (free && row.cursor == head)
+    });
     let moved = rows.iter().filter(|row| row.moved).count();
     Examined {
         head: Some(head),
@@ -527,8 +544,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        CLAIM, ENVELOPE_MAX_BYTES, EXAMINE, FIND_HEADS, PUT_OFF, READ_EVENTS, RETURN, SKIP,
-        TAKE_AND_HOLD, TAKE_AND_LET_GO, WINDOW_RANKS,
+        CLAIM, ENVELOPE_MAX_BYTES, EXAMINE, FIND_HEADS, PUT_OFF, PgWebhookRelay, READ_EVENTS,
+        RETURN, RealmKey, SKIP, TAKE_AND_HOLD, TAKE_AND_LET_GO, WINDOW_RANKS, WebhookRelay,
     };
 
     fn read(statement: &str) -> String {
@@ -560,7 +577,7 @@ mod tests {
             assert!(statement.ends_with(key), "{statement}");
         }
         let claim = read(CLAIM);
-        for table in ["head", "webhook", "realm", "delivery"] {
+        for table in ["head", "webhook", "realm", "delivery", "free"] {
             let named = format!("{table}.tenant_id = $1 AND {table}.realm_id = $2");
             assert!(claim.contains(&named), "{table}: {claim}");
         }
@@ -619,8 +636,9 @@ mod tests {
                                        kinds, created_by)
                      SELECT tenant_id, realm_id, gen_random_uuid(), n, 'h', '', '{{a.b}}', 'o'
                      FROM realms, generate_series(1, 20) AS n;
-                 INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor)
-                     SELECT tenant_id, realm_id, webhook_id, 10000 FROM webhooks;
+                 INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor,
+                                                 start_rank)
+                     SELECT tenant_id, realm_id, webhook_id, 10000, 0 FROM webhooks;
                  INSERT INTO audit_events (tenant_id, realm_id, seq, prev_hash, hash, envelope)
                      SELECT tenant_id, realm_id, n, '', '', convert_to(
                          '{{\"id\":\"00000000-0000-0000-0000-000000000000\",\"kind\":\"token.issued\",'
@@ -753,8 +771,9 @@ mod tests {
                      SELECT tenant_id, realm_id, gen_random_uuid(), n, 'h', '',
                          '{{person.created}}', 'o'
                      FROM realms, generate_series(1, {count}) AS n;
-                 INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor)
-                     SELECT tenant_id, realm_id, webhook_id, (ARRAY[{cursors}])[place]
+                 INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor,
+                                                 start_rank)
+                     SELECT tenant_id, realm_id, webhook_id, (ARRAY[{cursors}])[place], 0
                      FROM webhooks;
                  INSERT INTO audit_events (tenant_id, realm_id, seq, prev_hash, hash, envelope)
                      SELECT tenant_id, realm_id, n, '', '', convert_to(
@@ -949,6 +968,39 @@ mod tests {
         );
         let read = count_events_a_look_reads(10_001, &[1, 1, 1, 10_001], &change).await;
         assert!(read < 1.0, "{read}");
+    }
+
+    /// The rules of the table let a hand write a cursor at the last rank a
+    /// bigint holds, or a head there: a look at its realm adds nothing to a
+    /// cursor that overflows, whether it is past the head or just behind it.
+    #[tokio::test]
+    async fn a_look_at_a_cursor_at_the_last_rank_there_is_fails_nothing() {
+        let to_the_last = "UPDATE audit_chain_heads SET seq = 9223372036854775807";
+        for (cursor, change, head, moved) in [
+            (i64::MAX, "SELECT 1", 10, 0),
+            (i64::MAX - 5, to_the_last, i64::MAX, 1),
+        ] {
+            let database = fill_realm(10, &[cursor], change).await;
+            let plan = database.plan("saffui_relay");
+            let relay = PgWebhookRelay::new(plan.clone(), Duration::from_secs(15));
+            let realm = RealmKey {
+                tenant: TENANT.parse().expect("a tenant"),
+                realm: REALM.parse().expect("a realm"),
+            };
+
+            let examined = relay.examine_realm(realm).await;
+
+            let examined = examined.expect("a look");
+            let told = (examined.head, examined.due.len(), examined.moved);
+            assert_eq!(told, (Some(head), 0, moved), "{cursor}");
+            let observer = plan.connect_directly().await.expect("a connection");
+            let after: i64 = observer
+                .query_one("SELECT cursor FROM public.webhook_deliveries", &[])
+                .await
+                .expect("a delivery")
+                .get(0);
+            assert_eq!(after, cursor.max(head), "{cursor}: as far as the head");
+        }
     }
 
     /// A look goes down the key of the deliveries from a realm to the next,

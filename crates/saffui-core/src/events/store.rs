@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -41,8 +43,25 @@ pub trait WebhookStore {
     async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<(), StorageError>;
 
     /// Forgets what failed at a webhook and what stopped it, and makes it due
-    /// at once, from the event it was at. `None` when there is no such one.
+    /// at once, from the event it was at or a replay that waits. `None` when
+    /// there is no such one.
     async fn enable_webhook(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError>;
+
+    /// Where a replay of a webhook of the realm may start: from where its
+    /// sending started to the head of the chain. `None` when there is none.
+    async fn read_replay_span(
+        &mut self,
+        webhook: Uuid,
+    ) -> Result<Option<RangeInclusive<i64>>, StorageError>;
+
+    /// Asks the next claim to move the cursor of a webhook back to `after`,
+    /// never forward, in place of a replay that waits, and enables it at once.
+    /// Refuses a rank before its start. Answers its host, `None` for none.
+    async fn request_replay(
+        &mut self,
+        webhook: Uuid,
+        after: i64,
+    ) -> Result<Option<String>, StorageError>;
 
     /// Every webhook of the realm, the oldest first, then by identifier.
     async fn list_webhooks(&mut self) -> Result<Vec<Webhook>, StorageError>;

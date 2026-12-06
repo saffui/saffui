@@ -3356,11 +3356,11 @@
         }
       ],
       "post": {
-        "description": "Has a webhook that was stopped, or whose last attempts failed, sent to again at once, from the event it was at: nothing is lost. It requires `audit:read` beside `egress:write`, as its creation does.",
+        "description": "Has a webhook that was stopped, or whose last attempts failed, sent to again at once, from the event it was at, or after the rank of a replay no attempt took yet if that is before: nothing is lost. It requires `audit:read` beside `egress:write`, as its creation does.",
         "operationId": "enable_webhook",
         "responses": {
           "204": {
-            "description": "The webhook is enabled, and no attempt counts as failed."
+            "description": "The webhook is enabled, and no attempt counts as failed but one under way."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -3370,6 +3370,76 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "egress:write",
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/admin/v1/realms/{realm}/webhooks/{webhook}/replay": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "webhook",
+          "in": "path",
+          "description": "The identifier of a webhook.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "description": "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on: never one from before its sending started, and none it was not sent yet is passed over. A webhook that was stopped is enabled, and no attempt counts as failed but one under way. It requires `audit:read` beside `egress:write`, as its creation does.",
+        "operationId": "replay_webhook",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookReplay"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The replay is asked for: the claim after the one under way, due at once unless that one fails, starts after the rank, or from where it was if that is before."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/ContentTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
           },
           "default": {
             "$ref": "#/components/responses/AnyOtherRefusal"
@@ -4900,6 +4970,21 @@
             "type": "string"
           }
         }
+      },
+      "WebhookReplay": {
+        "type": "object",
+        "description": "A replay of a webhook: each event it asks for after a rank of the chain of\nits realm is sent to it again, in order. The rank is no earlier than where\nthe sending to the webhook started: the event that created it or, for a\nwebhook created before saffui could replay, the rank its sending had\nreached at the upgrade. It is no later than the last event of the chain.",
+        "required": [
+          "after"
+        ],
+        "properties": {
+          "after": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A rank of the chain, the number `chainseq` writes as text."
+          }
+        },
+        "additionalProperties": false
       },
       "WebhookView": {
         "type": "object",

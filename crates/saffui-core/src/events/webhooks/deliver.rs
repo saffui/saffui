@@ -11,9 +11,11 @@
 //! stopped.
 //!
 //! The token is the whole safety: whoever no longer holds it settles nothing,
-//! so that a cursor never goes back, and never past what was taken. What a
+//! so that no settlement moves a cursor back, nor past what was taken. What a
 //! claim is held for bounds duplicates alone. Both are judged by the clock of
-//! the storage, as whether a webhook is due.
+//! the storage, as whether a webhook is due. A replay an administrator asks
+//! for waits for the next claim, which moves the cursor back to it and never
+//! forward: the claim at hand goes on as it was.
 //!
 //! The head a claim read is never gone past: every rank up to it is there,
 //! and one after it may not be yet.
@@ -120,11 +122,12 @@ pub struct Examined {
     /// The head it was looked at by: none for a realm that is not enabled,
     /// is gone, or has no webhook any more.
     pub head: Option<i64>,
-    /// Whether every webhook of it that is not stopped is at that head, and
-    /// held by nobody.
+    /// Whether every webhook of it that is not stopped is at that head, held
+    /// by nobody, and has no replay waiting.
     pub clean: bool,
-    /// Those held by nobody that have an event to send or were just moved and
-    /// are still behind, and those whose claim ran out, when they are due.
+    /// Those held by nobody that have an event to send, were just moved and
+    /// are still behind, or have a replay waiting, and those whose claim ran
+    /// out, when they are due.
     pub due: Vec<DueWebhook>,
     /// How many were moved past what none of them asks for.
     pub moved: u32,
@@ -189,12 +192,15 @@ pub trait WebhookRelay: Send + Sync {
     /// nobody, not stopped and behind the head share a budget of ranks, each a
     /// window of its own: one whose window holds no event it asks for is moved
     /// to the end of it, and keeps when it is due and what failed. Told are
-    /// those held by nobody that have an event to send or were just moved and
-    /// are still behind, and those whose claim ran out, when they are due: a
-    /// claim takes each, and goes on window after window.
+    /// those held by nobody that have an event to send, were just moved and
+    /// are still behind, or have a replay waiting, even at the head, and those
+    /// whose claim ran out, when they are due: a claim takes each, and goes
+    /// on window after window.
     async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError>;
 
-    /// Claims a webhook that is due. One operation: no two claims hold one.
+    /// Claims a webhook that is due, behind the head or with a replay
+    /// waiting, and takes that replay: the cursor goes back to it, never
+    /// forward. One operation: no two claims hold one.
     async fn claim_webhook(&self, claim: &WebhookClaim) -> Result<Claimed, StorageError>;
 
     /// The events of its realm a claimed webhook asks for, after its cursor

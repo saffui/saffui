@@ -613,6 +613,26 @@ pub(crate) mod initial_access_tokens {
     ];
 }
 
+pub(crate) mod key_enrollments {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "key_enrollments",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const PERSON_ID: Column = Column("person_id");
+    /// bytea
+    pub(crate) const STATE: Column = Column("state");
+    /// timestamp with time zone
+    pub(crate) const EXPIRES_AT: Column = Column("expires_at");
+    /// uuid
+    pub(crate) const SESSION_ID: Column = Column("session_id");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[PERSON_ID, STATE, EXPIRES_AT, SESSION_ID];
+}
+
 pub(crate) mod known_browsers {
     use super::{Column, ScopeKeys, Table};
 
@@ -990,24 +1010,6 @@ pub(crate) mod roles {
     pub(crate) const ALL: &[Column] = &[ROLE_ID, CLIENT_ID, NAME, DESCRIPTION, CREATED_AT];
 }
 
-pub(crate) mod security_key_enrollments {
-    use super::{Column, ScopeKeys, Table};
-
-    pub(crate) const TABLE: Table = Table {
-        name: "security_key_enrollments",
-        keys: ScopeKeys::TenantAndRealm,
-    };
-    /// uuid
-    pub(crate) const PERSON_ID: Column = Column("person_id");
-    /// bytea
-    pub(crate) const STATE: Column = Column("state");
-    /// timestamp with time zone
-    pub(crate) const EXPIRES_AT: Column = Column("expires_at");
-
-    /// In the order the table declares them.
-    pub(crate) const ALL: &[Column] = &[PERSON_ID, STATE, EXPIRES_AT];
-}
-
 pub(crate) mod security_keys {
     use super::{Column, ScopeKeys, Table};
 
@@ -1165,6 +1167,26 @@ pub(crate) mod totp_authenticators {
     ];
 }
 
+pub(crate) mod totp_enrollments {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "totp_enrollments",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const SESSION_ID: Column = Column("session_id");
+    /// uuid
+    pub(crate) const PERSON_ID: Column = Column("person_id");
+    /// bytea
+    pub(crate) const SEALED_SECRET: Column = Column("sealed_secret");
+    /// timestamp with time zone
+    pub(crate) const CREATED_AT: Column = Column("created_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[SESSION_ID, PERSON_ID, SEALED_SECRET, CREATED_AT];
+}
+
 pub(crate) mod webhook_deliveries {
     use super::{Column, ScopeKeys, Table};
 
@@ -1256,6 +1278,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (group_roles::TABLE, group_roles::ALL),
     (groups::TABLE, groups::ALL),
     (initial_access_tokens::TABLE, initial_access_tokens::ALL),
+    (key_enrollments::TABLE, key_enrollments::ALL),
     (known_browsers::TABLE, known_browsers::ALL),
     (login_failures::TABLE, login_failures::ALL),
     (outbox_messages::TABLE, outbox_messages::ALL),
@@ -1271,16 +1294,13 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (relation_schemas::TABLE, relation_schemas::ALL),
     (relation_tuples::TABLE, relation_tuples::ALL),
     (roles::TABLE, roles::ALL),
-    (
-        security_key_enrollments::TABLE,
-        security_key_enrollments::ALL,
-    ),
     (security_keys::TABLE, security_keys::ALL),
     (session_clients::TABLE, session_clients::ALL),
     (sessions::TABLE, sessions::ALL),
     (signing_keys::TABLE, signing_keys::ALL),
     (tenants::TABLE, tenants::ALL),
     (totp_authenticators::TABLE, totp_authenticators::ALL),
+    (totp_enrollments::TABLE, totp_enrollments::ALL),
     (webhook_deliveries::TABLE, webhook_deliveries::ALL),
     (webhooks::TABLE, webhooks::ALL),
 ];

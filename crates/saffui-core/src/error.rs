@@ -122,6 +122,7 @@ pub enum ErrorCode {
     SecurityKeysNotServed = 411,
     ConsentNotFound = 412,
     ConsentPageOutdated = 413,
+    SecondFactorNowRequired = 414,
     TokenInvalid = 500,
     GrantInvalid = 501,
     TokenScopeInsufficient = 502,
@@ -152,7 +153,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 116] = [
+    pub const ALL: [Self; 117] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -269,6 +270,7 @@ impl ErrorCode {
         Self::WebhookAddressRefused,
         Self::WebhookLimitReached,
         Self::WebhookNotFound,
+        Self::SecondFactorNowRequired,
     ];
 
     #[must_use]
@@ -340,6 +342,7 @@ impl ErrorCode {
             | Self::AdminAuthenticationFailed
             | Self::SignInFailed
             | Self::SessionRequired
+            | Self::SecondFactorNowRequired
             | Self::CodeRejected
             | Self::EmailCodeRejected
             | Self::RegistrationTokenInvalid
@@ -490,6 +493,7 @@ impl ErrorCode {
             Self::SecurityKeysNotServed => "auth.security_keys_not_served",
             Self::ConsentNotFound => "auth.consent_not_found",
             Self::ConsentPageOutdated => "auth.consent_page_outdated",
+            Self::SecondFactorNowRequired => "auth.second_factor_now_required",
             Self::SecurityKeyNotFound => "user.security_key_not_found",
             Self::AttributesInvalid => "user.attributes_invalid",
             Self::EmailMissing => "user.email_missing",
@@ -571,6 +575,9 @@ impl ErrorCode {
             Self::CodeRejected => "The code is wrong, or was already used.",
             Self::SecondFactorProofRequired => {
                 "Sign in again with your second factor before you change it."
+            }
+            Self::SecondFactorNowRequired => {
+                "A second factor was just set up for this account. Give your password again, then the second factor."
             }
             Self::AuthenticatorNotFound => "This person has no authenticator application.",
             Self::KeyRejected => "The security key was not accepted.",
@@ -967,6 +974,7 @@ mod tests {
         WebhookAddressRefused => 113,
         WebhookLimitReached => 114,
         WebhookNotFound => 115,
+        SecondFactorNowRequired => 116,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

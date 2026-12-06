@@ -4,17 +4,17 @@
 use std::net::IpAddr;
 
 use serde_json::json;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::device::DeviceMark;
 use super::session::{
-    AuthenticationMethod, Ending, Session, SessionKind, SessionTicket, Signing,
+    AuthenticationMethod, Ending, Session, SessionKind, SessionState, SessionTicket, Signing,
     announce_ended_browser_sessions, proves_second_factor, read_proven_session,
 };
 use super::steps::password::verify_password;
-use super::steps::totp::{accept_first_code, read_secret_place};
-use super::store::{SecurityKey, TotpAuthenticator};
+use super::steps::totp::{judge_first_code, read_secret_place};
+use super::store::{EndedOrHeld, PendingTotp, SecurityKey, TotpConfirmation, TotpStanding};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
@@ -32,7 +32,7 @@ use crate::tenancy::{RealmName, RealmScope};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnrollmentState {
     NotEnrolled,
-    /// A secret was shown and no code confirmed it yet.
+    /// A secret was shown to this session and no code confirmed it yet.
     Pending,
     Enrolled,
 }
@@ -87,16 +87,19 @@ pub async fn describe_enrollment(
     ticket: Option<&SessionTicket>,
 ) -> Result<EnrollmentState, Failure> {
     let mut found = require_signed_in_person(app, realm, ticket).await?;
-    Ok(match found.work.read_totp(found.person.id).await? {
-        None => EnrollmentState::NotEnrolled,
-        Some(known) if known.confirmed_at.is_none() => EnrollmentState::Pending,
-        Some(_) => EnrollmentState::Enrolled,
+    let (person, session) = (found.person.id, found.session.id);
+    let standing = found.work.read_totp_standing(person, session).await?;
+    Ok(match standing {
+        TotpStanding { enrolled: true, .. } => EnrollmentState::Enrolled,
+        TotpStanding { pending: true, .. } => EnrollmentState::Pending,
+        TotpStanding { .. } => EnrollmentState::NotEnrolled,
     })
 }
 
 /// Makes a secret for the signed-in person and returns what their
-/// application enrolls it from. The secret is shown this once. It serves
-/// for nothing until a code confirms it.
+/// application enrolls it from. The secret is shown this once, to this
+/// session, in place of the one it was shown before: it serves for nothing
+/// until a code confirms it from this session, and goes with the session.
 ///
 /// # Errors
 ///
@@ -120,11 +123,10 @@ pub async fn begin_totp_enrollment(
         .sealer
         .seal(&data_key, &place, &secret)
         .map_err(|_| unavailable("a one-time secret cannot be sealed"))?;
-    let pending = TotpAuthenticator {
+    let pending = PendingTotp {
+        session: found.session.id,
         person: found.person.id,
         sealed_secret,
-        confirmed_at: None,
-        last_step: None,
         created_at: app.now(),
     };
     if !found.work.write_pending_totp(&pending).await? {
@@ -137,21 +139,23 @@ pub async fn begin_totp_enrollment(
         .map_err(|_| unavailable("a one-time secret cannot be written"))
 }
 
-/// Confirms the authenticator of the signed-in person. They prove again who
-/// they are, with their password, and that their application holds the
-/// secret, with one of its codes: a session someone else got hold of sets
-/// up nothing. A browser the realm keeps for the person is counted apart,
-/// as at sign-in: guesses on the name from elsewhere do not keep them from
-/// setting up a factor. The application starts with no code counted
-/// against the person: it is not born suspended.
+/// Confirms the authenticator of the signed-in person, from the session that
+/// was shown its secret. They prove again who they are, with their password,
+/// and that their application holds the secret, with one of its codes: a
+/// session someone else got hold of sets up nothing. A browser the realm
+/// keeps for the person is counted apart, as at sign-in: guesses on the name
+/// from elsewhere do not keep them from setting up a factor. The application
+/// starts with no code counted against the person: it is not born suspended.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorCode::SessionRequired`] without a live session,
-/// [`ErrorCode::SignInFailed`] for a wrong password, [`ErrorCode::CodeRejected`]
-/// for a wrong code or when no secret waits for one,
-/// [`ErrorCode::AuthenticatorAlreadyEnrolled`] when it is confirmed already,
-/// or the storage failure.
+/// [`ErrorCode::SignInFailed`] for a wrong password,
+/// [`ErrorCode::SecondFactorProofRequired`] from a session the password
+/// alone opened for a person who holds a factor, [`ErrorCode::CodeRejected`]
+/// for a wrong code, or when no secret waits for one in this session or it
+/// ended, [`ErrorCode::AuthenticatorAlreadyEnrolled`] when the person holds
+/// one already, the secret that waited removed, or the storage failure.
 pub async fn confirm_totp_enrollment(
     app: &App,
     realm: &str,
@@ -179,22 +183,30 @@ pub async fn confirm_totp_enrollment(
         return Err(Failure::new(ErrorCode::SignInFailed));
     }
 
-    let mut work = app.storage.begin(scope).await?;
+    let rejected = || Failure::new(ErrorCode::CodeRejected);
+    let mut work = begin_factor_change(app, scope, person.id).await?;
+    let now = app.now();
+    require_factor_proof(work.as_mut(), session.id, now, ErrorCode::CodeRejected).await?;
     let pending = work
-        .read_totp(person.id)
+        .read_pending_totp(session.id)
         .await?
-        .ok_or(Failure::new(ErrorCode::CodeRejected))?;
-    if pending.confirmed_at.is_some() {
-        return Err(Failure::new(ErrorCode::AuthenticatorAlreadyEnrolled));
-    }
-    require_factor_proof(work.as_mut(), person.id, &session).await?;
-    if !accept_first_code(app, work.as_mut(), person.id, &pending.sealed_secret, code).await? {
-        return Err(Failure::new(ErrorCode::CodeRejected));
+        .ok_or_else(rejected)?;
+    let step = judge_first_code(app, work.as_mut(), &pending, code, now)
+        .await?
+        .ok_or_else(rejected)?;
+    match work.confirm_totp(&pending, step, now).await? {
+        TotpConfirmation::Confirmed => {}
+        TotpConfirmation::NothingWaits => return Err(rejected()),
+        TotpConfirmation::AlreadyEnrolled => {
+            // The secret that waited goes all the same.
+            work.commit().await?;
+            return Err(Failure::new(ErrorCode::AuthenticatorAlreadyEnrolled));
+        }
     }
     work.clear_code_attempts(person.id).await?;
+    let reach = Reach::FreeBut(session.id);
     let closed =
-        close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, Some(session.id))
-            .await?;
+        close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, reach).await?;
     let enrolled = json!({
         "kind": "totp",
         "person_id": person.id.to_string(),
@@ -221,23 +233,23 @@ pub async fn confirm_totp_enrollment(
 }
 
 /// Takes the authenticator of a person away, on behalf of an administrator:
-/// what a person who lost their device asks for.
+/// what a person who lost their device asks for. When it was her last
+/// factor, every session the password alone opened ends with it, as
+/// [`close_sessions_left_without_factor`] says.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::AuthenticatorNotFound`] when the person has none, or
-/// the storage failure.
+/// Returns [`ErrorCode::AuthenticatorNotFound`] when the person has none set
+/// up, a secret only shown to a session included, or the storage failure,
+/// which takes nothing away.
 pub async fn remove_totp(app: &App, caller: &AdminCaller, person: Uuid) -> Result<(), Failure> {
-    let mut work = app.storage.begin(caller.scope).await?;
+    let mut work = begin_factor_change(app, caller.scope, person).await?;
     if !work.delete_totp(person).await? {
         return Err(Failure::new(ErrorCode::AuthenticatorNotFound));
     }
     work.clear_code_attempts(person).await?;
-    let removed = json!({
-        "actor": { "client_id": caller.client.client_id },
-        "kind": "totp",
-        "person_id": person.to_string(),
-    });
+    let closed = close_sessions_left_without_factor(app, work.as_mut(), caller, person).await?;
+    let removed = describe_removal(caller, "totp", person, &closed);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, removed).await?;
     work.commit().await?;
     Ok(())
@@ -306,7 +318,13 @@ pub async fn begin_key_enrollment(
     }
 
     let mut work = app.storage.begin(scope).await?;
-    require_factor_proof(work.as_mut(), person.id, &session).await?;
+    require_factor_proof(
+        work.as_mut(),
+        session.id,
+        app.now(),
+        ErrorCode::SessionRequired,
+    )
+    .await?;
     let held: Vec<Vec<u8>> = work
         .list_security_keys(person.id)
         .await?
@@ -326,6 +344,7 @@ pub async fn begin_key_enrollment(
             )
         })?;
     work.write_key_enrollment(
+        session.id,
         person.id,
         &ceremony.state,
         app.now() + KEY_ENROLLMENT_LIFETIME,
@@ -335,15 +354,16 @@ pub async fn begin_key_enrollment(
     Ok(ceremony.options)
 }
 
-/// Finishes the enrollment the signed-in person started, with what their
-/// browser handed back. What was started serves once: a refused answer
-/// ends it.
+/// Finishes the enrollment the signed-in person started in this session,
+/// with what their browser handed back. What was started serves once: a
+/// refused answer ends it. What another session started is not reached.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorCode::SessionRequired`] without a live session,
-/// [`ErrorCode::KeyRejected`] when nothing was started, when it expired, when
-/// the answer proves no key, or when the key is enrolled already,
+/// [`ErrorCode::KeyRejected`] when nothing was started in this session, when
+/// it expired, when the answer proves no key, when the key is enrolled
+/// already, or when the session ended meanwhile,
 /// [`ErrorCode::SecondFactorProofRequired`] when a factor was set up since
 /// it began, or the storage failure.
 pub async fn finish_key_enrollment(
@@ -356,7 +376,10 @@ pub async fn finish_key_enrollment(
     let mut found = require_signed_in_person(app, realm, ticket).await?;
     let issuer = name_issuer(&app.settings, &found.realm);
     let (scope, session, person) = (found.scope, found.session, found.person);
-    let state = found.work.take_key_enrollment(person.id, app.now()).await?;
+    let state = found
+        .work
+        .take_key_enrollment(session.id, person.id, app.now())
+        .await?;
     // Committed before the answer is judged: whatever it is worth, the
     // challenge is spent.
     found.work.commit().await?;
@@ -372,9 +395,10 @@ pub async fn finish_key_enrollment(
         }
     };
 
-    let mut work = app.storage.begin(scope).await?;
-    // Asked again: a factor may have been set up since the enrollment began.
-    require_factor_proof(work.as_mut(), person.id, &session).await?;
+    let mut work = begin_factor_change(app, scope, person.id).await?;
+    // Asked again: the session may have ended, or a factor been set up, since
+    // the enrollment began.
+    require_factor_proof(work.as_mut(), session.id, app.now(), ErrorCode::KeyRejected).await?;
     let key = SecurityKey {
         credential_id: enrolled.credential_id,
         person: person.id,
@@ -385,9 +409,9 @@ pub async fn finish_key_enrollment(
     if !work.insert_security_key(&key).await? {
         return Err(rejected());
     }
+    let reach = Reach::FreeBut(session.id);
     let closed =
-        close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, Some(session.id))
-            .await?;
+        close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, reach).await?;
     let told = json!({
         "kind": "security_key",
         "person_id": person.id.to_string(),
@@ -408,27 +432,26 @@ pub async fn finish_key_enrollment(
 }
 
 /// Takes every security key of a person away, on behalf of an administrator.
+/// When they were her last factor, every session the password alone opened
+/// ends with them, as [`close_sessions_left_without_factor`] says.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorCode::SecurityKeyNotFound`] when the person holds none, or
-/// the storage failure.
+/// the storage failure, which takes nothing away.
 pub async fn remove_security_keys(
     app: &App,
     caller: &AdminCaller,
     person: Uuid,
 ) -> Result<(), Failure> {
-    let mut work = app.storage.begin(caller.scope).await?;
+    let mut work = begin_factor_change(app, caller.scope, person).await?;
     let removed = work.delete_security_keys(person).await?;
     if removed == 0 {
         return Err(Failure::new(ErrorCode::SecurityKeyNotFound));
     }
-    let told = json!({
-        "actor": { "client_id": caller.client.client_id },
-        "kind": "security_key",
-        "keys": removed,
-        "person_id": person.to_string(),
-    });
+    let closed = close_sessions_left_without_factor(app, work.as_mut(), caller, person).await?;
+    let mut told = describe_removal(caller, "security_key", person, &closed);
+    told["keys"] = json!(removed);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, told).await?;
     work.commit().await?;
     Ok(())
@@ -444,17 +467,43 @@ fn refuse_unproven_session(session: &Session, person_holds_factor: bool) -> Resu
     Ok(())
 }
 
-/// As [`refuse_unproven_session`], with what the person holds read again.
-async fn require_factor_proof(
-    work: &mut dyn UnitOfWork,
+/// Opens the unit of work that sets up or takes away a factor of `person`,
+/// holding her from its first statement to the commit: it waits for a
+/// sign-in that holds her, and a sign-in is refused at once while it does.
+/// Whoever changes a factor then takes, in this order, the rows of the
+/// factor, the counters of her codes, her sessions, and the head of the
+/// chain last, with the event.
+async fn begin_factor_change(
+    app: &App,
+    scope: RealmScope,
     person: Uuid,
-    session: &Session,
-) -> Result<(), Failure> {
-    refuse_unproven_session(session, work.holds_second_factor(person).await?)
+) -> Result<Box<dyn UnitOfWork>, Failure> {
+    let mut work = app.storage.begin(scope).await?;
+    work.lock_person_sessions(person).await?;
+    Ok(work)
 }
 
-/// What the setting up of a factor ended, as its event tells it: the chain
-/// names each session, since nothing else keeps when it ended.
+/// As [`refuse_unproven_session`], with the session and what its person holds
+/// read again: a session no longer active, or past its end at `now`, sets up
+/// nothing, refused with `ended`.
+async fn require_factor_proof(
+    work: &mut dyn UnitOfWork,
+    session: Uuid,
+    now: OffsetDateTime,
+    ended: ErrorCode,
+) -> Result<(), Failure> {
+    let read = work
+        .read_session(session)
+        .await?
+        .filter(|read| read.session.state == SessionState::Active)
+        .filter(|read| read.session.expires_at > now)
+        .ok_or_else(|| Failure::new(ended))?;
+    refuse_unproven_session(&read.session, read.person_holds_factor)
+}
+
+/// What the setting up or the removal of a factor ended, as its event tells
+/// it: the chain names each session, since nothing else keeps when it ended.
+#[derive(Default)]
 struct ClosedSessions {
     sessions: Vec<Uuid>,
     /// Held by another request at that instant, each with its kind: their
@@ -484,23 +533,44 @@ impl ClosedSessions {
     }
 }
 
-/// Ends the sessions of a person the password alone opened, but `kept`,
-/// with their refresh tokens: once a factor is set up, the password alone
-/// would not open them. An offline grant the password alone proved ends too,
-/// with its session. Two statements whatever their number, then the clients
-/// each browser session served are told as at a sign-out, in a few more
-/// whatever their number too: an offline session served none, and tells
+/// Which of the sessions the password alone opened an ending reaches.
+#[derive(Clone, Copy)]
+enum Reach {
+    /// Each but the one that sets the factor up: one another request holds
+    /// is passed over, and ended once the factor is committed.
+    FreeBut(Uuid),
+    /// Every one, each another request holds waited for: once the person
+    /// holds no factor, none is left that would answer again.
+    Every,
+}
+
+/// Ends the sessions of a person the password alone opened that `reach`
+/// names, with their refresh tokens: once a factor is set up, the password
+/// alone would not open them. An offline grant the password alone proved
+/// ends too, with its session. Two statements whatever their number, then the
+/// clients each browser session served are told as at a sign-out, in a few
+/// more whatever their number too: an offline session served none, and tells
 /// nobody.
 async fn close_sessions_without_factor(
     app: &App,
     work: &mut dyn UnitOfWork,
     issuer: &str,
     person: Uuid,
-    kept: Option<Uuid>,
+    reach: Reach,
 ) -> Result<ClosedSessions, Failure> {
-    let found = work
-        .end_sessions_proven_only_by(person, &[AuthenticationMethod::Password], kept)
-        .await?;
+    let password = [AuthenticationMethod::Password];
+    let found = match reach {
+        Reach::FreeBut(kept) => {
+            work.end_sessions_proven_only_by(person, &password, Some(kept))
+                .await?
+        }
+        Reach::Every => EndedOrHeld {
+            ended: work
+                .end_every_session_proven_only_by(person, &password)
+                .await?,
+            held: Vec::new(),
+        },
+    };
     let mut ended = found.ended;
     ended.sort_unstable_by_key(|(session, _)| *session);
     let sessions: Vec<Uuid> = ended.iter().map(|(session, _)| *session).collect();
@@ -532,6 +602,43 @@ async fn close_sessions_without_factor(
         notices: told.sessions.iter().map(|ending| ending.notices).sum(),
         untold: told.untold,
         deferred: told.deferred,
+    })
+}
+
+/// Ends every session of `person` the password alone opened once she holds
+/// no factor: while she held one they answered for nothing, and they would
+/// answer again. One another request holds is waited for, past which the
+/// removal is refused, busy: none is left active, and nothing is taken away.
+async fn close_sessions_left_without_factor(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    caller: &AdminCaller,
+    person: Uuid,
+) -> Result<ClosedSessions, Failure> {
+    if work.holds_second_factor(person).await? {
+        return Ok(ClosedSessions::default());
+    }
+    let issuer = name_issuer(&app.settings, &caller.realm);
+    close_sessions_without_factor(app, work, &issuer, person, Reach::Every).await
+}
+
+/// The event of a factor taken away: who took it, and what it ended.
+fn describe_removal(
+    caller: &AdminCaller,
+    kind: &str,
+    person: Uuid,
+    closed: &ClosedSessions,
+) -> serde_json::Value {
+    json!({
+        "actor": { "client_id": caller.client.client_id },
+        "kind": kind,
+        "person_id": person.to_string(),
+        "ended_session_ids": closed.name_sessions(),
+        "refresh_tokens_revoked": closed.refresh_tokens,
+        "sessions_ended": closed.sessions.len(),
+        "backchannel_notices_queued": closed.notices,
+        "backchannel_clients_untold": closed.untold,
+        "backchannel_notices_deferred": closed.deferred,
     })
 }
 
@@ -612,11 +719,11 @@ mod tests {
     use super::{
         EnrollmentState, begin_key_enrollment, begin_totp_enrollment, confirm_totp_enrollment,
         count_security_keys, describe_enrollment, finish_key_enrollment, remove_security_keys,
-        remove_totp,
+        remove_totp, require_factor_proof,
     };
     use crate::authz::capability::Capability;
     use crate::error::ErrorCode;
-    use crate::login::session::{MOST_BROWSER_SESSIONS, SessionTicket};
+    use crate::login::session::{MOST_BROWSER_SESSIONS, SessionState, SessionTicket};
     use crate::oidc::scenario::{PASSWORD, Scenario};
     use crate::secret::Secret;
     use crate::testkit::crypto::TrustingKeys;
@@ -1063,10 +1170,30 @@ mod tests {
     }
 
     #[test]
-    fn an_administrator_takes_an_authenticator_away_and_the_chain_says_who() {
+    fn a_session_at_its_end_sets_up_no_factor() {
         let scenario = Scenario::start();
         let ticket = scenario.sign_in("openid").ticket;
-        scenario.enroll_authenticator(&ticket);
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let read = complete(work.read_session(ticket.session)).expect("a read");
+        let session = read.expect("the session").session;
+        let ended = ErrorCode::CodeRejected;
+
+        let live = require_factor_proof(work.as_mut(), session.id, session.authenticated_at, ended);
+        assert_eq!(complete(live).map_err(|failure| failure.code), Ok(()));
+        let past = require_factor_proof(work.as_mut(), session.id, session.expires_at, ended);
+        assert_eq!(
+            complete(past).map_err(|failure| failure.code),
+            Err(ended),
+            "refused as an ended session"
+        );
+    }
+
+    #[test]
+    fn an_administrator_takes_an_authenticator_away_and_the_chain_says_who() {
+        let scenario = Scenario::start();
+        let owner = scenario.sign_in("openid").ticket;
+        let secret = scenario.enroll_authenticator(&owner);
+        let ticket = scenario.sign_in_with_code(&secret);
         let caller = scenario.name_operator(&[Capability::UserWrite]);
         let person = scenario.find_ada();
 
@@ -1521,5 +1648,243 @@ mod tests {
             1,
             "the three codes went with the application"
         );
+    }
+
+    /// Two sessions of one person each begin to set up the application: each
+    /// is shown its own secret, a later start in one replaces nothing of the
+    /// other, and a third session, which began nothing, confirms nothing.
+    #[test]
+    fn a_setting_up_belongs_to_the_session_that_began_it() {
+        let scenario = Scenario::start();
+        let first = scenario.sign_in("openid").ticket;
+        let second = scenario.sign_in("openid").ticket;
+        let third = scenario.sign_in("openid").ticket;
+        let begin = |ticket: &SessionTicket| {
+            complete(begin_totp_enrollment(&scenario.app, "acme", Some(ticket))).expect("a secret")
+        };
+        let shown_first = begin(&first);
+        let shown_second = begin(&second);
+        let code_of = |shown: &crate::ports::crypto::TotpEnrollmentText| {
+            scenario.read_code_now(&shown.typed_secret)
+        };
+
+        assert_eq!(describe(&scenario, &third), EnrollmentState::NotEnrolled);
+        assert_eq!(
+            confirm(&scenario, &third, PASSWORD, &code_of(&shown_second)),
+            Err(ErrorCode::CodeRejected),
+            "a session that began nothing confirms nothing"
+        );
+        assert_eq!(
+            confirm(&scenario, &second, PASSWORD, &code_of(&shown_first)),
+            Err(ErrorCode::CodeRejected),
+            "the secret another session was shown"
+        );
+        assert_eq!(
+            confirm(&scenario, &first, PASSWORD, &code_of(&shown_first)),
+            Ok(()),
+            "a start in another session replaced nothing"
+        );
+        assert_eq!(describe(&scenario, &first), EnrollmentState::Enrolled);
+    }
+
+    /// A session the key proved was shown a secret before another set the
+    /// application up: it reads her enrolled, its code confirms nothing, and
+    /// the secret goes.
+    #[test]
+    fn a_secret_shown_before_another_session_set_the_application_up_goes_at_its_code() {
+        let scenario = Scenario::start();
+        let owner = scenario.sign_in("openid").ticket;
+        scenario.enroll_security_key(&owner, "k1");
+        let first = scenario.sign_in_with_key("k1", 1);
+        let second = scenario.sign_in_with_key("k1", 2);
+        let shown =
+            complete(begin_totp_enrollment(&scenario.app, "acme", Some(&first))).expect("a secret");
+        scenario.enroll_authenticator(&second);
+        let code = scenario.read_code_now(&shown.typed_secret);
+
+        assert_eq!(describe(&scenario, &first), EnrollmentState::Enrolled);
+        assert_eq!(
+            confirm(&scenario, &first, PASSWORD, &code),
+            Err(ErrorCode::AuthenticatorAlreadyEnrolled)
+        );
+        let waiting = complete(async {
+            let mut work = scenario.app.storage.begin(scenario.scope).await?;
+            work.read_pending_totp(first.session).await
+        });
+        assert_eq!(waiting, Ok(None), "the secret that waited goes");
+    }
+
+    /// What another session of the person hands back, whatever it is, ends
+    /// nothing of a ceremony it did not begin.
+    #[test]
+    fn a_ceremony_of_a_key_is_finished_by_the_session_that_began_it_alone() {
+        let scenario = Scenario::start();
+        let first = scenario.sign_in("openid").ticket;
+        let second = scenario.sign_in("openid").ticket;
+        let options = begin_key(&scenario, &first, PASSWORD).expect("a started enrollment");
+
+        assert_eq!(
+            finish_key(&scenario, &second, &json!({})),
+            Err(ErrorCode::KeyRejected),
+            "it began nothing"
+        );
+        let answer = TrustingKeys::answer_enrollment(&options, "k1");
+        assert_eq!(finish_key(&scenario, &first, &answer), Ok(()));
+        assert_eq!(count_keys(&scenario, &first), 1);
+    }
+
+    /// The last of the event of `kind`.
+    fn read_last_event(scenario: &Scenario, kind: &str) -> Value {
+        scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == kind)
+            .expect("the event")
+    }
+
+    /// The session that set the application up never proved it: once an
+    /// administrator takes the last factor away, it ends with its refresh
+    /// tokens, and does not answer again. One the application proved stays.
+    #[test]
+    fn the_sessions_the_password_alone_opened_end_with_the_last_factor_taken_away() {
+        let scenario = Scenario::start();
+        let owner = scenario.sign_in("openid");
+        let secret = scenario.enroll_authenticator(&owner.ticket);
+        let proved = scenario.sign_in_with_code(&secret);
+        let caller = scenario.name_operator(&[Capability::UserWrite]);
+
+        complete(remove_totp(&scenario.app, &caller, scenario.find_ada())).expect("removed");
+
+        let left = complete(describe_enrollment(
+            &scenario.app,
+            "acme",
+            Some(&owner.ticket),
+        ));
+        assert_eq!(
+            left.map_err(|failure| failure.code),
+            Err(ErrorCode::SessionRequired)
+        );
+        let refresh_token = owner.tokens.refresh_token.expect("a refresh token");
+        assert!(
+            scenario.refresh(&refresh_token).is_err(),
+            "it gives nothing"
+        );
+        assert_eq!(describe(&scenario, &proved), EnrollmentState::NotEnrolled);
+        let removed = read_last_event(&scenario, "authenticator.removed");
+        assert_eq!(removed["payload"]["sessions_ended"], 1);
+        assert_eq!(
+            removed["payload"]["ended_session_ids"],
+            json!([owner.ticket.session.to_string()])
+        );
+        assert_eq!(removed["payload"]["refresh_tokens_revoked"], 1);
+    }
+
+    /// The state of `session`, as a unit of work reads it.
+    fn read_state(scenario: &Scenario, session: uuid::Uuid) -> Option<SessionState> {
+        let read = complete(async {
+            let mut work = scenario.app.storage.begin(scenario.scope).await?;
+            work.read_session(session).await
+        });
+        read.expect("a read").map(|read| read.session.state)
+    }
+
+    /// A session of `ada` the password alone opened and that answers for
+    /// nothing, as one born beside the setting up of her factor is left.
+    fn open_muted_session(scenario: &Scenario) -> uuid::Uuid {
+        use crate::login::session::{AuthenticationMethod, Session, SessionKind};
+
+        let now = scenario.app.now();
+        let session = Session {
+            id: crate::ids::mint_id(&scenario.app).expect("an identifier"),
+            person: scenario.find_ada(),
+            secret_digest: vec![7; 32],
+            state: SessionState::Active,
+            kind: SessionKind::Browser,
+            methods: vec![AuthenticationMethod::Password],
+            authenticated_at: now,
+            expires_at: now + time::Duration::hours(1),
+        };
+        let written = complete(async {
+            let mut work = scenario.app.storage.begin(scenario.scope).await?;
+            work.insert_session(&session).await?;
+            work.commit().await
+        });
+        written.expect("a session");
+        session.id
+    }
+
+    /// A key taken away beside an application leaves the person a factor:
+    /// no session ends. The application taken away after it was the last.
+    #[test]
+    fn a_factor_taken_away_beside_another_ends_no_session() {
+        let scenario = Scenario::start();
+        let owner = scenario.sign_in("openid").ticket;
+        let secret = scenario.enroll_authenticator(&owner);
+        let proved = scenario.sign_in_with_code(&secret);
+        scenario.enroll_security_key(&proved, "k1");
+        let muted = open_muted_session(&scenario);
+        let caller = scenario.name_operator(&[Capability::UserWrite]);
+        let person = scenario.find_ada();
+
+        complete(remove_security_keys(&scenario.app, &caller, person)).expect("removed");
+
+        assert_eq!(read_state(&scenario, muted), Some(SessionState::Active));
+        let removed = read_last_event(&scenario, "authenticator.removed");
+        assert_eq!(removed["payload"]["sessions_ended"], 0);
+        complete(remove_totp(&scenario.app, &caller, person)).expect("removed");
+        assert_eq!(read_state(&scenario, muted), Some(SessionState::Ended));
+        let removed = read_last_event(&scenario, "authenticator.removed");
+        assert_eq!(removed["payload"]["sessions_ended"], 1, "the last one");
+    }
+
+    /// An offline session the password alone proved, opened from a code
+    /// exchanged beside the setting up, ends with the last factor too.
+    #[test]
+    fn an_offline_session_the_password_alone_proved_ends_with_the_last_factor() {
+        use crate::login::session::open_offline_session;
+
+        let scenario = Scenario::start();
+        let owner = scenario.sign_in("openid").ticket;
+        scenario.enroll_authenticator(&owner);
+        let offline = complete(async {
+            let mut work = scenario.app.storage.begin(scenario.scope).await?;
+            let read = work.read_session(owner.session).await?;
+            let from = read.expect("the session").session;
+            let opened = open_offline_session(&scenario.app, work.as_mut(), &from).await?;
+            work.commit().await?;
+            Ok::<_, crate::error::Failure>(opened)
+        })
+        .expect("an offline session");
+        let caller = scenario.name_operator(&[Capability::UserWrite]);
+
+        complete(remove_totp(&scenario.app, &caller, scenario.find_ada())).expect("removed");
+
+        assert_eq!(read_state(&scenario, offline.id), Some(SessionState::Ended));
+        let removed = read_last_event(&scenario, "authenticator.removed");
+        assert_eq!(removed["payload"]["sessions_ended"], 2);
+    }
+
+    /// A secret shown and never confirmed is no application: there is none
+    /// to take away, no session ends, and the secret still waits.
+    #[test]
+    fn a_setting_up_only_begun_leaves_no_application_to_take_away() {
+        let scenario = Scenario::start();
+        let ticket = scenario.sign_in("openid").ticket;
+        complete(begin_totp_enrollment(&scenario.app, "acme", Some(&ticket))).expect("a secret");
+        let caller = scenario.name_operator(&[Capability::UserWrite]);
+
+        let removed = complete(remove_totp(&scenario.app, &caller, scenario.find_ada()));
+
+        assert_eq!(
+            removed.map_err(|failure| failure.code),
+            Err(ErrorCode::AuthenticatorNotFound)
+        );
+        assert_eq!(
+            read_state(&scenario, ticket.session),
+            Some(SessionState::Active),
+            "the session that was shown the secret goes on"
+        );
+        assert_eq!(describe(&scenario, &ticket), EnrollmentState::Pending);
     }
 }

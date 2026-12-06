@@ -667,9 +667,9 @@ fn give_code_from(
 }
 
 /// Signs `ada` in and sets up her authenticator application: a secret shown
-/// once, then her password and a first code. Returns the secret, and when the
-/// code that is spent was computed.
-fn set_up_authenticator(node: &node::Node) -> (String, u64) {
+/// once, then her password and a first code. Returns the secret, when the
+/// code that is spent was computed, and the cookie of the session.
+fn set_up_authenticator(node: &node::Node) -> (String, u64, String) {
     let (_, session) = sign_in(node, PASSWORD);
     let session = session.expect("a session cookie");
     let browser = [
@@ -698,14 +698,14 @@ fn set_up_authenticator(node: &node::Node) -> (String, u64) {
     )
     .expect("an answer");
     assert_eq!(confirmed.status, 200, "{}", confirmed.body);
-    (secret, enrolled_at)
+    (secret, enrolled_at, session)
 }
 
 #[test]
 fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_it_away() {
     let database = database::create_database(EMBEDDED);
     let (node, operator) = prepare_realm_with_operator(&database, support::saffui_command());
-    let (secret, enrolled_at) = set_up_authenticator(&node);
+    let (secret, enrolled_at, session) = set_up_authenticator(&node);
     let first_code = compute_code(&secret, enrolled_at);
 
     // Signing in now takes the password, then a code. The code that
@@ -757,6 +757,9 @@ fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_i
     )
     .expect("an answer");
     assert_eq!(removed.status, 204, "{}", removed.body);
+    // The session that set the application up proved none: it ended with
+    // the last factor, and its browser is asked to sign in again.
+    assert_sent_to_sign_in(&node, &session);
 
     let (back, _) = sign_in(&node, PASSWORD);
     assert_eq!(
@@ -770,6 +773,22 @@ fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_i
     let (_, identity) =
         verify_with_published_keys(&node, tokens["id_token"].as_str().expect("an ID token"));
     assert_eq!(identity["amr"], json!(["pwd"]));
+}
+
+/// Asks for a code with the cookie of `session`: a session that ended sends
+/// its browser to sign in again.
+fn assert_sent_to_sign_in(node: &node::Node, session: &str) {
+    let asked = http::send_request(
+        node.data,
+        "GET",
+        &write_authorize_path(),
+        &[("Cookie", session)],
+        "",
+    )
+    .expect("an answer");
+    assert_eq!(asked.status, 303, "{}", asked.body);
+    let location = read_header(&asked, "location").expect("a location");
+    assert!(location.starts_with("/realms/acme/login?"), "{location}");
 }
 
 /// Six digits that are the code of no step near `unix_seconds`.
@@ -810,7 +829,7 @@ fn a_tenth_wrong_code_lost_while_it_waits_is_counted_and_the_right_code_after_it
     let mut behind_a_proxy = support::saffui_command();
     behind_a_proxy.env("SAFFUI_TRUSTED_PROXIES", "127.0.0.0/8");
     let node = prepare_realm(&database, behind_a_proxy);
-    let (secret, enrolled_at) = set_up_authenticator(&node);
+    let (secret, enrolled_at, _) = set_up_authenticator(&node);
     let (request, flow) = give_password_then_owe_a_code(&node);
     let wrong_code = find_wrong_code(&secret, enrolled_at);
     // From an address of its own each time: the lock of the name refuses none.
@@ -1093,6 +1112,8 @@ fn a_person_adds_a_security_key_owes_its_answer_and_an_administrator_takes_it_aw
     )
     .expect("an answer");
     assert_eq!(removed.status, 204, "{}", removed.body);
+    // So did the session that set the key up.
+    assert_sent_to_sign_in(&node, &session);
 
     let (back, _) = sign_in(&node, PASSWORD);
     assert_eq!(

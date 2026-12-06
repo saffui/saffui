@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{KeptCode, KeptPair, MemoryUnitOfWork, ServedLine, orient_ordering};
+use super::outbox::read_clock;
+use super::{KeptCode, KeptPair, MemoryUnitOfWork, ServedLine, lock, orient_ordering};
 use crate::clients::store::ListWindow;
 use crate::directory::Person;
 use crate::directory::email::{EmailChallenge, EmailProof};
@@ -14,8 +15,9 @@ use crate::login::session::{
 };
 use crate::login::store::{
     AuthenticatorStore, DeferredPair, DeferredPairs, EndedOrHeld, EndingClients, Keeping,
-    KnownBrowser, KnownBrowserStore, SecurityKey, SecurityKeyStore, ServedClient, ServedClients,
-    ServedRecord, SessionStore, ThrottleStore, TotpAuthenticator, TotpUse,
+    KnownBrowser, KnownBrowserStore, PendingTotp, SecurityKey, SecurityKeyStore, ServedClient,
+    ServedClients, ServedRecord, SessionStore, ThrottleStore, TotpAuthenticator, TotpConfirmation,
+    TotpStanding,
 };
 use crate::oidc::code::{
     AuthorizationCode, CodeStore, PendingAuthorization, PendingKeyProof, ReplayedCode,
@@ -23,6 +25,29 @@ use crate::oidc::code::{
 use crate::ports::storage::StorageError;
 
 impl MemoryUnitOfWork {
+    /// Gives `person` the key a test armed for her lock, committed as
+    /// another request would, and seen by this unit from then on.
+    fn give_key_at_lock(&mut self, person: Uuid) {
+        let realm = self.scope.realm();
+        let armed = lock(&self.key_at_lock).take_if(|armed| *armed == (realm, person));
+        if armed.is_none() {
+            return;
+        }
+        let key = SecurityKey {
+            credential_id: b"meanwhile".to_vec(),
+            person,
+            record: Vec::new(),
+            created_at: read_clock(&self.clock),
+            last_used_at: None,
+        };
+        let mut committed = lock(&self.shared);
+        let keys = committed.security_keys.entry(realm.as_uuid());
+        keys.or_default().push(key.clone());
+        drop(committed);
+        let keys = self.working.security_keys.entry(realm.as_uuid());
+        keys.or_default().push(key);
+    }
+
     fn persons_of_the_realm(&self) -> &[Person] {
         self.working
             .persons
@@ -59,6 +84,17 @@ impl MemoryUnitOfWork {
             .security_keys
             .get(&realm)
             .is_some_and(|keys| keys.iter().any(|key| key.person == person))
+    }
+
+    /// As the foreign key does: a secret shown waits in a session of the
+    /// realm.
+    fn refuse_stray_session(&self, session: Uuid) -> Result<(), StorageError> {
+        self.refuse_in_snapshot()?;
+        let known = self.working.sessions.get(&self.scope.realm().as_uuid());
+        known
+            .is_some_and(|sessions| sessions.iter().any(|known| known.id == session))
+            .then_some(())
+            .ok_or(StorageError::Failed)
     }
 
     /// As the foreign key does: a challenge is of a person of the realm.
@@ -328,6 +364,34 @@ impl SessionStore for MemoryUnitOfWork {
         Ok(ended)
     }
 
+    async fn end_every_session_proven_only_by(
+        &mut self,
+        person: Uuid,
+        methods: &[AuthenticationMethod],
+    ) -> Result<Vec<(Uuid, SessionKind)>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let mut ended = Vec::new();
+        if let Some(sessions) = self.working.sessions.get_mut(&self.scope.realm().as_uuid()) {
+            for session in sessions.iter_mut().filter(|session| {
+                session.person == person
+                    && session.state == SessionState::Active
+                    && session.methods == methods
+            }) {
+                session.state = SessionState::Ended;
+                ended.push((session.id, session.kind));
+            }
+        }
+        ended.sort_unstable_by_key(|(session, _)| *session);
+        Ok(ended)
+    }
+
+    async fn lock_person_sessions(&mut self, _person: Uuid) -> Result<(), StorageError> {
+        // One unit of work at a time: nobody else holds her.
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)
+    }
+
     async fn record_served_client(
         &mut self,
         session: Uuid,
@@ -507,6 +571,7 @@ impl SessionStore for MemoryUnitOfWork {
     ) -> Result<Vec<Uuid>, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
+        self.give_key_at_lock(person);
         let realm = self.scope.realm().as_uuid();
         let Some(sessions) = self.working.sessions.get_mut(&realm) else {
             return Ok(Vec::new());
@@ -951,23 +1016,86 @@ impl KnownBrowserStore for MemoryUnitOfWork {
 
 #[async_trait]
 impl AuthenticatorStore for MemoryUnitOfWork {
-    async fn write_pending_totp(
-        &mut self,
-        authenticator: &TotpAuthenticator,
-    ) -> Result<bool, StorageError> {
-        let outcome = self.refuse_in_snapshot();
+    async fn write_pending_totp(&mut self, pending: &PendingTotp) -> Result<bool, StorageError> {
+        let outcome = self.refuse_stray_session(pending.session);
         self.record_refusal(outcome)?;
-        let key = (self.scope.realm().as_uuid(), authenticator.person);
+        let realm = self.scope.realm().as_uuid();
         if self
             .working
             .totp
-            .get(&key)
+            .get(&(realm, pending.person))
             .is_some_and(|known| known.confirmed_at.is_some())
         {
             return Ok(false);
         }
-        self.working.totp.insert(key, authenticator.clone());
+        let place = (realm, pending.session);
+        let waiting = self.working.totp_enrollments.get(&place);
+        if waiting.is_some_and(|known| known.person != pending.person) {
+            return Ok(false);
+        }
+        self.working.totp_enrollments.insert(place, pending.clone());
         Ok(true)
+    }
+
+    async fn read_pending_totp(
+        &mut self,
+        session: Uuid,
+    ) -> Result<Option<PendingTotp>, StorageError> {
+        let place = (self.scope.realm().as_uuid(), session);
+        Ok(self.working.totp_enrollments.get(&place).cloned())
+    }
+
+    async fn confirm_totp(
+        &mut self,
+        judged: &PendingTotp,
+        step: i64,
+        now: OffsetDateTime,
+    ) -> Result<TotpConfirmation, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        let place = (realm, judged.session);
+        let active = self.working.sessions.get(&realm).is_some_and(|sessions| {
+            sessions.iter().any(|session| {
+                session.id == judged.session
+                    && session.person == judged.person
+                    && session.state == SessionState::Active
+            })
+        });
+        let waiting = self.working.totp_enrollments.get(&place).filter(|known| {
+            active && known.person == judged.person && known.sealed_secret == judged.sealed_secret
+        });
+        let Some(taken) = waiting.cloned() else {
+            return Ok(TotpConfirmation::NothingWaits);
+        };
+        self.working.totp_enrollments.remove(&place);
+        let held = (realm, taken.person);
+        if self.working.totp.contains_key(&held) {
+            return Ok(TotpConfirmation::AlreadyEnrolled);
+        }
+        let confirmed = TotpAuthenticator {
+            person: taken.person,
+            sealed_secret: taken.sealed_secret,
+            confirmed_at: Some(now),
+            last_step: Some(step),
+            created_at: taken.created_at,
+        };
+        self.working.totp.insert(held, confirmed);
+        Ok(TotpConfirmation::Confirmed)
+    }
+
+    async fn read_totp_standing(
+        &mut self,
+        person: Uuid,
+        session: Uuid,
+    ) -> Result<TotpStanding, StorageError> {
+        let realm = self.scope.realm().as_uuid();
+        let held = self.working.totp.get(&(realm, person));
+        let waiting = self.working.totp_enrollments.get(&(realm, session));
+        Ok(TotpStanding {
+            enrolled: held.is_some_and(|known| known.confirmed_at.is_some()),
+            pending: waiting.is_some(),
+        })
     }
 
     async fn read_totp(&mut self, person: Uuid) -> Result<Option<TotpAuthenticator>, StorageError> {
@@ -983,8 +1111,6 @@ impl AuthenticatorStore for MemoryUnitOfWork {
         person: Uuid,
         judged: &[u8],
         step: i64,
-        used_for: TotpUse,
-        now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
@@ -995,15 +1121,13 @@ impl AuthenticatorStore for MemoryUnitOfWork {
         else {
             return Ok(false);
         };
-        let confirming = used_for == TotpUse::Confirmation;
         if known.sealed_secret != judged
-            || known.confirmed_at.is_none() != confirming
+            || known.confirmed_at.is_none()
             || known.last_step.is_some_and(|last| last >= step)
         {
             return Ok(false);
         }
         known.last_step = Some(step);
-        known.confirmed_at.get_or_insert(now);
         Ok(true)
     }
 
@@ -1147,40 +1271,46 @@ impl SecurityKeyStore for MemoryUnitOfWork {
 
     async fn write_key_enrollment(
         &mut self,
+        session: Uuid,
         person: Uuid,
         state: &[u8],
         expires_at: OffsetDateTime,
     ) -> Result<(), StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
-        self.working.key_enrollments.insert(
-            (self.scope.realm().as_uuid(), person),
-            (state.to_vec(), expires_at),
-        );
+        let place = (self.scope.realm().as_uuid(), session);
+        let started = self.working.key_enrollments.get(&place);
+        if started.is_some_and(|(known, _, _)| *known != person) {
+            return Ok(());
+        }
+        self.working
+            .key_enrollments
+            .insert(place, (person, state.to_vec(), expires_at));
         Ok(())
     }
 
     async fn take_key_enrollment(
         &mut self,
+        session: Uuid,
         person: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
-        let key = (self.scope.realm().as_uuid(), person);
+        let place = (self.scope.realm().as_uuid(), session);
         // As the statement does: an expired enrollment is neither returned nor removed.
         if self
             .working
             .key_enrollments
-            .get(&key)
-            .is_none_or(|(_, expires_at)| *expires_at <= now)
+            .get(&place)
+            .is_none_or(|(known, _, expires_at)| *known != person || *expires_at <= now)
         {
             return Ok(None);
         }
         Ok(self
             .working
             .key_enrollments
-            .remove(&key)
-            .map(|(state, _)| state))
+            .remove(&place)
+            .map(|(_, state, _)| state))
     }
 }

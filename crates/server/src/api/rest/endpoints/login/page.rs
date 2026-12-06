@@ -584,6 +584,8 @@ pub async fn submit_sign_in(
             send_on_to_consent(&product, &realm, secure, signed_in, &known_browsers)
         }
         // The request still waits: the person tries again on the same step.
+        // A factor set up since the password was read is asked for after
+        // the password, given again.
         Err(failure)
             if matches!(
                 failure.code,
@@ -591,6 +593,7 @@ pub async fn submit_sign_in(
                     | ErrorCode::CodeRejected
                     | ErrorCode::KeyRejected
                     | ErrorCode::HashingBusy
+                    | ErrorCode::SecondFactorNowRequired
             ) && is_realm_label(&realm) =>
         {
             let waiting = WaitingRequest {

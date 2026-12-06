@@ -38,8 +38,8 @@ const RETENTION_RIGHTS: WorkRights = WorkRights {
         ("known_browsers", "DELETE"),
         ("login_failures", "SELECT"),
         ("login_failures", "DELETE"),
-        ("security_key_enrollments", "SELECT"),
-        ("security_key_enrollments", "DELETE"),
+        ("key_enrollments", "SELECT"),
+        ("key_enrollments", "DELETE"),
         ("email_challenges", "SELECT"),
         ("email_challenges", "DELETE"),
         ("client_assertions", "SELECT"),
@@ -189,9 +189,9 @@ const PURGES: [(&str, &str); 12] = [
            AND bucket_start < $1",
     ),
     (
-        "security_key_enrollments",
-        "DELETE FROM public.security_key_enrollments
-         WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.security_key_enrollments
+        "key_enrollments",
+        "DELETE FROM public.key_enrollments
+         WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.key_enrollments
                                  WHERE expires_at < $1 LIMIT $2))
            AND expires_at < $1",
     ),

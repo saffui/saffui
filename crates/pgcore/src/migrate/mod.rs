@@ -100,6 +100,10 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(76, "0076_backchannel_logout_channel_checked"),
     embed!(77, "0077_backchannel_deferred"),
     embed!(78, "0078_sessions_open_of_person"),
+    embed!(79, "0079_totp_enrollments"),
+    embed!(80, "0080_confirmed_authenticators"),
+    embed!(81, "0081_confirmed_authenticators_checked"),
+    embed!(82, "0082_key_enrollments_of_session"),
 ];
 
 /// One numbered step of the schema, as SQL text.

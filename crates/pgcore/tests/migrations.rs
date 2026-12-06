@@ -889,6 +889,10 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
                 "outbox_messages_client_of_notices",
             ],
         ),
+        (
+            "0080_confirmed_authenticators",
+            &["totp_authenticators_confirmed"],
+        ),
     ] {
         let set_at = EMBEDDED
             .iter()

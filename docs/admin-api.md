@@ -161,7 +161,8 @@ the host.
 - `person.email_verified`: a person proved that their address is theirs.
 - `person.email_code_exhausted`: a code that proves an address has no try left.
 - `authenticator.enrolled`: a person was given a second factor.
-- `authenticator.removed`: a person lost a second factor.
+- `authenticator.removed`: a person lost a second factor, and with her last
+  one every session the password alone opened.
 - `authenticator.codes_suspended`: the codes of a person are no longer read.
 - `authenticator.codes_resumed`: the codes of a person are read again.
 - `authenticator.key_copy_suspected`: a security key answered as a copy would.
@@ -515,16 +516,20 @@ realm, its client and its row, never its address nor its token.
 ### Which endings tell
 
 A sign-out, a sign-out confirmed on the page of the realm, the setting up of
-a second factor, which ends the sessions the password alone opened, and a
-sign-in past the most browser sessions a realm keeps open for a person,
-fifty, and those another request holds at that instant, which ends the
-oldest of the others. The event `session.ended` says how many
-tokens were written (`backchannel_notices_queued`), kept to be signed after,
-and left untold, and `authenticator.enrolled` the same of the sessions it
-ended, by the same rules. A sign-in signs nothing: every pair of the sessions
-it ends is kept for a node to sign, their refresh tokens are revoked, and
-`session.opened` counts those sessions (`ended_sessions`), names a hundred
-of them at most (`ended_session_ids`), and counts the pairs and the tokens.
+a second factor, which ends the sessions the password alone opened, the
+removal of the last factor of a person by an administrator, which ends every
+one of them still active, and a sign-in past the most browser sessions a
+realm keeps open for a person, fifty, and those another request holds at that
+instant, which ends the oldest of the others. The event `session.ended` says
+how many tokens were written (`backchannel_notices_queued`), kept to be
+signed after, and left untold, and `authenticator.enrolled` and
+`authenticator.removed` the same of the sessions they ended, by the same
+rules, which they count (`sessions_ended`) and name (`ended_session_ids`),
+with the refresh tokens revoked (`refresh_tokens_revoked`). A sign-in signs
+nothing: every pair of the sessions it ends is kept for a node to sign,
+their refresh tokens are revoked, and `session.opened` counts those sessions
+(`ended_sessions`), names a hundred of them at most (`ended_session_ids`),
+and counts the pairs and the tokens.
 Of two sign-ins of a person at once, the second is told at once that the
 node is busy (503). A session held at the instant of a sign-in is ended by
 the next. The first sign-in, after an upgrade, of a person who holds more
@@ -540,14 +545,43 @@ the cookie of a session can so keep it from being signed out for as long as
 they repeat requests with it, twelve hours at most. The setting up of a
 factor waits for no session either: one another request holds at that
 instant is passed over, counted and named in its event (`sessions_held`,
-`held_session_ids`), and its tokens are revoked; it answers nothing from the
-commit on, while the person keeps a factor, and once the request that held
-it is done it ends, in a transaction of its own, and every pair of it and a
-client is kept for a node to tell, before the setting up answers. Should
-that end fail, or the request that sets the factor up be cut before it, the
-session stays active and none of its clients is told; the journal of the
-node says so when the end fails. A session another request ended meanwhile
-is told by that request alone.
+`held_session_ids`), and its tokens are revoked. No answer is decided for it
+once the setting up commits; one decided before, on a session that existed,
+is completed. Once the request that held it is done it ends, in a
+transaction of its own, and every pair of it and a client is kept for a node
+to tell, before the setting up answers. Should that end fail, or the request
+that sets the factor up be cut before it, the session stays active,
+answering nothing while the person keeps a factor, and none of its clients
+is told; the journal of the node says so when the end fails. A session
+another request ended meanwhile is told by that request alone.
+
+A sign-in and the setting up of a factor of the same person are ordered by a
+lock of the person: a sign-in the password alone proves either reads the
+factor, and opens no session, or opens one the setting up then ends. The
+first is told `auth.second_factor_now_required`, and the page of the realm
+asks for the password again, then the factor. While the setting up holds
+the person, a sign-in is told at once that the node is busy (503).
+
+The removal of the last factor of a person ends every session the password
+alone opened that is still active, among them the session that set the factor
+up, which the setting up kept, one the setting up found held and failed to end,
+and an offline one a code opened as the factor was set up. It waits for each
+another request holds, an ending in flight included, in the order of their
+identifiers, so that none is left to answer again once the person holds no
+factor. It takes the person first, then each lock it needs on the rows of the
+factor, the counters of her codes, each session held, the refresh tokens of the
+sessions it ends and, last, the head of the audit chain, one after the other,
+and waits for each at most the time a request waits for a lock: past it for any
+one, the removal is refused, busy (503), and takes nothing away. Once it holds
+the person, a sign-in of hers is told at once that the node is busy (503). A
+setting up only begun is no factor: the removal of the application of a person
+who was shown a secret and confirmed none answers 404.
+
+A setting up belongs to the session that began it: no other session of the
+person replaces, spends or confirms the secret it was shown or the challenge
+its key answers. The secret is confirmed by that session alone, while it is
+active, and goes with the row of the session; the challenge goes five
+minutes after it was made.
 
 These are never told:
 

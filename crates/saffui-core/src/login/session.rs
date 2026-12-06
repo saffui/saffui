@@ -212,7 +212,10 @@ pub struct EndedPast {
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::RandomUnavailable`] or the storage failure.
+/// Returns [`ErrorCode::SecondFactorNowRequired`] when the password alone
+/// proved it and the person holds a factor now, set up since her factors
+/// were read: nothing is written. Returns [`ErrorCode::RandomUnavailable`] or
+/// the storage failure.
 pub async fn open_session(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -234,14 +237,20 @@ pub async fn open_session(
         authenticated_at: now,
         expires_at: now + SESSION_LIFETIME,
     };
+    // The person is locked before her factors are read again: a factor set
+    // up or taken away holds her from the first statement of the unit that
+    // writes it, so it committed before this read, or finds this session.
+    let sessions = work
+        .end_browser_sessions_past(person, session.id, MOST_BROWSER_SESSIONS, now)
+        .await?;
+    if !proves_second_factor(&session) && work.holds_second_factor(person).await? {
+        return Err(Failure::new(ErrorCode::SecondFactorNowRequired));
+    }
     work.insert_session(&session).await?;
     let ticket = SessionTicket {
         session: session.id,
         secret: Secret::new(secret),
     };
-    let sessions = work
-        .end_browser_sessions_past(person, session.id, MOST_BROWSER_SESSIONS, now)
-        .await?;
     let refresh_tokens = if sessions.is_empty() {
         0
     } else {
@@ -494,9 +503,10 @@ pub(crate) struct Telling {
 /// posted once the unit commits and never without it, unless it registered
 /// itself and moved its address since to another host. Every end of a
 /// browser session reaches its clients through here, whoever ends it: a
-/// sign-out, the setting up of a factor and a sign-in past the most sessions
-/// of a person do, and so must an administrator, a device taken away, or a
-/// new sign-in in the same browser.
+/// sign-out, the setting up of a factor, the removal of the last one and a
+/// sign-in past the most sessions of a person do, and so must an
+/// administrator who ends a session, a device taken away, or a new sign-in
+/// in the same browser.
 ///
 /// A few statements whatever the number of sessions and clients: one read of
 /// the clients served, which keeps the pairs past those told now, one of the
@@ -752,6 +762,7 @@ mod tests {
                 if line.contains(".end_session(")
                     || line.contains(".end_sessions(")
                     || line.contains(".end_sessions_proven_only_by(")
+                    || line.contains(".end_every_session_proven_only_by(")
                     || line.contains(".end_browser_sessions_past(")
                 {
                     let file = path
@@ -776,6 +787,10 @@ mod tests {
         assert_eq!(
             enders,
             [
+                (
+                    "enroll.rs".to_owned(),
+                    "close_sessions_without_factor".to_owned()
+                ),
                 (
                     "enroll.rs".to_owned(),
                     "close_sessions_without_factor".to_owned()

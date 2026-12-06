@@ -4,7 +4,8 @@
 //! service asks the point of decision about the person; a client that
 //! requires consent is allowed, then withdrawn; a client that shows nothing
 //! is answered at once, and a grant allowed offline outlives the sign-out;
-//! a sign-out loads in frames the clients the session served.
+//! a sign-out loads in frames the clients the session served, and posts a
+//! logout token to those that registered an address for it.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -23,6 +24,8 @@ use time::{Duration, OffsetDateTime};
 use crate::support::http::{read_cookie, read_header, read_parameter, read_shown};
 use crate::support::jws::decode_part;
 use crate::support::{self, database, http, node, read_json};
+
+mod backchannel;
 
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
 const JSON: (&str, &str) = ("Content-Type", "application/json");

@@ -3,7 +3,8 @@
 //! abandoned one leaves nothing.
 //!
 //! The double serializes nothing and enforces no row security: a property
-//! held by SQL is proven on Postgres, never here.
+//! held by SQL is proven on Postgres, never here. A commit replaces the whole
+//! state, so what another writer changed meanwhile is lost or comes back.
 
 mod audit;
 mod claims;
@@ -65,6 +66,9 @@ pub(crate) struct State {
     pub(crate) signing_keys: HashMap<Uuid, Vec<SealedSigningKey>>,
     /// The clients of each realm, by realm.
     pub(crate) clients: HashMap<Uuid, Vec<Client>>,
+    /// When a client that registered itself last moved its back-channel
+    /// address to another host, by realm and client.
+    pub(crate) backchannel_moves: HashMap<(Uuid, String), OffsetDateTime>,
     /// What proves each client, by realm and client.
     pub(crate) client_proofs: HashMap<(Uuid, String), clients::HeldProof>,
     /// Until when the identifier of each assertion seen is kept, by realm,
@@ -78,6 +82,9 @@ pub(crate) struct State {
     pub(crate) sessions: HashMap<Uuid, Vec<Session>>,
     /// The clients each session served, by realm.
     pub(crate) served_clients: HashMap<Uuid, Vec<ServedLine>>,
+    /// The pairs of a session and its client kept past the most a request
+    /// writes, by realm.
+    pub(crate) deferred_pairs: HashMap<Uuid, Vec<KeptPair>>,
     /// The counters of the brake, by realm, digest and start of bucket.
     pub(crate) login_failures: HashMap<(Uuid, Vec<u8>, OffsetDateTime), u32>,
     /// The requests that wait for their person, by realm.
@@ -154,6 +161,17 @@ pub(crate) struct ServedLine {
     pub(crate) session: Uuid,
     pub(crate) client_id: String,
     pub(crate) first_served_at: OffsetDateTime,
+}
+
+/// A pair of a session and the client it is to tell, kept to be signed.
+#[derive(Clone)]
+pub(crate) struct KeptPair {
+    pub(crate) session: Uuid,
+    pub(crate) client_id: String,
+    pub(crate) person: Uuid,
+    pub(crate) self_registered: bool,
+    pub(crate) ended: OffsetDateTime,
+    pub(crate) until: OffsetDateTime,
 }
 
 /// A code as the double keeps it: spent codes stay, so that a replay is told.
@@ -726,6 +744,14 @@ mod tests {
     }
 
     #[test]
+    fn the_double_passes_the_browser_sessions_past_contract() {
+        use crate::testkit::contract::check_browser_sessions_past_contract;
+
+        let (app, _storage) = MemoryStorage::wire();
+        complete(check_browser_sessions_past_contract(&app));
+    }
+
+    #[test]
     fn the_double_passes_the_ended_sessions_contract() {
         let (app, _storage) = MemoryStorage::wire();
         complete(check_ended_sessions_contract(&app));
@@ -836,6 +862,20 @@ mod tests {
         complete(check_outbox_contract(
             &app,
             storage.as_ref(),
+            clock.as_ref(),
+        ));
+    }
+
+    #[test]
+    fn the_double_passes_the_notices_contract() {
+        use crate::testkit::contract::notices::check_notices_contract;
+
+        let (app, storage, clock) = MemoryStorage::wire_with_clock();
+        let mail: &dyn crate::events::relay::Relay = storage.as_ref();
+        complete(check_notices_contract(
+            &app,
+            storage.as_ref(),
+            mail,
             clock.as_ref(),
         ));
     }

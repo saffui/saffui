@@ -1,13 +1,16 @@
 use async_trait::async_trait;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{MemoryStorage, MemoryUnitOfWork, lock};
-use crate::events::OutboxMessage;
+use crate::events::backchannel::{
+    ClaimedNotice, NoticeChoice, NoticeClaim, NoticeClaimed, NoticeClient, NoticeRelay,
+};
 use crate::events::relay::{
     Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement,
 };
 use crate::events::store::OutboxStore;
+use crate::events::{Channel, OutboxMessage};
 use crate::ports::clock::Clock;
 use crate::ports::crypto::WrappedDataKey;
 use crate::ports::storage::StorageError;
@@ -31,6 +34,20 @@ impl KeptMessage {
     fn is_held(&self, now: OffsetDateTime) -> bool {
         self.claim.is_some_and(|(until, _)| until > now)
     }
+
+    fn claim(&mut self, claim: &Claim, now: OffsetDateTime) -> Claimed {
+        self.attempts += 1;
+        self.claim = Some((now + claim.held_for, claim.token));
+        Claimed::Message(ClaimedMessage {
+            tenant: self.tenant,
+            realm: self.realm,
+            id: self.message.id,
+            token: claim.token,
+            sealed_content: self.message.sealed_content.clone(),
+            attempts: self.attempts,
+            created_at: self.created_at,
+        })
+    }
 }
 
 /// Read at the precision a database keeps an instant at.
@@ -42,28 +59,52 @@ pub(super) fn read_clock(clock: &FixedClock) -> OffsetDateTime {
 
 #[async_trait]
 impl OutboxStore for MemoryUnitOfWork {
-    async fn insert_outbox_message(&mut self, message: &OutboxMessage) -> Result<(), StorageError> {
+    async fn insert_outbox_messages(
+        &mut self,
+        messages: &[OutboxMessage],
+    ) -> Result<(), StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
         let now = read_clock(&self.clock);
-        self.working.outbox.push(KeptMessage {
-            tenant: self.scope.tenant().as_uuid(),
-            realm: self.scope.realm().as_uuid(),
-            message: message.clone(),
-            created_at: now,
-            next_attempt_at: now,
-            expires_at: now + message.lifetime,
-            attempts: 0,
-            claim: None,
-        });
+        let (tenant, realm) = (self.scope.tenant().as_uuid(), self.scope.realm().as_uuid());
+        for message in messages {
+            self.working.outbox.push(KeptMessage {
+                tenant,
+                realm,
+                message: message.clone(),
+                created_at: now,
+                next_attempt_at: now,
+                expires_at: now + message.lifetime,
+                attempts: 0,
+                claim: None,
+            });
+        }
         Ok(())
     }
 }
 
-/// The relay works on what committed: the state the units of work share.
-#[async_trait]
-impl Relay for MemoryStorage {
-    async fn claim_message(&self, claim: &Claim) -> Result<Claimed, StorageError> {
+impl MemoryStorage {
+    /// The messages of `channel` the outbox holds once committed, the oldest
+    /// first, each with when it expires.
+    #[must_use]
+    pub fn list_outbox(&self, channel: Channel) -> Vec<(OutboxMessage, OffsetDateTime)> {
+        lock(&self.state)
+            .outbox
+            .iter()
+            .filter(|kept| kept.message.channel == channel)
+            .map(|kept| (kept.message.clone(), kept.expires_at))
+            .collect()
+    }
+
+    /// Claims the row of `channel` that `fits` and nobody holds, those that
+    /// go `first` before the others, then the one due longest.
+    fn claim_row(
+        &self,
+        claim: &Claim,
+        channel: Channel,
+        fits: impl Fn(&KeptMessage, OffsetDateTime) -> bool,
+        first: impl Fn(&KeptMessage) -> bool,
+    ) -> Result<Claimed, StorageError> {
         self.check_reachable()?;
         let now = read_clock(&self.clock);
         let mut state = lock(&self.state);
@@ -71,31 +112,23 @@ impl Relay for MemoryStorage {
             .outbox
             .iter_mut()
             .filter(|kept| {
-                kept.next_attempt_at <= now
-                    && kept.expires_at > now
+                kept.message.channel == channel
+                    && kept.next_attempt_at <= now
+                    && fits(kept, now)
                     && !kept.is_held(now)
                     && !claim.passed_over.contains(&kept.realm)
             })
-            .min_by_key(|kept| kept.next_attempt_at);
-        Ok(due.map_or(Claimed::Nothing, |kept| {
-            kept.attempts += 1;
-            kept.claim = Some((now + claim.held_for, claim.token));
-            Claimed::Message(ClaimedMessage {
-                tenant: kept.tenant,
-                realm: kept.realm,
-                id: kept.message.id,
-                token: claim.token,
-                sealed_content: kept.message.sealed_content.clone(),
-                attempts: kept.attempts,
-                created_at: kept.created_at,
-            })
-        }))
+            .min_by_key(|kept| (!first(kept), kept.next_attempt_at));
+        Ok(due.map_or(Claimed::Nothing, |kept| kept.claim(claim, now)))
     }
 
-    async fn settle_message(
+    /// Settles a claimed row held under its token. One to wait goes instead
+    /// when `fits` says it would not be claimed again.
+    fn settle_row(
         &self,
         claimed: &ClaimedMessage,
         settlement: Settlement,
+        fits: impl Fn(OffsetDateTime, OffsetDateTime) -> bool,
     ) -> Result<Settled, StorageError> {
         self.check_reachable()?;
         let mut state = lock(&self.state);
@@ -114,7 +147,7 @@ impl Relay for MemoryStorage {
             }
             Settlement::Delayed { wait } => {
                 let next_attempt_at = read_clock(&self.clock) + wait;
-                if next_attempt_at >= state.outbox[held].expires_at {
+                if !fits(next_attempt_at, state.outbox[held].expires_at) {
                     state.outbox.remove(held);
                     return Ok(Settled::NoTimeLeft);
                 }
@@ -134,16 +167,28 @@ impl Relay for MemoryStorage {
         Ok(Settled::Written)
     }
 
-    async fn remove_expired_messages(
+    /// Removes the rows of `channel` that nobody holds and that expire within
+    /// `left` from now, or expired.
+    fn remove_rows_ending_by(
         &self,
+        channel: Channel,
         most: u32,
+        left: Duration,
     ) -> Result<Vec<ExpiredMessage>, StorageError> {
         self.check_reachable()?;
         let now = read_clock(&self.clock);
         let most = usize::try_from(most).unwrap_or(usize::MAX);
         let mut expired = Vec::new();
         lock(&self.state).outbox.retain(|kept| {
-            let goes = kept.expires_at <= now && !kept.is_held(now) && expired.len() < most;
+            let ends = if left.is_zero() {
+                kept.expires_at <= now
+            } else {
+                kept.expires_at < now + left
+            };
+            let goes = kept.message.channel == channel
+                && ends
+                && !kept.is_held(now)
+                && expired.len() < most;
             if goes {
                 expired.push(ExpiredMessage {
                     realm: kept.realm,
@@ -154,6 +199,34 @@ impl Relay for MemoryStorage {
         });
         Ok(expired)
     }
+}
+
+/// The relay works on what committed: the state the units of work share.
+#[async_trait]
+impl Relay for MemoryStorage {
+    async fn claim_message(&self, claim: &Claim) -> Result<Claimed, StorageError> {
+        self.claim_row(
+            claim,
+            Channel::Email,
+            |kept, now| kept.expires_at > now,
+            |_| true,
+        )
+    }
+
+    async fn settle_message(
+        &self,
+        claimed: &ClaimedMessage,
+        settlement: Settlement,
+    ) -> Result<Settled, StorageError> {
+        self.settle_row(claimed, settlement, |next, expires| next < expires)
+    }
+
+    async fn remove_expired_messages(
+        &self,
+        most: u32,
+    ) -> Result<Vec<ExpiredMessage>, StorageError> {
+        self.remove_rows_ending_by(Channel::Email, most, Duration::ZERO)
+    }
 
     async fn read_data_key(
         &self,
@@ -162,5 +235,99 @@ impl Relay for MemoryStorage {
     ) -> Result<Option<WrappedDataKey>, StorageError> {
         self.check_reachable()?;
         Ok(lock(&self.state).data_keys.get(&realm).cloned())
+    }
+}
+
+/// The notices are claimed while they live as long as a call needs, with the
+/// data key of their realm, as Postgres claims them.
+#[async_trait]
+impl NoticeRelay for MemoryStorage {
+    async fn claim_notice(&self, asked: &NoticeClaim<'_>) -> Result<NoticeClaimed, StorageError> {
+        let is_admins = |kept: &KeptMessage| {
+            kept.message
+                .recipient
+                .as_ref()
+                .is_some_and(|recipient| !recipient.self_registered)
+        };
+        let is_among = |kept: &KeptMessage, clients: &[NoticeClient]| {
+            clients.iter().any(|client| {
+                client.realm == kept.realm
+                    && kept
+                        .message
+                        .recipient
+                        .as_ref()
+                        .map(|recipient| &recipient.client_id)
+                        == Some(&client.client_id)
+            })
+        };
+        let is_chosen = |kept: &KeptMessage| match asked.choice {
+            NoticeChoice::AdminsFirst | NoticeChoice::ByAge => true,
+            NoticeChoice::AmongThese(clients) => is_admins(kept) && is_among(kept, clients),
+            NoticeChoice::NoneOfThese(clients) => is_admins(kept) && !is_among(kept, clients),
+        };
+        let waits = |kept: &KeptMessage| !is_admins(kept) && asked.crowded.contains(&kept.realm);
+        let goes_first = |kept: &KeptMessage| match asked.choice {
+            NoticeChoice::ByAge => true,
+            NoticeChoice::AdminsFirst
+            | NoticeChoice::AmongThese(_)
+            | NoticeChoice::NoneOfThese(_) => is_admins(kept),
+        };
+        let claimed = self.claim_row(
+            asked.claim,
+            Channel::BackchannelLogout,
+            |kept, now| now + asked.left <= kept.expires_at && is_chosen(kept) && !waits(kept),
+            goes_first,
+        )?;
+        let Claimed::Message(message) = claimed else {
+            return Ok(match claimed {
+                Claimed::Undecodable => NoticeClaimed::Undecodable,
+                Claimed::Message(_) | Claimed::Nothing => NoticeClaimed::Nothing,
+            });
+        };
+        let state = lock(&self.state);
+        let kept = state
+            .outbox
+            .iter()
+            .find(|kept| kept.message.id == message.id);
+        let recipient = kept.and_then(|kept| kept.message.recipient.as_ref());
+        let client_id = recipient.map(|recipient| recipient.client_id.clone());
+        Ok(NoticeClaimed::Notice(ClaimedNotice {
+            client_id: client_id.unwrap_or_default(),
+            data_key: state.data_keys.get(&message.realm).cloned(),
+            message,
+        }))
+    }
+
+    async fn settle_notice(
+        &self,
+        claimed: &ClaimedMessage,
+        settlement: Settlement,
+        left: Duration,
+    ) -> Result<Settled, StorageError> {
+        self.settle_row(claimed, settlement, |next, expires| next + left <= expires)
+    }
+
+    async fn remove_expired_notices(
+        &self,
+        most: u32,
+        left: Duration,
+    ) -> Result<Vec<ExpiredMessage>, StorageError> {
+        self.remove_rows_ending_by(Channel::BackchannelLogout, most, left)
+    }
+
+    async fn list_deferring_realms(&self, most: u32) -> Result<Vec<String>, StorageError> {
+        self.check_reachable()?;
+        let state = lock(&self.state);
+        let mut names: Vec<String> = state
+            .deferred_pairs
+            .iter()
+            .filter(|(_, pairs)| !pairs.is_empty())
+            .filter_map(|(realm, _)| state.realms.get(realm))
+            .filter(|realm| realm.enabled)
+            .map(|realm| realm.name.as_str().to_owned())
+            .collect();
+        names.sort();
+        names.truncate(usize::try_from(most).unwrap_or(usize::MAX));
+        Ok(names)
     }
 }

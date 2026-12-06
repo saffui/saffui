@@ -9,15 +9,24 @@ use uuid::Uuid;
 
 use serde_json::json;
 
-use super::store::ServedClients;
+use super::store::{Keeping, ServedClient, ServedClients};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
+use crate::events::backchannel::LogoutNotice;
+use crate::events::backchannel::enqueue::enqueue_logout_notices;
 use crate::ids::mint_id;
+use crate::ports::crypto::{SignatureAlgorithm, SigningTurn};
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
+use crate::tenancy::RealmScope;
+use crate::tokens::DEFAULT_ALGORITHM;
+use crate::tokens::mint::{
+    LogoutSet, LogoutTokenSubject, MOST_SIGNED_ON_THE_REQUEST, PlacesTaken, SigningPath,
+    mint_logout_tokens, open_logout_keys,
+};
 
 /// How long a session lasts, whatever is done with it.
 pub const SESSION_LIFETIME: Duration = Duration::hours(12);
@@ -25,9 +34,31 @@ pub const SESSION_LIFETIME: Duration = Duration::hours(12);
 /// How long an offline session lasts, whatever is done with it.
 pub const OFFLINE_SESSION_LIFETIME: Duration = Duration::days(90);
 
-/// How many of the clients a session served its ending reads, and names in
-/// its event: the rest are counted. Each is one row read and one name kept.
+/// How many of the clients a session served its ending reads and names in its
+/// event: the rest are counted. Each is one row read and one name kept.
 pub const MOST_NAMED_SERVED_CLIENTS: u32 = 100;
+
+/// The most logout tokens one request writes, whatever sessions it ends: each
+/// is one signature and one row. Those an administrator made are written
+/// first; the pairs of a session and a client past them are kept, and a node
+/// signs and writes them soon after.
+pub const MOST_NOTICES_PER_REQUEST: u32 = 100;
+
+/// How long a pair of a session and its client past the most a request
+/// writes is kept to be signed by a node: past it, it is removed, and said.
+pub const DEFERRED_LIFETIME: Duration = Duration::minutes(10);
+
+/// How many browser sessions of a person a realm keeps open: a sign-in past
+/// them ends the oldest, and keeps every pair of it and a client to tell, for
+/// a node to sign. Five for each of the browsers a realm keeps for a person,
+/// each of which keeps a session standing when it signs in again; and the
+/// pairs of as many sessions, each serving a hundred clients, are told well
+/// within their lifetime.
+pub const MOST_BROWSER_SESSIONS: u32 = 50;
+
+/// How many of the sessions a sign-in ended its event names: the rest are
+/// counted. The first sign-in of a person who holds thousands ends them all.
+pub const MOST_NAMED_ENDED_SESSIONS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionState {
@@ -163,7 +194,21 @@ impl SessionTicket {
     }
 }
 
-/// Opens a session for a person who just proved who they are.
+/// What a sign-in ended to keep its person within [`MOST_BROWSER_SESSIONS`]:
+/// the sessions, the refresh tokens they gave, and how the clients they
+/// served are told.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndedPast {
+    pub sessions: Vec<Uuid>,
+    pub refresh_tokens: u64,
+    pub announced: Announced,
+}
+
+/// Opens a session for a person who just proved who they are. Past
+/// [`MOST_BROWSER_SESSIONS`] of them, the oldest end with every refresh token
+/// they gave, their clients told as [`announce_ended_browser_sessions`] does,
+/// every token signed later by a node: a sign-in never waits for a place to
+/// sign, nor for a session another request holds, which the next one ends.
 ///
 /// # Errors
 ///
@@ -173,7 +218,7 @@ pub async fn open_session(
     work: &mut dyn UnitOfWork,
     person: Uuid,
     methods: &[AuthenticationMethod],
-) -> Result<(Session, SessionTicket), Failure> {
+) -> Result<(Session, SessionTicket, EndedPast), Failure> {
     let mut secret = vec![0_u8; 32];
     app.random
         .fill(&mut secret)
@@ -194,7 +239,31 @@ pub async fn open_session(
         session: session.id,
         secret: Secret::new(secret),
     };
-    Ok((session, ticket))
+    let sessions = work
+        .end_browser_sessions_past(person, session.id, MOST_BROWSER_SESSIONS, now)
+        .await?;
+    let refresh_tokens = if sessions.is_empty() {
+        0
+    } else {
+        work.revoke_refresh_tokens_of_sessions(&sessions, now)
+            .await?
+    };
+    let ending = Ending {
+        signing: Signing::Later,
+        person,
+        sessions: &sessions,
+        named: 0,
+    };
+    let announced = announce_ended_browser_sessions(app, work, ending).await?;
+    Ok((
+        session,
+        ticket,
+        EndedPast {
+            sessions,
+            refresh_tokens,
+            announced,
+        },
+    ))
 }
 
 /// Opens the offline session of one grant, from the session the person
@@ -316,49 +385,419 @@ pub async fn read_live_subject(
     Ok(person.map(|person| (read.session, person)))
 }
 
-/// Ends a session, and with it every refresh token it gave, and returns the
-/// clients it served. A session another request ended meanwhile is left to
-/// it: it was said ended once, and `None` is returned.
+/// Ends a browser session, and with it every refresh token it gave, tells
+/// the clients it served as [`announce_ended_browser_sessions`] does, and
+/// returns what it told. A session another request ended meanwhile is left
+/// to it: it was said ended once, and `None` is returned. One another request
+/// is ending or answering now is refused as busy.
 ///
 /// # Errors
 ///
-/// Returns the storage failure.
+/// As [`announce_ended_browser_sessions`].
 pub async fn close_session(
     app: &App,
     work: &mut dyn UnitOfWork,
     session: &Session,
-) -> Result<Option<ServedClients>, Failure> {
+    issuer: &str,
+) -> Result<Option<EndedSession>, Failure> {
     if !work.end_session(session.id).await? {
         return Ok(None);
     }
     let revoked = work
         .revoke_refresh_tokens_of_session(session.id, app.now())
         .await?;
-    let served = work
-        .list_served_clients(session.id, MOST_NAMED_SERVED_CLIENTS)
-        .await?;
-    let named: Vec<&str> = served
+    let ending = Ending {
+        signing: Signing::Now { issuer },
+        person: session.person,
+        sessions: &[session.id],
+        named: MOST_NAMED_SERVED_CLIENTS,
+    };
+    let announced = announce_ended_browser_sessions(app, work, ending).await?;
+    let (untold, deferred) = (announced.untold, announced.deferred);
+    let ended = announced.sessions.into_iter().next().unwrap_or_default();
+    let named: Vec<&str> = ended
+        .served
         .first
         .iter()
         .map(|client| client.client_id.as_str())
         .collect();
-    let ended = json!({
+    let told = json!({
+        "backchannel_clients_untold": untold,
+        "backchannel_notices_deferred": deferred,
+        "backchannel_notices_queued": ended.notices,
         "clients_served": named,
-        "clients_served_count": served.count,
+        "clients_served_count": ended.served.count,
         "person_id": session.person.to_string(),
         "refresh_tokens_revoked": revoked,
         "session_id": session.id.to_string(),
     });
-    record_event(app, work, EventKind::SessionEnded, ended).await?;
-    Ok(Some(served))
+    record_event(app, work, EventKind::SessionEnded, told).await?;
+    Ok(Some(ended))
+}
+
+/// What the end of a browser session told the clients it served.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndedSession {
+    /// The clients it served, the first of them named.
+    pub served: ServedClients,
+    /// How many of them were written a logout token, to be posted.
+    pub notices: u32,
+}
+
+/// What the end of browser sessions told the clients they served.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Announced {
+    /// Of each session, in the order they were given.
+    pub sessions: Vec<EndedSession>,
+    /// The clients with an address that were written no logout token and
+    /// are not to be: moved to another host since, or whose token could not
+    /// be signed, sealed or kept.
+    pub untold: u32,
+    /// The pairs of a session and its client past the most a request writes:
+    /// kept to be signed and written by a node soon after.
+    pub deferred: u32,
+}
+
+/// When the logout tokens of an ending are signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signing<'a> {
+    /// The first [`MOST_NOTICES_PER_REQUEST`] by the request that ends the
+    /// sessions, for the realm `issuer` names; the others later.
+    Now { issuer: &'a str },
+    /// Every one later, by a node: nothing is signed on the way of the
+    /// request.
+    Later,
+}
+
+/// Browser sessions of `person` that end: when their clients are told, and
+/// how many of the clients of each are named.
+pub(crate) struct Ending<'a> {
+    pub signing: Signing<'a>,
+    pub person: Uuid,
+    pub sessions: &'a [Uuid],
+    pub named: u32,
+}
+
+/// A client to tell that a session of a person ended.
+pub(crate) struct Telling {
+    pub session: Uuid,
+    pub person: Uuid,
+    pub client_id: String,
+    pub address: String,
+    pub algorithm: SignatureAlgorithm,
+    pub public_only: bool,
+}
+
+/// Tells the clients each ended browser session served that it ended, in
+/// the unit of work that ends them: each that is enabled and registered a
+/// back-channel logout address is written a logout token in the outbox,
+/// posted once the unit commits and never without it, unless it registered
+/// itself and moved its address since to another host. Every end of a
+/// browser session reaches its clients through here, whoever ends it: a
+/// sign-out, the setting up of a factor and a sign-in past the most sessions
+/// of a person do, and so must an administrator, a device taken away, or a
+/// new sign-in in the same browser.
+///
+/// A few statements whatever the number of sessions and clients: one read of
+/// the clients served, which keeps the pairs past those told now, one of the
+/// keys and one of the data key, and one write. At most
+/// [`MOST_NOTICES_PER_REQUEST`] tokens are written now, those of clients an
+/// administrator made first, and none when they are signed later; the other
+/// pairs are kept, for a node to sign soon after. A request waits for no
+/// place to sign: past the tokens it signs on its thread, it signs them all
+/// on places free now, or keeps every pair, in one more read. A token that
+/// cannot be signed, sealed or kept costs its client alone, and is said: the
+/// sessions end, whatever their clients are told, and the clients left
+/// untold are counted.
+///
+/// # Errors
+///
+/// Returns the storage failure, [`ErrorCode::RandomUnavailable`], or
+/// [`ErrorCode::Internal`] for a token or a notice that cannot be written.
+pub(crate) async fn announce_ended_browser_sessions(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    ending: Ending<'_>,
+) -> Result<Announced, Failure> {
+    let Ending {
+        signing,
+        person,
+        sessions,
+        named,
+    } = ending;
+    if sessions.is_empty() {
+        return Ok(Announced::default());
+    }
+    let told = match signing {
+        Signing::Now { .. } => MOST_NOTICES_PER_REQUEST,
+        Signing::Later => 0,
+    };
+    let ended = app.now();
+    let keeping = Keeping {
+        person,
+        ended,
+        until: ended + DEFERRED_LIFETIME,
+    };
+    let served = work
+        .list_served_clients(sessions, named, told, Some(keeping))
+        .await?;
+    let (places, telling): (Vec<usize>, Vec<Telling>) =
+        list_telling(&served.to_tell, sessions, person)
+            .into_iter()
+            .unzip();
+    let deferred = u32::try_from(served.kept).unwrap_or(u32::MAX);
+    let mut announced = Announced {
+        sessions: served
+            .sessions
+            .into_iter()
+            .map(|served| EndedSession { served, notices: 0 })
+            .collect(),
+        untold: u32::try_from(served.addressed)
+            .unwrap_or(u32::MAX)
+            .saturating_sub(deferred),
+        deferred,
+    };
+    let Signing::Now { issuer } = signing else {
+        return Ok(announced);
+    };
+    let turn = SigningTurn {
+        tenant: work.scope().tenant(),
+        deadline: std::time::Instant::now(),
+    };
+    let Ok(written) = write_logout_notices(app, work, issuer, &telling, turn).await? else {
+        // No place free now: the pairs it was to tell are kept too.
+        let kept = work
+            .list_served_clients(sessions, 0, 0, Some(keeping))
+            .await?;
+        let kept = u32::try_from(kept.kept).unwrap_or(u32::MAX);
+        announced.deferred = announced.deferred.saturating_add(kept);
+        announced.untold = announced.untold.saturating_sub(kept);
+        return Ok(announced);
+    };
+    for (at, written) in places.into_iter().zip(written) {
+        if written {
+            announced.sessions[at].notices += 1;
+            announced.untold = announced.untold.saturating_sub(1);
+        }
+    }
+    Ok(announced)
+}
+
+/// Writes a logout token for each of `telling` in the outbox and says which
+/// were written. Up to [`MOST_SIGNED_ON_THE_REQUEST`] in all are signed on the
+/// thread of the request; more, every algorithm together, on the places of
+/// `turn`, or none is written, and which were taken is said. A token that
+/// cannot be signed, sealed or kept costs its client alone, and is said.
+///
+/// # Errors
+///
+/// Returns the storage failure, [`ErrorCode::RandomUnavailable`], or
+/// [`ErrorCode::Internal`] for a token or a notice that cannot be written.
+pub(crate) async fn write_logout_notices(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    issuer: &str,
+    telling: &[Telling],
+    turn: SigningTurn,
+) -> Result<Result<Vec<bool>, PlacesTaken>, Failure> {
+    let mut written = vec![false; telling.len()];
+    if telling.is_empty() {
+        return Ok(Ok(written));
+    }
+    let mut algorithms: Vec<SignatureAlgorithm> = Vec::new();
+    for client in telling {
+        if !algorithms.contains(&client.algorithm) {
+            algorithms.push(client.algorithm);
+        }
+    }
+    let scope = work.scope();
+    let path = if telling.len() <= MOST_SIGNED_ON_THE_REQUEST {
+        SigningPath::OnTheRequest
+    } else {
+        SigningPath::OnTheLane(turn)
+    };
+    let keys = open_logout_keys(app, work, &algorithms).await?;
+    let mut of_sets: Vec<Vec<usize>> = Vec::with_capacity(keys.keys.len());
+    let mut sets: Vec<LogoutSet> = Vec::with_capacity(keys.keys.len());
+    for (algorithm, key) in &keys.keys {
+        let mine = telling
+            .iter()
+            .enumerate()
+            .filter(|(_, client)| client.algorithm == *algorithm);
+        of_sets.push(mine.clone().map(|(at, _)| at).collect());
+        let subjects = mine.map(|(_, client)| LogoutTokenSubject {
+            issuer,
+            client_id: &client.client_id,
+            person: client.person,
+            session: client.session,
+        });
+        let subjects = subjects.collect();
+        sets.push(LogoutSet { key, subjects });
+    }
+    let minted = match mint_logout_tokens(app, path, &sets).await? {
+        Ok(minted) => minted,
+        Err(taken) => return Ok(Err(taken)),
+    };
+    for algorithm in &keys.unavailable {
+        say_untold(scope, *algorithm, "the realm cannot sign in it now");
+    }
+    let mut notices: Vec<(usize, LogoutNotice)> = Vec::with_capacity(telling.len());
+    for (((algorithm, _), mine), minted) in keys.keys.iter().zip(of_sets).zip(minted) {
+        let Some(minted) = minted else {
+            say_untold(scope, *algorithm, "a logout token cannot be signed");
+            continue;
+        };
+        for (at, minted) in mine.into_iter().zip(minted) {
+            let client = &telling[at];
+            let notice = LogoutNotice {
+                client_id: client.client_id.clone(),
+                address: client.address.clone(),
+                token: minted.token,
+                expires_at: minted.expires_at,
+                public_only: client.public_only,
+            };
+            notices.push((at, notice));
+        }
+    }
+    let Some(data_key) = keys.data_key else {
+        return Ok(Ok(written));
+    };
+    let (places, notices): (Vec<usize>, Vec<LogoutNotice>) = notices.into_iter().unzip();
+    let kept = enqueue_logout_notices(app, work, &data_key, &notices).await?;
+    for (at, kept) in places.into_iter().zip(kept) {
+        written[at] = kept;
+    }
+    Ok(Ok(written))
+}
+
+/// The clients to tell, as the storage chose them, each with its address and
+/// the place of its session in `sessions`.
+fn list_telling(
+    to_tell: &[(usize, ServedClient)],
+    sessions: &[Uuid],
+    person: Uuid,
+) -> Vec<(usize, Telling)> {
+    let telling = to_tell.iter().filter_map(|(at, client)| {
+        let telling = describe_telling(client, *sessions.get(*at)?, person)?;
+        Some((*at, telling))
+    });
+    telling.collect()
+}
+
+/// A client to tell that `session` of `person` ended, when it has an address.
+pub(crate) fn describe_telling(
+    client: &ServedClient,
+    session: Uuid,
+    person: Uuid,
+) -> Option<Telling> {
+    Some(Telling {
+        session,
+        person,
+        client_id: client.client_id.clone(),
+        address: client.backchannel_logout_uri.clone()?,
+        algorithm: read_logout_algorithm(client),
+        public_only: client.self_registered,
+    })
+}
+
+/// The algorithm a client is signed its logout tokens in: that of its
+/// identity tokens.
+fn read_logout_algorithm(client: &ServedClient) -> SignatureAlgorithm {
+    client
+        .id_token_signed_response_alg
+        .unwrap_or(DEFAULT_ALGORITHM)
+}
+
+/// The realm and the algorithm: how many clients it costs is in the event of
+/// the end.
+fn say_untold(scope: RealmScope, algorithm: SignatureAlgorithm, reason: &'static str) {
+    tracing::warn!(
+        realm = %scope.realm().as_uuid(),
+        algorithm = algorithm.name(),
+        reason,
+        "the clients a session served in this algorithm are not told it ended"
+    );
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use uuid::Uuid;
 
     use super::SessionTicket;
     use crate::secret::Secret;
+
+    /// Every function of the core, out of its tests and doubles, that ends a
+    /// session, with its file.
+    fn list_session_enders(directory: &Path, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(directory).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                if !path.ends_with("testkit") {
+                    list_session_enders(&path, found);
+                }
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source");
+            let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+            let mut function = String::new();
+            for line in code.lines() {
+                if let Some((_, rest)) = line.split_once("fn ") {
+                    function = rest.split('(').next().unwrap_or_default().to_owned();
+                }
+                if line.contains(".end_session(")
+                    || line.contains(".end_sessions(")
+                    || line.contains(".end_sessions_proven_only_by(")
+                    || line.contains(".end_browser_sessions_past(")
+                {
+                    let file = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned());
+                    found.push((file.unwrap_or_default(), function.clone()));
+                }
+            }
+        }
+    }
+
+    /// The clients a browser session served are told it ended by one
+    /// function: whatever ends a session goes through it, and a new way to
+    /// end one is added here once it does.
+    #[test]
+    fn every_end_of_a_session_goes_through_what_tells_its_clients() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut enders = Vec::new();
+        list_session_enders(&source, &mut enders);
+        enders.sort();
+
+        assert_eq!(
+            enders,
+            [
+                (
+                    "enroll.rs".to_owned(),
+                    "close_sessions_without_factor".to_owned()
+                ),
+                ("enroll.rs".to_owned(), "end_held_sessions".to_owned()),
+                ("session.rs".to_owned(), "close_session".to_owned()),
+                ("session.rs".to_owned(), "open_session".to_owned()),
+            ]
+        );
+        for (file, function) in enders {
+            let text = std::fs::read_to_string(source.join("login").join(&file)).expect("a source");
+            let body = text
+                .split(&format!("fn {function}("))
+                .nth(1)
+                .and_then(|after| after.split("\n}\n").next())
+                .expect("its body");
+            assert!(
+                body.contains("announce_ended_browser_sessions("),
+                "{function} tells the clients of what it ends"
+            );
+        }
+    }
 
     #[test]
     fn a_ticket_is_read_back_from_the_cookie_it_wrote() {

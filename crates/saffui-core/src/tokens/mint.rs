@@ -1,14 +1,15 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Serialize;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::jws::sign_compact;
+use super::jws::{join_signature, sign_compact, write_signing_input};
 use super::store::RefreshToken;
 use super::{
     ACCESS_TOKEN_LIFETIME_SECONDS, ACCESS_TOKEN_TYPE, FAMILY_CLAIM, IDENTITY_TOKEN_TYPE,
-    IssuedAccessToken,
+    IssuedAccessToken, LOGOUT_TOKEN_LIFETIME, LOGOUT_TOKEN_TYPE,
 };
 use crate::app::App;
 use crate::authz::admin::ADMIN_SCOPE;
@@ -18,10 +19,13 @@ use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
 use crate::keys::SigningKey;
-use crate::keys::jwks::open_signing_keys;
+use crate::keys::jwks::{open_signing_keys, open_signing_keys_apart};
 use crate::login::assurance::{Assurance, RequiredLevel};
 use crate::login::session::{AuthenticationMethod, Session};
-use crate::ports::crypto::{Digester, SignatureAlgorithm};
+use crate::ports::crypto::{
+    CryptoFailure, Digester, KeyMakingFailure, SignatureAlgorithm, SignedSet, SigningSet,
+    SigningTurn, WrappedDataKey,
+};
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
 
@@ -116,7 +120,7 @@ fn sign_claims(
     app: &App,
     key: &MintingKey,
     token_type: &str,
-    claims: &Value,
+    claims: &impl Serialize,
 ) -> Result<String, Failure> {
     sign_compact(
         app.signer.as_ref(),
@@ -260,6 +264,215 @@ pub fn mint_identity_token(
     sign_claims(app, key, IDENTITY_TOKEN_TYPE, &claims)
 }
 
+/// Who a logout token tells of the end of a session, and to whom.
+#[derive(Clone, Copy)]
+pub struct LogoutTokenSubject<'a> {
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    /// The person of the session: the `sub` of its identity tokens.
+    pub person: Uuid,
+    /// The session that ended: the `sid` of its identity tokens.
+    pub session: Uuid,
+}
+
+/// What a logout token says, in the order it says it.
+#[derive(Serialize)]
+struct LogoutClaims<'a> {
+    iss: &'a str,
+    aud: &'a str,
+    iat: i64,
+    exp: i64,
+    jti: String,
+    sub: String,
+    sid: String,
+    events: LogoutEvents,
+}
+
+/// The one event a logout token names, with nothing in it.
+#[derive(Serialize)]
+struct LogoutEvents {
+    #[serde(rename = "http://schemas.openid.net/event/backchannel-logout")]
+    backchannel_logout: EmptyObject,
+}
+
+/// Written `{}`.
+#[derive(Serialize)]
+struct EmptyObject {}
+
+/// How many logout tokens a request signs on its own thread in all, whatever
+/// their algorithms, as `/token` signs its own: a sign-out of one or two
+/// clients takes no place.
+pub const MOST_SIGNED_ON_THE_REQUEST: usize = 2;
+
+/// Which places to sign a turn that waits for none found taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacesTaken {
+    /// Those of the share of its tenant: another tenant may find one.
+    OfTheTenant,
+    OfTheNode,
+}
+
+/// Where a request signs its logout tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigningPath {
+    /// On its own thread, without a place: a few at most.
+    OnTheRequest,
+    /// Away from the threads that serve requests, on the places of `turn`.
+    OnTheLane(SigningTurn),
+}
+
+/// The subjects of the logout tokens one key signs.
+pub struct LogoutSet<'a> {
+    pub key: &'a MintingKey,
+    pub subjects: Vec<LogoutTokenSubject<'a>>,
+}
+
+/// A logout token, and when it expires: its `exp`.
+pub struct MintedLogoutToken {
+    pub token: String,
+    pub expires_at: i64,
+}
+
+/// Mints the logout tokens that tell clients a session they served ended
+/// (OpenID Connect Back-Channel Logout 1.0, section 2.4), signed as their
+/// identity tokens are: never with a `nonce`, so that none is read as one.
+/// Each of `sets` is signed under its key by the way `path` says: on the
+/// thread of the request, or every set on the places of the turn, taken
+/// once for them all: all are signed, or none. A set whose key does not sign
+/// is `None`, and costs its subjects alone.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::RandomUnavailable`], or [`ErrorCode::Internal`] for
+/// signatures that do not match their tokens.
+pub async fn mint_logout_tokens(
+    app: &App,
+    path: SigningPath,
+    sets: &[LogoutSet<'_>],
+) -> Result<Result<Vec<Option<Vec<MintedLogoutToken>>>, PlacesTaken>, Failure> {
+    let issued_at = app.now().unix_timestamp();
+    let expires_at = issued_at.saturating_add(LOGOUT_TOKEN_LIFETIME.whole_seconds());
+    let mut inputs: Vec<Option<Vec<String>>> = Vec::with_capacity(sets.len());
+    for set in sets {
+        let mut written = Vec::with_capacity(set.subjects.len());
+        for subject in &set.subjects {
+            let claims = LogoutClaims {
+                iss: subject.issuer,
+                aud: subject.client_id,
+                iat: issued_at,
+                exp: expires_at,
+                jti: mint_id(app)?.to_string(),
+                sub: subject.person.to_string(),
+                sid: subject.session.to_string(),
+                events: LogoutEvents {
+                    backchannel_logout: EmptyObject {},
+                },
+            };
+            written.push(write_signing_input(&set.key.key, LOGOUT_TOKEN_TYPE, &claims).ok());
+        }
+        inputs.push(written.into_iter().collect());
+    }
+    let signed: Vec<SignedSet> = match path {
+        SigningPath::OnTheRequest => sets
+            .iter()
+            .zip(&inputs)
+            .map(|(set, inputs)| {
+                let inputs = inputs.as_ref().ok_or(CryptoFailure)?;
+                let algorithm = set.key.key.algorithm;
+                let signatures = inputs.iter().map(|input| {
+                    app.signer
+                        .sign(algorithm, &set.key.private_key, input.as_bytes())
+                });
+                signatures.collect()
+            })
+            .collect(),
+        SigningPath::OnTheLane(turn) => {
+            let signing: Vec<SigningSet> = sets
+                .iter()
+                .zip(&inputs)
+                .map(|(set, inputs)| SigningSet {
+                    algorithm: set.key.key.algorithm,
+                    private_key: &set.key.private_key,
+                    messages: inputs
+                        .iter()
+                        .flatten()
+                        .map(|input| input.as_bytes().to_vec())
+                        .collect(),
+                })
+                .collect();
+            // Nothing to sign takes no place.
+            if signing.iter().all(|set| set.messages.is_empty()) {
+                return Ok(Ok(sets.iter().map(|_| None).collect()));
+            }
+            match app.signer.sign_all(signing, turn).await {
+                Ok(signed) => signed,
+                Err(KeyMakingFailure::TenantBusy) => return Ok(Err(PlacesTaken::OfTheTenant)),
+                Err(KeyMakingFailure::Busy) => return Ok(Err(PlacesTaken::OfTheNode)),
+                Err(KeyMakingFailure::Failed) => vec![Err(CryptoFailure); sets.len()],
+            }
+        }
+    };
+    if signed.len() != sets.len() {
+        return Err(Failure::new(ErrorCode::Internal));
+    }
+    let mut minted = Vec::with_capacity(sets.len());
+    for (inputs, signed) in inputs.into_iter().zip(signed) {
+        let (Some(inputs), Ok(signatures)) = (inputs, signed) else {
+            minted.push(None);
+            continue;
+        };
+        if signatures.len() != inputs.len() {
+            return Err(Failure::new(ErrorCode::Internal));
+        }
+        let tokens = inputs.into_iter().zip(signatures);
+        let tokens = tokens.map(|(input, signature)| MintedLogoutToken {
+            token: join_signature(input, &signature),
+            expires_at,
+        });
+        minted.push(Some(tokens.collect()));
+    }
+    Ok(Ok(minted))
+}
+
+/// The keys a realm signs logout tokens with, and the data key they were
+/// opened by.
+pub struct LogoutKeys {
+    pub data_key: Option<WrappedDataKey>,
+    /// One for each algorithm asked that the realm signs in now.
+    pub keys: Vec<(SignatureAlgorithm, MintingKey)>,
+    /// Those it cannot sign in now.
+    pub unavailable: Vec<SignatureAlgorithm>,
+}
+
+/// Opens the keys of `algorithms`, each apart, in one read of the keys and
+/// one of the data key: one the realm cannot sign in now costs its own
+/// algorithm alone.
+///
+/// # Errors
+///
+/// Returns the storage failure.
+pub async fn open_logout_keys(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    algorithms: &[SignatureAlgorithm],
+) -> Result<LogoutKeys, Failure> {
+    let opened = open_signing_keys_apart(app, work, algorithms).await?;
+    let mut keys = LogoutKeys {
+        data_key: opened.data_key,
+        keys: Vec::with_capacity(opened.keys.len()),
+        unavailable: Vec::new(),
+    };
+    for (algorithm, opened) in opened.keys {
+        match opened {
+            Some((key, private_key)) => {
+                keys.keys.push((algorithm, MintingKey { key, private_key }));
+            }
+            None => keys.unavailable.push(algorithm),
+        }
+    }
+    Ok(keys)
+}
+
 /// The left half of the digest a signature in `algorithm` is made over, in
 /// base64url: what an identity token says of a value it came back beside
 /// (OpenID Connect Core 1.0, sections 3.2.2.9 and 3.3.2.11).
@@ -359,23 +572,143 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::{Value, json};
 
-    use super::{AccessTokenSubject, MintingKey, mint_access_token, open_minting_key};
+    use super::{
+        AccessTokenSubject, LogoutSet, LogoutTokenSubject, MintedLogoutToken, MintingKey,
+        PlacesTaken, SigningPath, mint_access_token, mint_logout_tokens, open_minting_key,
+    };
     use crate::app::App;
     use crate::claims::rules::WrittenClaims;
+    use crate::ports::crypto::SignatureAlgorithm;
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::create_realm;
     use crate::testkit::memory::MemoryStorage;
     use crate::tokens::DEFAULT_ALGORITHM;
+    use crate::tokens::jws::verify_compact;
 
     const ISSUER: &str = "https://id.example.test/realms/acme";
 
     fn open_key() -> (App, MintingKey) {
+        open_key_in(DEFAULT_ALGORITHM)
+    }
+
+    fn open_key_in(algorithm: SignatureAlgorithm) -> (App, MintingKey) {
         let (app, _storage) = MemoryStorage::wire();
         let scope = complete(create_realm(&app, "acme"));
         let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
-        let key = complete(open_minting_key(&app, work.as_mut(), DEFAULT_ALGORITHM))
+        let key = complete(open_minting_key(&app, work.as_mut(), algorithm))
             .expect("the key of the realm");
         (app, key)
+    }
+
+    /// The header and the claims of a compact token, as they were written.
+    fn read_written(token: &str) -> (String, String) {
+        let mut parts = token.split('.');
+        let mut decode = || {
+            let part = parts.next().expect("a part");
+            String::from_utf8(URL_SAFE_NO_PAD.decode(part).expect("base64url")).expect("text")
+        };
+        (decode(), decode())
+    }
+
+    /// The logout tokens of `subjects` under `key`, signed on the request.
+    fn mint_on_the_request<'a>(
+        app: &App,
+        key: &'a MintingKey,
+        subjects: Vec<LogoutTokenSubject<'a>>,
+    ) -> Vec<MintedLogoutToken> {
+        let sets = [LogoutSet { key, subjects }];
+        let minted = complete(mint_logout_tokens(app, SigningPath::OnTheRequest, &sets));
+        let minted = minted
+            .expect("logout tokens")
+            .expect("signed on the request");
+        minted.into_iter().next().flatten().expect("its set")
+    }
+
+    /// Two sets of two algorithms are signed under one turn: together, a set
+    /// whose key does not sign costing itself alone, or neither when the
+    /// places of the turn are taken; a turn with nothing to sign takes none.
+    #[test]
+    fn the_sets_of_one_turn_are_signed_together_or_none_is() {
+        use std::sync::Arc;
+
+        use crate::ports::crypto::SigningTurn;
+        use crate::testkit::crypto::WeakSigner;
+
+        let (mut app, scope) = {
+            let (app, _storage) = MemoryStorage::wire();
+            let scope = complete(create_realm(&app, "acme"));
+            (app, scope)
+        };
+        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+        let es256 = complete(open_minting_key(&app, work.as_mut(), DEFAULT_ALGORITHM));
+        let es256 = es256.expect("a key");
+        let rs256 = complete(open_minting_key(
+            &app,
+            work.as_mut(),
+            SignatureAlgorithm::Rs256,
+        ));
+        let rs256 = rs256.expect("a key");
+        let subject = LogoutTokenSubject {
+            issuer: ISSUER,
+            client_id: "webapp",
+            person: uuid::Uuid::from_u128(7),
+            session: uuid::Uuid::from_u128(9),
+        };
+        let sets = [
+            LogoutSet {
+                key: &es256,
+                subjects: vec![subject; 2],
+            },
+            LogoutSet {
+                key: &rs256,
+                subjects: vec![subject],
+            },
+        ];
+        let path = SigningPath::OnTheLane(SigningTurn {
+            tenant: scope.tenant(),
+            deadline: std::time::Instant::now(),
+        });
+
+        app.signer = Arc::new(WeakSigner::refusing(SignatureAlgorithm::Rs256));
+        let minted = complete(mint_logout_tokens(&app, path, &sets)).expect("tokens");
+        let minted = minted.expect("its places");
+        let counted: Vec<Option<usize>> = minted
+            .iter()
+            .map(|set| set.as_ref().map(Vec::len))
+            .collect();
+        assert_eq!(counted, [Some(2), None]);
+        app.signer = Arc::new(WeakSigner::busy());
+        let taken = complete(mint_logout_tokens(&app, path, &sets)).expect("tokens");
+        assert_eq!(taken.map(|_| ()), Err(PlacesTaken::OfTheNode));
+        let signer = Arc::new(WeakSigner::default());
+        app.signer = signer.clone();
+        let none = complete(mint_logout_tokens(&app, path, &[])).expect("no token");
+        assert_eq!(none.map(|minted| minted.len()), Ok(0));
+        let empty = [LogoutSet {
+            key: &es256,
+            subjects: Vec::new(),
+        }];
+        let none = complete(mint_logout_tokens(&app, path, &empty)).expect("no token");
+        assert_eq!(none.map(|minted| minted.len()), Ok(1));
+        assert!(
+            signer.list_turns().is_empty(),
+            "nothing to sign takes no place"
+        );
+    }
+
+    fn mint_logout(app: &App, key: &MintingKey) -> String {
+        let subject = LogoutTokenSubject {
+            issuer: ISSUER,
+            client_id: "webapp",
+            person: uuid::Uuid::from_u128(7),
+            session: uuid::Uuid::from_u128(9),
+        };
+        let minted = mint_on_the_request(app, key, vec![subject]);
+        let [minted] = &minted[..] else {
+            panic!("one token");
+        };
+        assert_eq!(minted.expires_at, app.now().unix_timestamp() + 120);
+        minted.token.clone()
     }
 
     /// The claims of an access token of the service `billing`, minted with
@@ -399,6 +732,84 @@ mod tests {
         let payload = minted.token.split('.').nth(1).expect("a compact token");
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).expect("base64url"))
             .expect("claims")
+    }
+
+    #[test]
+    fn a_logout_token_says_who_ended_which_session_in_this_order_and_never_a_nonce() {
+        let (app, key) = open_key();
+
+        let token = mint_logout(&app, &key);
+
+        let (header, written) = read_written(&token);
+        assert_eq!(
+            header,
+            format!(
+                r#"{{"alg":"ES256","kid":"{}","typ":"logout+jwt"}}"#,
+                key.key.key_id
+            )
+        );
+        let claims: Value = serde_json::from_str(&written).expect("claims");
+        let jti = claims["jti"].as_str().expect("an identifier");
+        assert!(uuid::Uuid::parse_str(jti).is_ok(), "{jti}");
+        let iat = app.now().unix_timestamp();
+        assert_eq!(
+            written,
+            format!(
+                concat!(
+                    r#"{{"iss":"{ISSUER}","aud":"webapp","iat":{iat},"exp":{exp},"jti":"{jti}","#,
+                    r#""sub":"{person}","sid":"{session}","#,
+                    r#""events":{{"http://schemas.openid.net/event/backchannel-logout":{{}}}}}}"#
+                ),
+                ISSUER = ISSUER,
+                iat = iat,
+                exp = iat + 120,
+                jti = jti,
+                person = uuid::Uuid::from_u128(7),
+                session = uuid::Uuid::from_u128(9),
+            ),
+            "each claim once, in this order, and nothing else"
+        );
+        assert!(
+            claims.get("nonce").is_none(),
+            "never read as an identity token"
+        );
+        let verified = verify_compact(app.signer.as_ref(), &token, std::slice::from_ref(&key.key));
+        let verified = verified.expect("signed by the key of the realm");
+        assert_eq!(verified.token_type.as_deref(), Some("logout+jwt"));
+    }
+
+    #[test]
+    fn a_logout_token_is_signed_in_the_algorithm_asked_and_each_is_another() {
+        let (app, key) = open_key_in(SignatureAlgorithm::Rs256);
+        let subject = |client_id| LogoutTokenSubject {
+            issuer: ISSUER,
+            client_id,
+            person: uuid::Uuid::from_u128(7),
+            session: uuid::Uuid::from_u128(9),
+        };
+
+        let minted = mint_on_the_request(&app, &key, vec![subject("webapp"), subject("billing")]);
+        let [first, second] = &minted[..] else {
+            panic!("a token for each, in their order");
+        };
+        let (first, second) = (first.token.clone(), second.token.clone());
+        let audience = |token: &str| {
+            let claims: Value = serde_json::from_str(&read_written(token).1).expect("claims");
+            claims["aud"].clone()
+        };
+        assert_eq!(
+            (audience(&first), audience(&second)),
+            (json!("webapp"), json!("billing"))
+        );
+
+        assert!(read_written(&first).0.starts_with(r#"{"alg":"RS256","#));
+        let keys = std::slice::from_ref(&key.key);
+        assert!(verify_compact(app.signer.as_ref(), &first, keys).is_some());
+        let jti = |token: &str| {
+            let claims: Value = serde_json::from_str(&read_written(token).1).expect("claims");
+            claims["jti"].clone()
+        };
+        assert_ne!(jti(&first), jti(&second), "an identifier of its own");
     }
 
     #[test]

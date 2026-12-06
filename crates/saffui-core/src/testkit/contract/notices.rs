@@ -1,0 +1,607 @@
+use time::Duration;
+
+use super::outbox::Passage;
+use crate::app::App;
+use crate::events::backchannel::{
+    ClaimedNotice, NoticeChoice, NoticeClaim, NoticeClaimed, NoticeClient, NoticeRelay,
+};
+use crate::events::relay::{Claim, Claimed, ClaimedMessage, Relay, Settled, Settlement};
+use crate::events::{Channel, NoticeRecipient, OutboxMessage};
+use crate::ids::mint_id;
+use crate::login::store::Keeping;
+use crate::ports::storage::UnitOfWork;
+use crate::tenancy::RealmScope;
+use crate::testkit::fixtures::create_realm;
+
+/// What a claim asks be left of a notice: a call of ten seconds that starts
+/// within five. And the life of a notice.
+const LEFT: Duration = Duration::seconds(15);
+const LIFETIME: Duration = Duration::seconds(120);
+const LEASE: Duration = Duration::seconds(30);
+/// More than a step of the contract takes on a database, whose clock runs.
+const MARGIN: Duration = Duration::seconds(5);
+
+fn describe(app: &App, channel: Channel) -> OutboxMessage {
+    let recipient = (channel == Channel::BackchannelLogout).then(|| NoticeRecipient {
+        client_id: "posted".to_owned(),
+        self_registered: false,
+    });
+    OutboxMessage {
+        id: mint_id(app).expect("an identifier"),
+        channel,
+        recipient,
+        sealed_content: b"sealed".to_vec(),
+        lifetime: LIFETIME,
+    }
+}
+
+/// A notice of `client_id`, a client an administrator made.
+fn describe_for(app: &App, client_id: &str) -> OutboxMessage {
+    describe_of(app, client_id, false)
+}
+
+fn describe_of(app: &App, client_id: &str, self_registered: bool) -> OutboxMessage {
+    OutboxMessage {
+        recipient: Some(NoticeRecipient {
+            client_id: client_id.to_owned(),
+            self_registered,
+        }),
+        ..describe(app, Channel::BackchannelLogout)
+    }
+}
+
+async fn write(app: &App, scope: RealmScope, messages: &[&OutboxMessage]) {
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let messages: Vec<OutboxMessage> = messages.iter().map(|message| (*message).clone()).collect();
+    work.insert_outbox_messages(&messages)
+        .await
+        .expect("the messages");
+    work.commit().await.expect("a commit");
+}
+
+fn make_claim(app: &App) -> Claim {
+    Claim {
+        token: mint_id(app).expect("an identifier"),
+        held_for: LEASE,
+        passed_over: Vec::new(),
+    }
+}
+
+async fn claim_of(
+    app: &App,
+    relay: &dyn NoticeRelay,
+    choice: NoticeChoice<'_>,
+) -> Option<ClaimedNotice> {
+    claim_crowded(app, relay, choice, &[]).await
+}
+
+/// The same, with the realms whose clients that registered themselves wait.
+async fn claim_crowded(
+    app: &App,
+    relay: &dyn NoticeRelay,
+    choice: NoticeChoice<'_>,
+    crowded: &[uuid::Uuid],
+) -> Option<ClaimedNotice> {
+    let claim = make_claim(app);
+    let asked = NoticeClaim {
+        claim: &claim,
+        left: LEFT,
+        choice,
+        crowded,
+    };
+    match relay.claim_notice(&asked).await.expect("an answer") {
+        NoticeClaimed::Notice(claimed) => {
+            assert_eq!(claimed.message.token, claim.token);
+            Some(claimed)
+        }
+        NoticeClaimed::Nothing => None,
+        NoticeClaimed::Undecodable => panic!("a row it wrote and cannot decode"),
+    }
+}
+
+async fn claim(app: &App, relay: &dyn NoticeRelay) -> Option<ClaimedMessage> {
+    claim_of(app, relay, NoticeChoice::AdminsFirst)
+        .await
+        .map(|claimed| claimed.message)
+}
+
+async fn claim_one(app: &App, relay: &dyn NoticeRelay) -> ClaimedMessage {
+    claim(app, relay).await.expect("a notice that is due")
+}
+
+async fn settle(
+    relay: &dyn NoticeRelay,
+    claimed: &ClaimedMessage,
+    settlement: Settlement,
+) -> Settled {
+    let settled = relay.settle_notice(claimed, settlement, LEFT).await;
+    settled.expect("an answer")
+}
+
+async fn count_removed(relay: &dyn NoticeRelay, most: u32) -> usize {
+    let removed = relay.remove_expired_notices(most, LEFT).await;
+    removed.expect("an answer").len()
+}
+
+/// What every storage must answer of the notices of back-channel logout,
+/// rows of the outbox on a channel of their own, to the passes that post
+/// them. The outbox must be empty, and the clock of `app` the one it judges
+/// by. `mail` is the relay of the same outbox for the mail.
+///
+/// # Panics
+///
+/// Panics at the first answer the contract does not allow.
+pub async fn check_notices_contract(
+    app: &App,
+    relay: &dyn NoticeRelay,
+    mail: &dyn Relay,
+    passage: &dyn Passage,
+) {
+    let scope = create_realm(app, "contract-notices").await;
+    check_that_each_channel_is_taken_by_its_own_relay(app, relay, mail, passage, scope).await;
+    check_that_a_claim_reads_the_client_and_the_key_of_its_notice(app, relay, scope).await;
+    check_that_a_claim_takes_clients_an_administrator_made_first_and_alone_when_it_names(
+        app, relay,
+    )
+    .await;
+    check_that_a_claim_by_age_takes_the_oldest_and_a_crowded_realm_its_own_alone(app, relay).await;
+    check_that_a_notice_is_claimed_while_a_call_ends_before_it_expires(app, relay, passage, scope)
+        .await;
+    check_that_a_notice_waits_only_when_a_call_ends_before_it_expires(app, relay, passage, scope)
+        .await;
+    check_that_a_claim_that_ran_out_settles_nothing(app, relay, passage, scope).await;
+    check_that_the_realms_that_keep_pairs_are_listed_by_name(app, relay).await;
+    check_that_the_pair_of_a_client_disabled_since_is_removed_untold(app).await;
+}
+
+/// A client disabled since its pair was kept: the pair is removed unsigned,
+/// and counted; that of a client still enabled is taken.
+async fn check_that_the_pair_of_a_client_disabled_since_is_removed_untold(app: &App) {
+    let scope = create_realm(app, "contract-pairs-disabled").await;
+    let names = keep_pairs_to_tell(app, scope, 2).await;
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    assert_eq!(work.disable_client(&names[0]).await, Ok(true));
+
+    let taken = work.take_deferred_pairs(10, app.now()).await;
+
+    let taken = taken.expect("the pairs");
+    let told: Vec<&str> = taken
+        .pairs
+        .iter()
+        .map(|pair| pair.client.client_id.as_str())
+        .collect();
+    assert_eq!((told, taken.dropped), (vec![names[1].as_str()], 1));
+}
+
+/// Keeps the pairs of a session and each of `clients` clients to tell in the
+/// realm of `scope`, as an ending past the hundred tokens it signs does, and
+/// returns the identifiers of those clients.
+///
+/// # Panics
+///
+/// Panics when the pairs cannot be kept.
+pub async fn keep_pairs_to_tell(app: &App, scope: RealmScope, clients: usize) -> Vec<String> {
+    use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+    use crate::testkit::fixtures::create_person;
+
+    // Its own person and clients: a realm may keep the pairs of many.
+    let tag = mint_id(app).expect("an identifier").simple().to_string();
+    let username = format!("p{tag}");
+    let person = create_person(app, scope, &username, "correct horse battery").await;
+    // The head of an identifier is the instant it was made, which two calls
+    // may share: its tail is drawn.
+    let names: Vec<String> = (0..clients)
+        .map(|at| format!("posted-{at}-{}", &tag[tag.len() - 12..]))
+        .collect();
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for name in &names {
+        register_posted(app, work.as_mut(), scope, name).await;
+    }
+    let now = app.now();
+    let session = Session {
+        id: mint_id(app).expect("an identifier"),
+        person: person.id,
+        secret_digest: vec![4; 32],
+        state: SessionState::Active,
+        kind: SessionKind::Browser,
+        methods: vec![AuthenticationMethod::Password],
+        authenticated_at: now - Duration::hours(1),
+        expires_at: now + Duration::hours(1),
+    };
+    work.insert_session(&session).await.expect("a session");
+    for name in &names {
+        work.record_served_client(session.id, name, now)
+            .await
+            .expect("a line");
+    }
+    let until = now + crate::login::session::DEFERRED_LIFETIME;
+    let sessions = [session.id];
+    let keeping = Keeping {
+        person: person.id,
+        ended: now,
+        until,
+    };
+    let kept = work
+        .list_served_clients(&sessions, 0, 0, Some(keeping))
+        .await;
+    let kept = kept.map(|listed| listed.kept);
+    assert_eq!(kept, Ok(u64::try_from(clients).expect("a count")));
+    work.commit().await.expect("a commit");
+    names
+}
+
+/// Registers `client_id`, made by an administrator, posted its logout tokens.
+async fn register_posted(app: &App, work: &mut dyn UnitOfWork, scope: RealmScope, client_id: &str) {
+    use crate::clients::register::{ClientChecker, NewClient, check_new_client, register_client};
+
+    let callbacks = ["https://app.example.org/cb".to_owned()];
+    let scopes = ["openid".to_owned()];
+    let wanted = NewClient {
+        client_id,
+        name: client_id,
+        scopes: &scopes,
+        capabilities: &[],
+        redirect_uris: &callbacks,
+        post_logout_redirect_uris: &[],
+        frontchannel_logout_uri: None,
+        backchannel_logout_uri: Some("https://rp.saffui.github.io/backchannel"),
+        response_types: &[],
+        public: true,
+        requires_consent: false,
+        id_token_signed_response_alg: None,
+        auth_method: None,
+        jwks: None,
+        jwks_uri: None,
+        auth_signing_alg: None,
+        request_object_signing_alg: None,
+        require_signed_request_object: false,
+        require_pkce: true,
+        created_by: None,
+    };
+    let checker = ClientChecker::Administrator(scope.tenant());
+    let allowed = check_new_client(app, checker, wanted)
+        .await
+        .expect("a client");
+    register_client(app, work, allowed)
+        .await
+        .expect("an application");
+}
+
+/// The realms of every tenant that keep pairs are listed, by their name, as
+/// many as asked; one that keeps none is not.
+async fn check_that_the_realms_that_keep_pairs_are_listed_by_name(
+    app: &App,
+    relay: &dyn NoticeRelay,
+) {
+    let names = [
+        "contract-keeps-b",
+        "contract-keeps-a",
+        "contract-keeps-none",
+    ];
+    let mut scopes = Vec::new();
+    for name in names {
+        scopes.push(create_realm(app, name).await);
+    }
+    assert_ne!(scopes[0].tenant(), scopes[1].tenant(), "two tenants");
+    for scope in &scopes[..2] {
+        keep_pairs_to_tell(app, *scope, 1).await;
+    }
+
+    assert_eq!(
+        relay.list_deferring_realms(10).await,
+        Ok(vec![
+            "contract-keeps-a".to_owned(),
+            "contract-keeps-b".to_owned()
+        ])
+    );
+    assert_eq!(
+        relay.list_deferring_realms(1).await,
+        Ok(vec!["contract-keeps-a".to_owned()]),
+        "as many as asked"
+    );
+}
+
+async fn check_that_each_channel_is_taken_by_its_own_relay(
+    app: &App,
+    relay: &dyn NoticeRelay,
+    mail: &dyn Relay,
+    passage: &dyn Passage,
+    scope: RealmScope,
+) {
+    let (notice, message) = (
+        describe(app, Channel::BackchannelLogout),
+        describe(app, Channel::Email),
+    );
+    write(app, scope, &[&notice, &message]).await;
+
+    let taken = claim_one(app, relay).await;
+    assert_eq!(taken.id, notice.id, "the notice, and no message by mail");
+    assert_eq!(claim(app, relay).await, None);
+    let claim = make_claim(app);
+    let Claimed::Message(by_mail) = mail.claim_message(&claim).await.expect("an answer") else {
+        panic!("the message by mail");
+    };
+    assert_eq!(by_mail.id, message.id, "the message, and no notice");
+    assert_eq!(
+        mail.claim_message(&make_claim(app)).await,
+        Ok(Claimed::Nothing)
+    );
+    assert_eq!(
+        settle(relay, &taken, Settlement::Returned).await,
+        Settled::Written
+    );
+    assert_eq!(
+        mail.settle_message(&by_mail, Settlement::Returned).await,
+        Ok(Settled::Written)
+    );
+
+    // Each relay removes what it would not take any more of its own channel.
+    passage.let_pass(LIFETIME).await;
+    assert_eq!(count_removed(relay, 10).await, 1, "the notice alone");
+    assert_eq!(count_removed(relay, 10).await, 0);
+    let removed = mail.remove_expired_messages(10).await.expect("an answer");
+    assert_eq!(removed.len(), 1, "the message alone");
+}
+
+async fn check_that_a_claim_reads_the_client_and_the_key_of_its_notice(
+    app: &App,
+    relay: &dyn NoticeRelay,
+    scope: RealmScope,
+) {
+    let notice = describe_for(app, "told");
+    write(app, scope, &[&notice]).await;
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let data_key = work.read_data_key().await.expect("the data key");
+    drop(work);
+
+    let claimed = claim_of(app, relay, NoticeChoice::AdminsFirst)
+        .await
+        .expect("the notice");
+
+    assert_eq!(claimed.message.id, notice.id);
+    assert_eq!(claimed.client_id, "told");
+    assert!(data_key.is_some(), "a realm the contract made has one");
+    assert_eq!(claimed.data_key, data_key, "its latest generation");
+    assert_eq!(
+        settle(relay, &claimed.message, Settlement::Removed).await,
+        Settled::Written
+    );
+}
+
+/// A claim takes the notices of clients an administrator made before those
+/// of clients that registered themselves, due longer though these are; and
+/// one that names clients takes a notice of a client an administrator made,
+/// among them or none of them, never of one that registered itself.
+/// A claim by age takes the notice due longest whatever its client; of a
+/// realm whose names are asked already, those of clients that registered
+/// themselves wait, never those of clients an administrator made.
+async fn check_that_a_claim_by_age_takes_the_oldest_and_a_crowded_realm_its_own_alone(
+    app: &App,
+    relay: &dyn NoticeRelay,
+) {
+    let realm = create_realm(app, "contract-notices-age").await;
+    let (itself, admins, later) = (
+        describe_of(app, "itself", true),
+        describe_for(app, "admins"),
+        describe_of(app, "later", true),
+    );
+    write(app, realm, &[&itself]).await;
+    write(app, realm, &[&admins]).await;
+    write(app, realm, &[&later]).await;
+    let crowded = [realm.realm().as_uuid()];
+
+    let oldest = claim_of(app, relay, NoticeChoice::ByAge).await;
+    let oldest = oldest.expect("the notice due longest");
+    assert_eq!(
+        oldest.message.id, itself.id,
+        "whatever its client, before one an administrator made"
+    );
+    let first = claim_crowded(app, relay, NoticeChoice::ByAge, &crowded).await;
+    let first = first.expect("the notice of a client an administrator made");
+    assert_eq!(
+        first.message.id, admins.id,
+        "the one that registered itself waits"
+    );
+    let last = claim_of(app, relay, NoticeChoice::ByAge).await;
+    let last = last.expect("the last notice");
+    assert_eq!(last.message.id, later.id);
+    for held in [&first.message, &oldest.message, &last.message] {
+        assert_eq!(
+            settle(relay, held, Settlement::Removed).await,
+            Settled::Written
+        );
+    }
+}
+
+async fn check_that_a_claim_takes_clients_an_administrator_made_first_and_alone_when_it_names(
+    app: &App,
+    relay: &dyn NoticeRelay,
+) {
+    let first = create_realm(app, "contract-notices-named").await;
+    let second = create_realm(app, "contract-notices-other").await;
+    let (itself, mute, quick, quick_elsewhere) = (
+        describe_of(app, "itself", true),
+        describe_for(app, "mute"),
+        describe_for(app, "quick"),
+        describe_for(app, "quick"),
+    );
+    write(app, first, &[&itself]).await;
+    write(app, first, &[&mute, &quick]).await;
+    write(app, second, &[&quick_elsewhere]).await;
+    let name = |realm: RealmScope, client_id: &str| NoticeClient {
+        realm: realm.realm().as_uuid(),
+        client_id: client_id.to_owned(),
+    };
+    let named = [name(first, "quick")];
+
+    let admins = claim_one(app, relay).await;
+
+    assert_eq!(
+        admins.id, mute.id,
+        "of a client an administrator made, though one that registered itself is due longer"
+    );
+    let claimed = claim_of(app, relay, NoticeChoice::AmongThese(&named))
+        .await
+        .expect("its notice");
+    assert_eq!(claimed.message.id, quick.id, "of the client named");
+    let among = |named| claim_of(app, relay, NoticeChoice::AmongThese(named));
+    assert_eq!(
+        among(&named).await,
+        None,
+        "neither of another client nor of the same identifier in another realm"
+    );
+    assert_eq!(among(&[]).await, None, "none named");
+    let itself_named = [name(first, "itself")];
+    assert_eq!(
+        among(&itself_named).await,
+        None,
+        "never one that registered itself"
+    );
+    let none_of = [name(second, "quick")];
+    assert_eq!(
+        claim_of(app, relay, NoticeChoice::NoneOfThese(&none_of)).await,
+        None,
+        "none of those named"
+    );
+    let other = claim_of(app, relay, NoticeChoice::NoneOfThese(&[])).await;
+    let other = other.expect("a notice of a client not named");
+    assert_eq!(other.message.id, quick_elsewhere.id);
+    assert_eq!(
+        claim_of(app, relay, NoticeChoice::NoneOfThese(&[])).await,
+        None,
+        "never one that registered itself"
+    );
+    let last = claim_one(app, relay).await;
+    assert_eq!(last.id, itself.id, "of any client, last");
+    for held in [&admins, &claimed.message, &other.message, &last] {
+        assert_eq!(
+            settle(relay, held, Settlement::Removed).await,
+            Settled::Written
+        );
+    }
+}
+
+async fn check_that_a_notice_is_claimed_while_a_call_ends_before_it_expires(
+    app: &App,
+    relay: &dyn NoticeRelay,
+    passage: &dyn Passage,
+    scope: RealmScope,
+) {
+    let notice = describe(app, Channel::BackchannelLogout);
+    write(app, scope, &[&notice]).await;
+
+    // Thirty-five seconds left: fifteen fit.
+    passage
+        .let_pass(LIFETIME - LEFT - Duration::seconds(20))
+        .await;
+    let taken = claim_one(app, relay).await;
+    assert_eq!(
+        settle(relay, &taken, Settlement::Returned).await,
+        Settled::Written
+    );
+    assert_eq!(count_removed(relay, 10).await, 0, "a claim would take it");
+
+    // Ten left: no claim takes it, and it is removed unposted.
+    passage.let_pass(Duration::seconds(25)).await;
+    assert_eq!(claim(app, relay).await, None, "a call would outlive it");
+    assert_eq!(count_removed(relay, 10).await, 1, "no claim would take it");
+    assert_eq!(count_removed(relay, 10).await, 0);
+
+    // Held as it comes to its end: whoever holds it settles it.
+    let notice = describe(app, Channel::BackchannelLogout);
+    write(app, scope, &[&notice]).await;
+    passage.let_pass(LIFETIME - LEFT - MARGIN).await;
+    let taken = claim_one(app, relay).await;
+    passage.let_pass(MARGIN * 2).await;
+    assert_eq!(count_removed(relay, 10).await, 0, "held, it stays");
+    assert_eq!(
+        settle(relay, &taken, Settlement::Removed).await,
+        Settled::Written
+    );
+}
+
+async fn check_that_a_notice_waits_only_when_a_call_ends_before_it_expires(
+    app: &App,
+    relay: &dyn NoticeRelay,
+    passage: &dyn Passage,
+    scope: RealmScope,
+) {
+    let notice = describe(app, Channel::BackchannelLogout);
+    write(app, scope, &[&notice]).await;
+
+    // Forty-five seconds, and fifteen after them, fit in the two minutes.
+    let taken = claim_one(app, relay).await;
+    let wait = Duration::seconds(45);
+    let delayed = Settlement::Delayed { wait };
+    assert_eq!(settle(relay, &taken, delayed).await, Settled::Written);
+    passage.let_pass(wait - MARGIN).await;
+    assert_eq!(claim(app, relay).await, None, "not due again yet");
+    passage.let_pass(MARGIN).await;
+    let again = claim_one(app, relay).await;
+    assert_eq!((again.id, again.attempts), (notice.id, 2));
+
+    // Seventy-five left: forty-five and fifteen fit, sixty-five do not.
+    let late = Settlement::Delayed {
+        wait: Duration::seconds(65),
+    };
+    assert_eq!(settle(relay, &again, late).await, Settled::NoTimeLeft);
+    assert_eq!(
+        settle(relay, &again, late).await,
+        Settled::ClaimLost,
+        "it left"
+    );
+    assert_eq!(claim(app, relay).await, None);
+    passage.let_pass(LIFETIME).await;
+    assert_eq!(count_removed(relay, 10).await, 0, "nothing is left of it");
+}
+
+async fn check_that_a_claim_that_ran_out_settles_nothing(
+    app: &App,
+    relay: &dyn NoticeRelay,
+    passage: &dyn Passage,
+    scope: RealmScope,
+) {
+    let notice = describe(app, Channel::BackchannelLogout);
+    write(app, scope, &[&notice]).await;
+    let taken = claim_one(app, relay).await;
+    passage.let_pass(LEASE - MARGIN).await;
+    assert_eq!(claim(app, relay).await, None, "held");
+    assert_eq!(count_removed(relay, 10).await, 0, "held, it stays");
+
+    // A node that stalled: once its claim ran out another takes the row, and
+    // whatever the first says of it changes nothing.
+    passage.let_pass(MARGIN).await;
+    let taken_over = claim_one(app, relay).await;
+    assert_eq!((taken_over.id, taken_over.attempts), (notice.id, 2));
+    for settlement in [
+        Settlement::Removed,
+        Settlement::Delayed {
+            wait: Duration::seconds(5),
+        },
+        Settlement::Delayed {
+            wait: Duration::hours(1),
+        },
+        Settlement::Returned,
+    ] {
+        assert_eq!(
+            settle(relay, &taken, settlement).await,
+            Settled::ClaimLost,
+            "{settlement:?}"
+        );
+    }
+    assert_eq!(
+        settle(relay, &taken_over, Settlement::Returned).await,
+        Settled::Written,
+        "the row is as the second claim left it"
+    );
+    let last = claim_one(app, relay).await;
+    assert_eq!(
+        (last.id, last.attempts),
+        (notice.id, 2),
+        "neither removed nor put off, its attempts as they were"
+    );
+    assert_eq!(
+        settle(relay, &last, Settlement::Removed).await,
+        Settled::Written
+    );
+}

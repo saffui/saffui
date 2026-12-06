@@ -254,8 +254,8 @@ pub(crate) fn leave_out_offline_access(scopes: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Percent-encodes a value for a query string.
-pub(super) fn write_query_value(location: &mut String, value: &str) {
+/// Percent-encodes a value for a query string, or a form.
+pub(crate) fn write_query_value(location: &mut String, value: &str) {
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             location.push(char::from(byte));
@@ -1263,7 +1263,7 @@ pub async fn finish_sign_in(
         // Whatever failed, its unit is gone with the call: the session opened
         // for nothing ends in a unit of its own, and the refusal is told.
         Err(refused) => {
-            end_orphan_session(app, scope, session).await;
+            end_orphan_session(app, &realm, scope, session).await;
             Err(refused)
         }
     }
@@ -1363,7 +1363,7 @@ async fn answer_signed_in(
             vec![("error", refusal.error().name().to_owned())],
         );
         if refusal == SignInRefusal::AnotherSubject {
-            end_orphan_session(app, scope, signed_in.session).await;
+            end_orphan_session(app, realm, scope, signed_in.session).await;
             return Ok(SignInStep::SentBack(SentBackWithoutSession {
                 response,
                 device_mark: signed_in.device_mark,
@@ -1438,12 +1438,13 @@ async fn is_consent_owed_after_sign_in(
 /// whose request was answered nothing. A failure goes to the journal and no
 /// further: the caller tells its own refusal, and the session ends when it
 /// expires.
-async fn end_orphan_session(app: &App, scope: RealmScope, session: Uuid) {
+async fn end_orphan_session(app: &App, realm: &RealmName, scope: RealmScope, session: Uuid) {
     let ended = async {
         let mut work = app.storage.begin(scope).await?;
         if let Some(orphan) = work.read_session(session).await? {
             // It answered nothing: no client it served is told.
-            close_session(app, work.as_mut(), &orphan.session).await?;
+            let issuer = name_issuer(&app.settings, realm);
+            close_session(app, work.as_mut(), &orphan.session, &issuer).await?;
             work.commit().await?;
         }
         Ok::<(), Failure>(())
@@ -1894,6 +1895,7 @@ mod tests {
                 redirect_uris: &callbacks,
                 post_logout_redirect_uris: &[],
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types: &[],
                 public: false,
                 requires_consent: false,
@@ -2870,6 +2872,7 @@ mod tests {
             redirect_uris: &callbacks,
             post_logout_redirect_uris: &[],
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             response_types: &[],
             public: true,
             requires_consent: false,
@@ -3250,6 +3253,7 @@ mod tests {
                 redirect_uris: &callbacks,
                 post_logout_redirect_uris: &[],
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types: &[],
                 public: false,
                 requires_consent: false,
@@ -4040,6 +4044,7 @@ mod tests {
             redirect_uris: &callbacks,
             post_logout_redirect_uris: &[],
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             response_types: &[],
             public,
             requires_consent: true,
@@ -4133,6 +4138,7 @@ mod tests {
             response_types: vec![crate::oidc::response::ResponseType::Code],
             post_logout_redirect_uris: Vec::new(),
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             requires_consent: true,
             scopes: vec!["openid".to_owned()],
             capabilities: Vec::new(),
@@ -4289,6 +4295,7 @@ mod tests {
             redirect_uris: &callbacks,
             post_logout_redirect_uris: &[],
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             response_types: &[],
             public: true,
             requires_consent: false,

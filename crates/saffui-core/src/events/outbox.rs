@@ -1,6 +1,6 @@
 use time::Duration;
 
-use super::{MailContent, OutboxMessage, locate_content};
+use super::{Channel, MailContent, OutboxMessage, locate_content};
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
@@ -38,6 +38,8 @@ pub async fn enqueue_mail(
         .map_err(|_| unavailable("a message cannot be sealed"))?;
     work.insert_outbox_message(&OutboxMessage {
         id,
+        channel: Channel::Email,
+        recipient: None,
         sealed_content,
         lifetime,
     })

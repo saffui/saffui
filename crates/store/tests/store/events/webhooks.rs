@@ -192,6 +192,64 @@ async fn assert_held_by_each_role(owner: &Client) {
     }
 }
 
+/// The columns of the pairs kept to be told later.
+const PAIR_COLUMNS: [&str; 8] = [
+    "tenant_id",
+    "realm_id",
+    "session_id",
+    "client_id",
+    "person_id",
+    "self_registered",
+    "ended_at",
+    "expires_at",
+];
+
+/// What each role holds on the pairs kept to be told later: the role that
+/// serves reads and writes each column and removes rows, and the relay reads
+/// which realms keep some; nothing else, whatever an operator granted.
+async fn assert_pairs_held_by_each_role(owner: &Client) {
+    for role in [APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE, RELAY_ROLE] {
+        for column in PAIR_COLUMNS {
+            for privilege in ["SELECT", "INSERT", "UPDATE", "REFERENCES"] {
+                let held: bool = owner
+                    .query_one(
+                        "SELECT has_column_privilege($1, 'backchannel_deferred', $2, $3)",
+                        &[&role, &column, &privilege],
+                    )
+                    .await
+                    .expect("a privilege")
+                    .get(0);
+                let granted = match (role, privilege) {
+                    (APP_ROLE, "SELECT" | "INSERT") => true,
+                    (RELAY_ROLE, "SELECT") => ["tenant_id", "realm_id"].contains(&column),
+                    _ => false,
+                };
+                assert_eq!(held, granted, "{role}: {privilege} ({column})");
+            }
+        }
+        for privilege in [
+            "SELECT",
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "TRUNCATE",
+            "REFERENCES",
+            "TRIGGER",
+        ] {
+            let held: bool = owner
+                .query_one(
+                    "SELECT has_table_privilege($1, 'backchannel_deferred', $2)",
+                    &[&role, &privilege],
+                )
+                .await
+                .expect("a privilege")
+                .get(0);
+            let granted = role == APP_ROLE && privilege == "DELETE";
+            assert_eq!(held, granted, "{role}: {privilege}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_role_that_serves_writes_a_webhook_and_reads_all_but_its_target_which_the_relay_alone_does()
  {
@@ -199,6 +257,7 @@ async fn the_role_that_serves_writes_a_webhook_and_reads_all_but_its_target_whic
     let owner = connect(&database, OWNER).await;
 
     assert_held_by_each_role(&owner).await;
+    assert_pairs_held_by_each_role(&owner).await;
 
     // Nor does a role that writes a row need a right to run anything.
     let calls = list_calls_of_the_rules(&owner).await;
@@ -225,6 +284,7 @@ async fn what_an_operator_granted_by_default_is_held_by_no_role_on_the_table() {
         .expect("the migrations that follow");
 
     assert_held_by_each_role(&owner).await;
+    assert_pairs_held_by_each_role(&owner).await;
 }
 
 /// Each statement as a role would send it: what the catalog says is what

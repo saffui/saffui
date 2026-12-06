@@ -2,7 +2,7 @@
 {%- block body -%}
 <h1>Allow access</h1>{# -#}
 {%- match prompt.origin -%}
-    {%- when ClientOrigin::SelfRegistered with { client_id, return_host, other_hosts } -%}
+    {%- when ClientOrigin::SelfRegistered with { client_id, return_host, other_hosts, posted_host } -%}
         <p class="error">This application registered itself. The realm has not checked who runs it, {# -#}
             and the name below is the one it chose.</p>{# -#}
         <p>Its identifier is <code>{{ client_id }}</code>, and you will be sent back to {# -#}
@@ -14,6 +14,9 @@
                     <li><bdi>{{ host }}</bdi></li>
                 {%- endfor -%}
             </ul>
+        {%- endif -%}
+        {%- if let Some(host) = posted_host -%}
+            <p>When you sign out, this server tells it so at <strong><bdi>{{ host }}</bdi></strong>.</p>{# -#}
         {%- endif -%}
     {%- when ClientOrigin::Realm -%}
 {%- endmatch -%}

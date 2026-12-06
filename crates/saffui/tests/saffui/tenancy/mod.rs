@@ -175,6 +175,10 @@ fn a_scope_or_the_admin_flag_without_a_client_is_a_usage_error() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the document a realm publishes, written out whole"
+)]
 fn a_bootstrapped_realm_is_published_by_a_node_on_its_data_plane_only() {
     let database = database::create_database(EMBEDDED);
 
@@ -248,7 +252,9 @@ fn a_bootstrapped_realm_is_published_by_a_node_on_its_data_plane_only() {
             r#""request_uri_parameter_supported":false,"#,
             r#""claims_parameter_supported":true,"#,
             r#""frontchannel_logout_supported":true,"#,
-            r#""frontchannel_logout_session_supported":true}"#,
+            r#""frontchannel_logout_session_supported":true,"#,
+            r#""backchannel_logout_supported":true,"#,
+            r#""backchannel_logout_session_supported":true}"#,
         )
     );
 

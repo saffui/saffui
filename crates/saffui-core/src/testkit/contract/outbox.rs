@@ -3,10 +3,10 @@ use time::Duration;
 use uuid::Uuid;
 
 use crate::app::App;
-use crate::events::OutboxMessage;
 use crate::events::relay::{
     Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement,
 };
+use crate::events::{Channel, OutboxMessage};
 use crate::ids::mint_id;
 use crate::ports::crypto::WrappedDataKey;
 use crate::tenancy::RealmScope;
@@ -35,6 +35,8 @@ impl Passage for FixedClock {
 fn describe(app: &App) -> OutboxMessage {
     OutboxMessage {
         id: mint_id(app).expect("an identifier"),
+        channel: Channel::Email,
+        recipient: None,
         sealed_content: b"sealed".to_vec(),
         lifetime: Duration::minutes(10),
     }

@@ -2,23 +2,35 @@
 //! neither be bounded nor stopped: each question is asked on a thread of its
 //! own, which is left behind when nothing answers it, and as many are asked at
 //! once as they have places: a place is given back once its thread is answered.
+//! A question of a crowd counts for its crowd from the moment it is asked until
+//! it is answered, past its call or not: a crowd with [`MOST_IN_A_CROWD`] such
+//! questions asks no other, and holds that many places at most.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use crate::link::Waits;
 
 type Lookup = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 
+/// How many questions of one crowd may be unanswered at once: past them, the
+/// crowd asks no other until one is answered.
+pub(crate) const MOST_IN_A_CROWD: usize = 2;
+
+/// How many questions of each crowd are unanswered.
+type Crowds = Arc<Mutex<HashMap<u128, usize>>>;
+
 pub(crate) struct Lookups {
     lookup: Arc<Lookup>,
     /// How many threads ask, until they were answered, and how many may.
     asking: Arc<AtomicUsize>,
     places: usize,
+    crowds: Crowds,
 }
 
 /// Frees the place of the thread that asks, however it ends.
@@ -27,6 +39,25 @@ struct Asking(Arc<AtomicUsize>);
 impl Drop for Asking {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// A question of a crowd: it counts for its crowd until it is dropped, by
+/// the thread that asks once it is answered, or before it was asked.
+pub(crate) struct InCrowd {
+    crowds: Crowds,
+    crowd: u128,
+}
+
+impl Drop for InCrowd {
+    fn drop(&mut self) {
+        let mut crowds = self.crowds.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = crowds.get_mut(&self.crowd) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                crowds.remove(&self.crowd);
+            }
+        }
     }
 }
 
@@ -47,7 +78,34 @@ impl Lookups {
             lookup: Arc::new(lookup),
             asking: Arc::default(),
             places,
+            crowds: Arc::default(),
         }
+    }
+
+    /// The same questions, asked on as many places as `places`, apart from
+    /// these: what one waits for keeps no place of the other.
+    pub(crate) fn apart(&self, places: usize) -> Self {
+        Self {
+            lookup: Arc::clone(&self.lookup),
+            asking: Arc::default(),
+            places,
+            crowds: Arc::default(),
+        }
+    }
+
+    /// A turn of `crowd`, or none while as many of its questions are
+    /// unanswered as may be.
+    pub(crate) fn join_crowd(&self, crowd: u128) -> Option<InCrowd> {
+        let mut crowds = self.crowds.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = crowds.entry(crowd).or_default();
+        if *count >= MOST_IN_A_CROWD {
+            return None;
+        }
+        *count += 1;
+        Some(InCrowd {
+            crowds: Arc::clone(&self.crowds),
+            crowd,
+        })
     }
 
     fn take_place(&self) -> Option<Asking> {
@@ -59,12 +117,14 @@ impl Lookups {
     }
 
     /// The addresses of `name`, in the order they are answered. Fails at once,
-    /// with `ResourceBusy`, while every place is taken.
+    /// with `ResourceBusy`, while every place is taken. The turn of a crowd is
+    /// held until the thread is answered, past the call or not.
     pub(crate) fn find(
         &self,
         name: String,
         port: u16,
         waits: &Waits,
+        crowd: Option<InCrowd>,
     ) -> io::Result<Vec<SocketAddr>> {
         let asking = self.take_place().ok_or(io::ErrorKind::ResourceBusy)?;
         let lookup = Arc::clone(&self.lookup);
@@ -75,10 +135,12 @@ impl Lookups {
                 let found = lookup(&name, port);
                 // Before it answers: whoever reads the answer may ask again.
                 drop(asking);
+                drop(crowd);
                 let _ = answer.send(found);
             })?;
         loop {
-            match answered.recv_timeout(waits.take_slice()?) {
+            let slice = waits.take_slice()?;
+            match answered.recv_timeout(slice) {
                 // Why is in the text alone, which quotes the name.
                 Ok(found) => return found.map_err(|_| io::ErrorKind::NotFound.into()),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -146,7 +208,7 @@ mod tests {
             3,
         );
         let find = |patience| {
-            let found = lookups.find("a.b.".to_owned(), 1, &wait_for(patience));
+            let found = lookups.find("a.b.".to_owned(), 1, &wait_for(patience), None);
             found.map_err(|error| error.kind())
         };
         for _ in 0..3 {
@@ -184,7 +246,7 @@ mod tests {
         );
         for _ in 0..50 {
             let name = "hooks.saffui.github.io.".to_owned();
-            let found = lookups.find(name, 8443, &wait_for(PATIENT));
+            let found = lookups.find(name, 8443, &wait_for(PATIENT), None);
             assert_eq!(found.expect("addresses"), answer);
         }
     }

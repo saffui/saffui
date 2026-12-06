@@ -28,6 +28,8 @@ pub(crate) const CALLBACK: &str = "https://app.example.org/callback";
 pub(crate) const GOODBYE: &str = "https://app.example.org/goodbye";
 pub(crate) const PASSWORD: &str = "correct horse battery";
 pub(crate) const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+/// The issuer of `acme`, at the origin of the double.
+pub(crate) const ISSUER: &str = "https://id.example.test/realms/acme";
 
 pub(crate) struct Scenario {
     pub(crate) app: App,
@@ -249,7 +251,8 @@ impl Scenario {
             .expect("a read")
             .expect("the session")
             .session;
-        complete(close_session(&self.app, work.as_mut(), &session)).expect("an ended session");
+        complete(close_session(&self.app, work.as_mut(), &session, ISSUER))
+            .expect("an ended session");
         complete(work.commit()).expect("a commit");
     }
 
@@ -507,6 +510,7 @@ impl Scenario {
             redirect_uris: &callbacks,
             post_logout_redirect_uris: &[],
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             response_types: &[],
             public: true,
             requires_consent: false,
@@ -542,6 +546,7 @@ impl Scenario {
             redirect_uris: &callbacks,
             post_logout_redirect_uris: &[],
             frontchannel_logout_uri: frontchannel,
+            backchannel_logout_uri: None,
             response_types: &[],
             public: true,
             requires_consent: false,
@@ -560,13 +565,98 @@ impl Scenario {
         complete(work.commit()).expect("a commit");
     }
 
+    /// Registers `client_id`, a public application that requires no consent,
+    /// sent back to the callback, and posted a logout token at `backchannel`
+    /// when a session it served ends, in `algorithm` when it names one.
+    pub(crate) fn register_posted(
+        &self,
+        client_id: &str,
+        backchannel: &str,
+        algorithm: Option<crate::ports::crypto::SignatureAlgorithm>,
+    ) {
+        self.register_posted_by(client_id, backchannel, algorithm, false);
+    }
+
+    /// The same, of an application that asks each person for their consent.
+    pub(crate) fn register_posted_asking(&self, client_id: &str, backchannel: &str) {
+        self.register_posted_by(client_id, backchannel, None, true);
+    }
+
+    fn register_posted_by(
+        &self,
+        client_id: &str,
+        backchannel: &str,
+        algorithm: Option<crate::ports::crypto::SignatureAlgorithm>,
+        requires_consent: bool,
+    ) {
+        use crate::clients::register::NewClient;
+        use crate::testkit::fixtures::check_and_register_client;
+
+        let (scopes, callbacks) = (["openid".to_owned()], [CALLBACK.to_owned()]);
+        let mut work = complete(self.app.storage.begin(self.scope)).expect("a unit of work");
+        let wanted = NewClient {
+            client_id,
+            name: client_id,
+            scopes: &scopes,
+            capabilities: &[],
+            redirect_uris: &callbacks,
+            post_logout_redirect_uris: &[],
+            frontchannel_logout_uri: None,
+            backchannel_logout_uri: Some(backchannel),
+            response_types: &[],
+            public: true,
+            requires_consent,
+            id_token_signed_response_alg: algorithm,
+            auth_method: None,
+            jwks: None,
+            jwks_uri: None,
+            auth_signing_alg: None,
+            request_object_signing_alg: None,
+            require_signed_request_object: false,
+            require_pkce: true,
+            created_by: None,
+        };
+        complete(check_and_register_client(&self.app, work.as_mut(), wanted))
+            .expect("an application");
+        complete(work.commit()).expect("a commit");
+    }
+
+    /// The logout notices the outbox holds for `acme`, the oldest first,
+    /// each opened where it was sealed: for its own row.
+    pub(crate) fn read_notices(&self) -> Vec<crate::events::backchannel::LogoutNotice> {
+        use crate::events::relay::Relay;
+        use crate::events::{Channel, OUTBOX_MESSAGE_PURPOSE};
+        use crate::ports::crypto::SealPlace;
+
+        let (tenant, realm) = (self.scope.tenant().as_uuid(), self.scope.realm().as_uuid());
+        let key = complete(Relay::read_data_key(self.storage.as_ref(), tenant, realm))
+            .expect("an answer")
+            .expect("a data key");
+        self.storage
+            .list_outbox(Channel::BackchannelLogout)
+            .into_iter()
+            .map(|(message, _)| {
+                let place = SealPlace {
+                    tenant,
+                    realm,
+                    purpose: OUTBOX_MESSAGE_PURPOSE,
+                    row: message.id,
+                };
+                let opened = self.app.sealer.open(&key, &place, &message.sealed_content);
+                let opened = opened.expect("sealed for its row");
+                serde_json::from_slice(opened.expose()).expect("a notice")
+            })
+            .collect()
+    }
+
     /// The clients the session of `ticket` served, as its ending reads them.
     pub(crate) fn list_served(&self, ticket: &SessionTicket) -> Vec<String> {
         let mut work = complete(self.app.storage.begin(self.scope)).expect("a unit of work");
-        complete(work.list_served_clients(ticket.session, 100))
+        complete(work.list_served_clients(&[ticket.session], 100, 0, None))
             .expect("a read")
-            .first
+            .sessions
             .into_iter()
+            .flat_map(|served| served.first)
             .map(|served| served.client_id)
             .collect()
     }

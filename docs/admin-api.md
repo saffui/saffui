@@ -21,7 +21,9 @@ and the realm as its only audience, in the `Authorization` header
 (`Bearer`). Each route requires one capability of that client, such as
 `client:read`, but for two that require two: to create a webhook and to
 enable one take `audit:read` beside `egress:write`. The description writes
-them as the roles of the route's security requirement. A test reads each
+them as the roles of the route's security requirement. An administrator who
+creates a client with a [back-channel logout address](#back-channel-logout)
+takes `egress:write` beside `client:write`, which the route requires. A test reads each
 verb macro it finds in the server, fails while one of the plane declares no
 capability, and refuses the other ways of mounting a route that it knows.
 
@@ -163,7 +165,8 @@ the host.
 - `authenticator.codes_suspended`: the codes of a person are no longer read.
 - `authenticator.codes_resumed`: the codes of a person are read again.
 - `authenticator.key_copy_suspected`: a security key answered as a copy would.
-- `session.opened`: a person signed in.
+- `session.opened`: a person signed in, and the oldest of their sessions ended
+  past the most a realm keeps open for one person.
 - `session.ended`: the session of a person ended.
 - `token.issued`: a client was given a token, or several at once.
 - `token.revoked`: the refresh tokens of one sign-in were revoked.
@@ -311,8 +314,11 @@ own time.
 
 A webhook leads to a public address, or to one in a range the operator
 opened with `SAFFUI_EGRESS_PERMIT`, and to none in a range closed with
-`SAFFUI_EGRESS_REFUSE`. Three cases are left to the operator to close by
-name:
+`SAFFUI_EGRESS_REFUSE`. Three cases are left to the operator to close, by
+name or with `SAFFUI_EGRESS_REFUSE`, and a back-channel logout address leads
+there too. A client that registers itself in a realm open to registration is
+posted on the public network alone: the first case is closed to it, the two
+others are not.
 
 - the addresses of the nodes themselves, when a range that is opened holds
   them;
@@ -325,6 +331,236 @@ name:
 A node refuses its origin by its name and its port alone, and itself only at
 a public address of its own interface, which a node behind a load balancer
 or an address translation does not have.
+
+## Back-channel logout
+
+An application that signs people in may be given `backchannel_logout_uri`:
+when a browser session it served ends, a node posts it a logout token there,
+from server to server (OpenID Connect Back-Channel Logout 1.0). An
+administrator who names one takes `egress:write` beside `client:write`, as for
+a webhook, since the node will post where it leads, the ranges the operator
+opened included. A client that registers itself through the protocol may name
+one too, of the public network alone: a name inside, a name of one label, or
+an address of a range the operator opened is refused at its registration when
+its name says so, which tells it nothing of what is opened, and at each call
+whatever it resolves to.
+
+The address is an absolute `https` URL, without a fragment or credentials,
+its query kept as it is written. Plain `http` is refused, for a confidential
+client too. It leads [where a webhook may lead](#where-a-webhook-may-lead),
+and never to the public origin of the deployment. No name is resolved when it
+is registered: each address a name resolves to is judged at each call. A
+client that registered itself and moves its address to a host that none of
+its redirect URIs had, nor the one it was posted on, asks each person for
+their consent again, and its consent page names that host; the sessions that
+served it before are not told of there.
+
+The address is no secret: whoever holds `client:read` reads it whole, and it
+must carry none, in its query or elsewhere. The audit chain names its host
+alone (`backchannel_logout_host`), as it does for every destination.
+
+The discovery document of a realm says `backchannel_logout_supported` and
+`backchannel_logout_session_supported`, both `true`. A registration is answered
+`backchannel_logout_session_required` true, whatever it asked: every token
+carries `sid`. A deployment where no node relays (`SAFFUI_RELAY=off` on
+each) writes the tokens, or keeps the pairs, and posts none, though its
+discovery document says the same: each node says so as it starts.
+
+### What a client receives
+
+A `POST` of `application/x-www-form-urlencoded`, with one parameter,
+`logout_token`. The token is a JWT of `typ` `logout+jwt`, not encrypted,
+signed by a key of the realm in the algorithm of the identity tokens of the
+client. It says:
+
+- `iss`, the issuer of the realm, and `aud`, the client;
+- `iat`, and `exp` two minutes later;
+- `jti`, its own identifier, the same each time it is posted;
+- `sub` and `sid`, those of the identity tokens the session gave the client;
+- `events`, whose one member, `http://schemas.openid.net/event/backchannel-logout`,
+  is an empty object.
+
+It never says `nonce`. A receiver checks the signature against the key set
+of the realm, then `iss`, `aud`, `iat` and `exp` as it checks them in an
+identity token, that `events` holds that member, and that there is no
+`nonce`; it may compare `sid` and `sub` with those of the identity tokens it
+holds. It answers 200, or 204, once it took it.
+
+### How it is posted
+
+A logout token is written with the end of the session, in its transaction:
+there is none for a session that did not end. The session ends though a
+token of it cannot be signed, sealed or kept within the 16 KiB of a row: the
+journal says so, and the event of the end counts the clients left untold
+(`backchannel_clients_untold`). A client is told though the person or an
+administrator withdrew their consent to it, or it changed its keys or its
+redirect URIs since: only a client that registered itself and moved its
+address since to another host is not, and it is counted the same way.
+
+One request signs a hundred tokens at most, whatever sessions it ends, those
+of clients an administrator made first, then in the order they were served.
+Each pair of a session and a client past them is kept, by the statement that
+reads them, in the same transaction, and a node signs its token and writes
+it after: the event of the end counts them (`backchannel_notices_deferred`).
+A pair names the session, the client and the person, never an address nor
+what the token says, read when it is signed. A node takes the pairs of a
+realm by sets of 25, those of clients an administrator made first, then
+those whose session ended first, the realms in turn among the first
+hundred by name that keep some, four sets of a realm a round at most while
+each is full, the first waiting for its places a second at most, the next
+taking theirs at once or ending the sets of the realm. It follows at once
+a round that left a full set behind, rests 200 ms after one that wrote,
+removed or put off pairs, and longer otherwise. It slows once a pass of a
+sender of the node, having settled some, claims as many tokens as a pass
+may or spends its minute, and until a pass of any sender finds none it may
+take, the one that takes only some clients included; a pass that ends
+otherwise changes nothing, and a round looks only as it starts. Slowed, it
+writes one set of a realm a round, 200 ms apart, never at once. It does
+not wait for the senders: what it writes before that, or faster than they
+post, waits in the outbox, where a token lives two minutes and is taken
+only while a call still ends before it expires, and those not posted by
+then expire there, signed and untold. Under a heavy backlog, toward slow
+clients or with several realms behind, a part of the tokens it signs
+expire so. How soon a
+pair is told depends on how many the realm keeps before it; past the first
+hundred realms by name, a realm is not served while the hundred before it
+keep pairs. A realm is signed by one node at a time: another that comes
+meanwhile waits for it, then finds nothing to take until its next round. A
+pair kept behind more than the node signs in ten minutes is removed untold.
+The tokens a request writes wait in the same outbox and are lost the same
+way: under a flood of endings, or while the catch-up writes, those the
+senders do not post in the two minutes a token lives expire there, untold.
+
+A pair is removed untold, ten minutes after it was kept, or when its client
+is gone, disabled, without an address, or registered itself and moved its
+address since the session ended: the journal of the node counts those. A pair
+goes untold, and is counted nowhere, when retention removes its session, its
+person or its realm first, a session it is kept for expiring within the ten
+minutes; and the pairs of a realm disabled or renamed meanwhile are told only
+once it is enabled again, under its new name, or not at all.
+
+A request that tells two clients at most in all, whatever their algorithms,
+signs their tokens on its own thread. One that tells more waits for no place
+to sign: it takes one of its tenant and one of the node at once, and signs
+every token of every algorithm on them, or, with none free, signs none and
+keeps every pair for a node, as past the hundred. Its sessions end all the
+same: a request never answers busy for want of a place. A node signs as
+many sets at once as it has cores but one, no more than a quarter of its
+connections to the database, and two at least; a tenant half of them, one
+at least. A set of the pairs kept waits for a place of its tenant, then one
+of the node, in the order asked, a second at most for both: before any
+request that asks after it, of its tenant for the first, of any tenant for
+the second, which keeps its pairs meanwhile. Past the second, the realms of
+the tenant wait for the next round when its place did not come, and the
+round ends when the place of the node did not. A set of two pairs at most
+is signed as a request signs them, on its own thread.
+
+A node posts a token within seconds of its writing, while it is not behind:
+its senders rest three to five seconds between two passes. Two of the four
+take the tokens of clients an administrator made before those of clients
+that registered themselves; the third takes the token due longest, whoever
+its client; the fourth takes those of clients an administrator made alone:
+of the clients it heard answer within a second first, then of those it never
+heard, never of one it heard answer late. A client that registered itself
+never holds that sender. One an administrator made holds it for its call,
+and for as long as its name is not answered, until it is heard late; a node
+keeps the pace of a thousand clients, and calls one it forgot as one never
+heard. A call is given ten seconds in all, its resolution included, on
+places to resolve names of its own, one for that sender and three for the
+others. The names of the clients of a realm that registered themselves take
+two of those three places at most, from the moment they are asked until
+they are answered, past their call or not: while two are unanswered, the
+clients of that realm that registered themselves wait, and those an
+administrator made do not. No redirection is followed.
+
+What delays a token, in words:
+
+- an application an administrator made that stopped answering takes the two
+  senders that serve such applications first; the clients that registered
+  themselves are told by the third, in the order they were written, and fall
+  behind when that application is written tokens faster than one sender
+  calls it;
+- among the clients that registered themselves in a realm open to
+  registration, the most numerous delay the others: a node posts the token
+  of one that answers once the many before it were tried;
+- names that are never answered: those of clients that registered
+  themselves hold two places of their realm at most, and delay the other
+  clients of that realm that registered themselves; those of clients an
+  administrator made, of any tenant, hold a place each for as long as the
+  resolver of the node does, and delay every client the three senders serve;
+- a claim reads past the tokens it does not take: under a backlog of
+  tokens that wait, of a realm whose names are asked already, each claim
+  costs the database more.
+
+What comes of a call:
+
+- A 2xx answer ends it.
+- A redirection or any other 4xx ends it too: it is not posted again.
+- A 5xx, a call that fails or is not answered in time is tried again after
+  5, 15, then 45 seconds, only while a call still ends before the token
+  expires.
+
+Nothing is posted once the token expired, as far as the clocks of the nodes
+and of the database agree: each node keeps its clock on time (NTP), and a
+call starts only while it ends before `exp` by the clock of the node that
+makes it. A token already written goes to the address it was written for,
+though the client is disabled, deleted or moved in the two minutes it lives.
+
+A node that dies during a call, an answer that comes after the call gave up,
+or a node that loses the database between an answer and its settlement may
+lead to a second post of the same token: a receiver takes one `jti` twice as
+it takes it once. The journal of the node says what came of each, by its
+realm, its client and its row, never its address nor its token.
+
+### Which endings tell
+
+A sign-out, a sign-out confirmed on the page of the realm, the setting up of
+a second factor, which ends the sessions the password alone opened, and a
+sign-in past the most browser sessions a realm keeps open for a person,
+fifty, and those another request holds at that instant, which ends the
+oldest of the others. The event `session.ended` says how many
+tokens were written (`backchannel_notices_queued`), kept to be signed after,
+and left untold, and `authenticator.enrolled` the same of the sessions it
+ended, by the same rules. A sign-in signs nothing: every pair of the sessions
+it ends is kept for a node to sign, their refresh tokens are revoked, and
+`session.opened` counts those sessions (`ended_sessions`), names a hundred
+of them at most (`ended_session_ids`), and counts the pairs and the tokens.
+Of two sign-ins of a person at once, the second is told at once that the
+node is busy (503). A session held at the instant of a sign-in is ended by
+the next. The first sign-in, after an upgrade, of a person who holds more
+than fifty ends all the others in one transaction.
+
+Whoever holds the password of a person ends their sessions at will, by
+signing in, the session in use elsewhere included, and during the setting up
+of their factor too. A sign-out waits for nothing on the session it ends: one while
+another ending of it, or an answer to it, is written is told at once that
+the node is busy (503), ending nothing; a token of the session written
+meanwhile, a rotation or the exchange of a code, holds nothing. Whoever holds
+the cookie of a session can so keep it from being signed out for as long as
+they repeat requests with it, twelve hours at most. The setting up of a
+factor waits for no session either: one another request holds at that
+instant is passed over, counted and named in its event (`sessions_held`,
+`held_session_ids`), and its tokens are revoked; it answers nothing from the
+commit on, while the person keeps a factor, and once the request that held
+it is done it ends, in a transaction of its own, and every pair of it and a
+client is kept for a node to tell, before the setting up answers. Should
+that end fail, or the request that sets the factor up be cut before it, the
+session stays active and none of its clients is told; the journal of the
+node says so when the end fails. A session another request ended meanwhile
+is told by that request alone.
+
+These are never told:
+
+- a session that expires;
+- the end of an offline grant (`offline_access`), which outlives the sign-out
+  of the browser that opened it: its identity tokens carry the `sid` of its
+  own session, never told either;
+- a new sign-in in the same browser, which leaves the session before it
+  standing, until a sign-in of the person finds forty-nine of their sessions
+  open that were opened after it.
+
+An application with no server of its own, a native one, cannot be told: it
+has no address a node can reach.
 
 ## What breaks a client
 

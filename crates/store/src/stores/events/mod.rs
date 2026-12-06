@@ -6,28 +6,61 @@ use async_trait::async_trait;
 use saffui_core::events::OutboxMessage;
 use saffui_core::events::store::OutboxStore;
 use saffui_core::ports::storage::StorageError;
+use uuid::Uuid;
 
-use crate::relay::MAIL_CHANNEL;
 use crate::work::PgUnitOfWork;
 
 #[async_trait]
 impl OutboxStore for PgUnitOfWork {
-    async fn insert_outbox_message(&mut self, message: &OutboxMessage) -> Result<(), StorageError> {
+    async fn insert_outbox_messages(
+        &mut self,
+        messages: &[OutboxMessage],
+    ) -> Result<(), StorageError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
         let (tenant, realm) = self.scope_keys();
-        let lifetime = message.lifetime.as_seconds_f64();
+        let ids: Vec<Uuid> = messages.iter().map(|message| message.id).collect();
+        let channels: Vec<&str> = messages
+            .iter()
+            .map(|message| message.channel.name())
+            .collect();
+        let recipients = messages.iter().map(|message| message.recipient.as_ref());
+        let clients: Vec<Option<&str>> = recipients
+            .clone()
+            .map(|recipient| recipient.map(|recipient| recipient.client_id.as_str()))
+            .collect();
+        let self_registered: Vec<Option<bool>> = recipients
+            .map(|recipient| recipient.map(|recipient| recipient.self_registered))
+            .collect();
+        let contents: Vec<&[u8]> = messages
+            .iter()
+            .map(|message| message.sealed_content.as_slice())
+            .collect();
+        let lifetimes: Vec<f64> = messages
+            .iter()
+            .map(|message| message.lifetime.as_seconds_f64())
+            .collect();
         // The instants are the database's own: the hour of a node decides
         // neither when a message is due nor when it expires.
         self.execute_raw(
-            "INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel,
-                                          sealed_content, expires_at)
-             VALUES ($1, $2, $3, $4, $5, now() + make_interval(secs => $6))",
+            "INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel, client_id,
+                                          self_registered, sealed_content, expires_at)
+             SELECT $1, $2, message.id, message.channel, message.client_id,
+                    message.self_registered, message.content,
+                    now() + make_interval(secs => message.lifetime)
+             FROM unnest($3::uuid[], $4::text[], $5::text[], $6::bool[], $7::bytea[],
+                         $8::float8[])
+                 AS message (id, channel, client_id, self_registered, content, lifetime)",
             &[
                 &tenant,
                 &realm,
-                &message.id,
-                &MAIL_CHANNEL,
-                &message.sealed_content,
-                &lifetime,
+                &ids,
+                &channels,
+                &clients,
+                &self_registered,
+                &contents,
+                &lifetimes,
             ],
         )
         .await

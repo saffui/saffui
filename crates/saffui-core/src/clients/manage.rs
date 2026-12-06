@@ -68,8 +68,10 @@ pub async fn find_client(app: &App, scope: RealmScope, client_id: &str) -> Resul
 ///
 /// Returns [`ErrorCode::CapabilityMissing`] when the caller would grant a
 /// capability it does not hold itself, or a scope that makes tokens say what
-/// it may not read: nobody hands out more than they have. Otherwise as
-/// [`check_new_client`] and [`register_client`].
+/// it may not read: nobody hands out more than they have. So too when it
+/// names a back-channel logout address and may not send out of the
+/// deployment: the node would post there. Otherwise as [`check_new_client`]
+/// and [`register_client`].
 pub async fn create_client(
     app: &App,
     caller: &AdminCaller,
@@ -78,6 +80,9 @@ pub async fn create_client(
     let held = &caller.client.capabilities;
     check_capabilities_held(held, wanted.capabilities)?;
     check_scope_capabilities(wanted.scopes, held)?;
+    if wanted.backchannel_logout_uri.is_some() {
+        check_capabilities_held(held, &[Capability::EgressWrite])?;
+    }
     let wanted = NewClient {
         created_by: Some(&caller.client.client_id),
         ..wanted
@@ -287,7 +292,8 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::{Value, json};
 
-    use super::grant_capabilities_as_operator;
+    use super::{create_client, grant_capabilities_as_operator};
+    use crate::authz::admin::authorize_admin_call;
     use crate::authz::capability::Capability;
     use crate::clients::ClientAuthMethod;
     use crate::clients::register::{NewClient, NewServiceClient, register_service_client};
@@ -301,7 +307,9 @@ mod tests {
     use crate::tenancy::RealmScope;
     use crate::testkit::crypto::WeakSigner;
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::{Application, create_realm, register_application};
+    use crate::testkit::fixtures::{
+        Application, create_administrator, create_realm, register_application,
+    };
     use crate::testkit::memory::MemoryStorage;
 
     /// What the chain says of the grants of the operator, oldest first.
@@ -356,6 +364,107 @@ mod tests {
                 "granted": ["key:write"],
             })],
             "what it held already is not granted again, and a grant of nothing is not said"
+        );
+    }
+
+    /// An application that signs people in, posted at `posted` when a
+    /// session it served ends, or a service when it has no redirect URI.
+    fn ask_posted<'a>(
+        client_id: &'a str,
+        redirect_uris: &'a [String],
+        posted: Option<&'a str>,
+    ) -> NewClient<'a> {
+        NewClient {
+            client_id,
+            name: client_id,
+            scopes: &[],
+            capabilities: &[],
+            redirect_uris,
+            post_logout_redirect_uris: &[],
+            frontchannel_logout_uri: None,
+            backchannel_logout_uri: posted,
+            response_types: &[],
+            public: false,
+            requires_consent: false,
+            id_token_signed_response_alg: None,
+            auth_method: None,
+            jwks: None,
+            jwks_uri: None,
+            auth_signing_alg: None,
+            request_object_signing_alg: None,
+            require_signed_request_object: false,
+            require_pkce: true,
+            created_by: None,
+        }
+    }
+
+    #[test]
+    fn naming_where_a_logout_token_is_posted_takes_the_right_to_send_out_of_the_deployment() {
+        let scenario = Scenario::start();
+        let callbacks = ["https://app.saffui.github.io/cb".to_owned()];
+        let posted = "https://app.saffui.github.io/backchannel?token=T0KEN";
+        let name = |client_id, capabilities: &[Capability]| {
+            let (app, scope) = (&scenario.app, scenario.scope);
+            let token = complete(create_administrator(
+                app,
+                "acme",
+                scope,
+                client_id,
+                capabilities,
+            ));
+            let caller = authorize_admin_call(app, "acme", Some(&token), Capability::ClientWrite);
+            complete(caller).expect("an administrator")
+        };
+        let writer = name("writer", &[Capability::ClientWrite]);
+        let sender = name(
+            "sender",
+            &[Capability::ClientWrite, Capability::EgressWrite],
+        );
+        let create = |caller, client_id, posted| {
+            complete(create_client(
+                &scenario.app,
+                caller,
+                ask_posted(client_id, &callbacks, posted),
+            ))
+            .map(|(client, _)| client.backchannel_logout_uri)
+            .map_err(|failure| failure.code)
+        };
+
+        assert_eq!(
+            create(&writer, "refused", Some(posted)),
+            Err(ErrorCode::CapabilityMissing),
+            "client:write alone"
+        );
+        assert_eq!(
+            create(&writer, "unposted", None),
+            Ok(None),
+            "nothing to post"
+        );
+        assert_eq!(
+            create(&sender, "posted", Some(posted)),
+            Ok(Some(posted.to_owned())),
+            "both"
+        );
+        let created = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "client.created")
+            .expect("the creation");
+        assert_eq!(
+            created["payload"]["backchannel_logout_host"], "app.saffui.github.io",
+            "the host alone, as the chain keeps every destination"
+        );
+        assert_eq!(
+            complete(create_client(
+                &scenario.app,
+                &sender,
+                ask_posted("service", &[], Some(posted)),
+            ))
+            .map(|_| ())
+            .map_err(|failure| failure.code),
+            Err(ErrorCode::RequestInvalid),
+            "a service has no session to be told of"
         );
     }
 
@@ -679,6 +788,7 @@ mod tests {
                     redirect_uris: &[],
                     post_logout_redirect_uris: &[],
                     frontchannel_logout_uri: None,
+                    backchannel_logout_uri: None,
                     response_types: &[],
                     public: false,
                     requires_consent: false,
@@ -822,6 +932,7 @@ mod tests {
             redirect_uris: &[],
             post_logout_redirect_uris: &[],
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             response_types: &[],
             public: false,
             requires_consent: false,

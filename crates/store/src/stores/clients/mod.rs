@@ -48,7 +48,9 @@ const DISABLE_CLIENT: &str = "
 const WRITE_CLIENT_METADATA: &str = "
     UPDATE clients SET name = $4, scopes = $5, redirect_uris = $6,
         post_logout_redirect_uris = $7, id_token_signed_response_alg = $8,
-        auth_signing_alg = $9, jwks = $10, frontchannel_logout_uri = $11
+        auth_signing_alg = $9, jwks = $10, frontchannel_logout_uri = $11,
+        backchannel_logout_uri = $12,
+        backchannel_host_changed_at = COALESCE($13, backchannel_host_changed_at)
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND self_registered
       AND EXISTS (
           SELECT 1 FROM client_registrations AS registration
@@ -79,6 +81,7 @@ const CLIENT: &[Column] = &[
     clients::REQUIRE_SIGNED_REQUEST_OBJECT,
     clients::FRONTCHANNEL_LOGOUT_URI,
     clients::REQUIRE_PKCE,
+    clients::BACKCHANNEL_LOGOUT_URI,
 ];
 
 /// Constant SQL: the columns of [`CLIENT`], in its order, and the row stays
@@ -88,7 +91,8 @@ const READ_CLIENT_FOR_UPDATE: &str = "
         enabled, created_at, allows_authorization_code, redirect_uris,
         post_logout_redirect_uris, requires_consent, id_token_signed_response_alg, auth_method,
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
-        require_signed_request_object, frontchannel_logout_uri, require_pkce
+        require_signed_request_object, frontchannel_logout_uri, require_pkce,
+        backchannel_logout_uri
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR NO KEY UPDATE";
@@ -101,7 +105,8 @@ const READ_CLIENT_FOR_SHARE: &str = "
         enabled, created_at, allows_authorization_code, redirect_uris,
         post_logout_redirect_uris, requires_consent, id_token_signed_response_alg, auth_method,
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
-        require_signed_request_object, frontchannel_logout_uri, require_pkce
+        require_signed_request_object, frontchannel_logout_uri, require_pkce,
+        backchannel_logout_uri
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR SHARE";
@@ -132,6 +137,7 @@ const CLIENT_WITH_PROOF: &[Column] = &[
     clients::REQUIRE_SIGNED_REQUEST_OBJECT,
     clients::FRONTCHANNEL_LOGOUT_URI,
     clients::REQUIRE_PKCE,
+    clients::BACKCHANNEL_LOGOUT_URI,
     clients::SECRET_DIGEST,
     clients::SEALED_SECRET,
     clients::JWKS,
@@ -163,6 +169,7 @@ fn read_client_row(row: &Row) -> Result<Client, StorageError> {
             .collect::<Result<_, _>>()?,
         post_logout_redirect_uris: row.get(10),
         frontchannel_logout_uri: row.get(19),
+        backchannel_logout_uri: row.get(21),
         requires_consent: row.get(11),
         scopes: row.get(4),
         capabilities: capabilities
@@ -262,6 +269,10 @@ impl ClientStore for PgUnitOfWork {
                 col(
                     clients::FRONTCHANNEL_LOGOUT_URI,
                     &client.frontchannel_logout_uri,
+                ),
+                col(
+                    clients::BACKCHANNEL_LOGOUT_URI,
+                    &client.backchannel_logout_uri,
                 ),
                 col(clients::REQUIRES_CONSENT, &client.requires_consent),
                 col(clients::SELF_REGISTERED, &client.self_registered),
@@ -426,6 +437,7 @@ impl ClientStore for PgUnitOfWork {
         &mut self,
         client: &Client,
         jwks: Option<&serde_json::Value>,
+        moved_at: Option<OffsetDateTime>,
     ) -> Result<bool, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let id_token_algorithm = client
@@ -447,6 +459,8 @@ impl ClientStore for PgUnitOfWork {
                     &auth_signing_alg,
                     &jwks,
                     &client.frontchannel_logout_uri,
+                    &client.backchannel_logout_uri,
+                    &moved_at,
                 ],
             )
             .await?;

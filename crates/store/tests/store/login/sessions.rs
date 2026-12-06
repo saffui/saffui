@@ -15,11 +15,13 @@ use saffui_core::oidc::authorize::{
     AuthorizationParameters, AuthorizationRefusal, begin_authorization,
 };
 use saffui_core::oidc::token::{TokenRequest, grant_token};
+use saffui_core::ports::storage::UnitOfWork;
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::fixtures::{
     Application, CodeFlow, create_person, create_realm, create_service_client,
     register_application, run_code_flow,
 };
+use saffui_core::tokens::store::RefreshToken;
 use time::Duration;
 use uuid::Uuid;
 
@@ -72,7 +74,8 @@ async fn record(app: &App, scope: RealmScope, session: Uuid) -> ServedRecord {
 
 async fn list(app: &App, scope: RealmScope, session: Uuid) -> ServedClients {
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    work.list_served_clients(session, 10).await.expect("a read")
+    let listed = work.list_served_clients(&[session], 10, 10, None).await;
+    listed.expect("a read").sessions.remove(0)
 }
 
 #[tokio::test]
@@ -91,8 +94,11 @@ async fn a_realm_reads_the_clients_its_sessions_served_and_none_of_another() {
         "a session of another realm is none of this one"
     );
     assert_eq!(
-        elsewhere.list_served_clients(session.id, 10).await,
-        Ok(ServedClients::default())
+        elsewhere
+            .list_served_clients(&[session.id], 10, 10, None)
+            .await
+            .map(|listed| listed.sessions),
+        Ok(vec![ServedClients::default()])
     );
     drop(elsewhere);
     // The rows themselves, read with no filter of their own: row security
@@ -157,9 +163,10 @@ async fn an_answer_to_a_session_that_ended_meanwhile_records_nothing_and_is_refu
     };
     let waited = wait_for_waiter(&observer, ON_A_ROW, &answer).await;
     let read_by_the_ending = ending
-        .list_served_clients(session.id, 10)
+        .list_served_clients(&[session.id], 10, 10, None)
         .await
-        .expect("a read");
+        .expect("a read")
+        .sessions;
     ending.commit().await.expect("a commit");
 
     assert!(waited, "the answer waits on the row of the session");
@@ -168,18 +175,22 @@ async fn an_answer_to_a_session_that_ended_meanwhile_records_nothing_and_is_refu
         ServedRecord::SessionEnded,
         "then reads it ended, and is refused"
     );
-    assert_eq!(read_by_the_ending, ServedClients::default());
+    assert_eq!(read_by_the_ending, [ServedClients::default()]);
     assert_eq!(
         list(&app, scope, session.id).await,
         ServedClients::default()
     );
 }
 
+/// An ending while an answer holds the session waits for no row: it is
+/// refused at once, busy, and ends nothing; one after the answer reads the
+/// client it served.
 #[tokio::test]
-async fn an_ending_after_an_answer_in_flight_reads_the_client_it_served() {
-    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+async fn an_ending_while_an_answer_is_in_flight_is_refused_at_once_and_one_after_reads_it() {
+    use saffui_core::ports::storage::{StorageError, StorageUnavailable};
+
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
     let (scope, session) = open_session(&app, "acme").await;
-    let observer = connect(&database, APP_ROLE).await;
 
     // The answer, held open once it wrote its line.
     let mut answer = app.storage.begin(scope).await.expect("a unit of work");
@@ -189,28 +200,26 @@ async fn an_ending_after_an_answer_in_flight_reads_the_client_it_served() {
             .await,
         Ok(ServedRecord::Written)
     );
-    let ending = {
-        let app = app.clone();
-        tokio::spawn(async move {
-            let mut work = app.storage.begin(scope).await.expect("a unit of work");
-            let ended = work.end_session(session.id).await.expect("an end");
-            let served = work
-                .list_served_clients(session.id, 10)
-                .await
-                .expect("a read");
-            work.commit().await.expect("a commit");
-            (ended, served)
-        })
-    };
-    let waited = wait_for_waiter(&observer, ON_A_ROW, &ending).await;
+    let mut refused = app.storage.begin(scope).await.expect("a unit of work");
+    let started = std::time::Instant::now();
+    let ended = refused.end_session(session.id).await;
+    let took = started.elapsed();
+    drop(refused);
     answer.commit().await.expect("a commit");
 
-    assert!(
-        waited,
-        "the ending waits for the answer that holds the session"
+    assert_eq!(
+        ended,
+        Err(StorageError::Unavailable(StorageUnavailable::TimedOut))
     );
-    let (ended, served) = ending.await.expect("the ending");
-    assert!(ended);
+    assert!(took < std::time::Duration::from_millis(200), "{took:?}");
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    assert_eq!(work.end_session(session.id).await, Ok(true));
+    let served = work
+        .list_served_clients(&[session.id], 10, 10, None)
+        .await
+        .expect("a read")
+        .sessions
+        .remove(0);
     assert_eq!(
         served
             .first
@@ -220,6 +229,128 @@ async fn an_ending_after_an_answer_in_flight_reads_the_client_it_served() {
         ["portal"],
         "it reads the client the answer recorded"
     );
+}
+
+/// The tokens `first` and `next` of one family of `session`, to `portal`.
+fn mint_two(app: &App, session: &Session) -> (RefreshToken, RefreshToken) {
+    let now = app.now();
+    let family = mint_id(app).expect("an identifier");
+    let mint = |digest: u8| RefreshToken {
+        token_digest: vec![digest; 32],
+        family,
+        client_id: "portal".to_owned(),
+        person: session.person,
+        session: session.id,
+        scopes: vec!["openid".to_owned()],
+        claims: None,
+        issued_at: now,
+        expires_at: now + Duration::minutes(30),
+    };
+    (mint(1), mint(2))
+}
+
+/// Spends `first` and writes `next`, in a unit left open: the row of the
+/// session is held by the lock of the key the new token refers to it by.
+async fn rotate_in_flight(
+    app: &App,
+    scope: RealmScope,
+    first: &RefreshToken,
+    next: &RefreshToken,
+) -> Box<dyn UnitOfWork> {
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.insert_refresh_token(first).await.expect("a token");
+    work.commit().await.expect("a commit");
+    let mut rotation = app.storage.begin(scope).await.expect("a unit of work");
+    let spent = rotation
+        .spend_refresh_token(&first.token_digest, "portal", app.now())
+        .await;
+    assert_eq!(spent, Ok(Some(first.clone())));
+    rotation.insert_refresh_token(next).await.expect("a token");
+    rotation
+}
+
+/// A rotation of a family of the session is in flight: an ending takes the
+/// session at once all the same, and the revocation after it waits for the
+/// rotation and takes back the token it wrote.
+#[tokio::test]
+async fn a_session_ends_at_once_while_a_token_of_it_is_written() {
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, session) = open_session(&app, "acme").await;
+    let (first, next) = mint_two(&app, &session);
+    let rotation = rotate_in_flight(&app, scope, &first, &next).await;
+
+    let ending = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut work = app.storage.begin(scope).await.expect("a unit of work");
+            let started = std::time::Instant::now();
+            let ended = work.end_session(session.id).await;
+            let took = started.elapsed();
+            if ended.is_err() {
+                return (ended, took, None);
+            }
+            let revoked = work
+                .revoke_refresh_tokens_of_sessions(&[session.id], app.now())
+                .await;
+            work.commit().await.expect("a commit");
+            (ended, took, Some(revoked))
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let waits = !ending.is_finished();
+    rotation.commit().await.expect("a commit");
+
+    let (ended, took, revoked) = ending.await.expect("the ending");
+    assert_eq!(ended, Ok(true));
+    assert!(took < std::time::Duration::from_millis(200), "{took:?}");
+    assert_eq!(revoked, Some(Ok(1)), "the token it waited on");
+    assert!(waits, "the revocation waits for the rotation");
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let spent = work
+        .spend_refresh_token(&next.token_digest, "portal", app.now())
+        .await;
+    assert_eq!(spent, Ok(None), "the token the rotation wrote is not spent");
+}
+
+/// A rotation of the family of an offline session the password alone
+/// proved is in flight: the setting up of a factor ends that session at
+/// once all the same, with the browser session.
+#[tokio::test]
+async fn a_factor_ends_an_offline_session_at_once_while_a_token_of_it_is_written() {
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, browser) = open_session(&app, "acme").await;
+    let offline = Session {
+        id: mint_id(&app).expect("an identifier"),
+        secret_digest: Vec::new(),
+        kind: SessionKind::Offline,
+        ..browser.clone()
+    };
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.insert_session(&offline).await.expect("a session");
+    work.commit().await.expect("a commit");
+    let (first, next) = mint_two(&app, &offline);
+    let rotation = rotate_in_flight(&app, scope, &first, &next).await;
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let started = std::time::Instant::now();
+    let ended = work
+        .end_sessions_proven_only_by(browser.person, &[AuthenticationMethod::Password], None)
+        .await;
+    let took = started.elapsed();
+
+    let found = ended.expect("the sessions ended");
+    assert!(found.held.is_empty(), "a token written holds nothing");
+    let mut ended = found.ended;
+    work.commit().await.expect("a commit");
+    rotation.commit().await.expect("a commit");
+    ended.sort_unstable_by_key(|(id, _)| *id);
+    let mut expected = vec![
+        (browser.id, SessionKind::Browser),
+        (offline.id, SessionKind::Offline),
+    ];
+    expected.sort_unstable_by_key(|(id, _)| *id);
+    assert_eq!(ended, expected);
+    assert!(took < std::time::Duration::from_millis(200), "{took:?}");
 }
 
 /// The endpoint itself: an answer of a live session to a client it never
@@ -325,4 +456,71 @@ async fn a_grant_to_a_client_as_itself_records_no_session_client() {
         .expect("a count")
         .get(0);
     assert_eq!(lines, 0);
+}
+
+/// Two sign-ins of a person at once, one session short of the most a person
+/// keeps: the second waits for no lock the first holds, and is refused at
+/// once, busy, opening nothing. The person keeps the most, never more.
+#[tokio::test]
+async fn two_sign_ins_at_once_leave_a_person_the_most_sessions_and_no_more() {
+    use std::sync::Arc;
+
+    use saffui_core::login::session::{MOST_BROWSER_SESSIONS, open_session};
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scope = create_realm(&app, "acme").await;
+    let person = create_person(&app, scope, "ada", PASSWORD).await.id;
+    let methods = [AuthenticationMethod::Password];
+    for _ in 1..MOST_BROWSER_SESSIONS {
+        let mut work = app.storage.begin(scope).await.expect("a unit");
+        let opened = open_session(&app, work.as_mut(), person, &methods).await;
+        opened.expect("a session");
+        work.commit().await.expect("a commit");
+    }
+    let app = Arc::new(app);
+    let opening: Vec<_> = (0..2)
+        .map(|_| {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move {
+                let methods = [AuthenticationMethod::Password];
+                let mut work = app.storage.begin(scope).await.expect("a unit");
+                let started = std::time::Instant::now();
+                let opened = open_session(&app, work.as_mut(), person, &methods).await;
+                let took = started.elapsed();
+                if opened.is_err() {
+                    return (opened.map(|_| ()).map_err(|failure| failure.code), took);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                work.commit().await.expect("a commit");
+                (Ok(()), took)
+            })
+        })
+        .collect();
+    let mut answered = Vec::new();
+    for one in opening {
+        answered.push(one.await.expect("a sign-in"));
+    }
+    answered.sort_by_key(|(opened, _)| opened.is_err());
+    assert_eq!(answered[0].0, Ok(()), "{answered:?}");
+    assert_eq!(
+        answered[1].0,
+        Err(ErrorCode::StorageUnavailable),
+        "{answered:?}"
+    );
+    let refused_in = answered[1].1;
+    assert!(
+        refused_in < std::time::Duration::from_millis(100),
+        "{refused_in:?}"
+    );
+
+    let owner = connect(&database, "postgres").await;
+    let active: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM sessions WHERE person_id = $1 AND state = 'active'",
+            &[&person],
+        )
+        .await
+        .expect("a count")
+        .get(0);
+    assert_eq!(active, i64::from(MOST_BROWSER_SESSIONS));
 }

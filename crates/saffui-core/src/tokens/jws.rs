@@ -3,6 +3,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::keys::SigningKey;
@@ -10,25 +11,49 @@ use crate::ports::crypto::{CryptoFailure, SignatureAlgorithm, Signer};
 use crate::secret::Secret;
 
 /// Signs `claims` under `key` and returns the three parts joined by dots.
+/// The claims are written in the order they serialize in.
 ///
 /// # Errors
 ///
-/// Returns the failure of the signer.
+/// Returns the failure of the signer, or of claims that cannot be written.
 pub fn sign_compact(
     signer: &dyn Signer,
     key: &SigningKey,
     private_key: &Secret,
     token_type: &str,
-    claims: &Value,
+    claims: &impl Serialize,
+) -> Result<String, CryptoFailure> {
+    let signing_input = write_signing_input(key, token_type, claims)?;
+    let signature = signer.sign(key.algorithm, private_key, signing_input.as_bytes())?;
+    Ok(join_signature(signing_input, &signature))
+}
+
+/// What a token under `key` signs: its header and its claims, each in
+/// base64url, joined by a dot. The claims are written in the order they
+/// serialize in.
+///
+/// # Errors
+///
+/// Fails for claims that cannot be written.
+pub fn write_signing_input(
+    key: &SigningKey,
+    token_type: &str,
+    claims: &impl Serialize,
 ) -> Result<String, CryptoFailure> {
     let header = json!({ "alg": key.algorithm.name(), "kid": key.key_id, "typ": token_type });
-    let mut token = URL_SAFE_NO_PAD.encode(header.to_string());
-    token.push('.');
-    token.push_str(&URL_SAFE_NO_PAD.encode(claims.to_string()));
-    let signature = signer.sign(key.algorithm, private_key, token.as_bytes())?;
-    token.push('.');
-    token.push_str(&URL_SAFE_NO_PAD.encode(signature));
-    Ok(token)
+    let claims = serde_json::to_string(claims).map_err(|_| CryptoFailure)?;
+    let mut signing_input = URL_SAFE_NO_PAD.encode(header.to_string());
+    signing_input.push('.');
+    signing_input.push_str(&URL_SAFE_NO_PAD.encode(claims));
+    Ok(signing_input)
+}
+
+/// A compact token: what it signs, a dot, and its signature in base64url.
+#[must_use]
+pub fn join_signature(mut signing_input: String, signature: &[u8]) -> String {
+    signing_input.push('.');
+    signing_input.push_str(&URL_SAFE_NO_PAD.encode(signature));
+    signing_input
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -35,8 +35,8 @@ const MAX_VALUE_BYTES: usize = 1024;
 pub const POLICY_ATTRIBUTE_PREFIX: &str = "policy.";
 
 /// Claims the protocol writes. A mapper that wrote one could pass a token
-/// for another subject, session or level.
-const PROTOCOL_CLAIMS: [&str; 27] = [
+/// for another subject, session or level, or for a logout token.
+const PROTOCOL_CLAIMS: [&str; 28] = [
     "iss",
     "sub",
     "aud",
@@ -63,6 +63,7 @@ const PROTOCOL_CLAIMS: [&str; 27] = [
     "org_name",
     "realm_access",
     "resource_access",
+    "events",
     FAMILY_CLAIM,
 ];
 
@@ -942,6 +943,8 @@ mod tests {
             "org_name",
             "realm_access",
             "resource_access",
+            "events",
+            "events.backchannel",
             "given_name",
             "family_name",
             "middle_name",

@@ -86,9 +86,12 @@ async fn the_role_that_serves_writes_the_outbox_of_its_realm_and_reads_none_of_i
             "{column}: {refused}"
         );
     }
-    let write = "INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel,
-                                              sealed_content, expires_at)
-                 VALUES ($1, $2, gen_random_uuid(), $3, '', now() + interval '1 minute')";
+    let write = "INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel, client_id,
+                                              self_registered, sealed_content, expires_at)
+                 VALUES ($1, $2, gen_random_uuid(), $3,
+                         CASE WHEN $3 = 'backchannel-logout' THEN 'posted' END,
+                         CASE WHEN $3 = 'backchannel-logout' THEN false END, '',
+                         now() + interval '1 minute')";
     let (tenant, realm) = (acme.tenant().as_uuid(), acme.realm().as_uuid());
     let foreign = (globex.tenant().as_uuid(), globex.realm().as_uuid());
     for (tenant, realm, channel, code) in [
@@ -110,21 +113,25 @@ async fn the_role_that_serves_writes_the_outbox_of_its_realm_and_reads_none_of_i
         session.batch_execute("ROLLBACK").await.expect("a rollback");
         assert_eq!(refused.code(), Some(&code), "{refused}");
     }
-    open_scope(&session, acme).await;
-    let written = session.execute(write, &[&tenant, &realm, &"email"]).await;
-    assert_eq!(written.expect("a row of its realm"), 1);
-    session.batch_execute("ROLLBACK").await.expect("a rollback");
+    for channel in ["email", "backchannel-logout"] {
+        open_scope(&session, acme).await;
+        let written = session.execute(write, &[&tenant, &realm, &channel]).await;
+        assert_eq!(written.expect("a row of its realm"), 1, "{channel}");
+        session.batch_execute("ROLLBACK").await.expect("a rollback");
+    }
     assert_eq!(count_waiting(&database).await, 1, "as it was");
 }
 
 /// What the relay role reads, and all it reads: what its work takes.
-const READ_BY_THE_RELAY: [(&str, &[&str]); 5] = [
+const READ_BY_THE_RELAY: [(&str, &[&str]); 6] = [
     ("audit_chain_heads", &["tenant_id", "realm_id", "seq"]),
     (
         "audit_events",
         &["tenant_id", "realm_id", "seq", "kind", "envelope"],
     ),
     ("realms", &["tenant_id", "realm_id", "name", "enabled"]),
+    // Which realms keep pairs to tell, and nothing of the pairs.
+    ("backchannel_deferred", &["tenant_id", "realm_id"]),
     (
         "webhooks",
         &[
@@ -237,12 +244,23 @@ async fn write_row(
     column: &str,
     value: &str,
 ) -> Option<Refusal> {
+    write_row_with(owner, scope, &[(column, value)]).await
+}
+
+/// As [`write_row`], with each of `values` in place of what the row says.
+async fn write_row_with(
+    owner: &Client,
+    scope: RealmScope,
+    values: &[(&str, &str)],
+) -> Option<Refusal> {
     let written = |named: &str, value: &'static str| (named.to_owned(), value.to_owned());
     let mut row = vec![
         written("tenant_id", "saffui_current_tenant()"),
         written("realm_id", "saffui_current_realm()"),
         written("message_id", "gen_random_uuid()"),
         written("channel", "'email'"),
+        written("client_id", "NULL"),
+        written("self_registered", "NULL"),
         written("sealed_content", "'\\x00'"),
         written("attempts", "0"),
         written("next_attempt_at", "now()"),
@@ -252,8 +270,8 @@ async fn write_row(
         written("created_at", "now()"),
     ];
     for (named, kept) in &mut row {
-        if named == column {
-            value.clone_into(kept);
+        if let Some((_, value)) = values.iter().find(|(column, _)| column == named) {
+            (*value).clone_into(kept);
         }
     }
     let (columns, values): (Vec<String>, Vec<String>) = row.into_iter().unzip();
@@ -277,6 +295,42 @@ type Refusal = (SqlState, Option<String>);
 
 fn broken(rule: &str) -> Refusal {
     (SqlState::CHECK_VIOLATION, Some(rule.to_owned()))
+}
+
+/// A notice names its client, of an identifier's length at most, and whether
+/// it registered itself; a mail neither.
+#[tokio::test]
+async fn a_notice_names_its_client_and_whether_it_registered_itself_and_a_mail_neither() {
+    let (_app, database, scope) = prepare(0).await;
+    let owner = connect(&database, OWNER).await;
+
+    let (notice, mail, rule) = (
+        "'backchannel-logout'",
+        "'email'",
+        "outbox_messages_client_of_notices",
+    );
+    for (channel, client, itself, refused) in [
+        (notice, "'posted'", "false", None),
+        (notice, "'posted'", "true", None),
+        (notice, "repeat('a', 64)", "false", None),
+        (notice, "NULL", "false", Some(rule)),
+        (notice, "'posted'", "NULL", Some(rule)),
+        (notice, "repeat('a', 65)", "false", Some(rule)),
+        (mail, "'posted'", "NULL", Some(rule)),
+        (mail, "NULL", "false", Some(rule)),
+    ] {
+        let values = [
+            ("channel", channel),
+            ("client_id", client),
+            ("self_registered", itself),
+        ];
+        let written = write_row_with(&owner, scope, &values).await;
+        assert_eq!(
+            written,
+            refused.map(broken),
+            "{channel} for {client}, {itself}"
+        );
+    }
 }
 
 /// Whoever writes a row, the relay reads it: no column holds what would stop

@@ -115,6 +115,7 @@ async fn start() -> (App, Arc<MemoryStorage>) {
             redirect_uris: &callbacks,
             post_logout_redirect_uris: &[],
             frontchannel_logout_uri: Some(FRAMED),
+            backchannel_logout_uri: None,
             response_types: &[],
             public: true,
             requires_consent: false,

@@ -136,6 +136,7 @@ need git
 need ps
 need cargo
 need curl
+need openssl
 need docker
 docker compose version >/dev/null 2>&1 || fail "docker compose, version 2 or later, is required"
 # The runner runs as the user who runs this script, and writes its exports
@@ -427,6 +428,8 @@ clean_up() {
     done
     [ -n "${dropped}" ] || say_cleaning "the database saffui_conformance could not be dropped ($(tail -n 1 "${out}/drop.log")): psql -h 127.0.0.1 -p ${pg_port} -U postgres -d postgres -c 'DROP DATABASE saffui_conformance WITH (FORCE)'"
   fi
+  # The certificate of the run and its key go with it.
+  rm -rf "${out}/tls"
   # Shown once all is gone, to a terminal that may be gone too, and what
   # went wrong said again after it, where it is seen.
   if [ -f "${out}/summary.txt" ]; then
@@ -557,10 +560,66 @@ if [ "$(cat "${wheels}/requirements.sha256" 2>/dev/null || true)" != "${wanted}"
 fi
 say_step "the runner and its dependencies"
 
+# What nginx presents for this run, mounted in place of the certificate of
+# its image, whose key comes with the image: an authority drawn here, its key
+# gone once it signed, and one certificate for the address the node posts
+# the logout tokens of the suite to and for the name of the suite. Under
+# target/conformance/, never conformance/, and gone with the run. The node
+# trusts that authority alone beside those of the system.
+tls="${out}/tls"
+rm -rf "${tls}"
+mkdir -p "${tls}"
+cat >"${tls}/issue.cnf" <<'EOF'
+[req]
+distinguished_name = subject
+[subject]
+[authority]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+[leaf]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:127.0.0.1, DNS:localhost.emobix.co.uk
+authorityKeyIdentifier = keyid
+EOF
+openssl req -x509 -new -nodes -newkey rsa:2048 -days 1 -subj "/CN=saffui conformance authority" \
+  -config "${tls}/issue.cnf" -extensions authority \
+  -keyout "${tls}/authority.key" -out "${tls}/authority.crt" 2>/dev/null 9>&- \
+  || fail "openssl could not draw the authority of the run"
+openssl req -new -nodes -newkey rsa:2048 -subj "/CN=saffui conformance" -config "${tls}/issue.cnf" \
+  -keyout "${tls}/leaf.key" -out "${tls}/leaf.csr" 2>/dev/null 9>&- \
+  || fail "openssl could not draw the key of nginx"
+openssl x509 -req -in "${tls}/leaf.csr" -CA "${tls}/authority.crt" -CAkey "${tls}/authority.key" \
+  -set_serial 2 -days 1 -extfile "${tls}/issue.cnf" -extensions leaf -out "${tls}/leaf.crt" \
+  2>/dev/null 9>&- || fail "openssl could not sign the certificate of nginx"
+rm -f "${tls}/authority.key" "${tls}/leaf.csr" "${tls}/issue.cnf"
+
 compose_started=yes
 compose --profile runner pull --quiet || say_fetch_failed "an image of the suite"
 say_step "the images"
 compose up --detach --no-build --pull never || fail "the containers did not start"
+# A certificate mounted where the configuration of the image does not read
+# it leaves nginx with its own, which the node refuses at each post: that
+# stops the run here, before anything is provisioned. Until nginx listens,
+# the engine may take the connection and drop it, which curl says in more
+# ways than one; a certificate this authority did not sign is 60.
+presented=""
+for _ in $(seq 30); do
+  said=0
+  curl --silent --output /dev/null --max-time 5 --cacert "${tls}/authority.crt" \
+    https://127.0.0.1:8443/ 9>&- || said=$?
+  case "${said}" in
+    0)
+      presented=yes
+      break
+      ;;
+    60) break ;;
+    *) sleep 1 ;;
+  esac
+done
+[ -n "${presented}" ] || fail "nginx does not answer with the certificate of this run: compose.yaml may mount it where its configuration does not read it"
 say_step "the containers"
 
 # Bound as the node binds it: a port a node of a run before left in
@@ -576,6 +635,7 @@ SAFFUI_CONFORMANCE_ROOT_KEY="${root_key}" SAFFUI_ROOT_KEY=env://SAFFUI_CONFORMAN
   SAFFUI_DATABASE_URL="${app_url}" SAFFUI_PUBLIC_ORIGIN="${origin}" \
   SAFFUI_RELAY_DATABASE_URL="${relay_url}" SAFFUI_RETENTION=off \
   SAFFUI_LISTEN="${listen}" SAFFUI_OPS_LISTEN=127.0.0.1:0 SAFFUI_TRUSTED_PROXIES="${proxies}" \
+  SAFFUI_EGRESS_PERMIT=127.0.0.1/32 SAFFUI_TRUST_ROOTS="file://${tls}/authority.crt" \
   SAFFUI_SIGN_IN_ATTEMPTS_PER_ADDRESS=1000 SAFFUI_PENDING_SIGN_INS_PER_ADDRESS=1000 \
   SAFFUI_REGISTRATIONS_PER_ADDRESS=100 \
   "${saffui}" serve >/dev/null 2>"${out}/saffui.log" &

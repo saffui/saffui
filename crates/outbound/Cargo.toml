@@ -1,6 +1,6 @@
 [package]
 name = "outbound"
-description = "What saffui says outside the deployment: the mail it hands over to a relay, and what it posts to webhooks."
+description = "What saffui says outside the deployment: the mail it hands over to a relay, what it posts to webhooks, and the logout tokens it posts to clients."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

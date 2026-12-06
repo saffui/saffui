@@ -697,7 +697,7 @@ async fn an_answer_waits_for_a_change_of_its_client_and_holds_only_for_what_its_
         ..kept
     };
     assert_eq!(
-        changing.write_client_metadata(&widened, None).await,
+        changing.write_client_metadata(&widened, None, None).await,
         Ok(true)
     );
     let answering = {

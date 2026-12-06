@@ -1,16 +1,20 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use saffui_core::login::session::{
     AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
 };
-use saffui_core::login::store::{ServedClient, ServedClients, ServedRecord, SessionStore};
+use saffui_core::login::store::{
+    DeferredPair, DeferredPairs, EndedOrHeld, EndingClients, Keeping, ServedClient, ServedClients,
+    ServedRecord, SessionStore,
+};
+use saffui_core::ports::crypto::SignatureAlgorithm;
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::query::bind::col;
-use crate::query::criteria::Criteria;
 use crate::query::insert::Insert;
-use crate::query::update::Update;
 use crate::schema::sessions;
 use crate::work::PgUnitOfWork;
 
@@ -18,42 +22,220 @@ use crate::work::PgUnitOfWork;
 /// while it is active and unexpired. Shared until the commit, it waits for
 /// an ending in flight, then reads the session again as it committed: of an
 /// answer and an ending, either the ending reads the line or the answer is
-/// refused. The line keeps the expiry of the session it read. It answers
-/// whether the session was live, and whether a line was written.
+/// refused. The line keeps the expiry of the session it read. A line of a
+/// client that moved its back-channel address since the session last served
+/// it takes the instant of this service, which the person allowed: its
+/// instant is the latest service that counts, and a line that stays as it
+/// was is not locked. It answers whether the session was live, and whether
+/// a line was written.
 const RECORD_SERVED_CLIENT: &str = "
     WITH live AS (
         SELECT session_id, expires_at FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3
           AND state = $6 AND expires_at > $5
         FOR SHARE),
-    written AS (
+    inserted AS (
         INSERT INTO session_clients
             (tenant_id, realm_id, session_id, client_id, first_served_at, expires_at)
         SELECT $1, $2, session_id, $4, $5, expires_at FROM live
-        ON CONFLICT DO NOTHING
+        ON CONFLICT (tenant_id, realm_id, session_id, client_id) DO NOTHING
+        RETURNING 1),
+    moved AS (
+        UPDATE session_clients AS line
+        SET first_served_at = $5
+        WHERE line.tenant_id = $1 AND line.realm_id = $2 AND line.session_id = $3
+          AND line.client_id = $4 AND EXISTS (SELECT 1 FROM live)
+          AND line.first_served_at < (
+              SELECT client.backchannel_host_changed_at FROM clients AS client
+              WHERE client.tenant_id = $1 AND client.realm_id = $2 AND client.client_id = $4)
         RETURNING 1)
-    SELECT EXISTS (SELECT 1 FROM live), EXISTS (SELECT 1 FROM written)";
+    SELECT EXISTS (SELECT 1 FROM live),
+           EXISTS (SELECT 1 FROM inserted) OR EXISTS (SELECT 1 FROM moved)";
 
-/// Constant SQL: the lines of the session, found by the prefix of their key,
-/// each joined to its client: one gone or disabled is left out. One row
-/// however many there are: their count, then the first `$4` in one order,
-/// their identifiers and their addresses side by side.
-const LIST_SERVED_CLIENTS: &str = "
+/// The lines of the sessions `$3`, found by the prefix of their key, each
+/// joined to its client: one gone or disabled is left out. Each ranked in its
+/// session, and among the clients to post a logout token, of all the
+/// sessions, in the order they are told: those an administrator made first.
+/// A client moved its address after the session served it when the instant
+/// is later: one that never moved it has none, and is told.
+macro_rules! served_ranked {
+    () => {
+        "
     WITH served AS (
-        SELECT client.client_id, client.frontchannel_logout_uri, line.first_served_at
+        SELECT line.session_id, line.first_served_at, client.client_id,
+               client.frontchannel_logout_uri, client.backchannel_logout_uri,
+               client.id_token_signed_response_alg, client.self_registered,
+               client.backchannel_logout_uri IS NOT NULL
+                   AND (client.self_registered
+                        AND client.backchannel_host_changed_at > line.first_served_at)
+                       IS NOT TRUE AS to_tell
         FROM session_clients AS line
         JOIN clients AS client
           ON client.tenant_id = line.tenant_id AND client.realm_id = line.realm_id
          AND client.client_id = line.client_id
-        WHERE line.tenant_id = $1 AND line.realm_id = $2 AND line.session_id = $3
+        WHERE line.tenant_id = $1 AND line.realm_id = $2 AND line.session_id = ANY ($3)
           AND client.enabled),
-    named AS (
-        SELECT client_id, frontchannel_logout_uri, first_served_at FROM served
-        ORDER BY first_served_at, client_id
-        LIMIT $4)
-    SELECT (SELECT count(*) FROM served),
-           ARRAY(SELECT client_id FROM named ORDER BY first_served_at, client_id),
-           ARRAY(SELECT frontchannel_logout_uri FROM named ORDER BY first_served_at, client_id)";
+    ranked AS (
+        SELECT served.*,
+               row_number() OVER (PARTITION BY session_id
+                                  ORDER BY first_served_at, client_id) AS rank,
+               count(*) OVER (PARTITION BY session_id) AS counted,
+               row_number() OVER (PARTITION BY to_tell
+                                  ORDER BY self_registered, first_served_at, client_id,
+                                           session_id) AS turn,
+               count(backchannel_logout_uri) OVER () AS addressed,
+               count(*) FILTER (WHERE to_tell) OVER () AS to_tell_count
+        FROM served)"
+    };
+}
+
+/// Constant SQL: of the lines ranked, a row for each of the first `$4` of
+/// each session, and the first of each beyond those, with its rank and how
+/// many the session served; a session that served none has no row. Of the
+/// clients to post a logout token, a row for each of the first `$5`, with
+/// its turn. The others are kept, by the same reading, for the person `$6`
+/// when it is named, as ended at `$7` and until `$8`: none is told and kept
+/// both, nor neither. Each row says how many have an address, how many are to
+/// be told, and how many were kept.
+const LIST_SERVED_CLIENTS: &str = concat!(
+    served_ranked!(),
+    ",
+    kept AS (
+        INSERT INTO backchannel_deferred
+            (tenant_id, realm_id, session_id, client_id, person_id, self_registered, ended_at,
+             expires_at)
+        SELECT $1, $2, session_id, client_id, $6, self_registered, $7, $8 FROM ranked
+        WHERE $6::uuid IS NOT NULL AND to_tell AND turn > $5
+        ON CONFLICT DO NOTHING
+        RETURNING 1)
+    SELECT session_id, counted, client_id, frontchannel_logout_uri, backchannel_logout_uri,
+           id_token_signed_response_alg, self_registered, rank,
+           CASE WHEN to_tell AND turn <= $5 THEN turn END AS turn, addressed, to_tell_count,
+           (SELECT count(*) FROM kept) AS kept
+    FROM ranked
+    WHERE rank <= GREATEST($4::bigint, 1) OR to_tell AND turn <= $5
+    ORDER BY session_id, rank"
+);
+
+/// Constant SQL: removes `$4` pairs at most of the realm that live no longer
+/// than `$3`, those that expire first, by the index of their expiry; and says
+/// how many.
+const DROP_EXPIRED_PAIRS: &str = "
+    WITH dropped AS (
+        DELETE FROM backchannel_deferred AS pair
+        WHERE pair.tenant_id = $1 AND pair.realm_id = $2
+          AND (pair.session_id, pair.client_id) IN (
+              SELECT kept.session_id, kept.client_id FROM backchannel_deferred AS kept
+              WHERE kept.tenant_id = $1 AND kept.realm_id = $2 AND kept.expires_at <= $3
+              ORDER BY kept.expires_at
+              LIMIT $4)
+        RETURNING 1)
+    SELECT count(*) FROM dropped";
+
+/// Constant SQL: removes the first `$4` pairs of the realm that live past
+/// `$3`, in the order an ending tells: those of clients an administrator made
+/// first, then kept longest first; and answers each with its client as it is
+/// now, read at the same instant, and whether it is still to be told: one
+/// gone, disabled, without an address, or that registered itself and moved
+/// its address since the session ended is not. A removal locks without a
+/// right to update: another unit that takes the same pairs waits for this
+/// one, then finds them gone.
+const TAKE_DEFERRED_PAIRS: &str = "
+    WITH taken AS (
+        DELETE FROM backchannel_deferred AS pair
+        WHERE pair.tenant_id = $1 AND pair.realm_id = $2
+          AND (pair.session_id, pair.client_id) IN (
+              SELECT kept.session_id, kept.client_id FROM backchannel_deferred AS kept
+              WHERE kept.tenant_id = $1 AND kept.realm_id = $2 AND kept.expires_at > $3
+              ORDER BY kept.self_registered, kept.ended_at, kept.session_id, kept.client_id
+              LIMIT $4)
+        RETURNING pair.session_id, pair.client_id, pair.person_id, pair.self_registered,
+                  pair.ended_at)
+    SELECT taken.session_id, taken.person_id, taken.client_id, client.frontchannel_logout_uri,
+           client.backchannel_logout_uri, client.id_token_signed_response_alg,
+           client.self_registered,
+           client.enabled AND client.backchannel_logout_uri IS NOT NULL
+               AND (client.self_registered
+                    AND client.backchannel_host_changed_at > taken.ended_at) IS NOT TRUE
+    FROM taken
+    LEFT JOIN clients AS client
+      ON client.tenant_id = $1 AND client.realm_id = $2 AND client.client_id = taken.client_id
+    ORDER BY taken.self_registered, taken.ended_at, taken.session_id, taken.client_id";
+
+/// How many expired pairs one statement removes: the others wait for the
+/// next round.
+const EXPIRED_PAIRS_BATCH: i64 = 1_000;
+
+/// Constant SQL: ends the session `$3` while it is `$4`, and returns it. Its
+/// row is locked as the update locks it, without waiting: of two endings at
+/// once, the second is refused at once, busy, and one after the first finds
+/// the session ended. A token of the session written meanwhile holds the row
+/// by its key alone, and lets it end.
+const END_SESSION: &str = "
+    UPDATE sessions SET state = $5
+    WHERE tenant_id = $1 AND realm_id = $2
+      AND session_id = (
+          SELECT session_id FROM sessions
+          WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND state = $4
+          FOR NO KEY UPDATE NOWAIT)
+    RETURNING session_id";
+
+/// Constant SQL: ends the sessions of the person `$3` that are `$4`, proven
+/// by the methods `$6` alone, but `$7`, and returns each of them with its
+/// kind and whether it ended. Their rows are locked as [`END_SESSION`] locks
+/// one, but one another request holds is passed over: it did not end.
+const END_SESSIONS_PROVEN_ONLY_BY: &str = "
+    WITH wanted AS (
+        SELECT session_id, kind FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          AND state = $4 AND methods = $6 AND session_id IS DISTINCT FROM $7),
+    taken AS (
+        SELECT session_id FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2
+          AND session_id IN (SELECT session_id FROM wanted) AND state = $4
+        FOR NO KEY UPDATE SKIP LOCKED),
+    ended AS (
+        UPDATE sessions SET state = $5
+        WHERE tenant_id = $1 AND realm_id = $2
+          AND session_id IN (SELECT session_id FROM taken)
+        RETURNING session_id)
+    SELECT wanted.session_id, wanted.kind,
+           wanted.session_id IN (SELECT session_id FROM ended)
+    FROM wanted";
+
+/// Constant SQL: ends those of the sessions `$3` that are `$4`, waiting for
+/// a row another holds, and returns them.
+const END_SESSIONS: &str = "
+    UPDATE sessions SET state = $5
+    WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($3) AND state = $4
+    RETURNING session_id";
+
+/// Constant SQL: the person `$3`, locked until the commit, or refused at
+/// once, busy, while another holds her: a sign-in never waits for one. What
+/// reads the person or refers to it does not take the lock; a change of her
+/// attributes or the proof of her address takes it, and waits for this one.
+const LOCK_PERSON_SESSIONS: &str = "
+    SELECT 1 FROM persons
+    WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+    FOR NO KEY UPDATE NOWAIT";
+
+/// Constant SQL: ends the active browser sessions of the person `$3` but
+/// `$9`, unexpired at `$7`, past the `$6` opened last of them, and returns
+/// them.
+const END_BROWSER_SESSIONS_PAST: &str = "
+    UPDATE sessions SET state = $5
+    WHERE tenant_id = $1 AND realm_id = $2
+      AND session_id IN (
+          SELECT session_id FROM sessions
+          WHERE tenant_id = $1 AND realm_id = $2 AND state = $4
+            AND session_id IN (
+                SELECT session_id FROM sessions
+                WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+                  AND state = $4 AND kind = $8 AND expires_at > $7 AND session_id <> $9
+                ORDER BY authenticated_at DESC, session_id DESC
+                OFFSET $6)
+          FOR NO KEY UPDATE SKIP LOCKED)
+    RETURNING session_id";
 
 #[async_trait]
 impl SessionStore for PgUnitOfWork {
@@ -125,19 +307,12 @@ impl SessionStore for PgUnitOfWork {
     }
 
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError> {
-        let (ended, active) = (SessionState::Ended.name(), SessionState::Active.name());
-        // Of two endings at once, the second waits for the first, then finds
-        // the session ended and matches no row.
-        let update = Update::table(
-            sessions::TABLE,
-            vec![col(sessions::STATE, &ended)],
-            Criteria::new()
-                .where_equal(sessions::SESSION_ID, &id)
-                .where_equal(sessions::STATE, &active),
-        )
-        .build()
-        .map_err(|_| StorageError::Failed)?;
-        Ok(self.execute(&update).await? == 1)
+        let (tenant, realm) = self.scope_keys();
+        let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
+        let rows = self
+            .read_raw(END_SESSION, &[&tenant, &realm, &id, &active, &ended])
+            .await?;
+        Ok(!rows.is_empty())
     }
 
     async fn end_sessions_proven_only_by(
@@ -145,19 +320,34 @@ impl SessionStore for PgUnitOfWork {
         person: Uuid,
         methods: &[AuthenticationMethod],
         kept: Option<Uuid>,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<EndedOrHeld, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
         let methods: Vec<&str> = methods.iter().map(|method| method.name()).collect();
         let rows = self
             .read_raw(
-                "UPDATE sessions SET state = $5
-                 WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-                   AND state = $4 AND methods = $6
-                   AND session_id IS DISTINCT FROM $7
-                 RETURNING session_id",
+                END_SESSIONS_PROVEN_ONLY_BY,
                 &[&tenant, &realm, &person, &active, &ended, &methods, &kept],
             )
+            .await?;
+        let mut found = EndedOrHeld::default();
+        for row in &rows {
+            let kind: String = row.get(1);
+            let kind = SessionKind::parse(&kind).ok_or(StorageError::Failed)?;
+            if row.get(2) {
+                found.ended.push((row.get(0), kind));
+            } else {
+                found.held.push((row.get(0), kind));
+            }
+        }
+        Ok(found)
+    }
+
+    async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
+        let rows = self
+            .read_raw(END_SESSIONS, &[&tenant, &realm, &sessions, &active, &ended])
             .await?;
         Ok(rows.iter().map(|row| row.get(0)).collect())
     }
@@ -186,27 +376,266 @@ impl SessionStore for PgUnitOfWork {
 
     async fn list_served_clients(
         &mut self,
-        session: Uuid,
-        most: u32,
-    ) -> Result<ServedClients, StorageError> {
+        sessions: &[Uuid],
+        named: u32,
+        told: u32,
+        keeping: Option<Keeping>,
+    ) -> Result<EndingClients, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        let limit = i64::from(most);
+        let (limit, told) = (i64::from(named), i64::from(told));
+        let person = keeping.map(|keeping| keeping.person);
+        let ended = keeping.map(|keeping| keeping.ended);
+        let until = keeping.map(|keeping| keeping.until);
         let rows = self
-            .read_raw(LIST_SERVED_CLIENTS, &[&tenant, &realm, &session, &limit])
+            .read_raw(
+                LIST_SERVED_CLIENTS,
+                &[
+                    &tenant, &realm, &sessions, &limit, &told, &person, &ended, &until,
+                ],
+            )
             .await?;
-        let row = rows.first().ok_or(StorageError::Failed)?;
-        let (counted, identifiers, addresses): (i64, Vec<String>, Vec<Option<String>>) =
-            (row.get(0), row.get(1), row.get(2));
-        Ok(ServedClients {
-            first: identifiers
-                .into_iter()
-                .zip(addresses)
-                .map(|(client_id, frontchannel_logout_uri)| ServedClient {
-                    client_id,
-                    frontchannel_logout_uri,
-                })
-                .collect(),
-            count: u64::try_from(counted).map_err(|_| StorageError::Failed)?,
-        })
+        // The schema holds the same list: a name unknown here was not written by this binary.
+        let read_algorithm = |name: Option<String>| {
+            name.map(|name| SignatureAlgorithm::parse(&name).ok_or(StorageError::Failed))
+                .transpose()
+        };
+        let places: HashMap<Uuid, usize> = sessions
+            .iter()
+            .enumerate()
+            .map(|(at, session)| (*session, at))
+            .collect();
+        let mut listed = EndingClients {
+            sessions: vec![ServedClients::default(); sessions.len()],
+            ..EndingClients::default()
+        };
+        let mut turns: Vec<(i64, usize, ServedClient)> = Vec::new();
+        for row in &rows {
+            let session: Uuid = row.get(0);
+            let counted: i64 = row.get(1);
+            let rank: i64 = row.get(7);
+            let turn: Option<i64> = row.get(8);
+            let addressed: i64 = row.get(9);
+            let to_tell_count: i64 = row.get(10);
+            let kept: i64 = row.get(11);
+            listed.addressed = u64::try_from(addressed).map_err(|_| StorageError::Failed)?;
+            listed.to_tell_count =
+                u64::try_from(to_tell_count).map_err(|_| StorageError::Failed)?;
+            listed.kept = u64::try_from(kept).map_err(|_| StorageError::Failed)?;
+            let at = *places.get(&session).ok_or(StorageError::Failed)?;
+            let served = listed.sessions.get_mut(at).ok_or(StorageError::Failed)?;
+            served.count = u64::try_from(counted).map_err(|_| StorageError::Failed)?;
+            let client = ServedClient {
+                client_id: row.get(2),
+                frontchannel_logout_uri: row.get(3),
+                backchannel_logout_uri: row.get(4),
+                id_token_signed_response_alg: read_algorithm(row.get(5))?,
+                self_registered: row.get(6),
+            };
+            if let Some(turn) = turn {
+                turns.push((turn, at, client.clone()));
+            }
+            // The first of a session past `named`, read for its count alone.
+            if rank <= limit {
+                served.first.push(client);
+            }
+        }
+        turns.sort_unstable_by_key(|(turn, _, _)| *turn);
+        listed.to_tell = turns
+            .into_iter()
+            .map(|(_, at, client)| (at, client))
+            .collect();
+        Ok(listed)
+    }
+
+    async fn take_deferred_pairs(
+        &mut self,
+        most: u32,
+        now: OffsetDateTime,
+    ) -> Result<DeferredPairs, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let expired = self
+            .read_raw(
+                DROP_EXPIRED_PAIRS,
+                &[&tenant, &realm, &now, &EXPIRED_PAIRS_BATCH],
+            )
+            .await?;
+        let expired: i64 = expired.first().ok_or(StorageError::Failed)?.get(0);
+        let mut dropped = u64::try_from(expired).map_err(|_| StorageError::Failed)?;
+        let most = i64::from(most);
+        let rows = self
+            .read_raw(TAKE_DEFERRED_PAIRS, &[&tenant, &realm, &now, &most])
+            .await?;
+        let read_algorithm = |name: Option<String>| {
+            name.map(|name| SignatureAlgorithm::parse(&name).ok_or(StorageError::Failed))
+                .transpose()
+        };
+        let mut pairs = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let to_tell: Option<bool> = row.get(7);
+            if to_tell != Some(true) {
+                dropped += 1;
+                continue;
+            }
+            pairs.push(DeferredPair {
+                session: row.get(0),
+                person: row.get(1),
+                client: ServedClient {
+                    client_id: row.get(2),
+                    frontchannel_logout_uri: row.get(3),
+                    backchannel_logout_uri: row.get(4),
+                    id_token_signed_response_alg: read_algorithm(row.get(5))?,
+                    self_registered: row.get(6),
+                },
+            });
+        }
+        Ok(DeferredPairs { pairs, dropped })
+    }
+
+    async fn end_browser_sessions_past(
+        &mut self,
+        person: Uuid,
+        opened: Uuid,
+        kept: u32,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        // Its own statement: the next one reads the sessions as they are once
+        // the lock is held, those another sign-in opened meanwhile included.
+        self.read_raw(LOCK_PERSON_SESSIONS, &[&tenant, &realm, &person])
+            .await?;
+        let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
+        let browser = SessionKind::Browser.name();
+        let others = i64::from(kept.saturating_sub(1));
+        let rows = self
+            .read_raw(
+                END_BROWSER_SESSIONS_PAST,
+                &[
+                    &tenant, &realm, &person, &active, &ended, &others, &now, &browser, &opened,
+                ],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgcore::APP_ROLE;
+    use pgcore::migrate::EMBEDDED;
+    use pgcore::testkit::TestDatabase;
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    use super::END_BROWSER_SESSIONS_PAST;
+
+    /// A scan of a plan: its kind, its table and its index when it names
+    /// them, and the rows it read, those it gave and those its filter removed.
+    type Scan = (String, String, String, u64);
+
+    /// Every scan of a plan.
+    fn list_scans(plan: &Value, scans: &mut Vec<Scan>) {
+        if let Some(kind) = plan["Node Type"].as_str()
+            && kind.contains("Scan")
+        {
+            let named = |member: &str| plan[member].as_str().unwrap_or_default().to_owned();
+            let given = plan["Actual Rows"].as_u64().unwrap_or_default();
+            let removed = plan["Rows Removed by Filter"].as_u64().unwrap_or_default();
+            let read = given + removed;
+            scans.push((
+                kind.to_owned(),
+                named("Relation Name"),
+                named("Index Name"),
+                read,
+            ));
+        }
+        for child in plan["Plans"].as_array().into_iter().flatten() {
+            list_scans(child, scans);
+        }
+    }
+
+    /// A person with forty-nine sessions open and ten thousand ended: the
+    /// sessions past the most a person keeps are found by an index that
+    /// leads to the open ones, fifty rows read at most, however many ended,
+    /// as the statement is planned once for any person.
+    #[tokio::test]
+    async fn the_sessions_past_the_most_are_found_among_the_open_ones_alone() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let (tenant, realm) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let person = Uuid::from_u128(3);
+        let owner = database
+            .plan("saffui_owner")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        owner
+            .batch_execute(&format!(
+                "BEGIN;
+                 SELECT set_config('saffui.tenant', '{tenant}', true),
+                        set_config('saffui.realm', '{realm}', true);
+                 INSERT INTO tenants VALUES ('{tenant}', 'acme', now());
+                 INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
+                 INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified,
+                                      enabled, created_at, attributes)
+                 VALUES ('{tenant}', '{realm}', '{person}', 'ada', false, true, now(), '{{}}');
+                 INSERT INTO sessions (tenant_id, realm_id, session_id, person_id, secret_digest,
+                                       state, authenticated_at, expires_at, methods, kind)
+                 SELECT '{tenant}', '{realm}', gen_random_uuid(), '{person}', '\\x00',
+                        CASE WHEN g <= 49 THEN 'active' ELSE 'ended' END,
+                        now() - g * interval '100 milliseconds',
+                        now() + interval '12 hours' - g * interval '100 milliseconds',
+                        '{{pwd}}', 'browser'
+                 FROM generate_series(1, 10049) AS g;
+                 COMMIT;
+                 ANALYZE sessions;"
+            ))
+            .await
+            .expect("the sessions of a person");
+        let app = database
+            .plan(APP_ROLE)
+            .connect_directly()
+            .await
+            .expect("a connection");
+        app.batch_execute(&format!(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '{tenant}', true),
+                    set_config('saffui.realm', '{realm}', true);
+             SET LOCAL plan_cache_mode = force_generic_plan;"
+        ))
+        .await
+        .expect("a scope");
+        let statement = format!("EXPLAIN (ANALYZE, FORMAT JSON) {END_BROWSER_SESSIONS_PAST}");
+        let (active, ended) = ("active", "ended");
+        let (kept, browser, opened) = (49_i64, "browser", Uuid::from_u128(9));
+        let now = time::OffsetDateTime::now_utc();
+        let rows = app
+            .query(
+                &statement,
+                &[
+                    &tenant, &realm, &person, &active, &ended, &kept, &now, &browser, &opened,
+                ],
+            )
+            .await
+            .expect("the plan");
+        app.batch_execute("ROLLBACK").await.expect("a rollback");
+
+        let plan: Value = rows[0].get(0);
+        let mut scans = Vec::new();
+        list_scans(&plan[0]["Plan"], &mut scans);
+        let of_sessions: Vec<&Scan> = scans
+            .iter()
+            .filter(|(_, table, index, _)| table == "sessions" || index.starts_with("sessions"))
+            .collect();
+        assert!(
+            of_sessions
+                .iter()
+                .any(|(_, _, index, _)| index == "sessions_open_of_person"),
+            "{scans:?}"
+        );
+        assert!(
+            of_sessions
+                .iter()
+                .all(|(kind, _, _, rows)| kind != "Seq Scan" && *rows <= 50),
+            "{scans:?}"
+        );
     }
 }

@@ -321,6 +321,112 @@ async fn nobody_grants_a_capability_they_do_not_hold_and_an_unknown_one_does_not
     );
 }
 
+/// Naming where a client is posted its logout tokens takes `egress:write`
+/// beside the capability of the route: the node will post there.
+#[actix_web::test]
+async fn a_logout_address_is_named_by_whoever_may_send_out_of_the_deployment_and_shown() {
+    let posted = "https://app.saffui.github.io/backchannel?token=T0KEN";
+    let ask = |client_id: &str, posted: &str| {
+        json!({
+            "client_id": client_id,
+            "redirect_uris": ["https://app.saffui.github.io/cb"],
+            "backchannel_logout_uri": posted,
+        })
+        .to_string()
+    };
+    let path = "/admin/v1/realms/acme/clients";
+
+    for held in [
+        &[Capability::ClientWrite][..],
+        &[Capability::ClientWrite, Capability::ClientRead],
+        &[Capability::ClientWrite, Capability::AuditRead],
+    ] {
+        let (product, token) = start(held).await;
+        let refused = call(
+            &product,
+            Method::POST,
+            path,
+            Some(&token),
+            Some(&ask("app", posted)),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{held:?}");
+        assert_eq!(refused.body["code"], "auth.capability_missing", "{held:?}");
+    }
+    let (product, token) = start(&[Capability::EgressWrite]).await;
+    let refused = call(
+        &product,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(&ask("app", posted)),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::FORBIDDEN,
+        "the route asks client:write"
+    );
+
+    let both = [
+        Capability::ClientRead,
+        Capability::ClientWrite,
+        Capability::EgressWrite,
+    ];
+    let (product, token) = start(&both).await;
+    let created = call(
+        &product,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(&ask("app", posted)),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["client"]["backchannel_logout_uri"], posted);
+    let read = call(
+        &product,
+        Method::GET,
+        &format!("{path}/app"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(read.body["backchannel_logout_uri"], posted);
+    let plain = call(
+        &product,
+        Method::GET,
+        &format!("{path}/operator"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        plain.body["backchannel_logout_uri"],
+        Value::Null,
+        "said, and null"
+    );
+    for (address, why) in [
+        ("http://app.saffui.github.io/out", "in clear"),
+        (
+            "https://127.0.0.1/out",
+            "where this deployment does not call",
+        ),
+        ("https://app.saffui.github.io/out#here", "a fragment"),
+    ] {
+        let refused = call(
+            &product,
+            Method::POST,
+            path,
+            Some(&token),
+            Some(&ask("other", address)),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{why}");
+        assert_eq!(refused.body["code"], "client.metadata_invalid", "{why}");
+    }
+}
+
 #[actix_web::test]
 async fn a_list_is_lowered_to_500_without_a_header_and_refused_past_an_offset_of_100000() {
     let (product, token) = start(&[Capability::ClientRead]).await;

@@ -2,6 +2,7 @@
 //! decides nothing and never commits on its own.
 
 mod fitness;
+pub mod notice_relay;
 mod query;
 pub mod relay;
 mod relay_link;

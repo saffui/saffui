@@ -341,6 +341,7 @@ mod tests {
             redirect_uris: &redirect_uris,
             post_logout_redirect_uris: &[],
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             response_types: &[],
             public: true,
             requires_consent: false,

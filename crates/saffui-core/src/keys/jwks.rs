@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::{SIGNING_KEY_PURPOSE, SigningKey};
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
-use crate::ports::crypto::{SealPlace, SignatureAlgorithm};
+use crate::ports::crypto::{SealPlace, SignatureAlgorithm, WrappedDataKey};
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
 use crate::tenancy::RealmScope;
@@ -83,6 +83,62 @@ pub async fn open_signing_keys(
         opened.push((sealed.key, private_key));
     }
     Ok(opened)
+}
+
+/// The keys of a realm opened one algorithm apart from another, and the data
+/// key they were opened by.
+pub struct OpenedKeys {
+    pub data_key: Option<WrappedDataKey>,
+    /// In the order asked: the key of each algorithm, or none when the realm
+    /// cannot sign in it now.
+    pub keys: Vec<(SignatureAlgorithm, Option<(SigningKey, Secret)>)>,
+}
+
+/// The keys that sign for the realm in each of `algorithms`, as
+/// [`open_signing_keys`] opens them, each apart: one the realm cannot sign in
+/// now is missing alone. One read of the keys, and one of the data key,
+/// whatever their number.
+///
+/// # Errors
+///
+/// Returns the storage failure.
+pub async fn open_signing_keys_apart(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    algorithms: &[SignatureAlgorithm],
+) -> Result<OpenedKeys, Failure> {
+    let scope = work.scope();
+    let signed: Vec<SignatureAlgorithm> = algorithms
+        .iter()
+        .copied()
+        .filter(|algorithm| app.signer.signs_in(*algorithm))
+        .collect();
+    let active = work.read_active_keys(&signed).await?;
+    let data_key = work.read_data_key().await?;
+    let open = |algorithm: SignatureAlgorithm| {
+        if !app.signer.signs_in(algorithm) {
+            return None;
+        }
+        let sealed = active
+            .iter()
+            .find(|sealed| sealed.key.algorithm == algorithm)?;
+        let place = SealPlace {
+            tenant: scope.tenant().as_uuid(),
+            realm: scope.realm().as_uuid(),
+            purpose: SIGNING_KEY_PURPOSE,
+            row: sealed.key.id,
+        };
+        let private_key = app
+            .sealer
+            .open(data_key.as_ref()?, &place, &sealed.sealed_private_key)
+            .ok()?;
+        Some((sealed.key.clone(), private_key))
+    };
+    let keys = algorithms
+        .iter()
+        .map(|algorithm| (*algorithm, open(*algorithm)))
+        .collect();
+    Ok(OpenedKeys { data_key, keys })
 }
 
 /// The key that signs for the realm in `algorithm`, with its private half

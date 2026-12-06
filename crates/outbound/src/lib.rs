@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod egress;
 mod link;
+pub mod logout;
 mod lookup;
 pub mod mail;
 mod message;

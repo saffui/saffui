@@ -110,7 +110,9 @@ impl Resolver {
         port: u16,
         waits: &Waits,
     ) -> io::Result<Vec<SocketAddr>> {
-        let found = self.lookups.find(name.as_str().to_owned(), port, waits)?;
+        let found = self
+            .lookups
+            .find(name.as_str().to_owned(), port, waits, None)?;
         Ok(order_addresses(found, &self.lock_known()))
     }
 }

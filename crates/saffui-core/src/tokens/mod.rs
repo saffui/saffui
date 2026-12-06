@@ -25,6 +25,14 @@ pub const FAMILY_CLAIM: &str = "fam";
 /// The `typ` of an identity token.
 pub const IDENTITY_TOKEN_TYPE: &str = "JWT";
 
+/// The `typ` of a logout token (OpenID Connect Back-Channel Logout 1.0,
+/// section 2.4): it is read neither as an identity token nor as an access one.
+pub const LOGOUT_TOKEN_TYPE: &str = "logout+jwt";
+
+/// How long a logout token is good for: two minutes, as the specification
+/// prefers. No notice of it is posted once it expired.
+pub const LOGOUT_TOKEN_LIFETIME: time::Duration = time::Duration::seconds(120);
+
 /// The algorithm of every access token, and of the identity tokens of a
 /// client that names none. A realm is born with a key of it.
 pub const DEFAULT_ALGORITHM: crate::ports::crypto::SignatureAlgorithm =

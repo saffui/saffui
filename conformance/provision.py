@@ -277,6 +277,12 @@ def main():
     node = arguments.node.rstrip("/")
     base = "{}/test/a/{}".format(arguments.suite.rstrip("/"), arguments.alias)
     callback = base + "/callback"
+    # The node posts from this machine, where the name of the suite leads
+    # nowhere: to the loopback address its port is published on, which the
+    # certificate of the run names. The suite reads the path alone.
+    posted = "https://127.0.0.1:{}/test/a/{}/backchannel_logout".format(
+        urllib.parse.urlsplit(arguments.suite).port or 443, arguments.alias
+    )
     with open(arguments.admin_secret_file) as file:
         admin_secret = file.read().strip()
 
@@ -309,6 +315,13 @@ def main():
                 "frontchannel_logout_uri": base + "/frontchannel_logout",
                 **signing_out,
             },
+        )
+        # Its logout token always carries sid: the session is required.
+        back_channel = create_client(
+            node,
+            realm,
+            token,
+            {"client_id": "suite-backchannel", "backchannel_logout_uri": posted, **signing_out},
         )
     except Refused as refused:
         sys.exit("provision.py: refused: {}".format(refused))
@@ -346,6 +359,7 @@ def main():
     for name, family, client in [
         ("rp-initiated-logout.json", "RP-Initiated Logout", rp_initiated),
         ("frontchannel-logout.json", "Front-Channel Logout", front_channel),
+        ("backchannel-logout.json", "Back-Channel Logout", back_channel),
     ]:
         write_configuration(
             os.path.join(configurations, name),
@@ -357,7 +371,7 @@ def main():
                 "override": logout_overrides,
             },
         )
-    print("provision.py: a person, 5 clients and {} configurations".format(len(families) + 2))
+    print("provision.py: a person, 6 clients and {} configurations".format(len(families) + 3))
 
 
 if __name__ == "__main__":

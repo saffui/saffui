@@ -15,11 +15,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::authz::capability::Capability;
+use crate::egress::{EgressRanges, admits_host};
 use crate::error::{ErrorCode, Failure};
+use crate::events::webhooks::target::Destination;
 use crate::oidc::response::{ResponseType, write_frame_source};
 use crate::ports::crypto::SignatureAlgorithm;
 use crate::ports::storage::{StorageError, UnitOfWork};
-use crate::settings::PublicOrigin;
+use crate::settings::{PublicOrigin, Settings};
 
 /// How a client proves itself where it asks about tokens. The method it
 /// registered is the only one it may prove itself with.
@@ -130,6 +132,9 @@ pub struct Client {
     pub post_logout_redirect_uris: Vec<String>,
     /// Where a browser loads it in a frame when a session it served ends.
     pub frontchannel_logout_uri: Option<String>,
+    /// Where this server posts it a logout token when a session it served
+    /// ends.
+    pub backchannel_logout_uri: Option<String>,
     /// Each person is asked before the client gets a code in their name, and
     /// asked again for a scope they did not allow it.
     pub requires_consent: bool,
@@ -460,6 +465,46 @@ pub fn check_frontchannel_logout_uri(
     if fits { Ok(()) } else { Err(refused()) }
 }
 
+/// Checks where this server posts a client a logout token when a session it
+/// served ends (OpenID Connect Back-Channel Logout 1.0, section 2.2), as the
+/// URL of a webhook is checked: absolute, `https` alone, without a fragment
+/// or credentials, its query kept as it is written, leading where this
+/// deployment calls and never to its public origin. No name is resolved: what
+/// a name leads to is judged at each call.
+///
+/// With `public_only`, for a client that registers itself, it is judged on
+/// the public network alone, whatever ranges the operator opened: neither a
+/// name inside, nor a name of one label, nor an address of an opened range,
+/// and a refusal tells nothing of what is opened.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::ClientMetadataInvalid`], naming the member.
+pub fn check_backchannel_logout_uri(
+    text: &str,
+    settings: &Settings,
+    public_only: bool,
+) -> Result<(), Failure> {
+    let refused =
+        || Failure::with_detail(ErrorCode::ClientMetadataInvalid, "backchannel_logout_uri");
+    let destination = Destination::parse(text).ok_or_else(refused)?;
+    let public = EgressRanges {
+        permit: Vec::new(),
+        refuse: settings.egress.refuse.clone(),
+    };
+    let ranges = if public_only {
+        &public
+    } else {
+        &settings.egress
+    };
+    if admits_host(&destination.host, ranges) && !destination.is_of_origin(&settings.public_origin)
+    {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
+
 /// The longest origin a policy names for a frame: `https://`, a host of 253
 /// bytes, and a colon before a port of five digits.
 const LONGEST_FRAME_SOURCE: usize = 8 + 253 + 6;
@@ -656,13 +701,145 @@ pub async fn read_client_keys(
 #[cfg(test)]
 mod tests {
     use super::{
-        Client, ClientAuthMethod, check_client_identifier, check_frontchannel_logout_uri,
-        check_redirect_uri, check_scope_token, is_deployment_page, is_loopback_host, is_on_origin,
-        is_unshowable, neutralize_unshowable, read_redirect_host,
+        Client, ClientAuthMethod, check_backchannel_logout_uri, check_client_identifier,
+        check_frontchannel_logout_uri, check_redirect_uri, check_scope_token, is_deployment_page,
+        is_loopback_host, is_on_origin, is_unshowable, neutralize_unshowable, read_redirect_host,
     };
     use crate::error::{ErrorCode, Failure};
     use crate::oidc::response::ResponseType;
-    use crate::settings::PublicOrigin;
+    use crate::settings::{AddressRange, PublicOrigin, Settings};
+
+    /// A deployment that opened `permit` and closed `refuse` to its calls.
+    fn reach(permit: &[&str], refuse: &[&str]) -> Settings {
+        let read = |ranges: &[&str]| -> Vec<AddressRange> {
+            ranges
+                .iter()
+                .map(|range| AddressRange::parse(range).expect("a range"))
+                .collect()
+        };
+        let mut settings = Settings::reached_directly(
+            PublicOrigin::parse("https://id.saffui.github.io").expect("an origin"),
+        );
+        settings.egress.permit = read(permit);
+        settings.egress.refuse = read(refuse);
+        settings
+    }
+
+    #[test]
+    fn a_logout_token_is_posted_over_https_where_a_webhook_may_lead_its_query_kept() {
+        let public = reach(&[], &[]);
+        for uri in [
+            "https://rp.saffui.github.io/backchannel",
+            "https://RP.saffui.github.io:8443/out?token=T0KEN&from=idp",
+            "https://rp.saffui.github.io",
+            "https://93.184.215.14/out",
+            "https://[2606:2800:21f:cb07:6820:80da:af6b:8b2c]/out",
+        ] {
+            assert_eq!(
+                check_backchannel_logout_uri(uri, &public, false),
+                Ok(()),
+                "{uri}"
+            );
+        }
+        let opened = reach(&["127.0.0.1/32", "10.0.0.0/8"], &[]);
+        for uri in ["https://127.0.0.1:8443/out", "https://10.1.2.3/out"] {
+            assert_eq!(
+                check_backchannel_logout_uri(uri, &opened, false),
+                Ok(()),
+                "{uri}: a range the operator opened"
+            );
+        }
+    }
+
+    #[test]
+    fn a_logout_address_is_refused_for_each_rule_and_names_its_member() {
+        let refused = Err(Failure::with_detail(
+            ErrorCode::ClientMetadataInvalid,
+            "backchannel_logout_uri",
+        ));
+        let public = reach(&[], &[]);
+        let long = format!("https://rp.saffui.github.io/{}", "a".repeat(2000));
+        for (uri, why) in [
+            (
+                "http://rp.saffui.github.io/out",
+                "in clear, whoever the client",
+            ),
+            ("http://127.0.0.1:8080/out", "in clear on this machine"),
+            ("https://rp.saffui.github.io/out#here", "a fragment"),
+            ("https://ada:pass@rp.saffui.github.io/out", "credentials"),
+            ("/out", "relative"),
+            ("rp.saffui.github.io/out", "no scheme"),
+            ("https://127.0.0.1/out", "this machine, not opened"),
+            ("https://10.1.2.3/out", "a private address, not opened"),
+            ("https://localhost/out", "a name of this machine"),
+            ("https://rp.internal/out", "a name of the inside"),
+            ("https://rp.example.org/out", "a name that leads nowhere"),
+            (
+                "https://id.saffui.github.io/realms/acme/x",
+                "the deployment itself",
+            ),
+            ("https://rp.saffui.github.io/a/../out", "a dot segment"),
+            ("https://rp.saffui.github.io/out?a b", "a space"),
+            (long.as_str(), "longer than a URL is read"),
+            ("", "nothing"),
+        ] {
+            assert_eq!(
+                check_backchannel_logout_uri(uri, &public, false),
+                refused,
+                "{why}"
+            );
+        }
+        let closed = reach(&["10.0.0.0/8"], &["10.1.0.0/16"]);
+        assert_eq!(
+            check_backchannel_logout_uri("https://10.1.2.3/out", &closed, false),
+            refused,
+            "a range the operator closed, though another opens it"
+        );
+        assert_eq!(
+            check_backchannel_logout_uri("https://10.2.3.4/out", &closed, false),
+            Ok(()),
+            "the rest of the range opened"
+        );
+    }
+
+    /// What a client that registers itself names is judged on the public
+    /// network alone: what the operator opened is opened to its
+    /// administrators, and a refusal tells the client nothing of it.
+    #[test]
+    fn a_client_that_registers_itself_names_an_address_of_the_public_network_alone() {
+        let refused = Err(Failure::with_detail(
+            ErrorCode::ClientMetadataInvalid,
+            "backchannel_logout_uri",
+        ));
+        let opened = reach(&["10.0.0.0/8", "127.0.0.1/32"], &["93.184.215.0/24"]);
+        for uri in [
+            "https://10.1.2.3/out",
+            "https://127.0.0.1:8443/out",
+            "https://vault/out",
+            "https://rp.internal/out",
+            "https://localhost/out",
+        ] {
+            assert_eq!(
+                check_backchannel_logout_uri(uri, &opened, true),
+                refused,
+                "{uri}"
+            );
+            assert_eq!(
+                check_backchannel_logout_uri(uri, &opened, false),
+                Ok(()),
+                "{uri}: for an administrator"
+            );
+        }
+        assert_eq!(
+            check_backchannel_logout_uri("https://rp.saffui.github.io/out", &opened, true),
+            Ok(())
+        );
+        assert_eq!(
+            check_backchannel_logout_uri("https://93.184.215.14/out", &opened, true),
+            refused,
+            "what the operator closed stays closed"
+        );
+    }
 
     #[test]
     fn a_client_that_proves_nothing_or_registered_itself_is_held_to_its_verifier_whatever_its_column_says()
@@ -679,6 +856,7 @@ mod tests {
             response_types: vec![ResponseType::Code],
             post_logout_redirect_uris: Vec::new(),
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             requires_consent: false,
             scopes: Vec::new(),
             capabilities: Vec::new(),

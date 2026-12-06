@@ -36,7 +36,9 @@ pub(crate) async fn generate_signing_key(
         .generate_key(algorithm, guard)
         .await
         .map_err(|failure| match failure {
-            KeyMakingFailure::Busy => Failure::new(ErrorCode::KeyMakingBusy),
+            KeyMakingFailure::Busy | KeyMakingFailure::TenantBusy => {
+                Failure::new(ErrorCode::KeyMakingBusy)
+            }
             KeyMakingFailure::Failed => {
                 Failure::with_detail(ErrorCode::CryptoUnavailable, "a signing key cannot be made")
             }

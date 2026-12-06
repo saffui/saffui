@@ -1,8 +1,9 @@
 //! The composition root: the one file that knows every crate. It fills the
 //! application once, by hand.
 
+use std::num::NonZero;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crypto::adapters::digest::ProviderDigester;
 use crypto::adapters::open_provider;
@@ -16,6 +17,7 @@ use crypto::adapters::tls::OpensslTransport;
 use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
 use deadpool_postgres::Pool;
 use outbound::egress::{Egress, EgressTransports};
+use outbound::logout::HttpsLogoutCaller;
 use outbound::mail::SmtpMailer;
 use outbound::webhook::HttpsCaller;
 use pgcore::connect::ConnectionPlan;
@@ -26,15 +28,19 @@ use pgcore::probe::describe_driver_error;
 use pgcore::role::{PrivilegedRole, read_role_facts, refuse_privileged_role};
 use saffui_core::app::App;
 use saffui_core::authz::shares::DecisionShares;
+use saffui_core::events::backchannel::send::{CLAIM_MARGIN, START_GRACE};
+use saffui_core::events::backchannel::{NODE_SENDERS, NoticeLane};
+use saffui_core::events::webhooks::turns::Lane;
 use saffui_core::login::fairness::HashingShares;
 use saffui_core::ports::clock::Clock;
-use saffui_core::ports::crypto::Sealer;
-use saffui_core::ports::delivery::{Mailer, WebhookCaller};
+use saffui_core::ports::crypto::{Sealer, cut_signing_places};
+use saffui_core::ports::delivery::{LogoutCaller, Mailer, WebhookCaller};
 use saffui_core::ports::storage::StorageUnavailable;
 use saffui_core::ports::transport::SecureTransport;
 use saffui_core::secret::Secret;
 use saffui_core::settings::Settings;
 use store::PgStorage;
+use store::notice_relay::PgNoticeRelay;
 use store::relay::PgRelay;
 use store::webhook_relay::PgWebhookRelay;
 use time::OffsetDateTime;
@@ -43,11 +49,16 @@ use crate::config::database::RelayPlan;
 use crate::config::mail::{MailRoute, MailSettings};
 use crate::config::trust::TrustRoots;
 
-struct SystemClock;
+/// The clock of the machine, and how long the node has run.
+struct SystemClock(Instant);
 
 impl Clock for SystemClock {
     fn now(&self) -> OffsetDateTime {
         OffsetDateTime::now_utc()
+    }
+
+    fn read_monotonic(&self) -> Duration {
+        self.0.elapsed()
     }
 }
 
@@ -124,6 +135,10 @@ pub(crate) fn wire_product(
     // Cut from the hasher itself: the shares never count other workers than it has.
     let hashing_shares = HashingShares::new(hasher.count_workers());
     let connections = pool.max_size;
+    // The cores the process may use, its quota included, read once.
+    let cores = std::thread::available_parallelism().map_or(1, NonZero::get);
+    let places = cut_signing_places(cores, connections);
+    let signer = JoseSigner::signing_on(Arc::clone(&provider), places);
     let pool = build_pool(database, pool)?;
     let storage = PgStorage::new(pool.clone(), SchemaWindow::of_exactly(EMBEDDED));
     let security_keys = WebauthnSecurityKeys::for_origin(settings.public_origin.as_str());
@@ -133,7 +148,7 @@ pub(crate) fn wire_product(
         app: App {
             settings,
             storage: Arc::new(storage),
-            clock: Arc::new(SystemClock),
+            clock: Arc::new(SystemClock(Instant::now())),
             random: Arc::new(ProviderRandom::new(Arc::clone(&provider))),
             digester: Arc::new(ProviderDigester::new(Arc::clone(&provider))),
             sealer,
@@ -145,33 +160,44 @@ pub(crate) fn wire_product(
             key_shares: Arc::default(),
             registration_key_shares: Arc::default(),
             decoy_hash: Arc::new(OnceLock::new()),
-            signer: Arc::new(JoseSigner::new(provider)),
+            signer: Arc::new(signer),
         },
         pool,
     })
 }
 
 /// What a node relays with: the outbox, and who its messages are handed to,
-/// when the deployment sends mail; the webhooks, and who posts to them.
+/// when the deployment sends mail; the webhooks, and who posts to them; the
+/// logout tokens of the outbox, and who posts them.
 pub(crate) struct WiredRelay {
     pub(crate) outbox: Arc<PgRelay>,
     pub(crate) mailer: Option<Arc<dyn Mailer>>,
     pub(crate) webhooks: Arc<PgWebhookRelay>,
     pub(crate) caller: Arc<dyn WebhookCaller>,
+    pub(crate) notices: Arc<PgNoticeRelay>,
+    pub(crate) logout_caller: Arc<dyn LogoutCaller>,
 }
 
 /// How long the relay waits for its link to the database, each time: longer
 /// than the ten seconds the server gives a statement. Once claimed, a message
 /// waits for it four times at worst, to open the link, read a key, open it
 /// again and settle: the whole of the minute a claim is held beyond it. A
-/// webhook may wait more often: a claim that runs out costs a duplicate.
+/// webhook may wait more often: a claim that runs out costs a duplicate. A
+/// logout token is held twenty seconds beyond its call: the grace its claim
+/// has to come back, and a settlement that waits for the link no longer than
+/// this, everything included.
 const RELAY_LINK_PATIENCE: Duration = Duration::from_secs(15);
 const _: () =
     assert!(RELAY_LINK_PATIENCE.as_secs() > 10 && 4 * RELAY_LINK_PATIENCE.as_secs() <= 60);
+const _: () =
+    assert!(START_GRACE.as_secs() + RELAY_LINK_PATIENCE.as_secs() <= CLAIM_MARGIN.as_secs());
 
-/// Wires the relay of a node that has one, over two links to the database: a
-/// mail relay that is slow keeps no webhook waiting. No connection is opened
-/// yet: a mail relay that is down keeps no node from serving.
+/// Wires the relay of a node that has one, over three links to the database:
+/// a mail relay that is slow keeps no webhook nor logout token waiting. The
+/// webhooks and the logout tokens go out as one egress judges, and each asks
+/// names on places of its own: a name that is never answered keeps no place
+/// of the other. No connection is opened yet: a mail relay that is down keeps
+/// no node from serving.
 pub(crate) fn wire_relay(
     plan: RelayPlan,
     mail: Option<MailSettings>,
@@ -191,12 +217,22 @@ pub(crate) fn wire_relay(
     };
     let origin = settings.public_origin.clone();
     let egress = Egress::new(settings.egress.clone(), origin, transports);
+    let logout_caller = HttpsLogoutCaller::for_lanes(&egress, &list_notice_lanes());
     Ok(Some(WiredRelay {
         outbox: Arc::new(PgRelay::new(link.clone(), RELAY_LINK_PATIENCE)),
         mailer: mail.map(|mail| wire_mailer(mail, opened)),
-        webhooks: Arc::new(PgWebhookRelay::new(link, RELAY_LINK_PATIENCE)),
-        caller: Arc::new(HttpsCaller::new(egress)),
+        webhooks: Arc::new(PgWebhookRelay::new(link.clone(), RELAY_LINK_PATIENCE)),
+        caller: Arc::new(HttpsCaller::new(Arc::new(egress))),
+        notices: Arc::new(PgNoticeRelay::new(link, RELAY_LINK_PATIENCE)),
+        logout_caller: Arc::new(logout_caller),
     }))
+}
+
+/// The places each sender of the notices asks its names on, in their order:
+/// each lane asks as many names at once as it has senders, apart from the
+/// other lane and from the webhooks.
+fn list_notice_lanes() -> [Lane; 4] {
+    NODE_SENDERS.map(NoticeLane::places)
 }
 
 /// TLS that trusts the authorities of the system, and these.
@@ -270,9 +306,21 @@ mod tests {
     use saffui_core::settings::{PublicOrigin, Settings};
     use saffui_core::tenancy::RealmId;
 
-    use super::{Sealing, describe_unserved_keys, wire_product};
+    use saffui_core::events::webhooks::turns::Lane;
+
+    use super::{Sealing, describe_unserved_keys, list_notice_lanes, wire_product};
 
     const WHO_CANNOT: &str = "a person who holds only a key cannot sign in";
+
+    /// Three senders of any client share their places, and the quick one
+    /// has one of its own.
+    #[test]
+    fn the_quick_sender_of_the_notices_asks_its_names_on_a_place_of_its_own() {
+        let lanes = list_notice_lanes();
+
+        let count = |wanted: Lane| lanes.iter().filter(|lane| **lane == wanted).count();
+        assert_eq!((count(Lane::Any), count(Lane::Quick)), (3, 1));
+    }
 
     #[test]
     fn a_node_whose_origin_is_an_address_says_so_and_who_cannot_sign_in() {

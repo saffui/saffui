@@ -41,6 +41,8 @@ type Judge = fn(IpAddr, &EgressRanges) -> Option<Reach>;
 
 pub struct Egress {
     ranges: EgressRanges,
+    /// The same, with no range opened: for a call to the public network alone.
+    public_ranges: EgressRanges,
     /// Where the public reaches this deployment: it does not call itself.
     origin: PublicOrigin,
     transports: EgressTransports,
@@ -53,8 +55,13 @@ pub struct Egress {
 impl Egress {
     #[must_use]
     pub fn new(ranges: EgressRanges, origin: PublicOrigin, transports: EgressTransports) -> Self {
+        let public_ranges = EgressRanges {
+            permit: Vec::new(),
+            refuse: ranges.refuse.clone(),
+        };
         Self {
             ranges,
+            public_ranges,
             origin,
             transports,
             lookups: Lookups::of_the_system(MOST_LOOKUPS),
@@ -88,22 +95,50 @@ impl Egress {
         }
     }
 
+    /// The same egress, whose names are asked on places of its own, as many
+    /// as `places`: what it waits for keeps no place of this one.
+    #[must_use]
+    pub fn apart(&self, places: usize) -> Self {
+        Self {
+            ranges: self.ranges.clone(),
+            public_ranges: self.public_ranges.clone(),
+            origin: self.origin.clone(),
+            transports: EgressTransports {
+                public: Arc::clone(&self.transports.public),
+                opened: Arc::clone(&self.transports.opened),
+            },
+            lookups: self.lookups.apart(places),
+            judge: self.judge,
+            addresses_patience: self.addresses_patience,
+        }
+    }
+
     /// Opens a link to where a URL leads, over which the other end proved who
     /// it is, and tells the address that was judged and connected to. Every
-    /// wait of it is one of `waits`.
+    /// wait of it is one of `waits`. With `public_only`, no range the operator
+    /// opened is: the name and every address are judged as the public
+    /// network alone admits them. A name of a `crowd` is not asked while as
+    /// many of it as may are unanswered, in their calls or past them.
     pub(crate) fn open(
         &self,
         url: &str,
         waits: &Waits,
+        public_only: bool,
+        crowd: Option<u128>,
     ) -> Result<(Box<dyn SecureStream>, SocketAddr), CallFailure> {
+        let ranges = if public_only {
+            &self.public_ranges
+        } else {
+            &self.ranges
+        };
         let destination = Destination::parse(url).ok_or(CallFailure::Unreadable)?;
-        if !admits_host(&destination.host, &self.ranges) || destination.is_of_origin(&self.origin) {
+        if !admits_host(&destination.host, ranges) || destination.is_of_origin(&self.origin) {
             return Err(CallFailure::AddressRefused);
         }
-        let found = self.find_addresses(&destination, waits)?;
+        let found = self.find_addresses(&destination, waits, crowd)?;
         let reaches: Option<Vec<Reach>> = found
             .iter()
-            .map(|address| (self.judge)(address.ip(), &self.ranges))
+            .map(|address| (self.judge)(address.ip(), ranges))
             .collect();
         // One that is refused refuses the name: whoever answers for it would
         // only have to be asked again.
@@ -126,6 +161,7 @@ impl Egress {
         &self,
         destination: &Destination,
         waits: &Waits,
+        crowd: Option<u128>,
     ) -> Result<Vec<SocketAddr>, CallFailure> {
         let name = match &destination.host {
             ServerName::Address(address) => {
@@ -135,7 +171,10 @@ impl Egress {
             // have names of its own to search it under.
             ServerName::Name(name) => format!("{}.", name.as_str()),
         };
-        let found = self.lookups.find(name, destination.port, waits);
+        let crowd = crowd
+            .map(|crowd| self.lookups.join_crowd(crowd).ok_or(CallFailure::Crowded))
+            .transpose()?;
+        let found = self.lookups.find(name, destination.port, waits, crowd);
         let found = found.map_err(|error| match error.kind() {
             io::ErrorKind::ResourceBusy => CallFailure::Busy,
             io::ErrorKind::NotFound => CallFailure::NameUnknown,
@@ -243,7 +282,7 @@ mod tests {
     const PATIENT: Duration = Duration::from_secs(30);
 
     fn open(egress: &Egress, url: &str) -> Result<SocketAddr, CallFailure> {
-        let opened = egress.open(url, &wait_for(PATIENT));
+        let opened = egress.open(url, &wait_for(PATIENT), false, None);
         opened.map(|(_, address)| address)
     }
 
@@ -582,7 +621,7 @@ mod tests {
         };
         let egress = Egress::for_a_test(LOOPBACK, mute, veils.lend(), judge_address);
         for _ in 0..16 {
-            let opened = egress.open(url, &wait_for(Duration::from_millis(50)));
+            let opened = egress.open(url, &wait_for(Duration::from_millis(50)), false, None);
             let failure = opened.map(|_| ()).expect_err("no address");
             assert_eq!(failure, CallFailure::TimedOut);
         }
@@ -617,7 +656,7 @@ mod tests {
         let veils = Veils::default();
         let egress = Egress::for_a_test(LOOPBACK, lookup, veils.lend(), judge_address);
         let started = Instant::now();
-        let opened = egress.open(&url, &wait_for(Duration::from_millis(300)));
+        let opened = egress.open(&url, &wait_for(Duration::from_millis(300)), false, None);
         assert_eq!(opened.map(|_| ()).err(), Some(CallFailure::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(5));
     }

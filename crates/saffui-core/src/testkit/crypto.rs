@@ -3,7 +3,7 @@
 //! without a cryptographic library.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use crate::ports::crypto::{
     CryptoFailure, Digester, EnrolledKey, GeneratedSigningKey, HashingGuard, KeyCeremony,
     KeyCheckLane, KeyMakingFailure, KeyMakingGuard, KeyProof, KeyRefusal, OneTimeCodes,
     PasswordHasher, PasswordHashingFailure, SealPlace, Sealer, SecurityKeys, SignatureAlgorithm,
-    Signer, TotpEnrollmentText, WrappedDataKey,
+    SignedSet, Signer, SigningSet, SigningTurn, TotpEnrollmentText, WrappedDataKey,
 };
 use crate::secret::Secret;
 
@@ -109,6 +109,11 @@ pub struct WeakSigner {
     generated: AtomicU64,
     /// An algorithm it does not sign in, as a build that refuses one.
     refused: Option<SignatureAlgorithm>,
+    /// How many turns it refuses before it signs: every place to sign is
+    /// taken, past any patience.
+    busy_for: AtomicU32,
+    /// Each turn it was asked to sign in, in the order asked.
+    turns: Mutex<Vec<SigningTurn>>,
 }
 
 impl WeakSigner {
@@ -120,6 +125,31 @@ impl WeakSigner {
             refused: Some(algorithm),
             ..Self::default()
         }
+    }
+
+    /// A signer whose places to sign sets of tokens never come: it signs
+    /// tokens on the thread of the request, never on a place.
+    #[must_use]
+    pub fn busy() -> Self {
+        Self::busy_for(u32::MAX)
+    }
+
+    /// A signer that refuses the first `turns` turns it is asked to sign in,
+    /// as [`WeakSigner::busy`] does, then signs.
+    #[must_use]
+    pub fn busy_for(turns: u32) -> Self {
+        Self {
+            busy_for: AtomicU32::new(turns),
+            ..Self::default()
+        }
+    }
+
+    /// Each turn it was asked to sign in, in the order asked.
+    pub fn list_turns(&self) -> Vec<SigningTurn> {
+        self.turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn admit(&self, algorithm: SignatureAlgorithm) -> Result<(), CryptoFailure> {
@@ -188,6 +218,31 @@ impl Signer for WeakSigner {
         self.admit(algorithm)?;
         let public = to_hex(&WeakDigester.sha256(private_key.expose()));
         Ok(sign_weakly(&public, message))
+    }
+
+    async fn sign_all(
+        &self,
+        sets: Vec<SigningSet<'_>>,
+        turn: SigningTurn,
+    ) -> Result<Vec<SignedSet>, KeyMakingFailure> {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.push(turn);
+        drop(turns);
+        let refusing = |left: u32| left.checked_sub(1);
+        if self
+            .busy_for
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, refusing)
+            .is_ok()
+        {
+            return Err(KeyMakingFailure::Busy);
+        }
+        let signed = sets.iter().map(|set| {
+            set.messages
+                .iter()
+                .map(|message| self.sign(set.algorithm, set.private_key, message))
+                .collect()
+        });
+        Ok(signed.collect())
     }
 
     /// Any key of its own shape, for any algorithm it signs in.

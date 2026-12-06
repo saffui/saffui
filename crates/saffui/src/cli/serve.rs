@@ -342,13 +342,19 @@ fn start_works(
     let relaying = relay.map(|relay| {
         let (app, random) = (wired.app.clone(), Arc::clone(&wired.app.random));
         let courier = Courier::new(app.clone(), relay.webhooks, relay.caller);
+        let (notices, caller) = (relay.notices, relay.logout_caller);
+        let notices =
+            jobs::notices::start_notices(app.clone(), notices, caller, Arc::clone(stopping));
         Relaying {
             mail: jobs::start_relay(app, relay.outbox, relay.mailer, Arc::clone(stopping)),
             webhooks: jobs::webhooks::start_webhooks(courier, random, Arc::clone(stopping)),
+            notices,
         }
     });
     if relaying.is_none() {
-        warn!("{RELAY} is off: this node sends nothing of the outbox, and nothing to webhooks");
+        warn!(
+            "{RELAY} is off: this node sends nothing of the outbox, no logout token, and nothing to webhooks"
+        );
     }
     if let Some(mail) = mail {
         info!("{mail}");
@@ -382,6 +388,8 @@ async fn refuse_unfit_node(
         let verified = relay.outbox.verify_role().await;
         verified.map_err(|_| StartupRefusal::RelayRole)?;
         let verified = relay.webhooks.verify_role().await;
+        verified.map_err(|_| StartupRefusal::RelayRole)?;
+        let verified = relay.notices.verify_role().await;
         verified.map_err(|_| StartupRefusal::RelayRole)?;
     }
     Ok(())

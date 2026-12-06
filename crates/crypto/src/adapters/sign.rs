@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -8,9 +9,11 @@ use openssl::bn::{BigNum, BigNumContext, BigNumContextRef, BigNumRef};
 use openssl::error::ErrorStack;
 use saffui_core::ports::crypto::{
     CryptoFailure, GeneratedSigningKey, KeyCheckLane, KeyMakingFailure, KeyMakingGuard,
-    SignatureAlgorithm, Signer,
+    SignatureAlgorithm, SignedSet, Signer, SigningPlaces, SigningSet, SigningTurn,
+    cut_signing_places,
 };
 use saffui_core::secret::Secret;
+use saffui_core::tenancy::TenantId;
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::task::spawn_blocking;
@@ -52,6 +55,12 @@ pub struct JoseSigner {
     provider: SharedProvider,
     makers: Arc<Semaphore>,
     registration_checkers: Arc<Semaphore>,
+    /// The places of the sets of tokens signed at once, away from the threads
+    /// that serve requests: an RSA signature keeps a core a millisecond or
+    /// more. And those of each tenant it signed for, as many as its share.
+    signers: Arc<Semaphore>,
+    tenants: Mutex<HashMap<TenantId, Arc<Semaphore>>>,
+    share: usize,
 }
 
 /// Takes a place of `places` now or not at all: a request never waits
@@ -65,13 +74,59 @@ fn take_place(places: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, KeyMaking
 }
 
 impl JoseSigner {
+    /// A signer of the fewest places to sign sets of tokens a node is cut:
+    /// for what signs little.
     #[must_use]
     pub fn new(provider: SharedProvider) -> Self {
+        Self::signing_on(provider, cut_signing_places(0, 0))
+    }
+
+    /// A signer of the places to sign sets of tokens a node was cut.
+    #[must_use]
+    pub fn signing_on(provider: SharedProvider, places: SigningPlaces) -> Self {
         Self {
             provider,
             makers: Arc::new(Semaphore::new(KEY_MAKERS)),
             registration_checkers: Arc::new(Semaphore::new(REGISTRATION_CHECKERS)),
+            signers: Arc::new(Semaphore::new(places.node)),
+            tenants: Mutex::default(),
+            share: places.tenant,
         }
+    }
+
+    /// The places of `tenant`, made the first time it signs.
+    fn find_share(&self, tenant: TenantId) -> Arc<Semaphore> {
+        let mut tenants = self.tenants.lock().unwrap_or_else(PoisonError::into_inner);
+        let share = tenants
+            .entry(tenant)
+            .or_insert_with(|| Arc::new(Semaphore::new(self.share)));
+        Arc::clone(share)
+    }
+
+    /// A place of the share of the tenant of `turn`, then one of the node:
+    /// taken at once when its deadline has come, or waited for until it, a
+    /// place given back going to the first that waits for it.
+    async fn take_places(
+        &self,
+        turn: SigningTurn,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), KeyMakingFailure> {
+        let share = self.find_share(turn.tenant);
+        if turn.deadline <= std::time::Instant::now() {
+            let share = take_place(&share).map_err(|failure| match failure {
+                KeyMakingFailure::Busy => KeyMakingFailure::TenantBusy,
+                other => other,
+            })?;
+            return Ok((share, take_place(&self.signers)?));
+        }
+        let deadline = tokio::time::Instant::from_std(turn.deadline);
+        let share = tokio::time::timeout_at(deadline, share.acquire_owned()).await;
+        let share = share.map_err(|_| KeyMakingFailure::TenantBusy)?;
+        let share = share.map_err(|_| KeyMakingFailure::Failed)?;
+        let place = Arc::clone(&self.signers).acquire_owned();
+        let place = tokio::time::timeout_at(deadline, place).await;
+        let place = place.map_err(|_| KeyMakingFailure::Busy)?;
+        let place = place.map_err(|_| KeyMakingFailure::Failed)?;
+        Ok((share, place))
     }
 
     fn take_maker(&self) -> Result<OwnedSemaphorePermit, KeyMakingFailure> {
@@ -137,29 +192,38 @@ fn make_key(
     })
 }
 
+/// The signer of a private key in `algorithm`, read from its PKCS#8 DER.
+fn read_signer(
+    algorithm: SignatureAlgorithm,
+    private_der: &[u8],
+) -> Result<Box<dyn JwsSigner>, CryptoFailure> {
+    let signer: Result<Box<dyn JwsSigner>, _> = match algorithm {
+        SignatureAlgorithm::Es256 => EcdsaJwsAlgorithm::Es256
+            .signer_from_der(private_der)
+            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
+        SignatureAlgorithm::Es384 => EcdsaJwsAlgorithm::Es384
+            .signer_from_der(private_der)
+            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
+        SignatureAlgorithm::Rs256 => RsassaJwsAlgorithm::Rs256
+            .signer_from_der(private_der)
+            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
+        SignatureAlgorithm::Ps256 => RsassaPssJwsAlgorithm::Ps256
+            .signer_from_der(private_der)
+            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
+        SignatureAlgorithm::EdDsa => EddsaJwsAlgorithm::Eddsa
+            .signer_from_der(private_der)
+            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
+    };
+    signer.map_err(|_| CryptoFailure)
+}
+
 fn sign_with(
     algorithm: SignatureAlgorithm,
     private_der: &[u8],
     message: &[u8],
 ) -> Result<Vec<u8>, CryptoFailure> {
-    let signed = match algorithm {
-        SignatureAlgorithm::Es256 => EcdsaJwsAlgorithm::Es256
-            .signer_from_der(private_der)
-            .and_then(|signer| signer.sign(message)),
-        SignatureAlgorithm::Es384 => EcdsaJwsAlgorithm::Es384
-            .signer_from_der(private_der)
-            .and_then(|signer| signer.sign(message)),
-        SignatureAlgorithm::Rs256 => RsassaJwsAlgorithm::Rs256
-            .signer_from_der(private_der)
-            .and_then(|signer| signer.sign(message)),
-        SignatureAlgorithm::Ps256 => RsassaPssJwsAlgorithm::Ps256
-            .signer_from_der(private_der)
-            .and_then(|signer| signer.sign(message)),
-        SignatureAlgorithm::EdDsa => EddsaJwsAlgorithm::Eddsa
-            .signer_from_der(private_der)
-            .and_then(|signer| signer.sign(message)),
-    };
-    signed.map_err(|_| CryptoFailure)
+    let signer = read_signer(algorithm, private_der)?;
+    signer.sign(message).map_err(|_| CryptoFailure)
 }
 
 /// The length in bits of a big-endian number, the zeros in front aside.
@@ -462,6 +526,37 @@ impl Signer for JoseSigner {
         sign_with(algorithm, private_key.expose(), message)
     }
 
+    async fn sign_all(
+        &self,
+        sets: Vec<SigningSet<'_>>,
+        turn: SigningTurn,
+    ) -> Result<Vec<SignedSet>, KeyMakingFailure> {
+        let places = self.take_places(turn).await?;
+        let owned: Vec<(SignatureAlgorithm, Secret, Vec<Vec<u8>>)> = sets
+            .into_iter()
+            .map(|set| {
+                let private_key = Secret::new(set.private_key.expose().to_vec());
+                (set.algorithm, private_key, set.messages)
+            })
+            .collect();
+        spawn_blocking(move || {
+            let _held = places;
+            let signed = owned.iter().map(|(algorithm, private_key, messages)| {
+                if !admits(*algorithm) {
+                    return Err(CryptoFailure);
+                }
+                let read = read_signer(*algorithm, private_key.expose())?;
+                let signatures = messages.iter().map(|message| read.sign(message));
+                signatures
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| CryptoFailure)
+            });
+            signed.collect()
+        })
+        .await
+        .map_err(|_| KeyMakingFailure::Failed)
+    }
+
     async fn check_client_keys(
         &self,
         keys: Vec<(SignatureAlgorithm, Value)>,
@@ -508,8 +603,12 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use openssl::bn::{BigNum, BigNumContext, BigNumRef};
 
-    use saffui_core::ports::crypto::{KeyCheckLane, KeyMakingFailure, SignatureAlgorithm, Signer};
+    use saffui_core::ports::crypto::{
+        CryptoFailure, KeyCheckLane, KeyMakingFailure, SignatureAlgorithm, Signer, SigningPlaces,
+        SigningSet, SigningTurn,
+    };
     use saffui_core::secret::Secret;
+    use saffui_core::tenancy::TenantId;
     use serde_json::{Value, json};
 
     use tokio::sync::Semaphore;
@@ -774,6 +873,256 @@ mod tests {
                 "{algorithm:?}"
             );
         }
+    }
+
+    /// Many messages under one key, away from the threads that serve: each
+    /// signature in the order of its message, each verifying its own.
+    #[tokio::test]
+    async fn every_algorithm_served_signs_many_messages_at_once_each_in_its_place() {
+        let signer = open_signer();
+        let messages: Vec<Vec<u8>> = (0..3)
+            .map(|at| format!("header.{at}").into_bytes())
+            .collect();
+        for algorithm in list_served() {
+            let key = signer
+                .generate_key(algorithm, Box::new(()))
+                .await
+                .expect("a key");
+
+            let answered = signer
+                .sign_all(
+                    set_of(algorithm, &key.private_key, messages.clone()),
+                    turn_of(1, 200),
+                )
+                .await;
+            let signatures = answered.expect("the places").remove(0);
+            let signatures = signatures.expect("the signatures");
+
+            assert_eq!(signatures.len(), messages.len(), "{algorithm:?}");
+            for (at, signature) in signatures.iter().enumerate() {
+                for (other, message) in messages.iter().enumerate() {
+                    let verified = signer.verify(algorithm, &key.public_jwk, message, signature);
+                    assert_eq!(
+                        verified,
+                        Ok(at == other),
+                        "{algorithm:?}: {at} over {other}"
+                    );
+                }
+            }
+        }
+        let key = signer
+            .generate_key(ES256, Box::new(()))
+            .await
+            .expect("a key");
+        let mut sets = set_of(
+            SignatureAlgorithm::Rs256,
+            &key.private_key,
+            messages.clone(),
+        );
+        sets.extend(set_of(ES256, &key.private_key, messages));
+        let answered = signer.sign_all(sets, turn_of(1, 200)).await;
+        let answered = answered.expect("the places");
+        assert_eq!(
+            answered[0],
+            Err(CryptoFailure),
+            "a key of another algorithm"
+        );
+        assert!(answered[1].is_ok(), "costs its set alone");
+    }
+
+    /// One set of `messages` signed under `private_key` in `algorithm`.
+    fn set_of(
+        algorithm: SignatureAlgorithm,
+        private_key: &Secret,
+        messages: Vec<Vec<u8>>,
+    ) -> Vec<SigningSet<'_>> {
+        vec![SigningSet {
+            algorithm,
+            private_key,
+            messages,
+        }]
+    }
+
+    /// A turn of `tenant` that waits `millis` from now for its places.
+    fn turn_of(tenant: u128, millis: u64) -> SigningTurn {
+        SigningTurn {
+            tenant: TenantId::from_uuid(uuid::Uuid::from_u128(tenant)),
+            deadline: Instant::now() + Duration::from_millis(millis),
+        }
+    }
+
+    /// A set waits for a place of the node as long as its patience, and no
+    /// longer: refused past it, signed once one is given back within it.
+    #[tokio::test]
+    async fn a_set_of_tokens_waits_for_a_place_within_its_patience_and_no_longer() {
+        let provider = open_provider().expect("a provider");
+        let places = SigningPlaces { node: 1, tenant: 1 };
+        let signer = Arc::new(JoseSigner::signing_on(provider, places));
+        let key = signer
+            .generate_key(ES256, Box::new(()))
+            .await
+            .expect("a key");
+        let held = Arc::clone(&signer.signers).try_acquire_owned();
+        let held = held.expect("the one place");
+        let sign = |millis| {
+            let message = vec![MESSAGE.to_vec()];
+            signer.sign_all(set_of(ES256, &key.private_key, message), turn_of(1, millis))
+        };
+        let started = Instant::now();
+
+        let refused = sign(50).await;
+
+        let took = started.elapsed();
+        assert_eq!(refused, Err(KeyMakingFailure::Busy));
+        assert!(took < Duration::from_millis(150), "{took:?}");
+        let giving_back = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        });
+        assert!(
+            sign(400).await.is_ok(),
+            "a place given back within the patience"
+        );
+        giving_back.await.expect("given back");
+    }
+
+    /// The share of the tenant comes back late, the place of the node later
+    /// still: both are waited for until the one deadline of the turn.
+    #[tokio::test]
+    async fn the_share_and_the_place_are_waited_for_until_one_deadline() {
+        let provider = open_provider().expect("a provider");
+        let places = SigningPlaces { node: 1, tenant: 1 };
+        let signer = JoseSigner::signing_on(provider, places);
+        let key = signer
+            .generate_key(ES256, Box::new(()))
+            .await
+            .expect("a key");
+        let tenant = TenantId::from_uuid(uuid::Uuid::from_u128(1));
+        let share = signer.find_share(tenant).try_acquire_owned();
+        let share = share.expect("its share");
+        let place = Arc::clone(&signer.signers).try_acquire_owned();
+        let place = place.expect("the place");
+        let giving_back = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(share);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(place);
+        });
+        let started = Instant::now();
+
+        let message = vec![MESSAGE.to_vec()];
+        let refused = signer
+            .sign_all(set_of(ES256, &key.private_key, message), turn_of(1, 200))
+            .await;
+
+        let took = started.elapsed();
+        assert_eq!(refused, Err(KeyMakingFailure::Busy));
+        assert!(took < Duration::from_millis(230), "{took:?}");
+        giving_back.await.expect("given back");
+    }
+
+    /// A tenant whose share is held waits; another tenant is not held up.
+    #[tokio::test]
+    async fn a_tenant_that_holds_its_share_holds_up_no_other_tenant() {
+        let provider = open_provider().expect("a provider");
+        let places = SigningPlaces { node: 2, tenant: 1 };
+        let signer = JoseSigner::signing_on(provider, places);
+        let key = signer
+            .generate_key(ES256, Box::new(()))
+            .await
+            .expect("a key");
+        let first = TenantId::from_uuid(uuid::Uuid::from_u128(1));
+        let held = signer
+            .find_share(first)
+            .try_acquire_owned()
+            .expect("its share");
+        let sign = |tenant| {
+            let message = vec![MESSAGE.to_vec()];
+            let sets = set_of(ES256, &key.private_key, message);
+            signer.sign_all(sets, turn_of(tenant, 50))
+        };
+
+        assert_eq!(
+            sign(1).await,
+            Err(KeyMakingFailure::TenantBusy),
+            "its share is held"
+        );
+        assert!(sign(2).await.is_ok(), "another tenant");
+        drop(held);
+        assert!(sign(1).await.is_ok(), "its share given back");
+    }
+
+    /// A turn whose deadline has come waits for nothing: refused at once
+    /// while the share of its tenant, or every place of the node, is held;
+    /// given its places, it signs every set under them.
+    #[tokio::test]
+    async fn a_turn_whose_deadline_has_come_takes_its_places_at_once_or_none() {
+        let provider = open_provider().expect("a provider");
+        let places = SigningPlaces { node: 1, tenant: 1 };
+        let signer = JoseSigner::signing_on(provider, places);
+        let es256 = signer.generate_key(ES256, Box::new(())).await;
+        let es256 = es256.expect("a key");
+        let rs256 = signer.generate_key(SignatureAlgorithm::Rs256, Box::new(()));
+        let rs256 = rs256.await.expect("a key");
+        let sign = |tenant| {
+            let message = vec![MESSAGE.to_vec()];
+            let mut sets = set_of(ES256, &es256.private_key, message.clone());
+            sets.extend(set_of(
+                SignatureAlgorithm::Rs256,
+                &rs256.private_key,
+                message,
+            ));
+            signer.sign_all(sets, turn_of(tenant, 0))
+        };
+        let tenant = TenantId::from_uuid(uuid::Uuid::from_u128(1));
+        let started = Instant::now();
+
+        let share = signer.find_share(tenant).try_acquire_owned();
+        let share = share.expect("its share");
+        let refused = sign(1).await.map(|_| ());
+        assert_eq!(refused, Err(KeyMakingFailure::TenantBusy));
+        drop(share);
+        let place = Arc::clone(&signer.signers).try_acquire_owned();
+        let place = place.expect("the place");
+        assert_eq!(sign(2).await.map(|_| ()), Err(KeyMakingFailure::Busy));
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(50), "{took:?}");
+        drop(place);
+        let answered = sign(1).await.expect("its places");
+        assert!(
+            answered.iter().all(Result::is_ok),
+            "both sets under one place"
+        );
+    }
+
+    /// A place given back goes to the turn that waits for it, before one
+    /// that asks at once after: no request takes the turn of a set.
+    #[tokio::test]
+    async fn a_place_given_back_goes_to_the_turn_that_waits_before_one_that_asks_at_once() {
+        let provider = open_provider().expect("a provider");
+        let places = SigningPlaces { node: 2, tenant: 1 };
+        let signer = Arc::new(JoseSigner::signing_on(provider, places));
+        let key = signer.generate_key(ES256, Box::new(())).await;
+        let key = key.expect("a key");
+        let tenant = TenantId::from_uuid(uuid::Uuid::from_u128(1));
+        let held = signer.find_share(tenant).try_acquire_owned();
+        let held = held.expect("its share");
+        let waiting = {
+            let signer = Arc::clone(&signer);
+            let private_key = Secret::new(key.private_key.expose().to_vec());
+            tokio::spawn(async move {
+                let sets = set_of(ES256, &private_key, vec![MESSAGE.to_vec()]);
+                signer.sign_all(sets, turn_of(1, 1_000)).await.map(|_| ())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        drop(held);
+        let sets = set_of(ES256, &key.private_key, vec![MESSAGE.to_vec()]);
+        let at_once = signer.sign_all(sets, turn_of(1, 0)).await.map(|_| ());
+
+        assert_eq!(at_once, Err(KeyMakingFailure::TenantBusy));
+        assert_eq!(waiting.await.expect("the turn that waits"), Ok(()));
     }
 
     #[tokio::test]
@@ -1538,6 +1887,9 @@ mod tests {
         assert!(!check_key(&signer, eddsa, &public_jwk).await);
         assert!(signer.generate_key(eddsa, Box::new(())).await.is_err());
         assert!(signer.sign(eddsa, &private_key, MESSAGE).is_err());
+        let sets = set_of(eddsa, &private_key, vec![MESSAGE.to_vec()]);
+        let answered = signer.sign_all(sets, turn_of(1, 200)).await;
+        assert_eq!(answered, Ok(vec![Err(CryptoFailure)]));
         assert!(
             signer
                 .verify(eddsa, &public_jwk, MESSAGE, &signature)

@@ -460,7 +460,7 @@ async fn a_role_that_owns_anything_in_any_database_works_across_no_tenants() {
     // Nor does retention purge under such a role.
     superuser(format!(
         "REVOKE ALL ON outbox_messages, realm_data_keys, webhook_deliveries, webhooks,
-             audit_chain_heads, audit_events, realms FROM {ROLE};
+             audit_chain_heads, audit_events, realms, backchannel_deferred FROM {ROLE};
          GRANT SELECT, DELETE ON {} TO {ROLE};
          GRANT DELETE, SELECT (ctid, expires_at) ON outbox_messages TO {ROLE};",
         support::PURGED_TABLES

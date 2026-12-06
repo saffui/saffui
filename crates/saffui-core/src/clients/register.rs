@@ -1,20 +1,22 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::assertion::read_key_set;
 use super::authenticate::CLIENT_SECRET_PURPOSE;
 use super::{
-    AssertionAlgorithm, Client, ClientAuthMethod, KeptProof, check_client_identifier,
-    check_frontchannel_logout_uri, check_redirect_uri, check_scope_token, is_deployment_page,
-    is_loopback_host, is_unshowable, read_redirect_host,
+    AssertionAlgorithm, Client, ClientAuthMethod, KeptProof, check_backchannel_logout_uri,
+    check_client_identifier, check_frontchannel_logout_uri, check_redirect_uri, check_scope_token,
+    is_deployment_page, is_loopback_host, is_unshowable, read_redirect_host,
 };
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::authz::capability::Capability;
 use crate::error::{ErrorCode, Failure};
+use crate::events::webhooks::target::Destination;
 use crate::ids::mint_id;
 use crate::keys::rotate::list_active_algorithms;
 use crate::oidc::response::ResponseType;
@@ -51,6 +53,10 @@ pub struct NewClient<'a> {
     pub post_logout_redirect_uris: &'a [String],
     /// Where a browser loads it in a frame when a session it served ends.
     pub frontchannel_logout_uri: Option<&'a str>,
+    /// Where this server posts it a logout token when a session it served
+    /// ends: an `https` URL without a fragment nor credentials. Named by an
+    /// administrator who may send to the outside, or by the client itself.
+    pub backchannel_logout_uri: Option<&'a str>,
     /// What it may ask the authorization endpoint to hand back. Empty: a
     /// code alone, the one way a client that names none is answered.
     pub response_types: &'a [ResponseType],
@@ -220,7 +226,9 @@ async fn keep_client_keys(
             {
                 Ok(true) => {}
                 Ok(false) => return Err(invalid()),
-                Err(KeyMakingFailure::Busy) => return Err(Failure::new(ErrorCode::KeyMakingBusy)),
+                Err(KeyMakingFailure::Busy | KeyMakingFailure::TenantBusy) => {
+                    return Err(Failure::new(ErrorCode::KeyMakingBusy));
+                }
                 Err(KeyMakingFailure::Failed) => {
                     return Err(Failure::with_detail(
                         ErrorCode::CryptoUnavailable,
@@ -372,11 +380,12 @@ pub async fn check_new_client<'a>(
         }
     }
     // Only a client that signs people in has anyone to send back after they
-    // sign out, anyone to ask, or a code to bind.
+    // sign out, anyone to ask, a code to bind, or a session to be told of.
     if wanted.redirect_uris.is_empty()
         && (!wanted.post_logout_redirect_uris.is_empty()
             || wanted.requires_consent
-            || !wanted.require_pkce)
+            || !wanted.require_pkce
+            || wanted.backchannel_logout_uri.is_some())
     {
         return Err(Failure::new(ErrorCode::RequestInvalid));
     }
@@ -420,6 +429,10 @@ pub async fn check_new_client<'a>(
         let public = method == ClientAuthMethod::None;
         let origin = &app.settings.public_origin;
         check_frontchannel_logout_uri(uri, wanted.redirect_uris, public, origin)?;
+    }
+    if let Some(uri) = wanted.backchannel_logout_uri {
+        let public_only = matches!(checker, ClientChecker::Registration(_));
+        check_backchannel_logout_uri(uri, &app.settings, public_only)?;
     }
     check_assertion_algorithm(app, method, wanted.auth_signing_alg)?;
     let jwks = keep_client_keys(app, checker, method, wanted.jwks, wanted.auth_signing_alg).await?;
@@ -558,6 +571,7 @@ pub(crate) async fn insert_checked_client(
         },
         post_logout_redirect_uris: wanted.post_logout_redirect_uris.to_vec(),
         frontchannel_logout_uri: wanted.frontchannel_logout_uri.map(str::to_owned),
+        backchannel_logout_uri: wanted.backchannel_logout_uri.map(str::to_owned),
         requires_consent: wanted.requires_consent,
         scopes: wanted.scopes.to_vec(),
         capabilities: wanted.capabilities.to_vec(),
@@ -596,6 +610,11 @@ pub(crate) async fn insert_checked_client(
     if let Some(algorithm) = client.id_token_signed_response_alg {
         created["id_token_signed_response_alg"] = json!(algorithm.name());
     }
+    // Where this server will post, by its host, as the chain keeps every
+    // destination.
+    if let Some(host) = describe_backchannel_host(&client) {
+        created["backchannel_logout_host"] = json!(host);
+    }
     if let Some(algorithm) = client.request_object_signing_alg {
         created["request_object_signing_alg"] = json!(algorithm.name());
         created["require_signed_request_object"] = json!(client.require_signed_request_object);
@@ -616,9 +635,17 @@ pub(crate) async fn insert_checked_client(
     Ok((client, secret, created))
 }
 
+/// The host a client is posted its logout tokens on, with its port when it is
+/// not the one of `https`, as the chain says it.
+pub(crate) fn describe_backchannel_host(client: &Client) -> Option<String> {
+    let uri = client.backchannel_logout_uri.as_deref()?;
+    Destination::parse(uri).map(|destination| destination.describe())
+}
+
 /// Rewrites the client of the row `kept`, read and taken in `work`, with
-/// what [`check_new_client`] let through of its metadata, and returns it
-/// with the keys it is now kept with. Its identifier, its method, its
+/// what [`check_new_client`] let through of its metadata, and the instant it
+/// moved its back-channel address to another host when it did; and returns
+/// it with the keys it is now kept with. Its identifier, its method, its
 /// secret, its grants and capabilities, whether it asks each person and
 /// whether it is enabled stay as they were kept: a client that would prove
 /// itself another way registers again.
@@ -633,6 +660,7 @@ pub async fn rewrite_client(
     work: &mut dyn UnitOfWork,
     kept: Client,
     checked: CheckedClient<'_>,
+    moved_at: Option<OffsetDateTime>,
 ) -> Result<(Client, Option<Value>), Failure> {
     let CheckedClient {
         wanted,
@@ -654,11 +682,15 @@ pub async fn rewrite_client(
         redirect_uris: wanted.redirect_uris.to_vec(),
         post_logout_redirect_uris: wanted.post_logout_redirect_uris.to_vec(),
         frontchannel_logout_uri: wanted.frontchannel_logout_uri.map(str::to_owned),
+        backchannel_logout_uri: wanted.backchannel_logout_uri.map(str::to_owned),
         scopes: wanted.scopes.to_vec(),
         id_token_signed_response_alg: wanted.id_token_signed_response_alg,
         ..kept
     };
-    if !work.write_client_metadata(&client, jwks.as_ref()).await? {
+    if !work
+        .write_client_metadata(&client, jwks.as_ref(), moved_at)
+        .await?
+    {
         return Err(Failure::new(ErrorCode::ClientNotFound));
     }
     Ok((client, jwks))
@@ -686,6 +718,7 @@ pub async fn register_service_client(
             redirect_uris: &[],
             post_logout_redirect_uris: &[],
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             response_types: &[],
             public: false,
             requires_consent: false,
@@ -821,6 +854,7 @@ mod tests {
                 redirect_uris: &callbacks,
                 post_logout_redirect_uris: &[],
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types: &[],
                 public: true,
                 requires_consent: false,
@@ -870,6 +904,7 @@ mod tests {
                     redirect_uris: &callbacks,
                     post_logout_redirect_uris: &[],
                     frontchannel_logout_uri: None,
+                    backchannel_logout_uri: None,
                     response_types: &[],
                     public,
                     requires_consent: false,
@@ -974,6 +1009,7 @@ mod tests {
                     redirect_uris,
                     post_logout_redirect_uris: &[],
                     frontchannel_logout_uri: None,
+                    backchannel_logout_uri: None,
                     response_types: &[],
                     public,
                     requires_consent: false,
@@ -1024,6 +1060,7 @@ mod tests {
                 redirect_uris,
                 post_logout_redirect_uris: &[],
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types,
                 public: false,
                 requires_consent: false,
@@ -1117,6 +1154,7 @@ mod tests {
                     redirect_uris,
                     post_logout_redirect_uris: &goodbyes,
                     frontchannel_logout_uri: None,
+                    backchannel_logout_uri: None,
                     response_types: &[],
                     public: false,
                     requires_consent: false,
@@ -1174,6 +1212,7 @@ mod tests {
                     redirect_uris: &native,
                     post_logout_redirect_uris: &[],
                     frontchannel_logout_uri: None,
+                    backchannel_logout_uri: None,
                     response_types,
                     public: true,
                     requires_consent: false,
@@ -1246,6 +1285,7 @@ mod tests {
                     redirect_uris: &callbacks,
                     post_logout_redirect_uris: &goodbyes,
                     frontchannel_logout_uri: None,
+                    backchannel_logout_uri: None,
                     response_types: &[],
                     public: false,
                     requires_consent: false,
@@ -1309,6 +1349,7 @@ mod tests {
                     redirect_uris,
                     post_logout_redirect_uris: &[],
                     frontchannel_logout_uri: None,
+                    backchannel_logout_uri: None,
                     response_types: &[],
                     public: false,
                     requires_consent: true,
@@ -1373,6 +1414,7 @@ mod tests {
                 redirect_uris: &[],
                 post_logout_redirect_uris: &[],
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types: &[],
                 public: false,
                 requires_consent: false,
@@ -1702,6 +1744,7 @@ mod tests {
                     redirect_uris: &callbacks,
                     post_logout_redirect_uris: &[],
                     frontchannel_logout_uri: None,
+                    backchannel_logout_uri: None,
                     response_types: &[],
                     public: true,
                     requires_consent: false,
@@ -1763,6 +1806,7 @@ mod tests {
                 redirect_uris: wanted.callbacks,
                 post_logout_redirect_uris: &[],
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types: &[],
                 public: false,
                 requires_consent: false,

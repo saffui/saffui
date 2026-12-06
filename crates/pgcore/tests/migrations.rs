@@ -712,6 +712,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0066_data_key_bound",
         "0069_webhooks",
         "0072_webhook_deliveries",
+        "0073_backchannel_logout",
     ];
     let first = EMBEDDED
         .iter()
@@ -877,6 +878,17 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
             ],
         ),
         ("0070_egress_capability", &["clients_capabilities_known"]),
+        (
+            "0073_backchannel_logout",
+            &["clients_backchannel_for_applications"],
+        ),
+        (
+            "0075_backchannel_logout_channel",
+            &[
+                "outbox_messages_channel_known",
+                "outbox_messages_client_of_notices",
+            ],
+        ),
     ] {
         let set_at = EMBEDDED
             .iter()

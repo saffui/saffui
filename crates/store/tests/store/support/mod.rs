@@ -23,6 +23,7 @@ use saffui_core::testkit::crypto::{
 use saffui_core::testkit::digest::WeakDigester;
 use saffui_core::testkit::random::CountingRandom;
 use store::PgStorage;
+use store::notice_relay::PgNoticeRelay;
 use store::relay::PgRelay;
 use store::webhook_relay::PgWebhookRelay;
 use tokio_postgres::Client;
@@ -57,7 +58,7 @@ pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
 /// its outbox by the same one.
 pub async fn wire_on_the_clock_of_postgres() -> (App, TestDatabase) {
     let (mut app, database) = wire_on_postgres(PoolSettings::default()).await;
-    app.clock = Arc::new(MachineClock);
+    app.clock = Arc::new(MachineClock::default());
     (app, database)
 }
 
@@ -197,7 +198,8 @@ pub fn write_relay_grants(role: &str) -> String {
          GRANT SELECT (tenant_id, realm_id, webhook_id, sealed_target, kinds) ON webhooks TO {role};
          GRANT SELECT (tenant_id, realm_id, seq) ON audit_chain_heads TO {role};
          GRANT SELECT (tenant_id, realm_id, seq, kind, envelope) ON audit_events TO {role};
-         GRANT SELECT (tenant_id, realm_id, name, enabled) ON realms TO {role};"
+         GRANT SELECT (tenant_id, realm_id, name, enabled) ON realms TO {role};
+         GRANT SELECT (tenant_id, realm_id) ON backchannel_deferred TO {role};"
     )
 }
 
@@ -214,6 +216,11 @@ pub fn open_relay(database: &TestDatabase, role: &str) -> PgRelay {
 /// What sends to webhooks under `role`, over a link of its own.
 pub fn open_webhook_relay(database: &TestDatabase, role: &str) -> PgWebhookRelay {
     PgWebhookRelay::new(database.plan(role), Duration::from_secs(15))
+}
+
+/// What posts logout tokens under `role`, over a link of its own.
+pub fn open_notice_relay(database: &TestDatabase, role: &str) -> PgNoticeRelay {
+    PgNoticeRelay::new(database.plan(role), Duration::from_secs(15))
 }
 
 /// Runs statements as the superuser of the cluster, in a session of their

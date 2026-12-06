@@ -52,7 +52,7 @@ impl Scene {
             .id;
         let mut work = app.storage.begin(scope).await.expect("a unit of work");
         let methods = [AuthenticationMethod::Password];
-        let (_, ticket) = open_session(&app, work.as_mut(), person, &methods)
+        let (_, ticket, _) = open_session(&app, work.as_mut(), person, &methods)
             .await
             .expect("a session");
         work.commit().await.expect("a commit");
@@ -76,7 +76,7 @@ impl Scene {
         let person = create_person(&self.app, self.scope, name, "a password").await;
         let mut work = (self.app.storage.begin(self.scope).await).expect("a unit of work");
         let methods = [AuthenticationMethod::Password];
-        let (_, ticket) = open_session(&self.app, work.as_mut(), person.id, &methods)
+        let (_, ticket, _) = open_session(&self.app, work.as_mut(), person.id, &methods)
             .await
             .expect("a session");
         work.commit().await.expect("a commit");

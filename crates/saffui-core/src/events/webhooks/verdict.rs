@@ -61,7 +61,9 @@ pub fn judge_call(answered: Result<WebhookAnswer, CallFailure>, now: OffsetDateT
             },
         },
         Err(failure) => match failure {
-            CallFailure::Busy | CallFailure::Abandoned => Verdict::GivenBack(failure),
+            CallFailure::Busy | CallFailure::Abandoned | CallFailure::Crowded => {
+                Verdict::GivenBack(failure)
+            }
             CallFailure::Unreadable
             | CallFailure::AddressRefused
             | CallFailure::NameUnknown

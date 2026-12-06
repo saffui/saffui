@@ -38,7 +38,7 @@ fn wire_caller(permit: &[&str], authority: Option<&SoftAuthority>) -> HttpsCalle
         refuse: Vec::new(),
     };
     let origin = PublicOrigin::parse("https://id.saffui.github.io").expect("an origin");
-    HttpsCaller::new(Egress::new(ranges, origin, transports))
+    HttpsCaller::new(Arc::new(Egress::new(ranges, origin, transports)))
 }
 
 const OPENED: &[&str] = &["127.0.0.1/32"];

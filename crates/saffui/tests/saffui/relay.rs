@@ -1091,3 +1091,41 @@ fn a_node_reaches_its_mail_relay_when_it_has_a_message_and_not_before() {
         assert!(listener.accept().is_err(), "{url}: a connection was opened");
     }
 }
+
+/// Three pairs kept in each of two realms of two tenants, on the signer of
+/// the product, which gives a tenant one place: a round signs and writes them
+/// all, each in its realm, once.
+#[tokio::test]
+async fn the_pairs_kept_in_two_tenants_are_signed_by_the_product_each_once() {
+    use saffui_core::events::Channel;
+    use saffui_core::events::backchannel::deferred::write_deferred_notices;
+    use saffui_core::testkit::contract::notices::keep_pairs_to_tell;
+    use store::notice_relay::PgNoticeRelay;
+
+    let database = TestDatabase::create(EMBEDDED).await;
+    let app = wire_app(&database, &Secret::new(support::ROOT_KEY_BYTES.to_vec()));
+    let mut scopes = Vec::new();
+    for name in ["acme", "globex"] {
+        let scope = create_realm(&app, name).await;
+        keep_pairs_to_tell(&app, scope, 3).await;
+        scopes.push(scope);
+    }
+    assert_ne!(scopes[0].tenant(), scopes[1].tenant(), "two tenants");
+    let relay = PgNoticeRelay::new(database.plan(RELAY_ROLE), Duration::from_secs(15));
+
+    let round = write_deferred_notices(&app, &relay).await.expect("a round");
+    let again = write_deferred_notices(&app, &relay).await.expect("a round");
+
+    assert_eq!((round.written, round.put_off, round.failed), (6, 0, 0));
+    assert_eq!(again.written, 0, "removed once written");
+    let relay_session = crate::support::product::connect_as(&database, RELAY_ROLE).await;
+    let written: i64 = relay_session
+        .query_one(
+            "SELECT count(*) FROM outbox_messages WHERE channel = $1",
+            &[&Channel::BackchannelLogout.name()],
+        )
+        .await
+        .expect("a count")
+        .get(0);
+    assert_eq!(written, 6);
+}

@@ -16,6 +16,7 @@ use crate::clients::{
     Client, neutralize_unshowable, read_client_keys, read_named_client, read_redirect_host,
 };
 use crate::error::{ErrorCode, Failure};
+use crate::events::webhooks::target::Destination;
 use crate::login::session::{
     OFFLINE_SESSION_LIFETIME, Session, SessionTicket, find_answering_session,
 };
@@ -29,6 +30,7 @@ use crate::oidc::implicit::AnswerSubject;
 use crate::oidc::response::AuthorizationResponse;
 use crate::oidc::token::OFFLINE_ACCESS_SCOPE;
 use crate::ports::storage::UnitOfWork;
+use crate::ports::transport::ServerName;
 use crate::secret::Secret;
 use crate::tenancy::RealmName;
 use crate::tenancy::resolve::resolve_realm;
@@ -59,12 +61,15 @@ pub enum ClientOrigin {
     Realm,
     /// It registered itself, and nobody of the realm vetted it: its name is
     /// whatever it chose. The page says so, with what it cannot choose: its
-    /// identifier, the host the request sends the person back to, and every
-    /// other host the answer lets it send them to, ten at most in all.
+    /// identifier, the host the request sends the person back to, every
+    /// other host the answer lets it send them to, ten at most in all, and
+    /// the one it is told at when their session ends, when it is none of
+    /// those.
     SelfRegistered {
         client_id: String,
         return_host: String,
         other_hosts: Vec<String>,
+        posted_host: Option<String>,
     },
 }
 
@@ -119,9 +124,26 @@ fn list_return_hosts(client: &Client) -> Vec<&str> {
     hosts
 }
 
+/// The host a client is told at when a session it served ends, when it
+/// sends people back to none of its hosts: the answer lets it be told there
+/// as well.
+fn find_posted_elsewhere(client: &Client) -> Option<String> {
+    let destination = Destination::parse(client.backchannel_logout_uri.as_deref()?)?;
+    let host = match &destination.host {
+        ServerName::Name(name) => name.as_str().to_owned(),
+        ServerName::Address(address) => address.to_string(),
+    };
+    let returns = list_return_hosts(client);
+    let is_known = returns
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(&host));
+    (!is_known).then(|| destination.describe())
+}
+
 /// Digests what an answer covers of a client: the hosts it sends people
-/// back to, the keys it proves itself with, and the claims allowing grants
-/// one by one. The order of its addresses changes nothing of it.
+/// back to, the keys it proves itself with, the claims allowing grants one
+/// by one, and the host it is told at elsewhere. The order of its addresses
+/// changes nothing of it.
 async fn digest_covered(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -139,6 +161,10 @@ async fn digest_covered(
     }
     written.push(0);
     written.extend_from_slice(claims.join("\n").as_bytes());
+    if let Some(posted) = find_posted_elsewhere(client) {
+        written.push(0);
+        written.extend_from_slice(posted.as_bytes());
+    }
     Ok(URL_SAFE_NO_PAD.encode(app.digester.sha256(&written)))
 }
 
@@ -212,6 +238,7 @@ pub async fn describe_consent(
         ClientOrigin::SelfRegistered {
             return_host: return_host.to_owned(),
             other_hosts,
+            posted_host: find_posted_elsewhere(&client),
             client_id: client.client_id,
         }
     } else {
@@ -398,6 +425,7 @@ mod tests {
                 redirect_uris: &redirect_uris,
                 post_logout_redirect_uris: &[],
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types: &[],
                 public: true,
                 requires_consent: true,
@@ -917,6 +945,7 @@ mod tests {
             response_types: vec![crate::oidc::response::ResponseType::Code],
             post_logout_redirect_uris: Vec::new(),
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             requires_consent: true,
             scopes: vec!["openid".to_owned()],
             capabilities: Vec::new(),

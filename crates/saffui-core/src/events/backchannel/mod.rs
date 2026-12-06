@@ -1,0 +1,157 @@
+//! Back-channel logout (OpenID Connect Back-Channel Logout 1.0, errata 1): a
+//! client a browser session served, and that registered an address for it, is
+//! posted a logout token from server to server once the session ends. The
+//! token is minted and written in the outbox by the unit of work that ends the
+//! session, and lives two minutes; a pass of its own posts it, apart from the
+//! mail. A notice is claimed only while a call that starts soon after still
+//! ends before its row expires, and its call starts only while it ends before
+//! the token expires by the clock of the node: nothing is posted after that.
+//! It is never posted again once the client answered it and the answer was
+//! settled.
+
+pub mod deferred;
+pub mod enqueue;
+pub mod pace;
+pub mod send;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use time::Duration;
+use uuid::Uuid;
+
+use super::relay::{Claim, ClaimedMessage, ExpiredMessage, Settled, Settlement};
+use super::webhooks::turns::Lane;
+use crate::ports::crypto::WrappedDataKey;
+use crate::ports::storage::StorageError;
+
+/// Which notices a sender of a node takes: two of any client, those an
+/// administrator made first, so that clients that registered themselves never
+/// hold them up; one of any client by age, so that a client an administrator
+/// made that stops answering never holds up the others; and the quick one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeLane {
+    AdminsFirst,
+    ByAge,
+    /// Of clients an administrator made that the node heard answer in time,
+    /// then of those it never heard.
+    Quick,
+}
+
+/// The senders of a node, and which notices each takes: a client that holds a
+/// call for its ten seconds keeps one sender, and the others go on.
+pub const NODE_SENDERS: [NoticeLane; 4] = [
+    NoticeLane::AdminsFirst,
+    NoticeLane::AdminsFirst,
+    NoticeLane::ByAge,
+    NoticeLane::Quick,
+];
+
+impl NoticeLane {
+    /// The places its names are asked on: those of the quick sender are its own.
+    #[must_use]
+    pub fn places(self) -> Lane {
+        match self {
+            Self::AdminsFirst | Self::ByAge => Lane::Any,
+            Self::Quick => Lane::Quick,
+        }
+    }
+}
+
+/// What a notice says, kept sealed for its row: the client it is for, where it
+/// is posted, its logout token and when that expires. No `Debug`: it carries
+/// the token.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogoutNotice {
+    pub client_id: String,
+    pub address: String,
+    pub token: String,
+    /// The `exp` of the token, in seconds since the epoch.
+    pub expires_at: i64,
+    /// The client registered itself: it is posted on the public network alone.
+    pub public_only: bool,
+}
+
+/// A client of a realm, as the outbox names the one a notice is for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NoticeClient {
+    pub realm: Uuid,
+    pub client_id: String,
+}
+
+/// How a notice is claimed: under which claim, how much must be left of its
+/// life, of which clients, and of which realms those that registered
+/// themselves wait: as many names of theirs are unanswered as may be.
+pub struct NoticeClaim<'a> {
+    pub claim: &'a Claim,
+    pub left: Duration,
+    pub choice: NoticeChoice<'a>,
+    pub crowded: &'a [Uuid],
+}
+
+/// Of which clients a claim takes a notice.
+#[derive(Clone, Copy, Debug)]
+pub enum NoticeChoice<'a> {
+    /// Of any client, those an administrator made before those that
+    /// registered themselves.
+    AdminsFirst,
+    /// Of any client, the one due longest.
+    ByAge,
+    /// Of a client an administrator made, among these.
+    AmongThese(&'a [NoticeClient]),
+    /// Of a client an administrator made, none of these.
+    NoneOfThese(&'a [NoticeClient]),
+}
+
+/// A notice claimed, with the client it is for and the data key of its realm,
+/// read by the claim itself: nothing is waited for between the claim and
+/// the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedNotice {
+    pub message: ClaimedMessage,
+    pub client_id: String,
+    pub data_key: Option<WrappedDataKey>,
+}
+
+/// What a claim of a notice found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoticeClaimed {
+    Notice(ClaimedNotice),
+    /// A row the storage holds and cannot decode, left held.
+    Undecodable,
+    /// No notice is due, of those the claim may take.
+    Nothing,
+}
+
+/// What the passes of the notices read and write across realms.
+#[async_trait]
+pub trait NoticeRelay: Send + Sync {
+    /// Claims the notice due longest, of a client an administrator made
+    /// first, among those that are due, are of no realm it passes over, are
+    /// of the clients it chooses, that no claim still holds, and that live
+    /// `left` longer, and counts the attempt. One operation: no two claims
+    /// take one row.
+    async fn claim_notice(&self, claim: &NoticeClaim<'_>) -> Result<NoticeClaimed, StorageError>;
+
+    /// Settles a claimed notice, as long as its row is still held under the
+    /// token it was claimed with. One to wait leaves the outbox instead when
+    /// it would not live `left` longer than the wait.
+    async fn settle_notice(
+        &self,
+        claimed: &ClaimedMessage,
+        settlement: Settlement,
+        left: Duration,
+    ) -> Result<Settled, StorageError>;
+
+    /// Removes the notices that no claim holds and that do not live `left`
+    /// longer: no claim would take them any more. At most `most` of them.
+    async fn remove_expired_notices(
+        &self,
+        most: u32,
+        left: Duration,
+    ) -> Result<Vec<ExpiredMessage>, StorageError>;
+
+    /// The enabled realms that keep pairs of a session and its client to be
+    /// signed later, `most` at most, by their name.
+    async fn list_deferring_realms(&self, most: u32) -> Result<Vec<String>, StorageError>;
+}

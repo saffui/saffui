@@ -57,9 +57,10 @@ treats every warning as an error.
 ## The conformance bench
 
 `conformance/run.sh` runs the conformance suite of the OpenID Foundation
-against a node built from your tree: nine plans for an OpenID provider
+against a node built from your tree: ten plans for an OpenID provider
 with static clients (Basic, Implicit, Hybrid, each also with Form Post,
-Config, RP-Initiated Logout and Front-Channel Logout). It tells, it never
+Config, RP-Initiated Logout, Front-Channel Logout and Back-Channel
+Logout). It tells, it never
 gates: no pull request requires it, and `.github/workflows/conformance.yml`
 runs it once a day and on demand. GitHub turns that schedule off after
 60 days without activity in the repository; turn it back on in the Actions
@@ -71,10 +72,11 @@ conformance/run.sh
 
 It needs Docker with Compose v2, run with root (a daemon without root
 cannot let the runner write its exports, and the script stops), `python3`
-3.11 or later with `pip`, and the PostgreSQL that `scripts/dev-postgres.sh`
-looks for. It builds the binary, starts a node on a database of its own,
-provisions a person and five clients, and runs the plans; every secret it
-draws, the root key included, is new for each run. `conformance/run.sh
+3.11 or later with `pip`, `openssl`, and the PostgreSQL that
+`scripts/dev-postgres.sh` looks for. It builds the binary, starts a node on
+a database of its own, provisions a person and six clients, and runs the
+plans; every secret it draws, the root key included, is new for each run.
+`conformance/run.sh
 check-tree` refuses under `conformance/` any file but its scripts, lists
 and settings in printable ASCII, any it cannot read, and any that holds
 PEM armor, a PuTTY key or the member `kty` of a JSON Web Key; a key in
@@ -109,6 +111,16 @@ Only nginx and Caddy, which give the node its origin `https://saffui.test`,
 reach the host. The API of the suite is published on `127.0.0.1:8443`
 without any credential: do not browse the web while a run lasts, since a
 page could reach it through your browser.
+
+The node posts the logout tokens of the back-channel plan to nginx, at
+`127.0.0.1:8443`. For that, and for that node alone, each run draws an
+authority under `target/conformance/tls/`, has it sign one certificate for
+that address and the name of the suite, throws its key away, and mounts the
+certificate in nginx in place of the one of its image, whose key comes with
+the image. The node trusts that authority beside those of the system
+(`SAFFUI_TRUST_ROOTS`) and may call the loopback (`SAFFUI_EGRESS_PERMIT`).
+A run that finds nginx presenting another certificate stops before it
+provisions anything, and the certificate and its key go with the run.
 
 What a run leaves, but for its lock, is under `target/conformance/`, never
 committed: the exports of the suite, which hold the whole configuration and

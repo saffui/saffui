@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use super::device::DeviceMark;
 use super::session::{
-    AuthenticationMethod, Session, SessionTicket, proves_second_factor, read_proven_session,
+    AuthenticationMethod, Ending, Session, SessionKind, SessionTicket, Signing,
+    announce_ended_browser_sessions, proves_second_factor, read_proven_session,
 };
 use super::steps::password::verify_password;
 use super::steps::totp::{accept_first_code, read_secret_place};
@@ -161,6 +162,7 @@ pub async fn confirm_totp_enrollment(
     known_browsers: &[DeviceMark],
 ) -> Result<(), Failure> {
     let found = require_signed_in_person(app, realm, ticket).await?;
+    let issuer = name_issuer(&app.settings, &found.realm);
     let (scope, session, person) = (found.scope, found.session, found.person);
     // No transaction is held while the password is hashed.
     drop(found.work);
@@ -191,7 +193,8 @@ pub async fn confirm_totp_enrollment(
     }
     work.clear_code_attempts(person.id).await?;
     let closed =
-        close_sessions_without_factor(app, work.as_mut(), person.id, Some(session.id)).await?;
+        close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, Some(session.id))
+            .await?;
     let enrolled = json!({
         "kind": "totp",
         "person_id": person.id.to_string(),
@@ -199,6 +202,11 @@ pub async fn confirm_totp_enrollment(
         "ended_session_ids": closed.name_sessions(),
         "refresh_tokens_revoked": closed.refresh_tokens,
         "sessions_ended": closed.sessions.len(),
+        "sessions_held": closed.held.len(),
+        "held_session_ids": closed.name_held(),
+        "backchannel_notices_queued": closed.notices,
+        "backchannel_clients_untold": closed.untold,
+        "backchannel_notices_deferred": closed.deferred,
     });
     record_event(
         app,
@@ -208,6 +216,7 @@ pub async fn confirm_totp_enrollment(
     )
     .await?;
     work.commit().await?;
+    end_held_sessions(app, scope, person.id, &closed.held).await;
     Ok(())
 }
 
@@ -345,6 +354,7 @@ pub async fn finish_key_enrollment(
 ) -> Result<(), Failure> {
     let rejected = || Failure::new(ErrorCode::KeyRejected);
     let mut found = require_signed_in_person(app, realm, ticket).await?;
+    let issuer = name_issuer(&app.settings, &found.realm);
     let (scope, session, person) = (found.scope, found.session, found.person);
     let state = found.work.take_key_enrollment(person.id, app.now()).await?;
     // Committed before the answer is judged: whatever it is worth, the
@@ -376,7 +386,8 @@ pub async fn finish_key_enrollment(
         return Err(rejected());
     }
     let closed =
-        close_sessions_without_factor(app, work.as_mut(), person.id, Some(session.id)).await?;
+        close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, Some(session.id))
+            .await?;
     let told = json!({
         "kind": "security_key",
         "person_id": person.id.to_string(),
@@ -384,9 +395,15 @@ pub async fn finish_key_enrollment(
         "refresh_tokens_revoked": closed.refresh_tokens,
         "session_id": session.id.to_string(),
         "sessions_ended": closed.sessions.len(),
+        "sessions_held": closed.held.len(),
+        "held_session_ids": closed.name_held(),
+        "backchannel_notices_queued": closed.notices,
+        "backchannel_clients_untold": closed.untold,
+        "backchannel_notices_deferred": closed.deferred,
     });
     record_event(app, work.as_mut(), EventKind::AuthenticatorEnrolled, told).await?;
     work.commit().await?;
+    end_held_sessions(app, scope, person.id, &closed.held).await;
     Ok(())
 }
 
@@ -440,7 +457,16 @@ async fn require_factor_proof(
 /// names each session, since nothing else keeps when it ended.
 struct ClosedSessions {
     sessions: Vec<Uuid>,
+    /// Held by another request at that instant, each with its kind: their
+    /// tokens are revoked here, and they end, and are told, just after.
+    held: Vec<(Uuid, SessionKind)>,
     refresh_tokens: u64,
+    /// The logout tokens written for the clients the browser sessions served.
+    notices: u32,
+    /// The clients with an address written none, and that are not to be.
+    untold: u32,
+    /// The pairs kept, past the most a request writes, to be written soon.
+    deferred: u32,
 }
 
 impl ClosedSessions {
@@ -448,32 +474,110 @@ impl ClosedSessions {
     fn name_sessions(&self) -> Vec<String> {
         self.sessions.iter().map(ToString::to_string).collect()
     }
+
+    /// The identifiers of the sessions held, as the event writes them.
+    fn name_held(&self) -> Vec<String> {
+        self.held
+            .iter()
+            .map(|(session, _)| session.to_string())
+            .collect()
+    }
 }
 
 /// Ends the sessions of a person the password alone opened, but `kept`,
 /// with their refresh tokens: once a factor is set up, the password alone
 /// would not open them. An offline grant the password alone proved ends too,
-/// with its session. Two statements, whatever their number.
+/// with its session. Two statements whatever their number, then the clients
+/// each browser session served are told as at a sign-out, in a few more
+/// whatever their number too: an offline session served none, and tells
+/// nobody.
 async fn close_sessions_without_factor(
     app: &App,
     work: &mut dyn UnitOfWork,
+    issuer: &str,
     person: Uuid,
     kept: Option<Uuid>,
 ) -> Result<ClosedSessions, Failure> {
-    let mut ended = work
+    let found = work
         .end_sessions_proven_only_by(person, &[AuthenticationMethod::Password], kept)
         .await?;
-    ended.sort_unstable();
-    let refresh_tokens = if ended.is_empty() {
+    let mut ended = found.ended;
+    ended.sort_unstable_by_key(|(session, _)| *session);
+    let sessions: Vec<Uuid> = ended.iter().map(|(session, _)| *session).collect();
+    let held_ids = found.held.iter().map(|(session, _)| *session);
+    let both: Vec<Uuid> = sessions.iter().copied().chain(held_ids).collect();
+    let refresh_tokens = if both.is_empty() {
         0
     } else {
-        work.revoke_refresh_tokens_of_sessions(&ended, app.now())
+        work.revoke_refresh_tokens_of_sessions(&both, app.now())
             .await?
     };
+    let browsers: Vec<Uuid> = ended
+        .iter()
+        .filter(|(_, kind)| *kind == SessionKind::Browser)
+        .map(|(session, _)| *session)
+        .collect();
+    // Of many sessions, the clients are counted, not named.
+    let ending = Ending {
+        signing: Signing::Now { issuer },
+        person,
+        sessions: &browsers,
+        named: 0,
+    };
+    let told = announce_ended_browser_sessions(app, work, ending).await?;
     Ok(ClosedSessions {
-        sessions: ended,
+        sessions,
+        held: found.held,
         refresh_tokens,
+        notices: told.sessions.iter().map(|ending| ending.notices).sum(),
+        untold: told.untold,
+        deferred: told.deferred,
     })
+}
+
+/// Ends the sessions a factor found held of `person`, once it is committed,
+/// and tells their clients then, every pair kept for a node: the answer that
+/// held one is done, and the clients it served are read with the others.
+/// None of them answers any more, so that no request takes one again, and
+/// what held them is done in an instant. A failure ends nothing and tells
+/// nobody, said unless the request is dropped first: they answer nothing
+/// while the person keeps a factor.
+async fn end_held_sessions(
+    app: &App,
+    scope: RealmScope,
+    person: Uuid,
+    held: &[(Uuid, SessionKind)],
+) {
+    if held.is_empty() {
+        return;
+    }
+    let ids: Vec<Uuid> = held.iter().map(|(session, _)| *session).collect();
+    let ended = async {
+        let mut work = app.storage.begin(scope).await?;
+        let ended = work.end_sessions(&ids).await?;
+        let browsers: Vec<Uuid> = held
+            .iter()
+            .filter(|(session, kind)| *kind == SessionKind::Browser && ended.contains(session))
+            .map(|(session, _)| *session)
+            .collect();
+        let ending = Ending {
+            signing: Signing::Later,
+            person,
+            sessions: &browsers,
+            named: 0,
+        };
+        announce_ended_browser_sessions(app, work.as_mut(), ending).await?;
+        work.commit().await?;
+        Ok::<usize, Failure>(ended.len())
+    };
+    if let Err(failure) = ended.await {
+        tracing::warn!(
+            realm = %scope.realm().as_uuid(),
+            sessions = ?ids,
+            code = failure.code.slug(),
+            "sessions held at the setting up of a factor are left active, answering nothing"
+        );
+    }
 }
 
 /// Lets a person whose codes were suspended type them again, on behalf of an
@@ -500,6 +604,7 @@ pub async fn resume_codes(app: &App, caller: &AdminCaller, person: Uuid) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use crate::events::backchannel::deferred::write_deferred_notices;
     use std::time::Duration;
 
     use serde_json::{Value, json};
@@ -511,7 +616,7 @@ mod tests {
     };
     use crate::authz::capability::Capability;
     use crate::error::ErrorCode;
-    use crate::login::session::SessionTicket;
+    use crate::login::session::{MOST_BROWSER_SESSIONS, SessionTicket};
     use crate::oidc::scenario::{PASSWORD, Scenario};
     use crate::secret::Secret;
     use crate::testkit::crypto::TrustingKeys;
@@ -680,6 +785,175 @@ mod tests {
         assert_eq!(enrolled["payload"]["refresh_tokens_revoked"], 1);
         let proved = scenario.sign_in_with_code(&secret);
         assert_eq!(describe(&scenario, &proved), EnrollmentState::Enrolled);
+    }
+
+    #[test]
+    fn the_clients_of_each_browser_session_a_factor_ends_are_written_a_logout_token() {
+        let scenario = Scenario::start();
+        scenario.register_posted("posted", "https://rp.saffui.github.io/backchannel", None);
+        let other = scenario.sign_in("openid").ticket;
+        scenario.grant_in_session("posted", "openid", None, &other);
+        let owner = scenario.sign_in("openid").ticket;
+        scenario.grant_in_session("posted", "openid", None, &owner);
+
+        scenario.enroll_authenticator(&owner);
+
+        let notices = scenario.read_notices();
+        let told: Vec<(String, Value)> = notices
+            .iter()
+            .map(|notice| {
+                let claims = notice.token.split('.').nth(1).expect("a compact token");
+                let claims: Value = serde_json::from_slice(
+                    &base64::Engine::decode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        claims,
+                    )
+                    .expect("base64url"),
+                )
+                .expect("claims");
+                assert_eq!(
+                    Some(notice.expires_at),
+                    claims["exp"].as_i64(),
+                    "the exp a node reads"
+                );
+                (notice.client_id.clone(), claims["sid"].clone())
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [("posted".to_owned(), json!(other.session.to_string()))],
+            "of the session it ended, not of the one kept"
+        );
+        let enrolled = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "authenticator.enrolled")
+            .expect("the enrollment");
+        assert_eq!(enrolled["payload"]["backchannel_notices_queued"], 1);
+    }
+
+    /// Whoever holds the password opened more sessions than a person keeps,
+    /// each served by `bank`: a sign-in past them ended the oldest, its pair
+    /// kept; the person sets a factor up from one more. `bank` is told of
+    /// each of them, those the factor ends at once, the others soon after.
+    #[test]
+    fn a_factor_set_up_past_the_sessions_a_thief_opened_tells_bank_of_each() {
+        let scenario = Scenario::start();
+        scenario.register_posted("bank", "https://bank.saffui.github.io/backchannel", None);
+        let opened = usize::try_from(MOST_BROWSER_SESSIONS).expect("a count") + 10;
+        for _ in 0..opened {
+            let other = scenario.sign_in("openid").ticket;
+            scenario.grant_in_session("bank", "openid", None, &other);
+        }
+        let owner = scenario.sign_in("openid").ticket;
+
+        scenario.enroll_authenticator(&owner);
+
+        let enrolled = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "authenticator.enrolled")
+            .expect("the enrollment");
+        let kept = MOST_BROWSER_SESSIONS - 1;
+        assert_eq!(enrolled["payload"]["sessions_ended"], kept);
+        assert_eq!(scenario.read_notices().len(), 49, "at once");
+        let written = complete(write_deferred_notices(
+            &scenario.app,
+            scenario.storage.as_ref(),
+        ));
+        assert_eq!(written.expect("a round").written, 11, "ended by sign-ins");
+        assert_eq!(scenario.read_notices().len(), opened, "one for each");
+    }
+
+    /// No place to sign is free for the three tokens of the sessions the
+    /// factor ends: it is set up all the same, the sessions the password
+    /// opened end, nobody is told at once, and their pairs are kept for a
+    /// node, which tells them after.
+    #[test]
+    fn a_factor_set_up_while_the_tenant_signs_all_it_may_ends_its_sessions_and_keeps_their_pairs() {
+        use std::sync::Arc;
+
+        use crate::login::session::read_live_subject;
+        use crate::testkit::crypto::WeakSigner;
+
+        let mut scenario = Scenario::start();
+        scenario.register_posted("posted", "https://rp.saffui.github.io/backchannel", None);
+        let others: Vec<_> = (0..3).map(|_| scenario.sign_in("openid").ticket).collect();
+        for other in &others {
+            scenario.grant_in_session("posted", "openid", None, other);
+        }
+        let owner = scenario.sign_in("openid").ticket;
+        let signer = std::mem::replace(&mut scenario.app.signer, Arc::new(WeakSigner::busy()));
+        let offered = complete(begin_totp_enrollment(&scenario.app, "acme", Some(&owner)));
+        let code = scenario.read_code_now(&offered.expect("a secret").typed_secret);
+
+        let set_up = confirm(&scenario, &owner, PASSWORD, &code);
+
+        assert_eq!(set_up, Ok(()));
+        assert!(scenario.read_notices().is_empty(), "nobody is told at once");
+        let enrolled = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "authenticator.enrolled")
+            .expect("the enrollment");
+        assert_eq!(enrolled["payload"]["backchannel_notices_deferred"], 3);
+        assert_eq!(enrolled["payload"]["backchannel_clients_untold"], 0);
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let live = complete(read_live_subject(
+            &scenario.app,
+            work.as_mut(),
+            others[0].session,
+        ));
+        assert!(live.expect("a read").is_none(), "the sessions end");
+        drop(work);
+        scenario.app.signer = signer;
+        let written = complete(write_deferred_notices(
+            &scenario.app,
+            scenario.storage.as_ref(),
+        ));
+        assert_eq!(written.expect("a round").written, 3);
+    }
+
+    /// A hundred tokens at most, whatever the sessions a request ends: the
+    /// pairs past them are kept, counted in the event, and told soon after;
+    /// those of `bank`, which an administrator made, first.
+    #[test]
+    fn a_factor_that_ends_sessions_of_more_than_a_hundred_clients_writes_a_hundred_tokens() {
+        let scenario = Scenario::start();
+        let posted = ["bank", "mail", "shop"];
+        for client_id in posted {
+            scenario.register_posted(client_id, "https://rp.saffui.github.io/backchannel", None);
+        }
+        for _ in 0..40 {
+            let other = scenario.sign_in("openid").ticket;
+            for client_id in posted {
+                scenario.grant_in_session(client_id, "openid", None, &other);
+            }
+        }
+        let owner = scenario.sign_in("openid").ticket;
+
+        scenario.enroll_authenticator(&owner);
+
+        assert_eq!(scenario.read_notices().len(), 100);
+        let enrolled = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "authenticator.enrolled")
+            .expect("the enrollment");
+        assert_eq!(enrolled["payload"]["sessions_ended"], 40);
+        assert_eq!(enrolled["payload"]["backchannel_notices_queued"], 100);
+        assert_eq!(enrolled["payload"]["backchannel_clients_untold"], 0);
+        assert_eq!(enrolled["payload"]["backchannel_notices_deferred"], 20);
+        let written = complete(write_deferred_notices(
+            &scenario.app,
+            scenario.storage.as_ref(),
+        ));
+        assert_eq!(written.expect("a round").written, 20);
+        assert_eq!(scenario.read_notices().len(), 120);
     }
 
     #[test]
@@ -985,10 +1259,26 @@ mod tests {
     #[test]
     fn a_key_set_up_ends_the_sessions_the_password_alone_opened_and_asks_itself_next() {
         let scenario = Scenario::start();
+        scenario.register_posted("posted", "https://rp.saffui.github.io/backchannel", None);
         let other = scenario.sign_in("openid").ticket;
+        scenario.grant_in_session("posted", "openid", None, &other);
         let owner = scenario.sign_in("openid").ticket;
 
         scenario.enroll_security_key(&owner, "k1");
+
+        let told: Vec<String> = scenario
+            .read_notices()
+            .into_iter()
+            .map(|notice| notice.client_id)
+            .collect();
+        assert_eq!(told, ["posted"], "the client of the session it ended");
+        let enrolled = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "authenticator.enrolled")
+            .expect("the enrollment");
+        assert_eq!(enrolled["payload"]["backchannel_notices_queued"], 1);
 
         assert_eq!(
             begin_key(&scenario, &other, PASSWORD),
@@ -1002,6 +1292,48 @@ mod tests {
         );
         let proved = scenario.sign_in_with_key("k1", 1);
         assert!(begin_key(&scenario, &proved, PASSWORD).is_ok());
+    }
+
+    /// No place to sign is free for the three tokens of the sessions a key
+    /// ends: the key is kept, the sessions the password opened end, and their
+    /// pairs are kept for a node.
+    #[test]
+    fn a_key_confirmed_while_the_node_signs_all_it_may_is_kept_and_its_pairs_too() {
+        use std::sync::Arc;
+
+        use crate::login::session::read_live_subject;
+        use crate::testkit::crypto::WeakSigner;
+
+        let mut scenario = Scenario::start();
+        scenario.register_posted("posted", "https://rp.saffui.github.io/backchannel", None);
+        let others: Vec<_> = (0..3).map(|_| scenario.sign_in("openid").ticket).collect();
+        for other in &others {
+            scenario.grant_in_session("posted", "openid", None, other);
+        }
+        let owner = scenario.sign_in("openid").ticket;
+        let options = begin_key(&scenario, &owner, PASSWORD).expect("a started enrollment");
+        let answer = TrustingKeys::answer_enrollment(&options, "k1");
+        scenario.app.signer = Arc::new(WeakSigner::busy());
+
+        let kept = finish_key(&scenario, &owner, &answer);
+
+        assert_eq!(kept, Ok(()));
+        assert_eq!(count_keys(&scenario, &owner), 1, "the key is kept");
+        assert!(scenario.read_notices().is_empty(), "nobody is told at once");
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let live = complete(read_live_subject(
+            &scenario.app,
+            work.as_mut(),
+            others[0].session,
+        ));
+        assert!(live.expect("a read").is_none(), "the sessions end");
+        let enrolled = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "authenticator.enrolled")
+            .expect("the enrollment");
+        assert_eq!(enrolled["payload"]["backchannel_notices_deferred"], 3);
     }
 
     #[test]

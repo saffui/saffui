@@ -180,6 +180,7 @@ mod tests {
                 client_id: HOSTILE.to_owned(),
                 return_host: HOSTILE.to_owned(),
                 other_hosts: vec![HOSTILE.to_owned(), HOSTILE.to_owned()],
+                posted_host: Some(HOSTILE.to_owned()),
             },
             shown: HOSTILE.to_owned(),
         };
@@ -191,7 +192,7 @@ mod tests {
             prompt: &prompt,
         });
 
-        assert_written_as_text(page, 11);
+        assert_written_as_text(page, 12);
     }
 
     #[test]
@@ -220,6 +221,7 @@ mod tests {
             client_id: "Zx9-registered".to_owned(),
             return_host: "registered.example.org".to_owned(),
             other_hosts: vec!["xn--bcher-kva.example".to_owned()],
+            posted_host: Some("hooks.example.org".to_owned()),
         });
 
         for page in [&made, &registered] {
@@ -234,6 +236,7 @@ mod tests {
             "Zx9-registered",
             "<bdi>registered.example.org</bdi>",
             "<bdi>xn--bcher-kva.example</bdi>",
+            "<bdi>hooks.example.org</bdi>",
         ] {
             assert!(registered.contains(told), "{told}: {registered}");
             assert!(!made.contains(told), "{told}: {made}");

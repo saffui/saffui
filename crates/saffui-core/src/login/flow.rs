@@ -9,7 +9,9 @@ use uuid::Uuid;
 
 use super::assurance::Assurance;
 use super::device::{DeviceMark, MOST_BROWSERS_PER_PERSON, issue_device_mark};
-use super::session::{AuthenticationMethod, SessionTicket, open_session};
+use super::session::{
+    AuthenticationMethod, MOST_NAMED_ENDED_SESSIONS, SessionTicket, open_session,
+};
 use super::steps::password::{ProvenPassword, verify_password};
 use super::steps::totp::verify_code;
 use super::steps::webauthn::{KeyProofStart, start_key_proof, verify_key};
@@ -89,13 +91,23 @@ async fn open_session_for(
     };
     work.remember_browser(&browser, MOST_BROWSERS_PER_PERSON)
         .await?;
-    let (session, ticket) = open_session(app, work.as_mut(), person.id, methods).await?;
+    let (session, ticket, past) = open_session(app, work.as_mut(), person.id, methods).await?;
     let names: Vec<&str> = methods.iter().map(|method| method.name()).collect();
-    let opened = json!({
+    let mut opened = json!({
         "methods": names,
         "person_id": person.id.to_string(),
         "session_id": session.id.to_string(),
     });
+    // Past the most sessions of a person, the oldest ended: said here.
+    if !past.sessions.is_empty() {
+        let ended = past.sessions.iter().take(MOST_NAMED_ENDED_SESSIONS);
+        let ended: Vec<String> = ended.map(Uuid::to_string).collect();
+        opened["ended_sessions"] = json!(past.sessions.len());
+        opened["ended_session_ids"] = json!(ended);
+        opened["refresh_tokens_revoked"] = json!(past.refresh_tokens);
+        opened["backchannel_clients_untold"] = json!(past.announced.untold);
+        opened["backchannel_notices_deferred"] = json!(past.announced.deferred);
+    }
     record_event(app, work.as_mut(), EventKind::SessionOpened, opened).await?;
     work.commit().await?;
     Ok(SignedIn {

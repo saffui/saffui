@@ -22,8 +22,8 @@ use crate::authz::roles::describe_actor;
 use crate::clients::authenticate::is_current_secret;
 use crate::clients::metadata::{WantedMetadata, judge_wanted_metadata, read_client_metadata};
 use crate::clients::register::{
-    CheckedClient, ClientChecker, NewClient, check_new_client, insert_checked_client,
-    rewrite_client,
+    CheckedClient, ClientChecker, NewClient, check_new_client, describe_backchannel_host,
+    insert_checked_client, rewrite_client,
 };
 use crate::clients::registration::{draw_bearer_token, draw_client_identifier};
 use crate::clients::store::RegistrationCounts;
@@ -31,9 +31,11 @@ use crate::clients::{
     Client, ClientAuthMethod, check_client_identifier, read_client_keys, read_redirect_host,
 };
 use crate::error::{ErrorCode, ErrorKind, Failure};
+use crate::events::webhooks::target::Destination;
 use crate::keys::rotate::list_active_algorithms;
 use crate::login::throttle::{admit_client_change, admit_registration, admit_registration_change};
 use crate::ports::storage::{StorageError, UnitOfWork};
+use crate::ports::transport::ServerName;
 use crate::secret::Secret;
 use crate::tenancy::resolve::resolve_realm;
 use crate::tenancy::settings::{
@@ -278,6 +280,7 @@ async fn check_registered_metadata<'a>(
         redirect_uris: &wanted.redirect_uris,
         post_logout_redirect_uris: &wanted.post_logout_redirect_uris,
         frontchannel_logout_uri: wanted.frontchannel_logout_uri.as_deref(),
+        backchannel_logout_uri: wanted.backchannel_logout_uri.as_deref(),
         response_types: &[ResponseType::Code],
         public: wanted.method == ClientAuthMethod::None,
         requires_consent: true,
@@ -407,23 +410,55 @@ pub async fn read_registered_client(
 }
 
 /// Whether a change makes each person answer again for the client: it is
-/// to be sent codes on a host they never allowed, or it proves itself with
-/// other keys than those it held when they did.
+/// to be sent codes on a host they never allowed, told of their sessions on
+/// one, or it proves itself with other keys than those it held when they did.
 fn is_consent_to_renew(
     kept: &Client,
     kept_keys: Option<&Value>,
-    redirect_uris: &[String],
+    wanted: &WantedMetadata,
     keys: Option<&Value>,
 ) -> bool {
-    let kept_hosts: Vec<&str> = kept
+    let kept_hosts = list_redirect_hosts(kept);
+    let adds_host = wanted
         .redirect_uris
         .iter()
-        .map(|uri| read_redirect_host(uri))
-        .collect();
-    let adds_host = redirect_uris
-        .iter()
         .any(|uri| !kept_hosts.contains(&read_redirect_host(uri)));
-    adds_host || kept_keys != keys
+    adds_host || moves_posted_host(kept, wanted) || kept_keys != keys
+}
+
+fn list_redirect_hosts(client: &Client) -> Vec<&str> {
+    let hosts = client.redirect_uris.iter();
+    hosts.map(|uri| read_redirect_host(uri)).collect()
+}
+
+/// Whether the client is to be posted its logout tokens on a host no person
+/// allowed: one they allowed is that of a redirect URI kept, or the one the
+/// client was posted on when they did. Each person answers again for it.
+fn moves_posted_host(kept: &Client, wanted: &WantedMetadata) -> bool {
+    let kept_hosts = list_redirect_hosts(kept);
+    let posted = read_posted_host(wanted.backchannel_logout_uri.as_deref());
+    posted.is_some_and(|posted| {
+        let is_posted = |host: &str| host.eq_ignore_ascii_case(&posted);
+        !kept_hosts.iter().any(|host| is_posted(host))
+            && !read_posted_host(kept.backchannel_logout_uri.as_deref())
+                .is_some_and(|kept| is_posted(&kept))
+    })
+}
+
+/// Whether the client is to be posted its logout tokens on another host than
+/// the one it was, or on one where it was posted none: the sessions it served
+/// before are not told of there, whichever host it moves to.
+fn changes_posted_host(kept: &Client, wanted: &WantedMetadata) -> bool {
+    let posted = read_posted_host(wanted.backchannel_logout_uri.as_deref());
+    let kept = read_posted_host(kept.backchannel_logout_uri.as_deref());
+    posted.is_some_and(|posted| !kept.is_some_and(|kept| kept.eq_ignore_ascii_case(&posted)))
+}
+
+fn read_posted_host(uri: Option<&str>) -> Option<String> {
+    Some(match Destination::parse(uri?)?.host {
+        ServerName::Name(name) => name.as_str().to_owned(),
+        ServerName::Address(address) => address.to_string(),
+    })
 }
 
 /// Withdraws every consent a client was given, and takes back what it
@@ -547,19 +582,18 @@ pub async fn update_registered_client(
         }
     }
     let kept_keys = read_client_keys(work.as_mut(), &kept).await?;
-    let renewed = is_consent_to_renew(
-        &kept,
-        kept_keys.as_ref(),
-        &wanted.redirect_uris,
-        checked.kept_keys(),
-    );
-    let (client, keys) =
-        rewrite_client(app, work.as_mut(), kept, checked.with_scopes(&scopes)?).await?;
+    let renewed = is_consent_to_renew(&kept, kept_keys.as_ref(), &wanted, checked.kept_keys());
+    let moved_at = changes_posted_host(&kept, &wanted).then(|| app.now());
+    let checked = checked.with_scopes(&scopes)?;
+    let (client, keys) = rewrite_client(app, work.as_mut(), kept, checked, moved_at).await?;
+    // Where the client is posted, by its host, as the chain keeps every
+    // destination.
     let mut told = json!({
         "actor": { "client_id": client_id },
         "client_id": client_id,
         "redirect_uris": client.redirect_uris,
         "frontchannel_logout_uri": client.frontchannel_logout_uri,
+        "backchannel_logout_host": describe_backchannel_host(&client),
         "scopes": client.scopes,
     });
     if renewed {
@@ -726,6 +760,11 @@ fn describe_registered_client(
     if let Some(uri) = &client.frontchannel_logout_uri {
         described["frontchannel_logout_uri"] = json!(uri);
         described["frontchannel_logout_session_required"] = json!(true);
+    }
+    // The same of the logout token, which always carries `sid`.
+    if let Some(uri) = &client.backchannel_logout_uri {
+        described["backchannel_logout_uri"] = json!(uri);
+        described["backchannel_logout_session_required"] = json!(true);
     }
     if let Some(algorithm) = client.auth_signing_alg {
         described["token_endpoint_auth_signing_alg"] = json!(algorithm.name());
@@ -2119,6 +2158,7 @@ mod tests {
                 redirect_uris: &[],
                 post_logout_redirect_uris: &[],
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types: &[],
                 public: false,
                 requires_consent: false,
@@ -2732,6 +2772,398 @@ mod tests {
         assert_eq!(said, Value::Null, "loaded nowhere since");
     }
 
+    /// A logout token goes to the host of a redirect URI the person allowed,
+    /// or to the one it went to when they did: each other asks again, and a
+    /// session the person opened before tells it nothing until they do.
+    #[test]
+    fn a_client_registers_where_its_logout_token_is_posted_and_a_new_host_asks_each_person_again() {
+        use crate::oidc::logout::confirm_logout;
+
+        let scenario = Scenario::start();
+        open(&scenario, RegistrationPolicy::Open);
+        let own = "https://rp.saffui.github.io/cb";
+        let posted = "https://rp.saffui.github.io/backchannel?token=T0KEN";
+        let registered = register(
+            &scenario,
+            &json!({
+                "redirect_uris": [CALLBACK, own],
+                "token_endpoint_auth_method": "none",
+                "backchannel_logout_uri": posted,
+                "backchannel_logout_session_required": false,
+            }),
+        )
+        .expect("a public client");
+        let client_id = text(&registered, "client_id");
+        assert_eq!(registered["backchannel_logout_uri"], posted);
+        assert_eq!(
+            registered["backchannel_logout_session_required"], true,
+            "the token always carries the session, and says so"
+        );
+        assert_eq!(
+            read_client(&scenario, &client_id)
+                .backchannel_logout_uri
+                .as_deref(),
+            Some(posted)
+        );
+        let change = |token: &str, posted: &str| {
+            let metadata = json!({
+                "client_id": client_id,
+                "redirect_uris": [CALLBACK, own],
+                "token_endpoint_auth_method": "none",
+                "backchannel_logout_uri": posted,
+            });
+            update_as(&scenario, &client_id, token, &metadata)
+        };
+        let said = || {
+            scenario
+                .storage
+                .read_audit_envelopes(scenario.scope.realm())
+                .into_iter()
+                .rfind(|event| event["kind"] == "client.registration_updated")
+                .expect("the change is in the chain")["payload"]
+                .clone()
+        };
+        let is_asked = |ticket| {
+            ask_silently(&scenario, &client_id, CALLBACK, ticket)
+                .is_err_and(|location| location.contains("error=consent_required"))
+        };
+        let count_told = || {
+            let notices = scenario.read_notices();
+            let told: Vec<_> = notices
+                .into_iter()
+                .filter(|notice| notice.client_id == client_id)
+                .collect();
+            assert!(
+                told.iter().all(|notice| notice.public_only),
+                "registered itself: told on the public network alone"
+            );
+            told.len()
+        };
+        let before = scenario.sign_in_and_consent(&client_id, "openid");
+        complete(confirm_logout(&scenario.app, "acme", &before.ticket)).expect("a sign-out");
+        assert_eq!(count_told(), 1);
+        let signed_in = scenario.sign_in_and_consent(&client_id, "openid");
+
+        let token = text(&registered, "registration_access_token");
+        let moved = change(&token, "https://RP.saffui.github.io/other").expect("a change");
+        assert!(!is_asked(&signed_in.ticket), "the host of a redirect URI");
+        assert_eq!(said()["backchannel_logout_host"], "rp.saffui.github.io");
+        assert!(said().get("consents_renewed").is_none());
+
+        let token = text(&moved, "registration_access_token");
+        let elsewhere = "https://hooks.saffui.github.io/bc?token=T0KEN";
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+        let moved = change(&token, elsewhere).expect("a change");
+        assert!(is_asked(&signed_in.ticket), "a host of no redirect URI");
+        assert!(said()["consents_renewed"].is_object());
+        assert_eq!(
+            said()["backchannel_logout_host"],
+            "hooks.saffui.github.io",
+            "the host alone, as the chain keeps every destination"
+        );
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+        assert_eq!(
+            count_told(),
+            1,
+            "the session it served before tells the new host nothing"
+        );
+        let ending = read_last_payload(&scenario, "session.ended");
+        assert_eq!(ending["backchannel_clients_untold"], 1, "and counts it");
+
+        let signed_in = scenario.sign_in_and_consent(&client_id, "openid");
+        let token = text(&moved, "registration_access_token");
+        let kept = change(&token, "https://hooks.saffui.github.io/again").expect("a change");
+        assert!(!is_asked(&signed_in.ticket), "the host they allowed it on");
+        assert!(said().get("consents_renewed").is_none());
+
+        let token = text(&kept, "registration_access_token");
+        assert_eq!(
+            change(&token, "http://rp.saffui.github.io/bc").map(|_| ()),
+            Err(RegistrationError::InvalidClientMetadata),
+            "in clear, whoever the client"
+        );
+    }
+
+    /// A change that asks each person again for the client, new keys or a
+    /// new host to send them back to, leaves it told of the sessions it
+    /// served: a new host to post it on alone silences them.
+    #[test]
+    fn new_keys_or_a_new_host_to_return_to_leave_a_client_told_of_the_sessions_it_served() {
+        use crate::oidc::logout::confirm_logout;
+        use crate::ports::crypto::Signer;
+
+        let scenario = Scenario::start();
+        open(&scenario, RegistrationPolicy::Open);
+        let signer = WeakSigner::default();
+        let make_key = || {
+            complete(signer.generate_key(SignatureAlgorithm::Es256, Box::new(())))
+                .expect("a key")
+                .public_jwk
+        };
+        let own = "https://rp.saffui.github.io/cb";
+        let describe = |client_id: Option<&str>, key: &Value, returns: &[&str]| {
+            let mut metadata = json!({
+                "redirect_uris": returns,
+                "token_endpoint_auth_method": "private_key_jwt",
+                "jwks": { "keys": [key] },
+                "backchannel_logout_uri": "https://rp.saffui.github.io/backchannel",
+            });
+            if let Some(client_id) = client_id {
+                metadata["client_id"] = json!(client_id);
+            }
+            metadata
+        };
+        let first = make_key();
+        let registered =
+            register(&scenario, &describe(None, &first, &[CALLBACK, own])).expect("a client");
+        let client_id = text(&registered, "client_id");
+        let count_told = || {
+            let notices = scenario.read_notices();
+            let told = notices
+                .iter()
+                .filter(|notice| notice.client_id == client_id);
+            told.count()
+        };
+        let renewed = || {
+            scenario
+                .storage
+                .read_audit_envelopes(scenario.scope.realm())
+                .into_iter()
+                .rfind(|event| event["kind"] == "client.registration_updated")
+                .expect("the change is in the chain")["payload"]["consents_renewed"]
+                .is_object()
+        };
+
+        let (_, ticket) = scenario.allow_on_the_page(&client_id, "openid");
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+        let token = text(&registered, "registration_access_token");
+        let wanted = describe(Some(&client_id), &make_key(), &[CALLBACK, own]);
+        let rotated = update_as(&scenario, &client_id, &token, &wanted).expect("new keys");
+        assert!(renewed(), "new keys ask each person again");
+        complete(confirm_logout(&scenario.app, "acme", &ticket)).expect("a sign-out");
+        assert_eq!(count_told(), 1, "told after new keys");
+
+        let (_, ticket) = scenario.allow_on_the_page(&client_id, "openid");
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+        let token = text(&rotated, "registration_access_token");
+        let returns = [CALLBACK, own, "https://elsewhere.example.org/cb"];
+        let key = &rotated["jwks"]["keys"][0];
+        let wanted = describe(Some(&client_id), key, &returns);
+        update_as(&scenario, &client_id, &token, &wanted).expect("a new host");
+        assert!(renewed(), "a new host asks each person again");
+        complete(confirm_logout(&scenario.app, "acme", &ticket)).expect("a sign-out");
+        assert_eq!(count_told(), 2, "told after a new host to return to");
+    }
+
+    /// A client that registered itself adds a host to its redirect URIs,
+    /// then moves its back-channel address onto it: a session that served it
+    /// before is not told of there. It is counted.
+    #[test]
+    fn a_back_channel_moved_in_two_changes_onto_a_new_host_is_told_nothing() {
+        use crate::oidc::logout::confirm_logout;
+
+        let scenario = Scenario::start();
+        open(&scenario, RegistrationPolicy::Open);
+        let own = "https://rp.saffui.github.io/cb";
+        let describe = |client_id: Option<&str>, returns: &[&str], posted: &str| {
+            let mut metadata = json!({
+                "redirect_uris": returns,
+                "token_endpoint_auth_method": "none",
+                "backchannel_logout_uri": posted,
+            });
+            if let Some(client_id) = client_id {
+                metadata["client_id"] = json!(client_id);
+            }
+            metadata
+        };
+        let posted = "https://rp.saffui.github.io/backchannel";
+        let registered = register(&scenario, &describe(None, &[CALLBACK, own], posted));
+        let registered = registered.expect("a client");
+        let client_id = text(&registered, "client_id");
+        let signed_in = scenario.sign_in_and_consent(&client_id, "openid");
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+        let elsewhere = "https://hooks.saffui.github.io/cb";
+        let token = text(&registered, "registration_access_token");
+        let wanted = describe(Some(&client_id), &[CALLBACK, own, elsewhere], posted);
+        let widened = update_as(&scenario, &client_id, &token, &wanted).expect("a new host");
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+        let token = text(&widened, "registration_access_token");
+        let moved = "https://hooks.saffui.github.io/backchannel";
+        let wanted = describe(Some(&client_id), &[CALLBACK, own, elsewhere], moved);
+        update_as(&scenario, &client_id, &token, &wanted).expect("a move");
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        let notices = scenario.read_notices();
+        assert!(notices.iter().all(|notice| notice.client_id != client_id));
+        let ending = read_last_payload(&scenario, "session.ended");
+        assert_eq!(ending["backchannel_clients_untold"], 1);
+    }
+
+    /// A session served a client that registered itself, which then moved
+    /// its back-channel address; the session serves it again, the person
+    /// allowing it anew: it is told when the session ends.
+    #[test]
+    fn a_session_that_serves_a_moved_client_again_tells_it() {
+        use crate::oidc::logout::confirm_logout;
+
+        let scenario = Scenario::start();
+        open(&scenario, RegistrationPolicy::Open);
+        let client_id = register_posted_itself(&scenario, 0);
+        let signed_in = scenario.sign_in("openid");
+        serve(&scenario, signed_in.ticket.session, &client_id);
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let client = complete(work.read_client(&client_id))
+            .expect("a read")
+            .expect("the client");
+        let moved_at = Some(scenario.app.now());
+        let written = complete(work.write_client_metadata(&client, None, moved_at));
+        assert_eq!(written, Ok(true));
+        complete(work.commit()).expect("a commit");
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+
+        serve(&scenario, signed_in.ticket.session, &client_id);
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        let notices = scenario.read_notices();
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.client_id == client_id)
+                .count(),
+            1
+        );
+    }
+
+    /// Records that the session `session` served `client_id`, now.
+    fn serve(scenario: &Scenario, session: uuid::Uuid, client_id: &str) {
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let now = scenario.app.now();
+        complete(work.record_served_client(session, client_id, now)).expect("a line");
+        complete(work.commit()).expect("a commit");
+    }
+
+    /// Registers a client that is posted its logout tokens, and returns its
+    /// identifier.
+    fn register_posted_itself(scenario: &Scenario, at: usize) -> String {
+        let metadata = json!({
+            "redirect_uris": [CALLBACK],
+            "token_endpoint_auth_method": "none",
+            "backchannel_logout_uri": format!("https://rp.saffui.github.io/bc-{at}"),
+        });
+        text(
+            &register(scenario, &metadata).expect("a client"),
+            "client_id",
+        )
+    }
+
+    fn read_last_payload(scenario: &Scenario, kind: &str) -> Value {
+        let events = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm());
+        let last = events.into_iter().rfind(|event| event["kind"] == kind);
+        last.expect("the event")["payload"].clone()
+    }
+
+    /// A hundred clients that registered themselves are served first, then
+    /// one an administrator made: of the hundred a request tells, it is the
+    /// first, and the one left out is kept and told by the next pass.
+    #[test]
+    fn a_client_an_administrator_made_is_told_before_a_hundred_that_registered_themselves() {
+        use crate::events::backchannel::deferred::write_deferred_notices;
+        use crate::oidc::logout::confirm_logout;
+
+        let scenario = Scenario::start();
+        open(&scenario, RegistrationPolicy::Open);
+        let signed_in = scenario.sign_in("openid");
+        for at in 0..100 {
+            let client_id = register_posted_itself(&scenario, at);
+            serve(&scenario, signed_in.ticket.session, &client_id);
+        }
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+        scenario.register_posted("partner", "https://partner.saffui.github.io/bc", None);
+        serve(&scenario, signed_in.ticket.session, "partner");
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        let told: Vec<String> = scenario
+            .read_notices()
+            .into_iter()
+            .map(|notice| notice.client_id)
+            .collect();
+        assert_eq!((told.len(), told[0].as_str()), (100, "partner"));
+        let ending = read_last_payload(&scenario, "session.ended");
+        assert_eq!(ending["backchannel_clients_untold"], 0);
+        assert_eq!(ending["backchannel_notices_deferred"], 1);
+        assert_eq!(ending["backchannel_notices_queued"], 100);
+        let report = complete(write_deferred_notices(
+            &scenario.app,
+            scenario.storage.as_ref(),
+        ));
+        assert_eq!(report.map(|report| report.written), Ok(1));
+        assert_eq!(scenario.read_notices().len(), 101);
+    }
+
+    /// Setting up a factor ends two sessions: the first, by its identifier,
+    /// served a hundred clients that registered themselves, the second one an
+    /// administrator made. It is told, and the pair left over is kept.
+    #[test]
+    fn setting_up_a_factor_tells_first_the_clients_an_administrator_made_of_every_session() {
+        let scenario = Scenario::start();
+        open(&scenario, RegistrationPolicy::Open);
+        let mut sessions = [scenario.sign_in("openid"), scenario.sign_in("openid")]
+            .map(|signed_in| signed_in.ticket.session);
+        sessions.sort_unstable();
+        for at in 0..100 {
+            let client_id = register_posted_itself(&scenario, at);
+            serve(&scenario, sessions[0], &client_id);
+        }
+        scenario.register_posted("partner", "https://partner.saffui.github.io/bc", None);
+        serve(&scenario, sessions[1], "partner");
+        let kept = scenario.sign_in("openid");
+
+        scenario.enroll_authenticator(&kept.ticket);
+
+        let told: Vec<String> = scenario
+            .read_notices()
+            .into_iter()
+            .map(|notice| notice.client_id)
+            .collect();
+        assert_eq!((told.len(), told[0].as_str()), (100, "partner"));
+        let enrolled = read_last_payload(&scenario, "authenticator.enrolled");
+        assert_eq!(enrolled["backchannel_clients_untold"], 0);
+        assert_eq!(enrolled["backchannel_notices_deferred"], 1);
+        assert_eq!(enrolled["sessions_ended"], 2);
+    }
+
+    /// What the operator opened is opened to the administrators of a realm,
+    /// and closed to a client that registers itself.
+    #[test]
+    fn a_client_that_registers_itself_is_refused_an_address_the_operator_opened() {
+        use crate::settings::AddressRange;
+
+        let mut scenario = Scenario::start();
+        let opened = AddressRange::parse("10.0.0.0/8").expect("a range");
+        scenario.app.settings.egress.permit = vec![opened];
+        open(&scenario, RegistrationPolicy::Open);
+        for address in ["https://10.1.2.3/out", "https://vault/out"] {
+            let refused = register(
+                &scenario,
+                &json!({
+                    "redirect_uris": [CALLBACK],
+                    "token_endpoint_auth_method": "none",
+                    "backchannel_logout_uri": address,
+                }),
+            );
+            assert_eq!(
+                refused.map(|_| ()),
+                Err(RegistrationError::InvalidClientMetadata),
+                "{address}"
+            );
+        }
+    }
+
     #[test]
     fn a_frame_on_another_host_is_refused_at_a_registration_in_its_own_words() {
         let scenario = Scenario::start();
@@ -2963,6 +3395,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one page of each kind, read from top to bottom"
+    )]
     fn a_page_of_consent_tells_a_client_that_registered_itself_from_one_the_realm_made() {
         use crate::clients::register::NewClient;
         use crate::consent::answer::{ClientOrigin, describe_consent};
@@ -2997,6 +3433,7 @@ mod tests {
                 redirect_uris: &callbacks,
                 post_logout_redirect_uris: &[],
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types: &[],
                 public: true,
                 requires_consent: true,
@@ -3057,6 +3494,7 @@ mod tests {
                 client_id: client_id.clone(),
                 return_host: "xn--bcher-kva.example".to_owned(),
                 other_hosts: vec!["registered.example.org".to_owned()],
+                posted_host: None,
             },
             "the host of this request, and every other its answer covers"
         );
@@ -3066,6 +3504,36 @@ mod tests {
             (self_made.client_name, self_made.scopes),
             "the same name, and the same scopes"
         );
+
+        // Told elsewhere than where it sends the person back: the page names
+        // that host too, and what the answer covers says it.
+        let home = "https://rp.saffui.github.io/cb";
+        let posted_at = |address: &str| {
+            let registered = register(
+                &scenario,
+                &json!({
+                    "redirect_uris": [home],
+                    "token_endpoint_auth_method": "none",
+                    "backchannel_logout_uri": address,
+                }),
+            )
+            .expect("a client told of its sessions");
+            describe(&text(&registered, "client_id"), home)
+        };
+        let elsewhere = posted_at("https://Hooks.saffui.github.io/bc");
+        let farther = posted_at("https://other.saffui.github.io/bc");
+        let at_home = posted_at("https://RP.saffui.github.io/bc");
+        let posted_host = |page: &crate::consent::answer::ConsentPrompt| match &page.origin {
+            ClientOrigin::SelfRegistered { posted_host, .. } => posted_host.clone(),
+            ClientOrigin::Realm => panic!("registered itself"),
+        };
+        assert_eq!(
+            posted_host(&elsewhere).as_deref(),
+            Some("hooks.saffui.github.io")
+        );
+        assert_eq!(posted_host(&at_home), None, "a host it sends the person to");
+        assert_ne!(elsewhere.shown, at_home.shown, "the answer covers the host");
+        assert_ne!(elsewhere.shown, farther.shown, "and which it is");
     }
 
     /// Asks for a code for `client_id` in the session of `ticket`, sent back
@@ -3187,6 +3655,7 @@ mod tests {
                         client_id: client_id.clone(),
                         return_host: "app.example.org".to_owned(),
                         other_hosts: vec!["elsewhere.example.org".to_owned()],
+                        posted_host: None,
                     },
                     "the request still waits, and its page says what it now covers"
                 );

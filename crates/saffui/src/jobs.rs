@@ -1,5 +1,6 @@
 //! The timers of a node. Each calls a pass of the core and says what it did.
 
+pub(crate) mod notices;
 pub(crate) mod webhooks;
 
 use std::ops::RangeInclusive;
@@ -260,13 +261,15 @@ async fn wait_unless_stopping(rest: Duration, stopping: &AtomicBool) {
     }
 }
 
-/// What sends on a node: the mail of the outbox, and the webhooks.
+/// What sends on a node: the mail of the outbox, the webhooks, and the
+/// logout tokens of the outbox.
 pub(crate) struct Relaying {
     pub(crate) mail: JoinHandle<()>,
     pub(crate) webhooks: JoinHandle<()>,
+    pub(crate) notices: JoinHandle<()>,
 }
 
-/// Waits for what sends to end, as long as `patience` for both: past it, the
+/// Waits for what sends to end, as long as `patience` for all: past it, the
 /// message or the call at hand is cut short, and another node takes it once
 /// its claim runs out.
 pub(crate) async fn wait_for_relay(relaying: Relaying, patience: Duration) {
@@ -279,6 +282,10 @@ pub(crate) async fn wait_for_relay(relaying: Relaying, patience: Duration) {
         (
             relaying.webhooks,
             "a webhook was still being sent to when the node stopped",
+        ),
+        (
+            relaying.notices,
+            "a logout token was still being posted when the node stopped",
         ),
     ] {
         let left = ends_at.saturating_duration_since(Instant::now());
@@ -322,7 +329,7 @@ mod tests {
         Claim, Claimed, ClaimedMessage, ExpiredMessage, PassEnd, Relay, RelayReport, Settled,
         Settlement,
     };
-    use saffui_core::events::{MailContent, OutboxMessage};
+    use saffui_core::events::{Channel, MailContent, OutboxMessage};
     use saffui_core::ports::crypto::WrappedDataKey;
     use saffui_core::ports::delivery::{DeliveryFailure, DeliveryStep, Mail, Mailer};
     use saffui_core::ports::random::{Random, RandomUnavailable};
@@ -491,6 +498,8 @@ mod tests {
         let mut work = app.storage.begin(scope).await.expect("a unit of work");
         work.insert_outbox_message(&OutboxMessage {
             id: Uuid::from_u128(1),
+            channel: Channel::Email,
+            recipient: None,
             sealed_content: b"not sealed".to_vec(),
             lifetime,
         })
@@ -895,10 +904,11 @@ mod tests {
                 let drain = Duration::from_millis(if in_time { 20_000 } else { 200 });
                 let started = Instant::now();
 
-                let webhooks = actix_rt::spawn(async {});
+                let (webhooks, notices) = (actix_rt::spawn(async {}), actix_rt::spawn(async {}));
                 let relaying = Relaying {
                     mail: timer,
                     webhooks,
+                    notices,
                 };
                 let waited = wait_for_relay(relaying, drain);
                 let waited = actix_rt::time::timeout(Duration::from_secs(30), waited);
@@ -918,6 +928,7 @@ mod tests {
             let relaying = Relaying {
                 mail: stuck(),
                 webhooks: stuck(),
+                notices: stuck(),
             };
             let drain = Duration::from_secs(1);
             let started = Instant::now();

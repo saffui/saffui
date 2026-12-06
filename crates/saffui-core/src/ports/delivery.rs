@@ -11,6 +11,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::transport::{HandshakeFailure, is_label};
+use crate::events::webhooks::turns::Lane;
 use crate::secret::Secret;
 
 /// The longest local part (RFC 5321, section 4.5.3.1.1), and the longest
@@ -259,6 +260,10 @@ pub enum CallFailure {
     Busy,
     #[error("this node gave the call up")]
     Abandoned,
+    /// This node asks a name of the same crowd already: for a logout token,
+    /// of a client of the realm that registered itself.
+    #[error("this node asks a name of the same crowd already")]
+    Crowded,
 }
 
 /// Who posts to webhooks.
@@ -269,6 +274,39 @@ pub trait WebhookCaller: Send + Sync {
 
     /// Posts a request, once and to nobody else: no redirection is followed.
     async fn post_webhook(&self, request: WebhookRequest) -> Result<WebhookAnswer, CallFailure>;
+}
+
+/// What one attempt posts to the back-channel logout address of a client,
+/// whole: a form that carries its logout token alone. No `Debug`: the body
+/// is the token.
+pub struct LogoutRequest {
+    /// Where it is posted, held as the call of a webhook holds its own.
+    pub url: Secret,
+    /// Every header but those of the protocol itself, each once.
+    pub headers: [(&'static str, String); 2],
+    pub body: Vec<u8>,
+    /// It goes to the public network alone, whatever ranges the operator
+    /// opened: the client registered itself.
+    pub public_only: bool,
+    /// The places its names are asked on: those of the quick sender are its
+    /// own.
+    pub lane: Lane,
+    /// The realm of a client that registered itself: a name of such clients
+    /// of one realm counts against it from when it is asked until answered.
+    pub crowd: Option<Uuid>,
+}
+
+/// Who posts logout tokens to the clients a session served. A port apart
+/// from that of the webhooks: its requests have other headers and a shorter
+/// budget, and it goes out the same way.
+#[async_trait]
+pub trait LogoutCaller: Send + Sync {
+    /// How long a call may take, from its name to the head of its answer.
+    fn budget(&self) -> Duration;
+
+    /// Posts a request, once and to nobody else, and tells the status it
+    /// was answered: no redirection is followed, and no body is read.
+    async fn post_logout(&self, request: LogoutRequest) -> Result<u16, CallFailure>;
 }
 
 #[cfg(test)]

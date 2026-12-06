@@ -168,9 +168,9 @@ pub async fn begin_logout(
                 address: write_shown_address(address),
             });
         }
-        ended = close_session(app, work.as_mut(), session)
+        ended = close_session(app, work.as_mut(), session, &issuer)
             .await?
-            .map(|served| (session.id, served));
+            .map(|ended| (session.id, ended.served));
         closed_named_session = true;
     }
 
@@ -340,16 +340,17 @@ pub async fn confirm_logout(
     let Some(session) = find_live_session(app, work.as_mut(), ticket).await? else {
         return Ok(Vec::new());
     };
-    let ended = close_session(app, work.as_mut(), &session).await?;
-    work.commit().await?;
     let issuer = name_issuer(&app.settings, &realm_name);
-    Ok(ended.map_or_else(Vec::new, |served| {
-        write_frames(&issuer, session.id, &served)
+    let ended = close_session(app, work.as_mut(), &session, &issuer).await?;
+    work.commit().await?;
+    Ok(ended.map_or_else(Vec::new, |ended| {
+        write_frames(&issuer, session.id, &ended.served)
     }))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::events::backchannel::deferred::write_deferred_notices;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::{Value, json};
@@ -428,6 +429,579 @@ mod tests {
 
     fn list_urls(frames: &[FrontChannelLogout]) -> Vec<&str> {
         frames.iter().map(|frame| frame.url.as_str()).collect()
+    }
+
+    /// Where a client of these tests is posted its logout tokens.
+    const POSTED: &str = "https://rp.saffui.github.io/backchannel?from=idp";
+
+    fn read_header(token: &str) -> Value {
+        let header = token.split('.').next().expect("a compact token");
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).expect("base64url"))
+            .expect("a header")
+    }
+
+    /// The clients the waiting notices are for, the oldest first.
+    fn list_told(scenario: &Scenario) -> Vec<String> {
+        let notices = scenario.read_notices();
+        notices.into_iter().map(|notice| notice.client_id).collect()
+    }
+
+    /// Whether the keys of `acme` verify `token`.
+    fn is_signed_by_the_realm(scenario: &Scenario, token: &str) -> bool {
+        use crate::tokens::jws::verify_compact;
+
+        let mut work =
+            complete(scenario.app.storage.begin(scenario.scope)).expect("a unit of work");
+        let keys = complete(work.list_signing_keys()).expect("the keys");
+        verify_compact(scenario.app.signer.as_ref(), token, &keys).is_some()
+    }
+
+    #[test]
+    fn each_client_the_session_served_that_registered_an_address_is_written_a_logout_token() {
+        use crate::events::Channel;
+
+        let scenario = Scenario::start();
+        scenario.register_posted("posted", POSTED, None);
+        let signed_in = scenario.sign_in("openid");
+        let tokens = scenario.grant_in_session("posted", "openid", None, &signed_in.ticket);
+        assert!(scenario.read_notices().is_empty(), "nothing before the end");
+        let identity = signed_in.tokens.id_token.expect("an identity token");
+
+        sign_out(&scenario, &identity, &signed_in.ticket);
+
+        let notices = scenario.read_notices();
+        let [notice] = &notices[..] else {
+            panic!("one notice, for the one client with an address");
+        };
+        assert_eq!(notice.client_id, "posted");
+        assert_eq!(notice.address, POSTED, "the query it registered kept");
+        let (told, given) = (
+            read_claims(&notice.token),
+            read_claims(&tokens.id_token.expect("an identity token")),
+        );
+        assert_eq!(told["aud"], "posted");
+        for claim in ["iss", "sub", "sid"] {
+            assert_eq!(told[claim], given[claim], "{claim} as its identity token");
+        }
+        assert_eq!(told["sid"], signed_in.ticket.session.to_string());
+        assert_eq!(read_header(&notice.token)["alg"], "ES256", "the default");
+        assert!(is_signed_by_the_realm(&scenario, &notice.token));
+        let held = scenario.storage.list_outbox(Channel::BackchannelLogout);
+        assert_eq!(
+            held[0].1.unix_timestamp(),
+            told["exp"].as_i64().expect("an expiry"),
+            "the notice lives as long as its token"
+        );
+        assert_eq!(read_last_ending(&scenario)["backchannel_notices_queued"], 1);
+    }
+
+    #[test]
+    fn a_client_without_an_address_disabled_gone_or_of_another_session_is_written_nothing() {
+        let scenario = Scenario::start();
+        for client_id in ["told", "disabled", "gone", "elsewhere"] {
+            scenario.register_posted(client_id, POSTED, None);
+        }
+        let signed_in = scenario.sign_in("openid");
+        for client_id in ["told", "disabled", "gone"] {
+            scenario.grant_in_session(client_id, "openid", None, &signed_in.ticket);
+        }
+        let another = scenario.sign_in("openid");
+        scenario.grant_in_session("elsewhere", "openid", None, &another.ticket);
+        scenario.storage.disable_client("disabled");
+        scenario.storage.remove_client("gone");
+        let identity = signed_in.tokens.id_token.expect("an identity token");
+
+        sign_out(&scenario, &identity, &signed_in.ticket);
+
+        assert_eq!(
+            list_told(&scenario),
+            ["told"],
+            "webapp registered no address"
+        );
+        let ending = read_last_ending(&scenario);
+        assert_eq!(ending["clients_served"], json!(["told", "webapp"]));
+        assert_eq!(ending["backchannel_notices_queued"], 1);
+    }
+
+    #[test]
+    fn a_sign_out_confirmed_on_the_page_writes_the_logout_tokens_as_well() {
+        let scenario = Scenario::start();
+        scenario.register_posted("posted", POSTED, None);
+        let signed_in = scenario.sign_in("openid");
+        scenario.grant_in_session("posted", "openid", None, &signed_in.ticket);
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        assert_eq!(list_told(&scenario), ["posted"]);
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+        assert_eq!(
+            list_told(&scenario),
+            ["posted"],
+            "a session over tells nobody again"
+        );
+    }
+
+    /// Past the hundredth client, a sign-out writes no token at once: the
+    /// others are kept, and written by a node soon after.
+    #[test]
+    fn past_the_hundredth_client_a_session_served_the_others_are_written_soon_after() {
+        let scenario = Scenario::start();
+        let signed_in = scenario.sign_in("openid");
+        for at in 0..=MOST_NAMED_SERVED_CLIENTS {
+            let client_id = format!("posted-{at:03}");
+            scenario.register_posted(&client_id, POSTED, None);
+            scenario.grant_in_session(&client_id, "openid", None, &signed_in.ticket);
+        }
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        let told = list_told(&scenario);
+        assert_eq!(told.len(), 100);
+        assert_eq!(told[99], "posted-099", "posted-100 and webapp come after");
+        let ending = read_last_ending(&scenario);
+        assert_eq!(ending["clients_served_count"], 102);
+        assert_eq!(ending["backchannel_notices_queued"], 100);
+        assert_eq!(ending["backchannel_notices_deferred"], 1);
+        let written = complete(write_deferred_notices(
+            &scenario.app,
+            scenario.storage.as_ref(),
+        ));
+        assert_eq!(written.expect("a round").written, 1);
+        assert_eq!(list_told(&scenario)[100], "posted-100");
+    }
+
+    /// A sign-in past the most browser sessions of a person ends the oldest,
+    /// though no place to sign comes: nothing is signed on its way, the pair
+    /// of the session and its client is kept, and told soon after.
+    #[test]
+    fn a_sign_in_past_the_most_sessions_of_a_person_ends_the_oldest_and_keeps_its_clients() {
+        use std::sync::Arc;
+
+        use crate::login::session::MOST_BROWSER_SESSIONS;
+        use crate::testkit::crypto::WeakSigner;
+
+        let mut scenario = Scenario::start();
+        scenario.register_posted("posted", POSTED, None);
+        let most = usize::try_from(MOST_BROWSER_SESSIONS).expect("a count");
+        let opened: Vec<_> = (0..most)
+            .map(|_| {
+                scenario.clock.advance(std::time::Duration::from_secs(1));
+                let signed_in = scenario.sign_in("openid");
+                let granted =
+                    scenario.grant_in_session("posted", "openid", None, &signed_in.ticket);
+                (signed_in, granted.refresh_token.is_some())
+            })
+            .collect();
+        let (opened, refreshed): (Vec<_>, Vec<bool>) = opened.into_iter().unzip();
+        assert!(refreshed[0], "a refresh token of the oldest");
+        scenario.app.signer = Arc::new(WeakSigner::busy());
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+
+        let latest = scenario.sign_in("openid");
+
+        assert!(is_signed_in(&scenario, &latest.ticket));
+        assert!(!is_signed_in(&scenario, &opened[0].ticket), "the oldest");
+        assert!(
+            opened[1..]
+                .iter()
+                .all(|signed_in| is_signed_in(&scenario, &signed_in.ticket))
+        );
+        assert!(list_told(&scenario).is_empty(), "nothing signed on its way");
+        let said = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "session.opened")
+            .expect("the sign-in");
+        let ended = [opened[0].ticket.session.to_string()];
+        assert_eq!(said["payload"]["ended_session_ids"], json!(ended));
+        assert_eq!(said["payload"]["backchannel_notices_deferred"], 1);
+        assert_eq!(
+            said["payload"]["refresh_tokens_revoked"], 2,
+            "those of its sign-in and of its grant"
+        );
+        scenario.app.signer = Arc::new(WeakSigner::default());
+        let written = complete(write_deferred_notices(
+            &scenario.app,
+            scenario.storage.as_ref(),
+        ));
+        assert_eq!(written.expect("a round").written, 1);
+        assert_eq!(list_told(&scenario), ["posted"]);
+    }
+
+    /// A sign-in that ends more sessions than its event names counts them
+    /// all, and names the first hundred.
+    #[test]
+    fn a_sign_in_that_ends_many_sessions_names_a_hundred_and_counts_them_all() {
+        use crate::login::session::{
+            AuthenticationMethod, MOST_NAMED_ENDED_SESSIONS, Session, SessionKind, SessionState,
+        };
+
+        let scenario = Scenario::start();
+        let first = scenario.sign_in("openid");
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let person = complete(work.read_session(first.ticket.session));
+        let person = person.expect("a read").expect("a session").session.person;
+        let now = scenario.app.now();
+        for at in 0..160_i64 {
+            let session = Session {
+                id: Uuid::from_u128(1_000 + u128::from(at.unsigned_abs())),
+                person,
+                secret_digest: vec![4; 32],
+                state: SessionState::Active,
+                kind: SessionKind::Browser,
+                methods: vec![AuthenticationMethod::Password],
+                authenticated_at: now - time::Duration::minutes(200 - at),
+                expires_at: now + time::Duration::hours(1),
+            };
+            complete(work.insert_session(&session)).expect("a session");
+        }
+        complete(work.commit()).expect("a commit");
+        scenario.clock.advance(std::time::Duration::from_secs(1));
+
+        scenario.sign_in("openid");
+
+        let said = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "session.opened")
+            .expect("the sign-in");
+        assert_eq!(said["payload"]["ended_sessions"], 112, "161 open, 49 kept");
+        let named = said["payload"]["ended_session_ids"]
+            .as_array()
+            .map(Vec::len);
+        assert_eq!(named, Some(MOST_NAMED_ENDED_SESSIONS));
+    }
+
+    /// The person withdraws the consent the client asked for, themselves or
+    /// through an administrator: the client is told of the session it served
+    /// all the same.
+    #[test]
+    fn a_client_whose_consent_was_withdrawn_since_is_told_of_the_session_it_served() {
+        use crate::authz::capability::Capability;
+        use crate::consent::manage::{withdraw_my_consent, withdraw_person_consent};
+
+        let scenario = Scenario::start();
+        scenario.register_posted_asking("asking", POSTED);
+        let signed_in = scenario.sign_in_and_consent("asking", "openid");
+        complete(withdraw_my_consent(
+            &scenario.app,
+            "acme",
+            Some(&signed_in.ticket),
+            "asking",
+        ))
+        .expect("a withdrawal");
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        assert_eq!(list_told(&scenario), ["asking"], "withdrawn by the person");
+        let signed_in = scenario.sign_in_and_consent("asking", "openid");
+        let operator = scenario.name_operator(&[Capability::UserWrite]);
+        let person = scenario.find_ada();
+        complete(withdraw_person_consent(
+            &scenario.app,
+            &operator,
+            person,
+            "asking",
+        ))
+        .expect("a withdrawal");
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+        assert_eq!(
+            list_told(&scenario),
+            ["asking", "asking"],
+            "withdrawn by an administrator"
+        );
+    }
+
+    #[test]
+    fn no_logout_token_waits_for_an_end_that_did_not_commit() {
+        use crate::audit::EventKind;
+
+        let scenario = Scenario::start();
+        scenario.register_posted("posted", POSTED, None);
+        let signed_in = scenario.sign_in("openid");
+        scenario.grant_in_session("posted", "openid", None, &signed_in.ticket);
+        scenario
+            .storage
+            .refuse_commits_recording(EventKind::SessionEnded);
+
+        let refused = complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket));
+
+        assert!(refused.is_err(), "the commit was refused");
+        assert!(scenario.read_notices().is_empty(), "nor its notices");
+        assert!(is_signed_in(&scenario, &signed_in.ticket));
+    }
+
+    #[test]
+    fn each_client_is_signed_its_logout_token_in_the_algorithm_of_its_identity_tokens() {
+        use crate::ports::crypto::SignatureAlgorithm;
+
+        let scenario = Scenario::start();
+        scenario.register_posted("in-rs256", POSTED, Some(SignatureAlgorithm::Rs256));
+        scenario.register_posted("in-default", POSTED, None);
+        let signed_in = scenario.sign_in("openid");
+        for client_id in ["in-rs256", "in-default"] {
+            scenario.grant_in_session(client_id, "openid", None, &signed_in.ticket);
+        }
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        let signed: Vec<(String, Value)> = scenario
+            .read_notices()
+            .into_iter()
+            .map(|notice| {
+                assert!(is_signed_by_the_realm(&scenario, &notice.token));
+                (notice.client_id, read_header(&notice.token)["alg"].clone())
+            })
+            .collect();
+        assert_eq!(
+            signed,
+            [
+                ("in-default".to_owned(), json!("ES256")),
+                ("in-rs256".to_owned(), json!("RS256")),
+            ]
+        );
+    }
+
+    /// A library that opens every key of the realm, and signs nothing in RS256.
+    struct UnsigningRs256(crate::testkit::crypto::WeakSigner);
+
+    #[async_trait::async_trait]
+    impl crate::ports::crypto::Signer for UnsigningRs256 {
+        fn signs_in(&self, algorithm: crate::ports::crypto::SignatureAlgorithm) -> bool {
+            self.0.signs_in(algorithm)
+        }
+
+        async fn generate_key(
+            &self,
+            algorithm: crate::ports::crypto::SignatureAlgorithm,
+            guard: crate::ports::crypto::KeyMakingGuard,
+        ) -> Result<crate::ports::crypto::GeneratedSigningKey, crate::ports::crypto::KeyMakingFailure>
+        {
+            self.0.generate_key(algorithm, guard).await
+        }
+
+        fn sign(
+            &self,
+            algorithm: crate::ports::crypto::SignatureAlgorithm,
+            private_key: &crate::secret::Secret,
+            message: &[u8],
+        ) -> Result<Vec<u8>, crate::ports::crypto::CryptoFailure> {
+            if algorithm == crate::ports::crypto::SignatureAlgorithm::Rs256 {
+                return Err(crate::ports::crypto::CryptoFailure);
+            }
+            self.0.sign(algorithm, private_key, message)
+        }
+
+        async fn check_client_keys(
+            &self,
+            keys: Vec<(crate::ports::crypto::SignatureAlgorithm, Value)>,
+            lane: crate::ports::crypto::KeyCheckLane,
+            guard: crate::ports::crypto::KeyMakingGuard,
+        ) -> Result<bool, crate::ports::crypto::KeyMakingFailure> {
+            self.0.check_client_keys(keys, lane, guard).await
+        }
+
+        fn verify(
+            &self,
+            algorithm: crate::ports::crypto::SignatureAlgorithm,
+            public_jwk: &Value,
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<bool, crate::ports::crypto::CryptoFailure> {
+            self.0.verify(algorithm, public_jwk, message, signature)
+        }
+    }
+
+    /// Every place to sign sets is held: two sign-outs of a client each, a
+    /// millisecond apart, both end, signed on the thread of their request.
+    #[test]
+    fn sign_outs_of_one_client_each_end_while_every_place_to_sign_is_held() {
+        use std::sync::Arc;
+
+        use crate::testkit::crypto::WeakSigner;
+
+        let mut scenario = Scenario::start();
+        scenario.register_posted("posted", POSTED, None);
+        let signed_in: Vec<_> = (0..2)
+            .map(|_| {
+                let signed_in = scenario.sign_in("openid");
+                scenario.grant_in_session("posted", "openid", None, &signed_in.ticket);
+                signed_in
+            })
+            .collect();
+        scenario.app.signer = Arc::new(WeakSigner::busy());
+
+        for one in &signed_in {
+            scenario.clock.advance(std::time::Duration::from_millis(1));
+            let ended = complete(confirm_logout(&scenario.app, "acme", &one.ticket));
+            assert!(
+                ended.is_ok(),
+                "{:?}",
+                ended.map(|_| ()).map_err(|failure| failure.code)
+            );
+        }
+
+        assert_eq!(list_told(&scenario), ["posted", "posted"]);
+    }
+
+    /// A sign-out of a session that served a hundred and one clients with an
+    /// address leaves none of them untold: past the hundred written at once,
+    /// the others are kept to be caught up.
+    #[test]
+    fn a_sign_out_of_a_hundred_and_one_clients_leaves_none_untold() {
+        let scenario = Scenario::start();
+        let signed_in = scenario.sign_in("openid");
+        for at in 0..=MOST_NAMED_SERVED_CLIENTS {
+            let client_id = format!("posted-{at:03}");
+            scenario.register_posted(&client_id, POSTED, None);
+            scenario.grant_in_session(&client_id, "openid", None, &signed_in.ticket);
+        }
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        assert_eq!(read_last_ending(&scenario)["backchannel_clients_untold"], 0);
+        assert_eq!(
+            read_last_ending(&scenario)["backchannel_notices_deferred"],
+            1
+        );
+    }
+
+    /// Two tokens in all are signed on the thread of the request, though
+    /// every place is held; three of one algorithm and one of another find
+    /// no place free, and wait for none: the session ends, and the four pairs
+    /// are kept for a node, which tells them after.
+    #[test]
+    fn two_tokens_in_all_are_signed_on_the_request_and_four_of_two_algorithms_are_kept() {
+        use std::sync::Arc;
+
+        use crate::ports::crypto::SignatureAlgorithm;
+        use crate::testkit::crypto::WeakSigner;
+
+        let mut scenario = Scenario::start();
+        let rs256 = Some(SignatureAlgorithm::Rs256);
+        for client_id in ["first-rs256", "second-rs256", "third-rs256"] {
+            scenario.register_posted(client_id, POSTED, rs256);
+        }
+        scenario.register_posted("in-es256", POSTED, Some(SignatureAlgorithm::Es256));
+        let two = scenario.sign_in("openid");
+        let four = scenario.sign_in("openid");
+        for client_id in ["first-rs256", "in-es256"] {
+            scenario.grant_in_session(client_id, "openid", None, &two.ticket);
+        }
+        for client_id in ["first-rs256", "second-rs256", "third-rs256", "in-es256"] {
+            scenario.grant_in_session(client_id, "openid", None, &four.ticket);
+        }
+        scenario.app.signer = Arc::new(WeakSigner::busy());
+
+        let ended = complete(confirm_logout(&scenario.app, "acme", &two.ticket));
+        let kept = complete(confirm_logout(&scenario.app, "acme", &four.ticket));
+
+        assert!(ended.is_ok(), "two tokens on the thread");
+        assert!(kept.is_ok(), "no place free, and none waited for");
+        assert!(!is_signed_in(&scenario, &four.ticket));
+        assert_eq!(list_told(&scenario).len(), 2);
+        assert_eq!(
+            read_last_ending(&scenario)["backchannel_notices_deferred"],
+            4
+        );
+        assert_eq!(read_last_ending(&scenario)["backchannel_clients_untold"], 0);
+        scenario.app.signer = Arc::new(WeakSigner::default());
+        let written = complete(write_deferred_notices(
+            &scenario.app,
+            scenario.storage.as_ref(),
+        ));
+        assert_eq!(written.expect("a round").written, 4);
+        assert_eq!(list_told(&scenario).len(), 6);
+    }
+
+    /// A sign-out of three clients asks its places at once and waits for
+    /// none: with none free, it ends the session, writes nothing, and keeps
+    /// the three pairs.
+    #[test]
+    fn a_sign_out_of_three_clients_that_finds_no_place_ends_and_keeps_its_pairs() {
+        use std::sync::Arc;
+
+        use crate::testkit::crypto::WeakSigner;
+
+        let mut scenario = Scenario::start();
+        let signed_in = scenario.sign_in("openid");
+        for client_id in ["first", "second", "third"] {
+            scenario.register_posted(client_id, POSTED, None);
+            scenario.grant_in_session(client_id, "openid", None, &signed_in.ticket);
+        }
+        let signer = Arc::new(WeakSigner::busy());
+        scenario.app.signer = signer.clone();
+        let asked = std::time::Instant::now();
+
+        let ended = complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket));
+
+        assert!(ended.is_ok());
+        assert!(!is_signed_in(&scenario, &signed_in.ticket));
+        assert!(scenario.read_notices().is_empty());
+        assert_eq!(
+            read_last_ending(&scenario)["backchannel_notices_deferred"],
+            3
+        );
+        let turns = signer.list_turns();
+        let [turn] = &turns[..] else {
+            panic!("one turn: {turns:?}");
+        };
+        assert_eq!(turn.tenant, scenario.scope.tenant());
+        assert!(
+            turn.deadline <= asked + std::time::Duration::from_millis(50),
+            "waits for nothing"
+        );
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_signed_costs_its_client_alone_and_the_session_ends() {
+        use std::sync::Arc;
+
+        use crate::ports::crypto::SignatureAlgorithm;
+        use crate::testkit::crypto::WeakSigner;
+
+        let mut scenario = Scenario::start();
+        scenario.register_posted("in-rs256", POSTED, Some(SignatureAlgorithm::Rs256));
+        scenario.register_posted("in-default", POSTED, None);
+        let signed_in = scenario.sign_in("openid");
+        for client_id in ["in-rs256", "in-default"] {
+            scenario.grant_in_session(client_id, "openid", None, &signed_in.ticket);
+        }
+        scenario.app.signer = Arc::new(UnsigningRs256(WeakSigner::default()));
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        assert!(!is_signed_in(&scenario, &signed_in.ticket));
+        assert_eq!(list_told(&scenario), ["in-default"]);
+        let ending = read_last_ending(&scenario);
+        assert_eq!(ending["backchannel_notices_queued"], 1);
+        assert_eq!(ending["backchannel_clients_untold"], 1, "counted");
+    }
+
+    #[test]
+    fn a_key_that_cannot_sign_costs_its_clients_their_token_and_the_session_ends() {
+        use std::sync::Arc;
+
+        use crate::ports::crypto::SignatureAlgorithm;
+        use crate::testkit::crypto::WeakSigner;
+
+        let mut scenario = Scenario::start();
+        scenario.register_posted("in-rs256", POSTED, Some(SignatureAlgorithm::Rs256));
+        scenario.register_posted("in-default", POSTED, None);
+        let signed_in = scenario.sign_in("openid");
+        for client_id in ["in-rs256", "in-default"] {
+            scenario.grant_in_session(client_id, "openid", None, &signed_in.ticket);
+        }
+        // As a realm whose RS256 key this build no longer signs with.
+        scenario.app.signer = Arc::new(WeakSigner::refusing(SignatureAlgorithm::Rs256));
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        assert!(!is_signed_in(&scenario, &signed_in.ticket));
+        assert_eq!(list_told(&scenario), ["in-default"]);
+        assert_eq!(read_last_ending(&scenario)["backchannel_notices_queued"], 1);
     }
 
     #[test]
@@ -528,10 +1102,11 @@ mod tests {
         for seen in [seen_first, seen_second] {
             let mut work =
                 complete(scenario.app.storage.begin(scenario.scope)).expect("a unit of work");
+            let issuer = crate::oidc::scenario::ISSUER;
             told.push(
-                complete(close_session(&scenario.app, work.as_mut(), &seen))
+                complete(close_session(&scenario.app, work.as_mut(), &seen, issuer))
                     .expect("a sign-out")
-                    .map(|served| served.count),
+                    .map(|ended| ended.served.count),
             );
             complete(work.commit()).expect("a commit");
         }
@@ -979,6 +1554,9 @@ mod tests {
             .map(|(at, address)| ServedClient {
                 client_id: format!("served-{at}"),
                 frontchannel_logout_uri: Some((*address).to_owned()),
+                backchannel_logout_uri: None,
+                id_token_signed_response_alg: None,
+                self_registered: false,
             })
             .collect();
         let count = u64::try_from(first.len()).expect("a count");

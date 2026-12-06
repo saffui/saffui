@@ -3438,6 +3438,7 @@
           "redirect_uris",
           "post_logout_redirect_uris",
           "frontchannel_logout_uri",
+          "backchannel_logout_uri",
           "response_types",
           "consent",
           "scopes",
@@ -3452,6 +3453,13 @@
           "created_at"
         ],
         "properties": {
+          "backchannel_logout_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where this server posts it a logout token when a session it served\nends."
+          },
           "capabilities": {
             "type": "array",
             "items": {
@@ -3983,6 +3991,13 @@
           "client_id"
         ],
         "properties": {
+          "backchannel_logout_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where this server posts it a logout token when a session it served\nends: an `https` URL without a fragment nor credentials, that leads\nwhere the deployment calls and never to its public origin. An administrator who\nnames one takes `egress:write`; no secret goes in it."
+          },
           "capabilities": {
             "type": "array",
             "items": {

@@ -165,13 +165,15 @@ pub trait ClientStore {
 
     /// Rewrites what a client that registered itself says of itself, while
     /// its registration lasts: its name, scopes, addresses, the algorithms of
-    /// its identity tokens and of its assertions, and its keys. Nothing else
-    /// of the client is written, whether it is enabled least of all, and no
-    /// other client. Answers whether it did.
+    /// its identity tokens and of its assertions, and its keys; and when it
+    /// moved its back-channel address to another host, the instant it did.
+    /// Nothing else of the client is written, whether it is enabled least of
+    /// all, and no other client. Answers whether it did.
     async fn write_client_metadata(
         &mut self,
         client: &Client,
         jwks: Option<&serde_json::Value>,
+        moved_at: Option<OffsetDateTime>,
     ) -> Result<bool, StorageError>;
 
     /// Disables a client, by one statement that reads nothing first.

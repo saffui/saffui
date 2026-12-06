@@ -882,7 +882,7 @@ mod tests {
         complete(async {
             let mut work = app.storage.begin(scope).await?;
             let methods = [AuthenticationMethod::Password];
-            let (_, ticket) = open_session(app, work.as_mut(), person, &methods).await?;
+            let (_, ticket, _) = open_session(app, work.as_mut(), person, &methods).await?;
             work.commit().await?;
             Ok::<_, Failure>(ticket)
         })
@@ -930,7 +930,7 @@ mod tests {
             let app = &scene.scenario.app;
             let mut work = app.storage.begin(globex).await?;
             let methods = [AuthenticationMethod::Password];
-            let (_, ticket) = open_session(app, work.as_mut(), person, &methods).await?;
+            let (_, ticket, _) = open_session(app, work.as_mut(), person, &methods).await?;
             work.commit().await?;
             Ok::<_, Failure>(ticket)
         })

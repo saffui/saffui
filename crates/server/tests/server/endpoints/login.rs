@@ -469,6 +469,7 @@ async fn a_request_without_an_object_from_a_client_that_requires_one_and_no_addr
         redirect_uris: &callbacks,
         post_logout_redirect_uris: &[],
         frontchannel_logout_uri: None,
+        backchannel_logout_uri: None,
         response_types: &[],
         public: false,
         requires_consent: false,

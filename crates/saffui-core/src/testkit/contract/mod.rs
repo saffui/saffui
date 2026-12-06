@@ -3,6 +3,7 @@
 
 pub mod deliveries;
 pub mod email;
+pub mod notices;
 pub mod outbox;
 pub mod webhooks;
 
@@ -666,6 +667,7 @@ pub async fn check_clients_contract(app: &App) {
         response_types: vec![ResponseType::Code],
         post_logout_redirect_uris: Vec::new(),
         frontchannel_logout_uri: None,
+        backchannel_logout_uri: None,
         requires_consent: false,
         scopes: vec!["invoices:read".to_owned(), "invoices:write".to_owned()],
         capabilities: vec![
@@ -707,6 +709,7 @@ pub async fn check_clients_contract(app: &App) {
         redirect_uris: vec!["https://app.example.org/callback".to_owned()],
         post_logout_redirect_uris: vec!["https://app.example.org/goodbye".to_owned()],
         frontchannel_logout_uri: Some("https://app.example.org/signed-out?from=idp".to_owned()),
+        backchannel_logout_uri: Some("https://rp.saffui.github.io/backchannel?t=1".to_owned()),
         requires_consent: true,
         capabilities: Vec::new(),
         id_token_signed_response_alg: Some(crate::ports::crypto::SignatureAlgorithm::Ps256),
@@ -2443,10 +2446,31 @@ pub async fn check_authenticators_contract(app: &App) {
     work.commit().await.expect("a commit");
 }
 
+/// Keeps the pairs of `sessions` past the first `told`, as an ending does,
+/// and answers how many.
+async fn keep_pairs(
+    work: &mut dyn crate::ports::storage::UnitOfWork,
+    sessions: &[Uuid],
+    told: u32,
+    person: Uuid,
+    ended: time::OffsetDateTime,
+    until: time::OffsetDateTime,
+) -> Result<u64, crate::ports::storage::StorageError> {
+    let keeping = crate::login::store::Keeping {
+        person,
+        ended,
+        until,
+    };
+    let listed = work.list_served_clients(sessions, 0, told, Some(keeping));
+    listed.await.map(|listed| listed.kept)
+}
+
 /// What any storage owes to the clients a session served: a line written
 /// once while the session is active and unexpired; read back in the order of
 /// first service then of identifiers, a client gone or disabled left out,
-/// the first ones and the count of all, in its realm only.
+/// the first ones and the count of all, in its realm only. Each says whether
+/// it registered itself, and whether the consent of the person holds when it
+/// asks for one. Many sessions are read at once, in the order asked.
 ///
 /// # Panics
 ///
@@ -2455,50 +2479,71 @@ pub async fn check_authenticators_contract(app: &App) {
 pub async fn check_served_clients_contract(app: &App) {
     use time::Duration;
 
-    use crate::clients::register::NewClient;
+    use crate::clients::register::{ClientChecker, NewClient, check_new_client, register_client};
     use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
-    use crate::login::store::{ServedClient, ServedClients, ServedRecord};
-    use crate::testkit::fixtures::{check_and_register_client, create_person, create_realm};
+    use crate::login::store::{
+        DeferredPairs, EndingClients, ServedClient, ServedClients, ServedRecord,
+    };
+    use crate::ports::crypto::SignatureAlgorithm;
+    use crate::testkit::fixtures::{create_person, create_realm};
 
     let scope = create_realm(app, "contract-served").await;
     let other = create_realm(app, "contract-served-other").await;
     let ada = create_person(app, scope, "ada", "correct horse battery").await;
     let callbacks = ["https://app.example.org/cb".to_owned()];
     let scopes = ["openid".to_owned()];
-    for (client_id, frontchannel) in [
-        ("told", Some("https://app.example.org/out?from=idp")),
-        ("silent", None),
-        ("also", None),
-        ("disabled", Some("https://app.example.org/disabled")),
+    let posted = "https://rp.saffui.github.io/backchannel?from=idp";
+    let administrator = ClientChecker::Administrator(scope.tenant());
+    let itself = ClientChecker::Registration(scope.realm());
+    for (client_id, frontchannel, backchannel, algorithm, consent, checker) in [
+        (
+            "told",
+            Some("https://app.example.org/out?from=idp"),
+            Some(posted),
+            Some(SignatureAlgorithm::Es256),
+            false,
+            administrator,
+        ),
+        ("silent", None, None, None, false, administrator),
+        ("also", None, None, None, false, administrator),
+        (
+            "disabled",
+            Some("https://app.example.org/disabled"),
+            Some(posted),
+            None,
+            false,
+            administrator,
+        ),
+        ("asking", None, Some(posted), None, true, administrator),
+        ("itself", None, Some(posted), None, false, itself),
+        ("itself-too", None, Some(posted), None, false, itself),
     ] {
         let mut work = app.storage.begin(scope).await.expect("a unit of work");
-        check_and_register_client(
-            app,
-            work.as_mut(),
-            NewClient {
-                client_id,
-                name: client_id,
-                scopes: &scopes,
-                capabilities: &[],
-                redirect_uris: &callbacks,
-                post_logout_redirect_uris: &[],
-                frontchannel_logout_uri: frontchannel,
-                response_types: &[],
-                public: true,
-                requires_consent: false,
-                id_token_signed_response_alg: None,
-                auth_method: None,
-                jwks: None,
-                jwks_uri: None,
-                auth_signing_alg: None,
-                request_object_signing_alg: None,
-                require_signed_request_object: false,
-                require_pkce: true,
-                created_by: None,
-            },
-        )
-        .await
-        .expect("an application");
+        let wanted = NewClient {
+            client_id,
+            name: client_id,
+            scopes: &scopes,
+            capabilities: &[],
+            redirect_uris: &callbacks,
+            post_logout_redirect_uris: &[],
+            frontchannel_logout_uri: frontchannel,
+            backchannel_logout_uri: backchannel,
+            response_types: &[],
+            public: true,
+            requires_consent: consent,
+            id_token_signed_response_alg: algorithm,
+            auth_method: None,
+            jwks: None,
+            jwks_uri: None,
+            auth_signing_alg: None,
+            request_object_signing_alg: None,
+            require_signed_request_object: false,
+            require_pkce: true,
+            created_by: None,
+        };
+        let checked = check_new_client(app, checker, wanted).await;
+        let registered = register_client(app, work.as_mut(), checked.expect("a client")).await;
+        registered.expect("an application");
         work.commit().await.expect("a commit");
     }
     let now = app.now();
@@ -2513,10 +2558,19 @@ pub async fn check_served_clients_contract(app: &App) {
         expires_at: now + expires_in,
     };
     let live = open(SessionState::Active, Duration::hours(1));
+    let second = open(SessionState::Active, Duration::hours(1));
+    let third = open(SessionState::Active, Duration::hours(1));
+    let mut apart = [
+        open(SessionState::Active, Duration::hours(1)),
+        open(SessionState::Active, Duration::hours(1)),
+    ];
+    apart.sort_unstable_by_key(|session| session.id);
     let ended = open(SessionState::Ended, Duration::hours(1));
     let expired = open(SessionState::Active, Duration::seconds(0));
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    for session in [&live, &ended, &expired] {
+    for session in [
+        &live, &second, &third, &apart[0], &apart[1], &ended, &expired,
+    ] {
         work.insert_session(session).await.expect("a session");
     }
     work.commit().await.expect("a commit");
@@ -2531,6 +2585,8 @@ pub async fn check_served_clients_contract(app: &App) {
         ("told", later, ServedRecord::AlreadyWritten),
         ("silent", later, ServedRecord::Written),
         ("also", later, ServedRecord::Written),
+        ("asking", later, ServedRecord::Written),
+        ("itself", later, ServedRecord::Written),
         ("disabled", now, ServedRecord::Written),
         ("gone", now, ServedRecord::Written),
     ] {
@@ -2551,6 +2607,10 @@ pub async fn check_served_clients_contract(app: &App) {
             "{why}"
         );
     }
+    assert_eq!(
+        work.record_served_client(second.id, "told", now).await,
+        Ok(ServedRecord::Written)
+    );
     assert_eq!(work.disable_client("disabled").await, Ok(true));
     work.commit().await.expect("a commit");
 
@@ -2558,38 +2618,342 @@ pub async fn check_served_clients_contract(app: &App) {
     let told = ServedClient {
         client_id: "told".to_owned(),
         frontchannel_logout_uri: Some("https://app.example.org/out?from=idp".to_owned()),
+        backchannel_logout_uri: Some(posted.to_owned()),
+        id_token_signed_response_alg: Some(SignatureAlgorithm::Es256),
+        self_registered: false,
     };
     let unaddressed = |client_id: &str| ServedClient {
         client_id: client_id.to_owned(),
         frontchannel_logout_uri: None,
+        backchannel_logout_uri: None,
+        id_token_signed_response_alg: None,
+        self_registered: false,
+    };
+    let posted_to = |client_id: &str, self_registered| ServedClient {
+        client_id: client_id.to_owned(),
+        backchannel_logout_uri: Some(posted.to_owned()),
+        self_registered,
+        ..unaddressed(client_id)
+    };
+    let all = ServedClients {
+        first: vec![
+            told.clone(),
+            unaddressed("also"),
+            posted_to("asking", false),
+            posted_to("itself", true),
+            unaddressed("silent"),
+        ],
+        count: 5,
+    };
+    let to_tell = |at: usize| {
+        vec![
+            (at, told.clone()),
+            (at, posted_to("asking", false)),
+            (at, posted_to("itself", true)),
+        ]
     };
     assert_eq!(
-        work.list_served_clients(live.id, 10).await,
-        Ok(ServedClients {
-            first: vec![told.clone(), unaddressed("also"), unaddressed("silent")],
-            count: 3,
+        work.list_served_clients(&[live.id], 10, 10, None).await,
+        Ok(EndingClients {
+            sessions: vec![all.clone()],
+            to_tell: to_tell(0),
+            addressed: 3,
+            to_tell_count: 3,
+            kept: 0,
         }),
-        "a client gone or disabled is left out, the rest in the order served"
+        "a client gone or disabled is left out, the rest in the order served, \
+         and told those an administrator made first, whatever their consent"
     );
     assert_eq!(
-        work.list_served_clients(live.id, 1).await,
-        Ok(ServedClients {
-            first: vec![told],
-            count: 3,
+        work.list_served_clients(&[live.id], 1, 2, None).await,
+        Ok(EndingClients {
+            sessions: vec![ServedClients {
+                first: vec![told.clone()],
+                count: 5,
+            }],
+            to_tell: to_tell(0)[..2].to_vec(),
+            addressed: 3,
+            to_tell_count: 3,
+            kept: 0,
         }),
         "the first ones, and the count of all"
     );
     assert_eq!(
-        work.list_served_clients(live.id, 0).await,
-        Ok(ServedClients {
-            first: Vec::new(),
-            count: 3,
+        work.list_served_clients(&[live.id], 0, 0, None).await,
+        Ok(EndingClients {
+            sessions: vec![ServedClients {
+                first: Vec::new(),
+                count: 5,
+            }],
+            to_tell: Vec::new(),
+            addressed: 3,
+            to_tell_count: 3,
+            kept: 0,
         })
     );
     assert_eq!(
-        work.list_served_clients(ended.id, 10).await,
-        Ok(ServedClients::default())
+        work.list_served_clients(&[ended.id, live.id, expired.id], 10, 10, None)
+            .await,
+        Ok(EndingClients {
+            sessions: vec![
+                ServedClients::default(),
+                all.clone(),
+                ServedClients::default()
+            ],
+            to_tell: to_tell(1),
+            addressed: 3,
+            to_tell_count: 3,
+            kept: 0,
+        }),
+        "many at once, each in the place it was asked, those that served none too"
     );
+    let of_other = ServedClients {
+        first: vec![told.clone()],
+        count: 1,
+    };
+    // Served at one instant by both: told in the order of their sessions.
+    let (first, then) = if second.id < live.id { (0, 1) } else { (1, 0) };
+    assert_eq!(
+        work.list_served_clients(&[second.id, live.id], 10, 10, None)
+            .await,
+        Ok(EndingClients {
+            sessions: vec![of_other, all.clone()],
+            to_tell: vec![
+                (first, told.clone()),
+                (then, told.clone()),
+                (1, posted_to("asking", false)),
+                (1, posted_to("itself", true)),
+            ],
+            addressed: 4,
+            to_tell_count: 4,
+            kept: 0,
+        }),
+        "each counted apart, and all told in one order"
+    );
+    assert_eq!(
+        work.list_served_clients(&[], 10, 10, None).await,
+        Ok(EndingClients::default())
+    );
+
+    // Past the first told, every pair is kept, once; taken kept longest
+    // first, given back by a unit that does not commit, and removed unsigned
+    // once expired.
+    let until = now + Duration::minutes(10);
+    assert_eq!(
+        keep_pairs(work.as_mut(), &[live.id], 1, ada.id, now, until).await,
+        Ok(2)
+    );
+    assert_eq!(
+        keep_pairs(work.as_mut(), &[live.id], 1, ada.id, now, until).await,
+        Ok(0),
+        "kept already"
+    );
+    work.commit().await.expect("a commit");
+    let name_pairs = |taken: &DeferredPairs| -> Vec<(Uuid, String, Uuid)> {
+        let pairs = taken.pairs.iter();
+        pairs
+            .map(|pair| (pair.session, pair.client.client_id.clone(), pair.person))
+            .collect()
+    };
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let first = work.take_deferred_pairs(1, now).await.expect("the pairs");
+    assert_eq!(name_pairs(&first), [(live.id, "asking".to_owned(), ada.id)]);
+    let then = work.take_deferred_pairs(10, now).await.expect("the pairs");
+    assert_eq!(
+        name_pairs(&then),
+        [(live.id, "itself".to_owned(), ada.id)],
+        "taken once"
+    );
+    assert_eq!(then.pairs[0].client, posted_to("itself", true));
+    assert_eq!((first.dropped, then.dropped), (0, 0));
+    drop(work);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let again = work.take_deferred_pairs(10, now).await.expect("the pairs");
+    assert_eq!(again.pairs.len(), 2, "given back");
+    drop(work);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let gone = work
+        .take_deferred_pairs(10, until)
+        .await
+        .expect("the pairs");
+    assert_eq!((gone.pairs.len(), gone.dropped), (0, 2), "expired");
+    work.commit().await.expect("a commit");
+
+    // One an administrator made is told first, served after though it was.
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for (client_id, at) in [("itself", now - Duration::seconds(10)), ("told", now)] {
+        assert_eq!(
+            work.record_served_client(third.id, client_id, at).await,
+            Ok(ServedRecord::Written)
+        );
+    }
+    let listed = work.list_served_clients(&[third.id], 0, 10, None).await;
+    let order: Vec<String> = listed
+        .expect("a list")
+        .to_tell
+        .into_iter()
+        .map(|(_, client)| client.client_id)
+        .collect();
+    assert_eq!(order, ["told", "itself"]);
+
+    // Of two sessions, the first serves two clients that registered
+    // themselves, the second one an administrator made, served last: the
+    // first told of them all is it, then the first of the others.
+    for (session, client_id, at) in [
+        (apart[0].id, "itself", now),
+        (apart[0].id, "itself-too", now),
+        (apart[1].id, "told", later),
+    ] {
+        assert_eq!(
+            work.record_served_client(session, client_id, at).await,
+            Ok(ServedRecord::Written)
+        );
+    }
+    let listed = work
+        .list_served_clients(&[apart[0].id, apart[1].id], 0, 2, None)
+        .await;
+    let listed = listed.expect("a list");
+    let told_first: Vec<(usize, &str)> = listed
+        .to_tell
+        .iter()
+        .map(|(at, client)| (*at, client.client_id.as_str()))
+        .collect();
+    assert_eq!(
+        told_first,
+        [(1, "told"), (0, "itself")],
+        "one order over all"
+    );
+    assert_eq!((listed.addressed, listed.to_tell_count), (3, 3));
+    work.commit().await.expect("a commit");
+
+    // Each of two sessions served one that registered itself and one an
+    // administrator made: the pairs kept are taken in the order they would
+    // have been told, those an administrator made first.
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for (session, client_id) in [(apart[0].id, "told"), (apart[1].id, "itself")] {
+        assert_eq!(
+            work.record_served_client(session, client_id, later).await,
+            Ok(ServedRecord::Written)
+        );
+    }
+    let until = now + Duration::minutes(10);
+    let sessions = [apart[0].id, apart[1].id];
+    let kept = keep_pairs(work.as_mut(), &sessions, 0, ada.id, now, until);
+    assert_eq!(kept.await, Ok(5));
+    let taken = work.take_deferred_pairs(2, now).await.expect("the pairs");
+    let named: Vec<(Uuid, &str)> = taken
+        .pairs
+        .iter()
+        .map(|pair| (pair.session, pair.client.client_id.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [(apart[0].id, "told"), (apart[1].id, "told")],
+        "those an administrator made first"
+    );
+    drop(work);
+
+    // Of the pairs of sessions ended at two instants, those an administrator
+    // made are taken first, then those that ended first.
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let kept = keep_pairs(work.as_mut(), &[third.id], 0, ada.id, later, until).await;
+    assert_eq!(kept, Ok(2));
+    let kept = keep_pairs(work.as_mut(), &[live.id], 0, ada.id, now, until).await;
+    assert_eq!(kept, Ok(3));
+    let mut named: Vec<(Uuid, String)> = Vec::new();
+    for most in [2, 10] {
+        let taken = work
+            .take_deferred_pairs(most, now)
+            .await
+            .expect("the pairs");
+        let pairs = taken.pairs.into_iter();
+        named.extend(pairs.map(|pair| (pair.session, pair.client.client_id)));
+        assert_eq!(
+            named.len(),
+            [2, 5][usize::from(most == 10)],
+            "{most} at most"
+        );
+    }
+    let named: Vec<(Uuid, &str)> = named
+        .iter()
+        .map(|(session, client_id)| (*session, client_id.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (live.id, "asking"),
+            (live.id, "told"),
+            (third.id, "told"),
+            (live.id, "itself"),
+            (third.id, "itself"),
+        ],
+        "those an administrator made, then those ended first"
+    );
+    drop(work);
+
+    // Moved, after the session served it, to another host: it is not told,
+    // and is counted; a session that served it after is told. A pair kept
+    // before it moved is removed unsigned.
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    assert_eq!(
+        keep_pairs(work.as_mut(), &[live.id], 0, ada.id, now, until).await,
+        Ok(3)
+    );
+    work.insert_client_registration("itself", &[7; 32], now)
+        .await
+        .expect("a registration");
+    let itself = work.read_client("itself").await.expect("a read");
+    let itself = itself.expect("the client");
+    let moved_at = Some(later + Duration::seconds(1));
+    assert_eq!(
+        work.write_client_metadata(&itself, None, moved_at).await,
+        Ok(true)
+    );
+    let after = later + Duration::seconds(2);
+    assert_eq!(
+        work.record_served_client(second.id, "itself", after).await,
+        Ok(ServedRecord::Written)
+    );
+    let listed = work
+        .list_served_clients(&[live.id, second.id], 10, 10, None)
+        .await;
+    let listed = listed.expect("a list");
+    assert_eq!(listed.addressed, 5);
+    let told_itself: Vec<usize> = listed
+        .to_tell
+        .iter()
+        .filter(|(_, client)| client.client_id == "itself")
+        .map(|(at, _)| *at)
+        .collect();
+    assert_eq!(told_itself, [1], "of the session that served it after");
+    assert_eq!(listed.to_tell.len(), 4);
+    assert_eq!(
+        work.record_served_client(live.id, "itself", after).await,
+        Ok(ServedRecord::Written),
+        "served again since it moved"
+    );
+    assert_eq!(
+        work.record_served_client(live.id, "itself", after).await,
+        Ok(ServedRecord::AlreadyWritten)
+    );
+    let listed = work
+        .list_served_clients(&[live.id, second.id], 10, 10, None)
+        .await;
+    let told_itself: Vec<usize> = listed
+        .expect("a list")
+        .to_tell
+        .iter()
+        .filter(|(_, client)| client.client_id == "itself")
+        .map(|(at, _)| *at)
+        .collect();
+    assert_eq!(told_itself, [0, 1], "each session that served it since");
+    let taken = work.take_deferred_pairs(10, now).await.expect("the pairs");
+    let named: Vec<&str> = taken
+        .pairs
+        .iter()
+        .map(|pair| pair.client.client_id.as_str())
+        .collect();
+    assert_eq!((named, taken.dropped), (vec!["asking", "told"], 1));
     drop(work);
 
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
@@ -2599,22 +2963,135 @@ pub async fn check_served_clients_contract(app: &App) {
         "a session of another realm is no session here"
     );
     assert_eq!(
-        elsewhere.list_served_clients(live.id, 10).await,
-        Ok(ServedClients::default())
+        elsewhere
+            .list_served_clients(&[live.id], 10, 10, None)
+            .await,
+        Ok(EndingClients {
+            sessions: vec![ServedClients::default()],
+            ..EndingClients::default()
+        })
     );
+}
+
+/// What any storage owes to a sign-in past the most sessions of a person:
+/// of her active browser sessions not yet expired, but the one just opened,
+/// those past the latest by the instant they were opened end, whatever the
+/// order of their identifiers; an offline session, an expired one, one
+/// ended already, and every session of another person stay as they were.
+///
+/// # Panics
+///
+/// Panics when the storage breaks the contract.
+pub async fn check_browser_sessions_past_contract(app: &App) {
+    use time::Duration;
+
+    use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+    use crate::testkit::fixtures::{create_person, create_realm};
+
+    let scope = create_realm(app, "contract-sessions-past").await;
+    let ada = create_person(app, scope, "ada", "correct horse battery").await;
+    let bob = create_person(app, scope, "bob", "correct horse battery").await;
+    let now = app.now();
+    let open = |id: u128, person: Uuid, opened: i64, state, kind| Session {
+        id: Uuid::from_u128(id),
+        person,
+        // An offline session has no cookie.
+        secret_digest: if kind == SessionKind::Offline {
+            Vec::new()
+        } else {
+            vec![4; 32]
+        },
+        state,
+        kind,
+        methods: vec![AuthenticationMethod::Password],
+        authenticated_at: now - Duration::minutes(60 - opened),
+        expires_at: now + Duration::hours(1),
+    };
+    let (active, ended, browser) = (
+        SessionState::Active,
+        SessionState::Ended,
+        SessionKind::Browser,
+    );
+    // The order of the identifiers is not that of the instants they opened.
+    let first = open(50, ada.id, 1, active, browser);
+    let second = open(10, ada.id, 2, active, browser);
+    let third = open(40, ada.id, 3, active, browser);
+    let fourth = open(20, ada.id, 4, active, browser);
+    let latest = open(30, ada.id, 5, active, browser);
+    let offline = open(60, ada.id, 0, active, SessionKind::Offline);
+    let mut expired = open(70, ada.id, 0, active, browser);
+    expired.expires_at = now;
+    let already = open(80, ada.id, 6, ended, browser);
+    let others: Vec<Session> = (0..4)
+        .map(|at| {
+            open(
+                90 + at,
+                bob.id,
+                i64::try_from(at).expect("a minute"),
+                active,
+                browser,
+            )
+        })
+        .collect();
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for session in [
+        &first, &second, &third, &fourth, &latest, &offline, &expired, &already,
+    ]
+    .into_iter()
+    .chain(&others)
+    {
+        work.insert_session(session).await.expect("a session");
+    }
+
+    let mut past = work
+        .end_browser_sessions_past(ada.id, latest.id, 3, now)
+        .await
+        .expect("the sessions past the most");
+    past.sort_unstable();
+
+    let mut oldest = vec![first.id, second.id];
+    oldest.sort_unstable();
+    assert_eq!(past, oldest, "the two that opened first, of hers alone");
+    for (session, live) in [
+        (&first, false),
+        (&second, false),
+        (&third, true),
+        (&fourth, true),
+        (&latest, true),
+        (&offline, true),
+    ]
+    .into_iter()
+    .chain(others.iter().map(|other| (other, true)))
+    {
+        let read = work.read_session(session.id).await.expect("a read");
+        let state = read.map(|read| read.session.state);
+        let wanted = if live { active } else { ended };
+        assert_eq!(state, Some(wanted), "{}", session.id);
+    }
+    let again = work
+        .end_browser_sessions_past(ada.id, latest.id, 3, now)
+        .await;
+    assert_eq!(again, Ok(Vec::new()), "three kept: none more");
+    drop(work);
 }
 
 /// What any storage owes to the sessions of a person a factor ends: every
 /// active one proven by exactly the methods named ends in one go, but the one
 /// kept, and their refresh tokens with them; no other, nor any of another realm.
+/// Each is told with its kind.
 ///
 /// # Panics
 ///
 /// Panics when the storage breaks the contract.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario, read from top to bottom"
+)]
 pub async fn check_ended_sessions_contract(app: &App) {
     use time::Duration;
 
     use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+    use crate::login::store::EndedOrHeld;
     use crate::testkit::fixtures::{create_person, create_realm};
     use crate::tokens::store::RefreshToken;
 
@@ -2634,8 +3111,10 @@ pub async fn check_ended_sessions_contract(app: &App) {
         authenticated_at: now,
         expires_at: now + Duration::hours(1),
     };
-    // Many: no number stops the end.
-    let opened: Vec<Session> = (0..120).map(|_| open(ada.id, &password)).collect();
+    // Many: no number stops the end. One lives offline, for a grant.
+    let mut opened: Vec<Session> = (0..120).map(|_| open(ada.id, &password)).collect();
+    opened[5].kind = SessionKind::Offline;
+    opened[5].secret_digest = Vec::new();
     let kept = open(ada.id, &password);
     let proven = open(
         ada.id,
@@ -2678,19 +3157,25 @@ pub async fn check_ended_sessions_contract(app: &App) {
         elsewhere
             .end_sessions_proven_only_by(ada.id, &password, None)
             .await,
-        Ok(vec![])
+        Ok(EndedOrHeld::default())
     );
     drop(elsewhere);
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    let mut ended = work
+    let found = work
         .end_sessions_proven_only_by(ada.id, &password, Some(kept.id))
         .await
         .expect("an end");
-    ended.sort_unstable();
-    let mut expected: Vec<Uuid> = opened.iter().map(|session| session.id).collect();
-    expected.sort_unstable();
-    assert_eq!(ended, expected);
+    assert!(found.held.is_empty(), "nothing else holds them");
+    let mut ended = found.ended;
+    ended.sort_unstable_by_key(|(session, _)| *session);
+    let mut expected: Vec<(Uuid, SessionKind)> = opened
+        .iter()
+        .map(|session| (session.id, session.kind))
+        .collect();
+    expected.sort_unstable_by_key(|(session, _)| *session);
+    assert_eq!(ended, expected, "each with its kind");
+    let ended: Vec<Uuid> = ended.into_iter().map(|(session, _)| session).collect();
     assert_eq!(
         work.revoke_refresh_tokens_of_sessions(&ended, now).await,
         Ok(3),
@@ -2703,7 +3188,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
     assert_eq!(
         work.end_sessions_proven_only_by(ada.id, &password, Some(kept.id))
             .await,
-        Ok(vec![]),
+        Ok(EndedOrHeld::default()),
         "an ended session is not ended twice"
     );
     for (session, state) in [
@@ -2715,6 +3200,12 @@ pub async fn check_ended_sessions_contract(app: &App) {
         let read = work.read_session(session.id).await.expect("a read");
         assert_eq!(read.map(|read| read.session.state), Some(state));
     }
+    assert_eq!(
+        work.end_sessions(&[opened[7].id, proven.id]).await,
+        Ok(vec![proven.id]),
+        "of those named, the active ones alone"
+    );
+    assert_eq!(work.end_sessions(&[proven.id]).await, Ok(vec![]));
     work.commit().await.expect("a commit");
 }
 
@@ -5025,23 +5516,31 @@ pub async fn check_registration_contract(app: &App) {
         redirect_uris: vec!["https://app.example.org/other".to_owned()],
         post_logout_redirect_uris: vec!["https://app.example.org/bye".to_owned()],
         frontchannel_logout_uri: Some("https://app.example.org/signed-out".to_owned()),
+        backchannel_logout_uri: Some("https://rp.saffui.github.io/moved".to_owned()),
         id_token_signed_response_alg: Some(SignatureAlgorithm::Rs256),
         enabled: false,
         requires_consent: false,
         ..registered.clone()
     };
-    assert_eq!(work.write_client_metadata(&rewritten, None).await, Ok(true));
+    assert_eq!(
+        work.write_client_metadata(&rewritten, None, None).await,
+        Ok(true)
+    );
     let nobody = Client {
         client_id: "nobody".to_owned(),
         ..rewritten.clone()
     };
-    assert_eq!(work.write_client_metadata(&nobody, None).await, Ok(false));
+    assert_eq!(
+        work.write_client_metadata(&nobody, None, None).await,
+        Ok(false)
+    );
     let not_registered = Client {
         client_id: "portal".to_owned(),
         ..rewritten.clone()
     };
     assert_eq!(
-        work.write_client_metadata(&not_registered, None).await,
+        work.write_client_metadata(&not_registered, None, None)
+            .await,
         Ok(false),
         "made by an administrator"
     );
@@ -5057,7 +5556,7 @@ pub async fn check_registration_contract(app: &App) {
     work.commit().await.expect("a commit");
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     assert!(
-        work.write_client_metadata(&registered, Some(&json!({ "keys": [] })))
+        work.write_client_metadata(&registered, Some(&json!({ "keys": [] })), None)
             .await
             .is_err(),
         "a public client holds no keys"
@@ -5093,7 +5592,7 @@ pub async fn check_registration_contract(app: &App) {
         Ok(false)
     );
     assert_eq!(
-        work.write_client_metadata(&rewritten, None).await,
+        work.write_client_metadata(&rewritten, None, None).await,
         Ok(false),
         "its registration ended"
     );

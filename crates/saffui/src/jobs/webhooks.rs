@@ -684,7 +684,7 @@ mod tests {
 
             let caller = Held::until_told();
             start_drawing(&app, &relay, caller, HOUR..=HOUR, draws.clone());
-            wait_until(|| relay.read_looks().len() >= 5).await;
+            wait_until(|| draws.0.load(Ordering::SeqCst) == 1).await;
             wait_a_while().await;
 
             assert_eq!(relay.read_looks().len(), 5, "a hundred thousand");
@@ -843,6 +843,7 @@ mod tests {
                 let relaying = Relaying {
                     mail: actix_rt::spawn(async {}),
                     webhooks,
+                    notices: actix_rt::spawn(async {}),
                 };
                 wait_for_relay(relaying, drain).await;
 

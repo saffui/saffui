@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::session::{AuthenticationMethod, ReadSession, Session};
+use super::session::{AuthenticationMethod, ReadSession, Session, SessionKind};
+use crate::ports::crypto::SignatureAlgorithm;
 use crate::ports::storage::StorageError;
 
 /// What became of a client recorded on a session.
@@ -21,14 +22,77 @@ pub struct ServedClient {
     pub client_id: String,
     /// Where the browser loads it when the session ends, if it registered one.
     pub frontchannel_logout_uri: Option<String>,
+    /// Where it is posted a logout token when the session ends, if it
+    /// registered one.
+    pub backchannel_logout_uri: Option<String>,
+    /// The algorithm of its identity tokens, and so of its logout tokens.
+    /// None: the default of the realm.
+    pub id_token_signed_response_alg: Option<SignatureAlgorithm>,
+    /// It registered itself: its logout tokens go to the public network alone.
+    pub self_registered: bool,
 }
 
 /// The clients a session served, the first of them, and how many there are.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServedClients {
-    /// In the order they were first served, then of their identifiers.
+    /// In the order they were first served, then of their identifiers: a
+    /// client served again since it moved its address counts from then.
     pub first: Vec<ServedClient>,
     pub count: u64,
+}
+
+/// What the end of sessions reads of the clients they served.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndingClients {
+    /// Of each session, in the order they were given.
+    pub sessions: Vec<ServedClients>,
+    /// The first clients to post a logout token, of every session together:
+    /// those an administrator made first, then in the order they were first
+    /// served, of their identifiers and of their sessions. Each comes with
+    /// the place of its session.
+    pub to_tell: Vec<(usize, ServedClient)>,
+    /// How many clients the sessions served have an address, told or not.
+    pub addressed: u64,
+    /// How many of them are to be told, the first ones listed or not.
+    pub to_tell_count: u64,
+    /// How many pairs of a session and a client to tell, past the first ones
+    /// listed, were kept to be told later.
+    pub kept: u64,
+}
+
+/// For whom the pairs past the first told are kept, as ended when, and
+/// until when a node may sign them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keeping {
+    pub person: Uuid,
+    pub ended: OffsetDateTime,
+    pub until: OffsetDateTime,
+}
+
+/// A pair of a session and the client it is to tell, kept past the most a
+/// request writes, with the person whose session it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredPair {
+    pub session: Uuid,
+    pub person: Uuid,
+    pub client: ServedClient,
+}
+
+/// The pairs kept of a realm a node takes, and how many it removed unsigned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeferredPairs {
+    pub pairs: Vec<DeferredPair>,
+    /// Kept past their lifetime, or of a client gone, disabled, without an
+    /// address now, or moved to another host since the session ended.
+    pub dropped: u64,
+}
+
+/// The sessions of a person a factor ended, and those another request held
+/// at that instant, passed over; each with its kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndedOrHeld {
+    pub ended: Vec<(Uuid, SessionKind)>,
+    pub held: Vec<(Uuid, SessionKind)>,
 }
 
 #[async_trait]
@@ -40,24 +104,51 @@ pub trait SessionStore {
     async fn read_session(&mut self, id: Uuid) -> Result<Option<ReadSession>, StorageError>;
 
     /// Ends a session that is still active, and tells whether it did: of two
-    /// endings at once, one ends it. It is kept, ended, until it expires and
-    /// retention removes it: what it did stays explainable until then.
+    /// endings at once, one ends it, the other refused as busy rather than
+    /// waiting for it, as is one while an answer to the session is written.
+    /// A token of the session written meanwhile does not hold it. It is kept,
+    /// ended, until it expires and retention removes it: what it did stays
+    /// explainable until then.
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError>;
 
     /// Ends, in one go, every active session of a person proven by exactly
-    /// `methods`, but `kept`. Returns the identifiers of those it ended.
+    /// `methods`, but `kept`, waiting for none: one another request holds at
+    /// that instant is passed over, and said held, as is one another request
+    /// ended meanwhile. A token of a session written meanwhile does not hold
+    /// it.
     async fn end_sessions_proven_only_by(
         &mut self,
         person: Uuid,
         methods: &[AuthenticationMethod],
         kept: Option<Uuid>,
+    ) -> Result<EndedOrHeld, StorageError>;
+
+    /// Ends those of `sessions` still active, waiting for a request that
+    /// holds one, and returns them: once none answers any more, what holds
+    /// them is done in an instant.
+    async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError>;
+
+    /// Ends the active browser sessions of a person but `opened` past the
+    /// `kept` latest of them all, the oldest first, and returns their
+    /// identifiers: `opened` is always kept, and so is one another request
+    /// holds at that instant, for the next sign-in. It takes first a lock of
+    /// the person held until the commit, or is refused as busy while another
+    /// holds it: two sign-ins at once leave `kept` sessions at most, and
+    /// those held.
+    async fn end_browser_sessions_past(
+        &mut self,
+        person: Uuid,
+        opened: Uuid,
+        kept: u32,
+        now: OffsetDateTime,
     ) -> Result<Vec<Uuid>, StorageError>;
 
     /// Records, once, that `session` served `client_id`, in one statement:
     /// only while the session is active and not expired at `now`, read under
     /// a lock shared until the commit, so that an ending in flight is waited
     /// for and the session read as it committed. The line lives as long as
-    /// its session.
+    /// its session. A line of a client that moved its back-channel address
+    /// since it was written is written again, at `now`.
     async fn record_served_client(
         &mut self,
         session: Uuid,
@@ -65,13 +156,37 @@ pub trait SessionStore {
         now: OffsetDateTime,
     ) -> Result<ServedRecord, StorageError>;
 
-    /// The clients `session` served that exist and are enabled: the first
-    /// `most` of them, and how many there are, in one statement.
+    /// The clients each of `sessions` served that exist and are enabled: the
+    /// first `named` of each, and how many there are, in the order of
+    /// `sessions`; and of them all, the first `told` to post a logout token.
+    /// With `keeping`, every other pair of a session and a client to tell is
+    /// kept, by the same reading: none is told and kept both, nor neither.
+    /// One statement, whatever their number. A client is to be posted a token
+    /// when it has an address, unless it registered itself and moved its
+    /// address to another host after the session served it. A pair kept
+    /// already stays as it is.
     async fn list_served_clients(
         &mut self,
-        session: Uuid,
+        sessions: &[Uuid],
+        named: u32,
+        told: u32,
+        keeping: Option<Keeping>,
+    ) -> Result<EndingClients, StorageError>;
+
+    /// Removes the pairs kept of the realm that live no longer than `now`, a
+    /// thousand at most, those that expire first; then removes the first
+    /// `most` of the others, those of clients an administrator made first,
+    /// then kept longest first, and answers each still to be told with its
+    /// client as it is now: one gone, disabled, without an address, or that
+    /// registered itself and moved its address since the session ended is
+    /// counted with those removed. A unit that does not commit gives them
+    /// back; another that takes them meanwhile waits for it, and finds them
+    /// gone.
+    async fn take_deferred_pairs(
+        &mut self,
         most: u32,
-    ) -> Result<ServedClients, StorageError>;
+        now: OffsetDateTime,
+    ) -> Result<DeferredPairs, StorageError>;
 }
 
 #[async_trait]

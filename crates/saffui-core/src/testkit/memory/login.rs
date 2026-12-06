@@ -4,16 +4,18 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{KeptCode, MemoryUnitOfWork, ServedLine, orient_ordering};
+use super::{KeptCode, KeptPair, MemoryUnitOfWork, ServedLine, orient_ordering};
 use crate::clients::store::ListWindow;
 use crate::directory::Person;
 use crate::directory::email::{EmailChallenge, EmailProof};
 use crate::directory::store::{PersonOrder, PersonStore};
-use crate::login::session::{AuthenticationMethod, ReadSession, Session, SessionState};
+use crate::login::session::{
+    AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
+};
 use crate::login::store::{
-    AuthenticatorStore, KnownBrowser, KnownBrowserStore, SecurityKey, SecurityKeyStore,
-    ServedClient, ServedClients, ServedRecord, SessionStore, ThrottleStore, TotpAuthenticator,
-    TotpUse,
+    AuthenticatorStore, DeferredPair, DeferredPairs, EndedOrHeld, EndingClients, Keeping,
+    KnownBrowser, KnownBrowserStore, SecurityKey, SecurityKeyStore, ServedClient, ServedClients,
+    ServedRecord, SessionStore, ThrottleStore, TotpAuthenticator, TotpUse,
 };
 use crate::oidc::code::{
     AuthorizationCode, CodeStore, PendingAuthorization, PendingKeyProof, ReplayedCode,
@@ -289,9 +291,10 @@ impl SessionStore for MemoryUnitOfWork {
         person: Uuid,
         methods: &[AuthenticationMethod],
         kept: Option<Uuid>,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<EndedOrHeld, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
+        // The double holds no row: none is held.
         let mut ended = Vec::new();
         if let Some(sessions) = self.working.sessions.get_mut(&self.scope.realm().as_uuid()) {
             for session in sessions.iter_mut().filter(|session| {
@@ -299,6 +302,24 @@ impl SessionStore for MemoryUnitOfWork {
                     && session.state == SessionState::Active
                     && session.methods == methods
                     && Some(session.id) != kept
+            }) {
+                session.state = SessionState::Ended;
+                ended.push((session.id, session.kind));
+            }
+        }
+        Ok(EndedOrHeld {
+            ended,
+            held: Vec::new(),
+        })
+    }
+
+    async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let mut ended = Vec::new();
+        if let Some(kept) = self.working.sessions.get_mut(&self.scope.realm().as_uuid()) {
+            for session in kept.iter_mut().filter(|session| {
+                sessions.contains(&session.id) && session.state == SessionState::Active
             }) {
                 session.state = SessionState::Ended;
                 ended.push(session.id);
@@ -324,11 +345,22 @@ impl SessionStore for MemoryUnitOfWork {
         if !live {
             return Ok(ServedRecord::SessionEnded);
         }
+        let moved = self
+            .working
+            .backchannel_moves
+            .get(&(realm, client_id.to_owned()))
+            .copied();
         let lines = self.working.served_clients.entry(realm).or_default();
-        if lines
-            .iter()
-            .any(|line| line.session == session && line.client_id == client_id)
-        {
+        let kept = lines
+            .iter_mut()
+            .find(|line| line.session == session && line.client_id == client_id);
+        if let Some(line) = kept {
+            // As the statement: served again since the client moved, the
+            // line takes the instant of this service.
+            if moved.is_some_and(|moved| line.first_served_at < moved) {
+                line.first_served_at = now;
+                return Ok(ServedRecord::Written);
+            }
             return Ok(ServedRecord::AlreadyWritten);
         }
         lines.push(ServedLine {
@@ -341,43 +373,261 @@ impl SessionStore for MemoryUnitOfWork {
 
     async fn list_served_clients(
         &mut self,
-        session: Uuid,
+        sessions: &[Uuid],
+        named: u32,
+        told: u32,
+        keeping: Option<Keeping>,
+    ) -> Result<EndingClients, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let ranked = self.rank_served(sessions)?;
+        let mut listed = EndingClients::default();
+        for served in ranked.sessions {
+            let count = u64::try_from(served.len()).map_err(|_| StorageError::Failed)?;
+            let first = served
+                .into_iter()
+                .take(usize::try_from(named).unwrap_or(usize::MAX))
+                .collect();
+            listed.sessions.push(ServedClients { first, count });
+        }
+        listed.addressed = ranked.addressed;
+        listed.to_tell_count =
+            u64::try_from(ranked.to_tell.len()).map_err(|_| StorageError::Failed)?;
+        let told = usize::try_from(told).unwrap_or(usize::MAX);
+        let mut to_tell = ranked.to_tell;
+        let past = to_tell.split_off(told.min(to_tell.len()));
+        listed.to_tell = to_tell;
+        // As the statement: the others are kept by the same reading.
+        if let Some(keeping) = keeping {
+            let realm = self.scope.realm().as_uuid();
+            let kept = self.working.deferred_pairs.entry(realm).or_default();
+            for (at, client) in past {
+                let session = sessions[at];
+                if kept
+                    .iter()
+                    .any(|pair| pair.session == session && pair.client_id == client.client_id)
+                {
+                    continue;
+                }
+                kept.push(KeptPair {
+                    session,
+                    client_id: client.client_id,
+                    person: keeping.person,
+                    self_registered: client.self_registered,
+                    ended: keeping.ended,
+                    until: keeping.until,
+                });
+                listed.kept += 1;
+            }
+        }
+        Ok(listed)
+    }
+
+    async fn take_deferred_pairs(
+        &mut self,
         most: u32,
-    ) -> Result<ServedClients, StorageError> {
+        now: OffsetDateTime,
+    ) -> Result<DeferredPairs, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        let clients = self
+            .working
+            .clients
+            .get(&realm)
+            .cloned()
+            .unwrap_or_default();
+        let host_moves = self.working.backchannel_moves.clone();
+        // As the statement: still to be told, by its client as it is now.
+        let find_told = |pair: &KeptPair| {
+            let client = clients.iter().find(|client| {
+                client.client_id == pair.client_id
+                    && client.enabled
+                    && client.backchannel_logout_uri.is_some()
+            })?;
+            let moved_at = host_moves.get(&(realm, pair.client_id.clone()));
+            let moved = client.self_registered && moved_at.is_some_and(|at| *at > pair.ended);
+            (!moved).then(|| client.clone())
+        };
+        let kept = self.working.deferred_pairs.entry(realm).or_default();
+        // Those that expire first, a thousand at most.
+        kept.sort_by_key(|pair| (pair.until, pair.session, pair.client_id.clone()));
+        let expired = kept
+            .iter()
+            .take(MOST_EXPIRED_PAIRS)
+            .take_while(|pair| pair.until <= now)
+            .count();
+        kept.drain(..expired);
+        let mut dropped = u64::try_from(expired).map_err(|_| StorageError::Failed)?;
+        kept.sort_by(|one, other| {
+            (one.self_registered, one.ended, one.session, &one.client_id).cmp(&(
+                other.self_registered,
+                other.ended,
+                other.session,
+                &other.client_id,
+            ))
+        });
+        let mut taken = Vec::new();
+        let mut left = Vec::new();
+        for pair in kept.drain(..) {
+            if taken.len() < usize::try_from(most).unwrap_or(usize::MAX) && pair.until > now {
+                taken.push(pair);
+            } else {
+                left.push(pair);
+            }
+        }
+        *kept = left;
+        let mut pairs = Vec::new();
+        for pair in taken {
+            let Some(client) = find_told(&pair) else {
+                dropped += 1;
+                continue;
+            };
+            pairs.push(DeferredPair {
+                session: pair.session,
+                person: pair.person,
+                client: ServedClient {
+                    client_id: client.client_id,
+                    frontchannel_logout_uri: client.frontchannel_logout_uri,
+                    backchannel_logout_uri: client.backchannel_logout_uri,
+                    id_token_signed_response_alg: client.id_token_signed_response_alg,
+                    self_registered: client.self_registered,
+                },
+            });
+        }
+        Ok(DeferredPairs { pairs, dropped })
+    }
+
+    async fn end_browser_sessions_past(
+        &mut self,
+        person: Uuid,
+        opened: Uuid,
+        kept: u32,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        let Some(sessions) = self.working.sessions.get_mut(&realm) else {
+            return Ok(Vec::new());
+        };
+        let mut open: Vec<&mut Session> = sessions
+            .iter_mut()
+            .filter(|session| {
+                session.person == person
+                    && session.state == SessionState::Active
+                    && session.kind == SessionKind::Browser
+                    && session.expires_at > now
+                    && session.id != opened
+            })
+            .collect();
+        open.sort_by_key(|session| std::cmp::Reverse((session.authenticated_at, session.id)));
+        let mut ended = Vec::new();
+        let others = usize::try_from(kept.saturating_sub(1)).unwrap_or(usize::MAX);
+        for session in open.into_iter().skip(others) {
+            session.state = SessionState::Ended;
+            ended.push(session.id);
+        }
+        Ok(ended)
+    }
+}
+
+/// How many expired pairs a unit removes at once, as the statement does.
+const MOST_EXPIRED_PAIRS: usize = 1_000;
+
+/// The clients `sessions` served, ranked as the statement ranks them.
+struct Ranked {
+    /// Of each session, in the order they were first served.
+    sessions: Vec<Vec<ServedClient>>,
+    /// Those to tell, of every session, in the order they are told.
+    to_tell: Vec<(usize, ServedClient)>,
+    addressed: u64,
+}
+
+impl MemoryUnitOfWork {
+    fn rank_served(&self, sessions: &[Uuid]) -> Result<Ranked, StorageError> {
         let realm = self.scope.realm().as_uuid();
         let clients = self
             .working
             .clients
             .get(&realm)
             .map_or(&[][..], Vec::as_slice);
-        let mut served: Vec<(OffsetDateTime, ServedClient)> = self
-            .working
-            .served_clients
-            .get(&realm)
-            .into_iter()
-            .flatten()
-            .filter(|line| line.session == session)
-            .filter_map(|line| {
-                clients
+        let moved = |client_id: &str| {
+            let key = (realm, client_id.to_owned());
+            self.working.backchannel_moves.get(&key).copied()
+        };
+        let mut ranked = Ranked {
+            sessions: Vec::new(),
+            to_tell: Vec::new(),
+            addressed: 0,
+        };
+        // Of every session: the client, when it was first served, whether it
+        // is to be told, and the place of its session.
+        let mut all: Vec<(OffsetDateTime, ServedClient, bool, usize)> = Vec::new();
+        for (at, session) in sessions.iter().enumerate() {
+            let mut served: Vec<(OffsetDateTime, ServedClient, bool, usize)> = self
+                .working
+                .served_clients
+                .get(&realm)
+                .into_iter()
+                .flatten()
+                .filter(|line| line.session == *session)
+                .filter_map(|line| {
+                    clients
+                        .iter()
+                        .find(|client| client.client_id == line.client_id && client.enabled)
+                        .map(|client| {
+                            let served = ServedClient {
+                                client_id: client.client_id.clone(),
+                                frontchannel_logout_uri: client.frontchannel_logout_uri.clone(),
+                                backchannel_logout_uri: client.backchannel_logout_uri.clone(),
+                                id_token_signed_response_alg: client.id_token_signed_response_alg,
+                                self_registered: client.self_registered,
+                            };
+                            let silenced = client.self_registered
+                                && moved(&client.client_id)
+                                    .is_some_and(|moved| moved > line.first_served_at);
+                            let to_tell = client.backchannel_logout_uri.is_some() && !silenced;
+                            (line.first_served_at, served, to_tell, at)
+                        })
+                })
+                .collect();
+            served.sort_by(|one, other| {
+                (one.0, &one.1.client_id).cmp(&(other.0, &other.1.client_id))
+            });
+            ranked.sessions.push(
+                served
                     .iter()
-                    .find(|client| client.client_id == line.client_id && client.enabled)
-                    .map(|client| {
-                        let served = ServedClient {
-                            client_id: client.client_id.clone(),
-                            frontchannel_logout_uri: client.frontchannel_logout_uri.clone(),
-                        };
-                        (line.first_served_at, served)
-                    })
-            })
-            .collect();
-        served.sort_by(|one, other| (one.0, &one.1.client_id).cmp(&(other.0, &other.1.client_id)));
-        let count = u64::try_from(served.len()).map_err(|_| StorageError::Failed)?;
-        let first = served
+                    .map(|(_, client, _, _)| client.clone())
+                    .collect(),
+            );
+            all.extend(served);
+        }
+        let addressed = all
+            .iter()
+            .filter(|(_, client, _, _)| client.backchannel_logout_uri.is_some())
+            .count();
+        ranked.addressed = u64::try_from(addressed).map_err(|_| StorageError::Failed)?;
+        let mut to_tell: Vec<_> = all
             .into_iter()
-            .take(usize::try_from(most).unwrap_or(usize::MAX))
-            .map(|(_, client)| client)
+            .filter(|(_, _, to_tell, _)| *to_tell)
             .collect();
-        Ok(ServedClients { first, count })
+        to_tell.sort_by(|one, other| {
+            let key = |told: &(OffsetDateTime, ServedClient, bool, usize)| {
+                (
+                    told.1.self_registered,
+                    told.0,
+                    told.1.client_id.clone(),
+                    sessions[told.3],
+                )
+            };
+            key(one).cmp(&key(other))
+        });
+        ranked.to_tell = to_tell
+            .into_iter()
+            .map(|(_, client, _, at)| (at, client))
+            .collect();
+        Ok(ranked)
     }
 }
 

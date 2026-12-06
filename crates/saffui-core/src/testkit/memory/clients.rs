@@ -191,6 +191,7 @@ impl MemoryUnitOfWork {
         &mut self,
         client: &Client,
         jwks: Option<&serde_json::Value>,
+        moved_at: Option<OffsetDateTime>,
     ) -> Result<bool, StorageError> {
         self.refuse_in_snapshot()?;
         let key = (self.scope.realm().as_uuid(), client.client_id.clone());
@@ -215,6 +216,7 @@ impl MemoryUnitOfWork {
             redirect_uris: client.redirect_uris.clone(),
             post_logout_redirect_uris: client.post_logout_redirect_uris.clone(),
             frontchannel_logout_uri: client.frontchannel_logout_uri.clone(),
+            backchannel_logout_uri: client.backchannel_logout_uri.clone(),
             id_token_signed_response_alg: client.id_token_signed_response_alg,
             auth_signing_alg: client.auth_signing_alg,
             ..known
@@ -233,6 +235,9 @@ impl MemoryUnitOfWork {
         }
         if let Some(kept) = self.find_client(&client.client_id) {
             *kept = rewritten;
+        }
+        if let Some(moved_at) = moved_at {
+            self.working.backchannel_moves.insert(key.clone(), moved_at);
         }
         self.working.client_proofs.insert(key, proof);
         Ok(true)
@@ -399,8 +404,9 @@ impl ClientStore for MemoryUnitOfWork {
         &mut self,
         client: &Client,
         jwks: Option<&serde_json::Value>,
+        moved_at: Option<OffsetDateTime>,
     ) -> Result<bool, StorageError> {
-        let outcome = self.rewrite_metadata(client, jwks);
+        let outcome = self.rewrite_metadata(client, jwks, moved_at);
         self.record_refusal(outcome)
     }
 

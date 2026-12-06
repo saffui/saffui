@@ -246,6 +246,10 @@ pub struct ClientView {
     /// Where a browser loads it in a frame when a session it served ends.
     #[cfg_attr(feature = "openapi", schema(required))]
     pub frontchannel_logout_uri: Option<String>,
+    /// Where this server posts it a logout token when a session it served
+    /// ends.
+    #[cfg_attr(feature = "openapi", schema(required))]
+    pub backchannel_logout_uri: Option<String>,
     /// What it may ask the authorization endpoint to hand back.
     pub response_types: Vec<String>,
     /// Whether each person is asked before it gets a code in their name.
@@ -304,6 +308,12 @@ pub struct NewClient {
     /// with `iss` and `sid` added: on the origin of one of its redirect URIs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontchannel_logout_uri: Option<String>,
+    /// Where this server posts it a logout token when a session it served
+    /// ends: an `https` URL without a fragment nor credentials, that leads
+    /// where the deployment calls and never to its public origin. An administrator who
+    /// names one takes `egress:write`; no secret goes in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backchannel_logout_uri: Option<String>,
     /// What it may ask the authorization endpoint to hand back, each named
     /// once. Empty: a code alone. One with `token` puts an access token in
     /// an address the browser holds: it is named here or nowhere.
@@ -1041,6 +1051,7 @@ mod tests {
                 redirect_uris: Vec::new(),
                 post_logout_redirect_uris: Vec::new(),
                 frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
                 response_types: vec!["code".to_owned()],
                 consent: false,
                 scopes: Vec::new(),

@@ -4,6 +4,7 @@
 //! no connection of the database waits on the network. Beside them, the
 //! webhooks of a realm, which its administrators keep.
 
+pub mod backchannel;
 pub mod outbox;
 pub mod relay;
 pub mod store;
@@ -39,11 +40,46 @@ pub struct MailContent {
     pub text: String,
 }
 
+/// What sends a message of the outbox. A relay takes the rows of the
+/// channels it knows, and no other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// Handed to the mail relay of the deployment.
+    Email,
+    /// Posted to a client, from server to server, when a session it served
+    /// ended.
+    BackchannelLogout,
+}
+
+impl Channel {
+    /// The name the outbox writes it by.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::BackchannelLogout => "backchannel-logout",
+        }
+    }
+}
+
 /// A message as it is written in the outbox: due at once, and of no use once
 /// it lived that long. The instants are the storage's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxMessage {
     pub id: Uuid,
+    pub channel: Channel,
+    /// The client a logout notice is for, named in the clear: the senders
+    /// take the notices of clients by it. None for a mail.
+    pub recipient: Option<NoticeRecipient>,
     pub sealed_content: Vec<u8>,
     pub lifetime: Duration,
+}
+
+/// The client a logout notice is for, as its row names it in the clear.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeRecipient {
+    pub client_id: String,
+    /// It registered itself: no sender takes it before one an administrator
+    /// made, and the quick one never.
+    pub self_registered: bool,
 }

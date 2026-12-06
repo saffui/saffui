@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use saffui_core::ports::delivery::{CallFailure, WebhookAnswer, WebhookCaller, WebhookRequest};
 use saffui_core::ports::transport::SecureStream;
+use saffui_core::secret::Secret;
 use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::http::header::{CONNECTION, RETRY_AFTER};
@@ -46,10 +47,11 @@ pub struct HttpsCaller {
 }
 
 impl HttpsCaller {
+    /// A caller that goes out by `egress`, which others may share.
     #[must_use]
-    pub fn new(egress: Egress) -> Self {
+    pub fn new(egress: Arc<Egress>) -> Self {
         Self {
-            egress: Arc::new(egress),
+            egress,
             patience: CALL_PATIENCE,
         }
     }
@@ -72,28 +74,52 @@ impl WebhookCaller for HttpsCaller {
     }
 
     async fn post_webhook(&self, request: WebhookRequest) -> Result<WebhookAnswer, CallFailure> {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let waiting = Waiting(Arc::clone(&dropped));
-        // Counted from here: a thread that is waited for is a part of it.
-        let deadline = Instant::now() + self.patience;
         let egress = Arc::clone(&self.egress);
-        let posted = tokio::task::spawn_blocking(move || {
-            post_request(&egress, &request, &Waits { deadline, dropped })
+        call_on_a_thread(self.patience, move |waits| {
+            post_request(
+                &egress,
+                &request.url,
+                &request.headers,
+                &request.body,
+                waits,
+                false,
+                None,
+            )
         })
-        .await;
-        drop(waiting);
-        posted.unwrap_or(Err(CallFailure::Abandoned))
+        .await
     }
 }
 
-fn post_request(
+/// Runs a call on a blocking thread, each of its waits bounded `patience`
+/// from now: a thread that is waited for is a part of it. The thread is told
+/// once nobody waits for it any more.
+pub(crate) async fn call_on_a_thread<T: Send + 'static>(
+    patience: Duration,
+    call: impl FnOnce(&Waits) -> Result<T, CallFailure> + Send + 'static,
+) -> Result<T, CallFailure> {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let waiting = Waiting(Arc::clone(&dropped));
+    let deadline = Instant::now() + patience;
+    let called = tokio::task::spawn_blocking(move || call(&Waits { deadline, dropped })).await;
+    drop(waiting);
+    called.unwrap_or(Err(CallFailure::Abandoned))
+}
+
+/// Posts `headers` and `body` to where `url` leads, once it is judged, on
+/// the public network alone when `public_only` says so, its name asked as
+/// one of `crowd`, and the other end proved who it is.
+pub(crate) fn post_request(
     egress: &Egress,
-    request: &WebhookRequest,
+    url: &Secret,
+    headers: &[(&'static str, String)],
+    body: &[u8],
     waits: &Waits,
+    public_only: bool,
+    crowd: Option<u128>,
 ) -> Result<WebhookAnswer, CallFailure> {
-    let url = std::str::from_utf8(request.url.expose()).map_err(|_| CallFailure::Unreadable)?;
-    let (stream, address) = egress.open(url, waits)?;
-    exchange(stream, address, url, request, waits).map_err(|error| judge_error(&error))
+    let url = std::str::from_utf8(url.expose()).map_err(|_| CallFailure::Unreadable)?;
+    let (stream, address) = egress.open(url, waits, public_only, crowd)?;
+    exchange(stream, address, url, headers, body, waits).map_err(|error| judge_error(&error))
 }
 
 /// Sends a request over a link that is ready, and reads the head of its answer.
@@ -101,7 +127,8 @@ fn exchange(
     stream: Box<dyn SecureStream>,
     address: SocketAddr,
     url: &str,
-    request: &WebhookRequest,
+    headers: &[(&'static str, String)],
+    body: &[u8],
     waits: &Waits,
 ) -> Result<WebhookAnswer, Error> {
     let transport = SecuredTransport {
@@ -128,10 +155,10 @@ fn exchange(
     let ready = ReadyTransport(Mutex::new(Some(transport)));
     let agent = Agent::with_parts(config, ready, JudgedAddress(address));
     let mut post = agent.post(url).header(CONNECTION, "close");
-    for (name, value) in &request.headers {
+    for (name, value) in headers {
         post = post.header(*name, value);
     }
-    let answer = post.send(&request.body[..])?;
+    let answer = post.send(body)?;
     let headers = answer.headers();
     if headers.len() > MOST_HEADERS {
         return Err(Error::LargeResponseHeader(headers.len(), MOST_HEADERS));
@@ -277,7 +304,7 @@ mod tests {
         let egress = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
         HttpsCaller {
             patience,
-            ..HttpsCaller::new(egress)
+            ..HttpsCaller::new(Arc::new(egress))
         }
     }
 
@@ -722,7 +749,7 @@ mod tests {
         };
         let lookup = |_: &str, _| Ok(Vec::new());
         let egress = Egress::for_a_test(&[], lookup, transports, judge_address);
-        let caller = HttpsCaller::new(egress);
+        let caller = HttpsCaller::new(Arc::new(egress));
         assert_eq!(caller.budget(), Duration::from_secs(15));
         assert_eq!(caller.budget(), CALL_PATIENCE);
     }

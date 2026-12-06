@@ -18,7 +18,8 @@ use crate::fitness::{WorkRights, read_fitness};
 
 /// What the relay takes: the rows of the outbox and the deliveries of the
 /// webhooks, what a claim and a settlement change of them, the data keys that
-/// open both, and, of every realm, the events a webhook is sent.
+/// open both, of every realm, the events a webhook is sent, and which realms
+/// keep pairs of a session and its client to be signed later.
 const RELAY_RIGHTS: WorkRights = WorkRights {
     tables: &[
         ("outbox_messages", "SELECT"),
@@ -55,13 +56,15 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
         ("realms", "realm_id", "SELECT"),
         ("realms", "name", "SELECT"),
         ("realms", "enabled", "SELECT"),
+        ("backchannel_deferred", "tenant_id", "SELECT"),
+        ("backchannel_deferred", "realm_id", "SELECT"),
     ],
 };
 
 /// As the rule of the table, which a hand in the database may lift: a larger
 /// one is none, told by its length alone and never unfolded, and the key
 /// before it is read.
-const WRAPPED_KEY_MAX_BYTES: i32 = 1_024;
+pub(crate) const WRAPPED_KEY_MAX_BYTES: i32 = 1_024;
 
 const READ_DATA_KEY: &str = "
     SELECT generation, wrapped FROM public.realm_data_keys

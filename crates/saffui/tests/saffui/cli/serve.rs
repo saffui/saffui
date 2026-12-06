@@ -166,7 +166,7 @@ fn tell_whole_run(data: SocketAddr, ops: SocketAddr, signal: &str) -> [String; 6
         // These nodes are told neither to purge nor to relay, and no relay
         // of mail is named to them: they say what that costs.
         "WARN saffui::cli::serve: SAFFUI_RETENTION is off: expired rows are not purged".to_owned(),
-        "WARN saffui::cli::serve: SAFFUI_RELAY is off: this node sends nothing of the outbox, and nothing to webhooks"
+        "WARN saffui::cli::serve: SAFFUI_RELAY is off: this node sends nothing of the outbox, no logout token, and nothing to webhooks"
             .to_owned(),
         "INFO saffui::cli::serve: SAFFUI_SMTP_URL is not set: no mail is sent, and what needs one is refused"
             .to_owned(),

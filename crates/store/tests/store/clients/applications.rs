@@ -82,6 +82,7 @@ async fn an_application_with_a_capability_a_service_without_a_secret_and_a_flow_
         response_types: vec![ResponseType::Code],
         post_logout_redirect_uris: vec!["https://app.example.org/goodbye".to_owned()],
         frontchannel_logout_uri: None,
+        backchannel_logout_uri: None,
         requires_consent: true,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),
@@ -142,6 +143,7 @@ async fn an_application_with_a_capability_a_service_without_a_secret_and_a_flow_
             redirect_uris: Vec::new(),
             post_logout_redirect_uris: Vec::new(),
             frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
             ..application.clone()
         },
         // A client registered by anyone is handed back a code alone.
@@ -166,7 +168,7 @@ async fn an_application_with_a_capability_a_service_without_a_secret_and_a_flow_
 /// Only an application that signs people in is loaded in a frame when a
 /// session ends: a service has no session to be told of.
 #[tokio::test]
-async fn a_service_is_given_no_address_to_be_loaded_at_whatever_writes_it() {
+async fn a_service_is_given_no_address_to_be_loaded_or_posted_at_whatever_writes_it() {
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;
     let service = Client {
@@ -181,6 +183,7 @@ async fn a_service_is_given_no_address_to_be_loaded_at_whatever_writes_it() {
         response_types: vec![ResponseType::Code],
         post_logout_redirect_uris: Vec::new(),
         frontchannel_logout_uri: None,
+        backchannel_logout_uri: None,
         requires_consent: false,
         scopes: vec!["invoices:read".to_owned()],
         capabilities: Vec::new(),
@@ -208,11 +211,22 @@ async fn a_service_is_given_no_address_to_be_loaded_at_whatever_writes_it() {
     assert_eq!(
         insert(Client {
             frontchannel_logout_uri: Some("https://billing.example.org/out".to_owned()),
+            backchannel_logout_uri: None,
             ..service.clone()
         })
         .await,
         Err(StorageError::Failed),
         "a service with an address to be loaded at"
+    );
+    assert_eq!(
+        insert(Client {
+            frontchannel_logout_uri: None,
+            backchannel_logout_uri: Some("https://billing.saffui.github.io/out".to_owned()),
+            ..service.clone()
+        })
+        .await,
+        Err(StorageError::Failed),
+        "a service with an address to be posted at"
     );
     assert_eq!(insert(service).await, Ok(()), "the same service without");
 }
@@ -233,6 +247,7 @@ async fn a_client_is_handed_back_six_known_types_at_most_whatever_writes_it() {
         response_types: vec![ResponseType::Code],
         post_logout_redirect_uris: Vec::new(),
         frontchannel_logout_uri: None,
+        backchannel_logout_uri: None,
         requires_consent: false,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),
@@ -353,6 +368,7 @@ async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_
         response_types: vec![ResponseType::Code],
         post_logout_redirect_uris: Vec::new(),
         frontchannel_logout_uri: None,
+        backchannel_logout_uri: None,
         requires_consent: false,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),

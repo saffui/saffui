@@ -5,6 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pgcore::connect::ConnectionPlan;
 use pgcore::probe::describe_driver_error;
+use saffui_core::events::Channel;
 use saffui_core::events::relay::{
     Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement,
 };
@@ -18,7 +19,7 @@ use crate::relay_link::{RelayLink, report_failure};
 
 /// What the outbox calls a message by mail. A relay takes the rows of the
 /// channels it knows and no other: one written by a later node waits for it.
-pub(crate) const MAIL_CHANNEL: &str = "email";
+pub(crate) const MAIL_CHANNEL: &str = Channel::Email.name();
 
 /// Takes the row due longest that nobody holds, of no realm of `$4`. The
 /// rows another node is taking are passed over, not waited for, and one it
@@ -47,7 +48,7 @@ const CLAIM_MESSAGE: &str = "
               message.attempts, message.created_at";
 
 /// Each settles a row as long as it is held under the token of the claim.
-const REMOVE_MESSAGE: &str = "
+pub(crate) const REMOVE_MESSAGE: &str = "
     DELETE FROM public.outbox_messages
     WHERE tenant_id = $1 AND realm_id = $2 AND message_id = $3 AND claim_token = $4
     RETURNING 1";
@@ -72,13 +73,14 @@ const DELAY_MESSAGE: &str = "
     SELECT EXISTS (SELECT 1 FROM delayed), EXISTS (SELECT 1 FROM removed)";
 
 /// Due at once, and behind what already was.
-const RETURN_MESSAGE: &str = "
+pub(crate) const RETURN_MESSAGE: &str = "
     UPDATE public.outbox_messages
     SET next_attempt_at = now(), claimed_until = NULL, claim_token = NULL,
         attempts = GREATEST(attempts, 1) - 1
     WHERE tenant_id = $1 AND realm_id = $2 AND message_id = $3 AND claim_token = $4
     RETURNING 1";
 
+/// What expired of a channel and nobody holds, `$1` at most.
 const REMOVE_EXPIRED: &str = "
     WITH expired AS MATERIALIZED (
         SELECT tenant_id, realm_id, message_id FROM public.outbox_messages
@@ -118,25 +120,28 @@ impl PgRelay {
     pub async fn verify_role(&self) -> Result<(), StorageError> {
         self.link.verify_role().await
     }
+}
 
-    /// Runs a statement that settles one row, and tells whether it did.
-    async fn settle_row(
-        &self,
-        statement: &str,
-        values: &[&(dyn ToSql + Sync)],
-    ) -> Result<Settled, StorageError> {
-        let settled = self.link.read_rows(statement, values).await?;
-        Ok(if settled.is_empty() {
-            Settled::ClaimLost
-        } else {
-            Settled::Written
-        })
-    }
+/// Runs a statement that settles one row, and tells whether it did.
+pub(crate) async fn settle_row(
+    link: &RelayLink,
+    statement: &str,
+    values: &[&(dyn ToSql + Sync)],
+) -> Result<Settled, StorageError> {
+    let settled = link.read_rows(statement, values).await?;
+    Ok(if settled.is_empty() {
+        Settled::ClaimLost
+    } else {
+        Settled::Written
+    })
 }
 
 /// Reads the row a claim took. Every column is read as what it may hold, not
 /// as what it should.
-fn decode_claimed(row: &Row, token: Uuid) -> Result<ClaimedMessage, tokio_postgres::Error> {
+pub(crate) fn decode_claimed(
+    row: &Row,
+    token: Uuid,
+) -> Result<ClaimedMessage, tokio_postgres::Error> {
     let attempts: i32 = row.try_get(4)?;
     Ok(ClaimedMessage {
         tenant: row.try_get(0)?,
@@ -185,8 +190,7 @@ impl Relay for PgRelay {
         let (tenant, realm, id, token) = (claimed.tenant, claimed.realm, claimed.id, claimed.token);
         match settlement {
             Settlement::Removed => {
-                self.settle_row(REMOVE_MESSAGE, &[&tenant, &realm, &id, &token])
-                    .await
+                settle_row(&self.link, REMOVE_MESSAGE, &[&tenant, &realm, &id, &token]).await
             }
             Settlement::Delayed { wait } => {
                 let wait = wait.as_seconds_f64();
@@ -206,8 +210,7 @@ impl Relay for PgRelay {
                 })
             }
             Settlement::Returned => {
-                self.settle_row(RETURN_MESSAGE, &[&tenant, &realm, &id, &token])
-                    .await
+                settle_row(&self.link, RETURN_MESSAGE, &[&tenant, &realm, &id, &token]).await
             }
         }
     }
@@ -250,6 +253,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::{CLAIM_MESSAGE, DELAY_MESSAGE, MAIL_CHANNEL, REMOVE_EXPIRED};
+    use crate::notice_relay::{
+        CLAIM_NOTICE, CLAIM_NOTICE_BY_AGE, DELAY_NOTICE, NOTICE_CHANNEL, REMOVE_UNCLAIMABLE,
+    };
+    use crate::relay_link::WRAPPED_KEY_MAX_BYTES;
 
     /// An outbox of ten thousand messages due a second ago, that expire over
     /// the ten minutes to come, with the statistics of `known`: one whose
@@ -326,39 +333,108 @@ mod tests {
             let (held_for, most, wait) = (180_f64, 1_000_i64, 300_f64);
             let others: Vec<Uuid> = (100..200).map(Uuid::from_u128).collect();
             let full = vec![Uuid::from_u128(2)];
+            let left = 15_f64;
+            let (none, quick): (Option<Vec<Uuid>>, Option<Vec<&str>>) = (None, None);
+            let (realms, clients) = (Some(vec![Uuid::from_u128(2)]), Some(vec!["quick"]));
+            let (among, none_of) = (true, false);
+            let crowded = vec![Uuid::from_u128(2)];
             for passed_over in [Vec::new(), full.clone(), [full, others].concat()] {
-                let plan = explain(
-                    &database,
-                    CLAIM_MESSAGE,
-                    &[&held_for, &token, &MAIL_CHANNEL, &passed_over],
-                )
-                .await;
-                let told = plan.join("\n");
+                let mail: [&(dyn ToSql + Sync); 4] =
+                    [&held_for, &token, &MAIL_CHANNEL, &passed_over];
+                let notices: [&(dyn ToSql + Sync); 10] = [
+                    &held_for,
+                    &token,
+                    &NOTICE_CHANNEL,
+                    &passed_over,
+                    &left,
+                    &none,
+                    &quick,
+                    &WRAPPED_KEY_MAX_BYTES,
+                    &none_of,
+                    &crowded,
+                ];
+                let mut named: [&(dyn ToSql + Sync); 10] = [
+                    &held_for,
+                    &token,
+                    &NOTICE_CHANNEL,
+                    &passed_over,
+                    &left,
+                    &realms,
+                    &clients,
+                    &WRAPPED_KEY_MAX_BYTES,
+                    &among,
+                    &crowded,
+                ];
+                let mut not_named = named;
+                not_named[8] = &none_of;
+                let told = explain(&database, CLAIM_MESSAGE, &mail).await.join("\n");
                 let case = format!("{known}, {} passed over: {told}", passed_over.len());
                 assert!(told.contains("outbox_messages_due"), "{case}");
-                let bound = "Index Cond: (next_attempt_at <= now())";
-                assert!(told.contains(bound), "{case}");
+                // Of its own channel alone, however many rows the other holds.
+                let bound = format!(
+                    "Index Cond: ((channel = '{MAIL_CHANNEL}'::text) AND (next_attempt_at <= now()))"
+                );
+                assert!(told.contains(&bound), "{case}");
+                // The notices by their own index, whose rows the mail has none of,
+                // in the order they are claimed.
+                named[8] = &among;
+                for values in [&notices[..], &named[..], &not_named[..]] {
+                    let told = explain(&database, CLAIM_NOTICE, values).await.join("\n");
+                    let case = format!("{known}, {} passed over: {told}", passed_over.len());
+                    assert!(told.contains("outbox_notices_due"), "{case}");
+                    assert!(told.contains("(next_attempt_at <= now())"), "{case}");
+                    for unread in ["outbox_messages_expiry", "Sort", "Seq Scan"] {
+                        assert!(!told.contains(unread), "{case}");
+                    }
+                }
+                // The one due longest, whatever its client, by the index of
+                // the rows due of its channel, which the mail shares.
+                let told = explain(&database, CLAIM_NOTICE_BY_AGE, &notices).await;
+                let told = told.join("\n");
+                let case = format!("{known}, {} passed over: {told}", passed_over.len());
+                let bound = format!(
+                    "Index Cond: ((channel = '{NOTICE_CHANNEL}'::text) AND (next_attempt_at <= now()))"
+                );
+                assert!(told.contains(&bound), "{case}");
+                for unread in ["outbox_notices_due", "Sort", "Seq Scan"] {
+                    assert!(!told.contains(unread), "{case}");
+                }
                 assert!(!told.contains("outbox_messages_expiry"), "{case}");
                 assert!(!told.contains("Sort"), "{case}");
                 assert!(!told.contains("Seq Scan"), "{case}");
             }
 
-            let plan = explain(&database, REMOVE_EXPIRED, &[&most, &MAIL_CHANNEL]).await;
-            let told = plan.join("\n");
-            assert!(told.contains("outbox_messages_expiry"), "{known}: {told}");
-            let bound = "Index Cond: (expires_at <= now())";
-            assert!(told.contains(bound), "{known}: {told}");
+            // By the expiry, of this channel or of all: never by a sort of all
+            // the rows of one channel.
+            for (statement, values, bound) in [
+                (
+                    REMOVE_EXPIRED,
+                    &[&most as &(dyn ToSql + Sync), &MAIL_CHANNEL][..],
+                    "expires_at <= now()",
+                ),
+                (
+                    REMOVE_UNCLAIMABLE,
+                    &[&most as &(dyn ToSql + Sync), &NOTICE_CHANNEL, &left][..],
+                    "expires_at < (now() + ",
+                ),
+            ] {
+                let plan = explain(&database, statement, values).await;
+                let told = plan.join("\n");
+                let bounded = plan
+                    .iter()
+                    .any(|line| line.contains("Index Cond: ") && line.contains(bound));
+                assert!(bounded, "{known}: {told}");
+                assert!(!told.contains("Sort"), "{known}: {told}");
+            }
 
             let (tenant, realm) = (Uuid::from_u128(1), Uuid::from_u128(2));
-            let plan = explain(
-                &database,
-                DELAY_MESSAGE,
-                &[&tenant, &realm, &id, &token, &wait],
-            )
-            .await;
-            let told = plan.join("\n");
-            assert_eq!(told.matches("outbox_messages_pkey").count(), 2, "{told}");
-            assert!(!told.contains("outbox_messages_expiry"), "{known}: {told}");
+            let mail: [&(dyn ToSql + Sync); 5] = [&tenant, &realm, &id, &token, &wait];
+            let notices: [&(dyn ToSql + Sync); 6] = [&tenant, &realm, &id, &token, &wait, &wait];
+            for (statement, values) in [(DELAY_MESSAGE, &mail[..]), (DELAY_NOTICE, &notices[..])] {
+                let told = explain(&database, statement, values).await.join("\n");
+                assert_eq!(told.matches("outbox_messages_pkey").count(), 2, "{told}");
+                assert!(!told.contains("outbox_messages_expiry"), "{known}: {told}");
+            }
         }
     }
 }

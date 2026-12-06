@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::secret::Secret;
+use crate::tenancy::TenantId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a cryptographic operation failed")]
@@ -187,6 +188,46 @@ pub struct GeneratedSigningKey {
 /// not when the caller gives up.
 pub type KeyMakingGuard = Box<dyn Send>;
 
+/// Who asks for sets of tokens to be signed, and until when it waits for
+/// its places: a turn whose deadline has come takes them at once, or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SigningTurn {
+    pub tenant: TenantId,
+    pub deadline: std::time::Instant,
+}
+
+/// The messages one key signs, among the sets of one turn.
+pub struct SigningSet<'a> {
+    pub algorithm: SignatureAlgorithm,
+    pub private_key: &'a Secret,
+    pub messages: Vec<Vec<u8>>,
+}
+
+/// The signatures of the messages of a set, in their order, or the failure
+/// of its key.
+pub type SignedSet = Result<Vec<Vec<u8>>, CryptoFailure>;
+
+/// How many sets of tokens a node signs at once away from the threads that
+/// serve requests, and how many of them one tenant may.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SigningPlaces {
+    pub node: usize,
+    pub tenant: usize,
+}
+
+/// Cuts the places to sign of a node of `cores` whose pool holds `pool`
+/// connections: two at least, one core left to the rest, and a quarter of the
+/// pool at most, since each set signed holds a connection; a tenant half of
+/// them, and one at least, so that another always finds one.
+#[must_use]
+pub fn cut_signing_places(cores: usize, pool: usize) -> SigningPlaces {
+    let node = cores.saturating_sub(1).min(pool / 4).max(2);
+    SigningPlaces {
+        node,
+        tenant: (node / 2).max(1),
+    }
+}
+
 /// Where the keys of a client are checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyCheckLane {
@@ -200,10 +241,14 @@ pub enum KeyCheckLane {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyMakingFailure {
-    /// Every key maker of the node is at work, making or checking keys: the
-    /// request is refused at once, instead of waiting behind other tenants.
+    /// Every key maker of the node is at work, making or checking keys, or
+    /// no place to sign of the node came in time: a request is refused at
+    /// once, instead of waiting behind other tenants.
     #[error("every key maker is at work")]
     Busy,
+    /// The places to sign of its tenant are taken: another tenant may sign.
+    #[error("the places of its tenant are taken")]
+    TenantBusy,
     #[error("the key could not be made")]
     Failed,
 }
@@ -241,6 +286,34 @@ pub trait Signer: Send + Sync {
         private_key: &Secret,
         message: &[u8],
     ) -> Result<Vec<u8>, CryptoFailure>;
+
+    /// Signs the messages of each of `sets`, as [`Signer::sign`] does, away
+    /// from the threads that serve requests: each key read once, every set
+    /// on one place of the share of the tenant of `turn` and one of the node,
+    /// taken once for them all and held until the last signature is made. A
+    /// place is taken at once when the deadline of the turn has come, or
+    /// waited for until it, in the order asked. A set whose key does not sign
+    /// costs itself alone. A signer that signs at once may sign here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KeyMakingFailure::TenantBusy`] when no place of the share
+    /// came in time, [`KeyMakingFailure::Busy`] when no place of the node
+    /// did, and [`KeyMakingFailure::Failed`] when none can be signed.
+    async fn sign_all(
+        &self,
+        sets: Vec<SigningSet<'_>>,
+        turn: SigningTurn,
+    ) -> Result<Vec<SignedSet>, KeyMakingFailure> {
+        let _ = turn;
+        let signed = sets.iter().map(|set| {
+            set.messages
+                .iter()
+                .map(|message| self.sign(set.algorithm, set.private_key, message))
+                .collect()
+        });
+        Ok(signed.collect())
+    }
 
     /// Tells whether this build reads each key of a client for its algorithm,
     /// away from the threads that serve requests, on the lane named. `guard`
@@ -458,4 +531,30 @@ pub trait PasswordHasher: Send + Sync {
         stored: String,
         guard: HashingGuard,
     ) -> Result<bool, PasswordHashingFailure>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SigningPlaces, cut_signing_places};
+
+    #[test]
+    fn a_node_signs_on_two_places_at_least_one_core_left_and_a_quarter_of_its_pool_at_most() {
+        let places = |node, tenant| SigningPlaces { node, tenant };
+        for (cores, pool, cut) in [
+            (1, 20, places(2, 1)),
+            (2, 20, places(2, 1)),
+            (3, 20, places(2, 1)),
+            (4, 20, places(3, 1)),
+            (12, 20, places(5, 2)),
+            (12, 4, places(2, 1)),
+            (12, 40, places(10, 5)),
+            (64, 100, places(25, 12)),
+        ] {
+            assert_eq!(
+                cut_signing_places(cores, pool),
+                cut,
+                "{cores} cores, pool {pool}"
+            );
+        }
+    }
 }

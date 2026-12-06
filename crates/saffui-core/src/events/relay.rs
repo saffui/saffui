@@ -273,19 +273,19 @@ impl Part {
 
 impl Parts {
     /// Counts a message of a realm, and how long it took to send.
-    fn record(&mut self, realm: Uuid, sending: std::time::Duration) {
+    pub(super) fn record(&mut self, realm: Uuid, sending: std::time::Duration) {
         let part = self.0.entry(realm).or_default();
         part.messages += 1;
         part.sending += sending;
     }
 
     /// Spends the part of a realm whose messages this node does not open.
-    fn spend(&mut self, realm: Uuid) {
+    pub(super) fn spend(&mut self, realm: Uuid) {
         self.0.entry(realm).or_default().messages = MOST_MESSAGES_PER_REALM;
     }
 
     /// The realms that had theirs.
-    fn list_spent(&self) -> Vec<Uuid> {
+    pub(super) fn list_spent(&self) -> Vec<Uuid> {
         let spent = self.0.iter().filter(|(_, part)| part.is_spent());
         spent.map(|(realm, _)| *realm).collect()
     }
@@ -564,7 +564,7 @@ mod tests {
     use crate::app::App;
     use crate::error::ErrorCode;
     use crate::events::outbox::enqueue_mail;
-    use crate::events::{MailContent, OutboxMessage};
+    use crate::events::{Channel, MailContent, OutboxMessage};
     use crate::ids::mint_id;
     use crate::ports::crypto::{SealPlace, WrappedDataKey};
     use crate::ports::delivery::{DeliveryFailure, DeliveryStep, Mail, Mailer};
@@ -653,6 +653,8 @@ mod tests {
                 let mut work = self.app.storage.begin(scope).await.expect("a unit");
                 work.insert_outbox_message(&OutboxMessage {
                     id,
+                    channel: Channel::Email,
+                    recipient: None,
                     sealed_content,
                     lifetime: Duration::minutes(10),
                 })

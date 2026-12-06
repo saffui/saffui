@@ -150,7 +150,7 @@ pub async fn read_identity_hint(
 mod tests {
     use serde_json::{Value, json};
 
-    use super::verify_access_token;
+    use super::{read_identity_hint, verify_access_token};
     use crate::app::App;
     use crate::error::ErrorCode;
     use crate::keys::jwks::open_signing_key;
@@ -159,8 +159,13 @@ mod tests {
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::create_realm;
     use crate::testkit::memory::MemoryStorage;
-    use crate::tokens::ACCESS_TOKEN_TYPE;
     use crate::tokens::jws::sign_compact;
+    use crate::tokens::mint::{
+        LogoutSet, LogoutTokenSubject, mint_logout_tokens, open_minting_key,
+    };
+    use crate::tokens::{
+        ACCESS_TOKEN_TYPE, DEFAULT_ALGORITHM, IDENTITY_TOKEN_TYPE, LOGOUT_TOKEN_TYPE,
+    };
 
     const ISSUER: &str = "https://id.example.test/realms/acme";
 
@@ -195,6 +200,88 @@ mod tests {
         complete(verify_access_token(app, work, ISSUER, &token))
             .map(|verified| verified.audiences)
             .map_err(|failure| failure.code)
+    }
+
+    /// A logout token names a client, a session and a person, as a hint does:
+    /// only its type keeps it from being read as one.
+    #[test]
+    fn a_logout_token_is_not_read_as_an_identity_hint() {
+        let (app, _storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+        let key = complete(open_minting_key(&app, work.as_mut(), DEFAULT_ALGORITHM))
+            .expect("the key of the realm");
+        let subject = LogoutTokenSubject {
+            issuer: ISSUER,
+            client_id: "webapp",
+            person: uuid::Uuid::from_u128(7),
+            session: uuid::Uuid::from_u128(9),
+        };
+        let path = crate::tokens::mint::SigningPath::OnTheRequest;
+        let sets = [LogoutSet {
+            key: &key,
+            subjects: vec![subject],
+        }];
+        let minted = complete(mint_logout_tokens(&app, path, &sets));
+        let minted = minted.expect("a token").expect("signed on the request");
+        let minted = minted.into_iter().next().flatten().expect("its set");
+        let token = &minted[0].token;
+
+        let hint = complete(read_identity_hint(&app, work.as_mut(), ISSUER, token));
+        assert_eq!(hint.map_err(|failure| failure.code), Ok(None));
+
+        // The same claims, typed as an identity token, would be read.
+        let (key, private_key) =
+            complete(open_signing_key(&app, work.as_mut(), DEFAULT_ALGORITHM)).expect("a key");
+        let claims = serde_json::json!({
+            "iss": ISSUER, "aud": "webapp", "sub": subject.person.to_string(),
+            "sid": subject.session.to_string(),
+        });
+        let typed = sign_compact(
+            app.signer.as_ref(),
+            &key,
+            &private_key,
+            IDENTITY_TOKEN_TYPE,
+            &claims,
+        )
+        .expect("a token");
+        let read = complete(read_identity_hint(&app, work.as_mut(), ISSUER, &typed));
+        assert!(read.expect("an answer").is_some(), "the type alone tells");
+    }
+
+    /// Every claim an access token carries, under the type of a logout token:
+    /// the type alone keeps it from being taken for one.
+    #[test]
+    fn a_token_typed_for_logout_is_no_access_token_whatever_it_claims() {
+        let (app, _storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+        let (key, private_key) =
+            complete(open_signing_key(&app, work.as_mut(), DEFAULT_ALGORITHM)).expect("a key");
+        let now = app.now().unix_timestamp();
+        let claims = json!({
+            "iss": ISSUER,
+            "sub": "billing",
+            "aud": "billing",
+            "client_id": "billing",
+            "scope": "invoices:read",
+            "iat": now,
+            "exp": now + 300,
+            "jti": "a-token",
+        });
+        let verify_typed = |work: &mut dyn UnitOfWork, token_type: &str| {
+            let signer = app.signer.as_ref();
+            let token = sign_compact(signer, &key, &private_key, token_type, &claims);
+            let token = token.expect("a token");
+            let verified = complete(verify_access_token(&app, work, ISSUER, &token));
+            verified.map(|_| ()).map_err(|failure| failure.code)
+        };
+
+        assert_eq!(
+            verify_typed(work.as_mut(), LOGOUT_TOKEN_TYPE),
+            Err(ErrorCode::TokenInvalid)
+        );
+        assert_eq!(verify_typed(work.as_mut(), ACCESS_TOKEN_TYPE), Ok(()));
     }
 
     #[test]

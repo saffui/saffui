@@ -19,7 +19,7 @@ import stat
 import zipfile
 
 # The most read of a member of an export: five times the largest log of a
-# module in a pass of the nine plans, 206 KiB. A member is read up to
+# module in a pass of nine of the ten plans, 206 KiB. A member is read up to
 # one byte past this, whatever its header says, and parsed once the
 # document before it is gone: this bounds what is read of one member, and
 # so what its parse holds in memory. The suite stores or deflates them,
@@ -27,12 +27,12 @@ import zipfile
 MOST_MEMBER_BYTES = 1024 * 1024
 KNOWN_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
 # The most an export may weigh on disk to be opened: about ten times the
-# largest of a pass of the nine plans, 1.5 MB. A heavier one is unreadable.
+# largest of a pass of nine of the ten plans, 1.5 MB. A heavier one is unreadable.
 MOST_EXPORT_BYTES = 16 * 1024 * 1024
 
 # What the summary says is bounded too, whatever the exports hold: each name
 # cut to a few hundred characters, a few dozen conditions for a module, and
-# the whole to 1 MiB, where a pass of the nine plans writes about 83 KB.
+# the whole to 1 MiB, where a pass of nine of the ten plans writes about 83 KB.
 MOST_NAME_CHARACTERS = 200
 MOST_CONDITIONS_SAID = 50
 MOST_SUMMARY_BYTES = 1024 * 1024

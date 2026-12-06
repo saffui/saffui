@@ -224,6 +224,37 @@ pub(crate) mod authz_policies {
     ];
 }
 
+pub(crate) mod backchannel_deferred {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "backchannel_deferred",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const SESSION_ID: Column = Column("session_id");
+    /// text
+    pub(crate) const CLIENT_ID: Column = Column("client_id");
+    /// uuid
+    pub(crate) const PERSON_ID: Column = Column("person_id");
+    /// boolean
+    pub(crate) const SELF_REGISTERED: Column = Column("self_registered");
+    /// timestamp with time zone
+    pub(crate) const ENDED_AT: Column = Column("ended_at");
+    /// timestamp with time zone
+    pub(crate) const EXPIRES_AT: Column = Column("expires_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[
+        SESSION_ID,
+        CLIENT_ID,
+        PERSON_ID,
+        SELF_REGISTERED,
+        ENDED_AT,
+        EXPIRES_AT,
+    ];
+}
+
 pub(crate) mod client_assertions {
     use super::{Column, ScopeKeys, Table};
 
@@ -356,6 +387,10 @@ pub(crate) mod clients {
     pub(crate) const FRONTCHANNEL_LOGOUT_URI: Column = Column("frontchannel_logout_uri");
     /// boolean
     pub(crate) const REQUIRE_PKCE: Column = Column("require_pkce");
+    /// text, nullable
+    pub(crate) const BACKCHANNEL_LOGOUT_URI: Column = Column("backchannel_logout_uri");
+    /// timestamp with time zone, nullable
+    pub(crate) const BACKCHANNEL_HOST_CHANGED_AT: Column = Column("backchannel_host_changed_at");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -383,6 +418,8 @@ pub(crate) mod clients {
         REQUIRE_SIGNED_REQUEST_OBJECT,
         FRONTCHANNEL_LOGOUT_URI,
         REQUIRE_PKCE,
+        BACKCHANNEL_LOGOUT_URI,
+        BACKCHANNEL_HOST_CHANGED_AT,
     ];
 }
 
@@ -637,6 +674,10 @@ pub(crate) mod outbox_messages {
     pub(crate) const CLAIM_TOKEN: Column = Column("claim_token");
     /// timestamp with time zone
     pub(crate) const CREATED_AT: Column = Column("created_at");
+    /// text, nullable
+    pub(crate) const CLIENT_ID: Column = Column("client_id");
+    /// boolean, nullable
+    pub(crate) const SELF_REGISTERED: Column = Column("self_registered");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -649,6 +690,8 @@ pub(crate) mod outbox_messages {
         CLAIMED_UNTIL,
         CLAIM_TOKEN,
         CREATED_AT,
+        CLIENT_ID,
+        SELF_REGISTERED,
     ];
 }
 
@@ -1201,6 +1244,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (authorization_requests::TABLE, authorization_requests::ALL),
     (authz_definitions::TABLE, authz_definitions::ALL),
     (authz_policies::TABLE, authz_policies::ALL),
+    (backchannel_deferred::TABLE, backchannel_deferred::ALL),
     (client_assertions::TABLE, client_assertions::ALL),
     (client_mappers::TABLE, client_mappers::ALL),
     (client_registrations::TABLE, client_registrations::ALL),

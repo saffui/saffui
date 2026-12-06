@@ -9,6 +9,7 @@ use saffui_core::testkit::contract::deliveries::{
     check_that_no_order_of_two_nodes_loses_or_reorders_an_event,
 };
 use saffui_core::testkit::contract::email::check_email_contract;
+use saffui_core::testkit::contract::notices::check_notices_contract;
 use saffui_core::testkit::contract::outbox::check_outbox_contract;
 use saffui_core::testkit::contract::webhooks::check_webhooks_contract;
 use saffui_core::testkit::contract::{
@@ -36,6 +37,15 @@ async fn postgres_passes_the_outbox_contract() {
     let relay = support::open_relay(&database, RELAY_ROLE);
 
     check_outbox_contract(&app, &relay, &support::AgedOutbox(&database)).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_the_notices_contract() {
+    let (app, database) = support::wire_on_the_clock_of_postgres().await;
+    let relay = support::open_notice_relay(&database, RELAY_ROLE);
+    let mail = support::open_relay(&database, RELAY_ROLE);
+
+    check_notices_contract(&app, &relay, &mail, &support::AgedOutbox(&database)).await;
 }
 
 #[tokio::test]
@@ -124,6 +134,13 @@ async fn postgres_passes_the_persons_contract() {
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
 
     check_persons_contract(&app).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_the_browser_sessions_past_contract() {
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
+
+    saffui_core::testkit::contract::check_browser_sessions_past_contract(&app).await;
 }
 
 #[tokio::test]
@@ -529,14 +546,16 @@ async fn revoking_a_family_writes_a_row_or_two_however_many_rotations_it_had() {
     }
 }
 
-/// Two sign-outs of one session at once: the second waits for the first,
-/// then finds nothing left to end, so that the session is said ended once.
+/// Two sign-outs of one session at once: the second waits for no row the
+/// first holds, and is refused at once, busy; one after the first finds
+/// nothing left to end, so that the session is said ended once.
 #[tokio::test]
-async fn of_two_endings_of_one_session_at_once_one_ends_it() {
+async fn of_two_endings_of_one_session_at_once_one_ends_it_and_the_other_waits_for_none() {
     use std::time::Duration as Wait;
 
     use saffui_core::ids::mint_id;
     use saffui_core::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+    use saffui_core::ports::storage::{StorageError, StorageUnavailable};
     use saffui_core::testkit::fixtures::{create_person, create_realm};
     use time::Duration;
 
@@ -560,18 +579,20 @@ async fn of_two_endings_of_one_session_at_once_one_ends_it() {
 
     let mut first = app.storage.begin(scope).await.expect("a unit of work");
     assert_eq!(first.end_session(session.id).await, Ok(true));
-    let storage = app.storage.clone();
-    let second = tokio::spawn(async move {
-        let mut work = storage.begin(scope).await.expect("a unit of work");
-        let ended = work.end_session(session.id).await;
-        work.commit().await.expect("a commit");
-        ended
-    });
-    tokio::time::sleep(Wait::from_millis(300)).await;
-    assert!(!second.is_finished(), "the second waits for the first");
+    let mut second = app.storage.begin(scope).await.expect("a unit of work");
+    let started = std::time::Instant::now();
+    let refused = second.end_session(session.id).await;
+    let took = started.elapsed();
+    drop(second);
     first.commit().await.expect("a commit");
 
-    assert_eq!(second.await.expect("the second ending"), Ok(false));
+    assert_eq!(
+        refused,
+        Err(StorageError::Unavailable(StorageUnavailable::TimedOut))
+    );
+    assert!(took < Wait::from_millis(200), "{took:?}");
+    let mut third = app.storage.begin(scope).await.expect("a unit of work");
+    assert_eq!(third.end_session(session.id).await, Ok(false));
 }
 
 /// The schema keeps the methods and the kinds this binary names, and no
@@ -1156,10 +1177,10 @@ async fn a_session_answer_that_comes_during_a_withdrawal_waits_for_it_and_signs_
     );
 }
 
-/// A factor set up and an offline token replayed at once. The first ends the
-/// sessions the password alone opened, then their tokens; the second ends the
-/// offline session of its family, then its tokens. Both lock the session
-/// first: neither waits on the other in a circle, and both finish.
+/// A factor set up and an offline token replayed at once, while the offline
+/// session is held. The first passes it over, revokes its tokens and is set
+/// up, then waits to end it; the second finds its family revoked, and is
+/// refused at once. Neither waits on the other in a circle, and both finish.
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "one race, read from top to bottom")]
 async fn a_factor_set_up_and_an_offline_replay_at_once_both_finish() {
@@ -1271,21 +1292,17 @@ async fn a_factor_set_up_and_an_offline_replay_at_once_both_finish() {
     };
     assert!(
         wait_for_waiters(&observer, &enrollment, 1).await,
-        "the setting up of the factor waits on the session"
+        "set up, the factor waits to end the session"
     );
-    let replay = tokio::spawn(refresh(first));
-    assert!(
-        wait_for_waiters(&observer, &replay, 2).await,
-        "the replay waits on the session too, holding no token"
-    );
+    let replayed = refresh(first).await;
     holder.rollback().await.expect("the session let go");
 
-    assert_eq!(enrollment.await.expect("the enrollment"), Ok(()));
     assert_eq!(
-        replay.await.expect("the replay"),
+        replayed,
         Err(OAuthError::InvalidGrant),
-        "refused for what it is, not for a lock"
+        "its family revoked already, refused at once for what it is"
     );
+    assert_eq!(enrollment.await.expect("the enrollment"), Ok(()));
 }
 
 /// Setting up a factor ends the offline session the password alone opened,

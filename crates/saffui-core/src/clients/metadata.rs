@@ -15,7 +15,7 @@ use crate::tenancy::settings::RealmSettings;
 
 /// Known, and not honored. Each asks for a safeguard or a path this realm
 /// does not hold.
-pub const UNHONORED_MEMBERS: [&str; 30] = [
+pub const UNHONORED_MEMBERS: [&str; 28] = [
     // Keys and lists fetched from an address of the client.
     "jwks_uri",
     "sector_identifier_uri",
@@ -50,9 +50,6 @@ pub const UNHONORED_MEMBERS: [&str; 30] = [
     "tls_client_auth_san_uri",
     "tls_client_auth_san_ip",
     "tls_client_auth_san_email",
-    // Sign-outs told to the client by this server, not through the browser.
-    "backchannel_logout_uri",
-    "backchannel_logout_session_required",
 ];
 
 /// What the metadata of a client asks, once read. Its name is the
@@ -65,6 +62,9 @@ pub struct WantedMetadata {
     /// `frontchannel_logout_session_required` is read and kept nowhere: the
     /// frame always carries `iss` and `sid`.
     pub frontchannel_logout_uri: Option<String>,
+    /// `backchannel_logout_session_required` is read and kept nowhere: the
+    /// logout token always carries `sid`.
+    pub backchannel_logout_uri: Option<String>,
     pub method: ClientAuthMethod,
     pub signing: Option<AssertionAlgorithm>,
     /// RS256 when it names none (OpenID Connect Dynamic Client
@@ -219,6 +219,7 @@ pub fn read_client_metadata(document: &Value) -> Result<WantedMetadata, Failure>
     let post_logout_redirect_uris =
         read_texts(members, "post_logout_redirect_uris")?.unwrap_or_default();
     check_flag(members, "frontchannel_logout_session_required")?;
+    check_flag(members, "backchannel_logout_session_required")?;
     // A refresh token comes with a code: asking for both asks nothing more.
     let grants = read_texts(members, "grant_types")?
         .unwrap_or_else(|| vec!["authorization_code".to_owned()]);
@@ -261,6 +262,7 @@ pub fn read_client_metadata(document: &Value) -> Result<WantedMetadata, Failure>
         redirect_uris,
         post_logout_redirect_uris,
         frontchannel_logout_uri: read_text(members, "frontchannel_logout_uri")?.map(str::to_owned),
+        backchannel_logout_uri: read_text(members, "backchannel_logout_uri")?.map(str::to_owned),
         method,
         signing,
         id_token_alg,
@@ -349,49 +351,58 @@ mod tests {
     }
 
     #[test]
-    fn the_address_of_a_frame_is_text_and_whether_it_wants_the_session_a_boolean() {
-        let read_address = |value: Value| {
-            read(&with("frontchannel_logout_uri", value)).map(|read| read.frontchannel_logout_uri)
+    fn the_address_of_a_frame_or_of_a_post_is_text_and_whether_it_wants_the_session_a_boolean() {
+        let read_addresses = |member: &str, value: Value| {
+            read(&with(member, value))
+                .map(|read| (read.frontchannel_logout_uri, read.backchannel_logout_uri))
         };
+        let address = || "https://registered.example.org/out".to_owned();
         assert_eq!(
-            read_address(json!("https://registered.example.org/out")),
-            Ok(Some("https://registered.example.org/out".to_owned()))
+            read_addresses("frontchannel_logout_uri", json!(address())),
+            Ok((Some(address()), None))
         );
-        assert_eq!(read_address(Value::Null), Ok(None), "null is no member");
-        for flag in [json!(true), json!(false), Value::Null] {
+        assert_eq!(
+            read_addresses("backchannel_logout_uri", json!(address())),
+            Ok((None, Some(address())))
+        );
+        for channel in ["frontchannel", "backchannel"] {
+            let (uri, required) = (
+                format!("{channel}_logout_uri"),
+                format!("{channel}_logout_session_required"),
+            );
+            assert_eq!(
+                read_addresses(&uri, Value::Null),
+                Ok((None, None)),
+                "null is no member"
+            );
+            for flag in [json!(true), json!(false), Value::Null] {
+                assert!(read(&with(&required, flag.clone())).is_ok(), "{flag}");
+            }
+            for (member, value) in [
+                (&uri, json!(60)),
+                (&uri, json!(true)),
+                (&uri, json!(["https://registered.example.org/out"])),
+                (&required, json!("yes")),
+                (&required, json!("true")),
+                (&required, json!(60)),
+            ] {
+                let refused = read_client_metadata(&with(member, value.clone()));
+                assert_eq!(
+                    refused.as_ref().map(|_| ()).map_err(|failure| failure.code),
+                    Err(ErrorCode::ClientMetadataInvalid),
+                    "{member}: {value}"
+                );
+                assert_eq!(
+                    refused.err().and_then(|failure| failure.detail).as_deref(),
+                    Some(member.as_str()),
+                    "the refusal names {member}"
+                );
+            }
+            assert!(!UNHONORED_MEMBERS.contains(&uri.as_str()), "{uri}");
             assert!(
-                read(&with("frontchannel_logout_session_required", flag.clone())).is_ok(),
-                "{flag}"
+                !UNHONORED_MEMBERS.contains(&required.as_str()),
+                "{required}"
             );
-        }
-        for (member, value) in [
-            ("frontchannel_logout_uri", json!(60)),
-            ("frontchannel_logout_uri", json!(true)),
-            (
-                "frontchannel_logout_uri",
-                json!(["https://registered.example.org/out"]),
-            ),
-            ("frontchannel_logout_session_required", json!("yes")),
-            ("frontchannel_logout_session_required", json!(60)),
-        ] {
-            let refused = read_client_metadata(&with(member, value.clone()));
-            assert_eq!(
-                refused.as_ref().map(|_| ()).map_err(|failure| failure.code),
-                Err(ErrorCode::ClientMetadataInvalid),
-                "{member}: {value}"
-            );
-            assert_eq!(
-                refused.err().and_then(|failure| failure.detail).as_deref(),
-                Some(member),
-                "the refusal names {member}"
-            );
-        }
-        // Told by this server rather than through the browser: not yet.
-        for member in [
-            "backchannel_logout_uri",
-            "backchannel_logout_session_required",
-        ] {
-            assert!(UNHONORED_MEMBERS.contains(&member), "{member}");
         }
     }
 

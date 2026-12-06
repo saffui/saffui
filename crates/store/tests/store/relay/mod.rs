@@ -31,6 +31,7 @@ use tokio_postgres::Client;
 
 use crate::support::{self, connect};
 
+mod notices;
 mod role;
 mod rows;
 

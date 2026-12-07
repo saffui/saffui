@@ -67,7 +67,8 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The tests take most of ten minutes already: a slower runner, or a build without a cache, runs past it.
+    timeout-minutes: 15
     env:
       # The cluster scripts/dev-postgres.sh starts. A database test without it fails.
       SAFFUI_TEST_PG: host=127.0.0.1 port=55460 user=saffui_owner dbname=postgres

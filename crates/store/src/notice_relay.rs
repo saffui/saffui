@@ -11,7 +11,8 @@ use pgcore::connect::ConnectionPlan;
 use pgcore::probe::describe_driver_error;
 use saffui_core::events::Channel;
 use saffui_core::events::backchannel::{
-    ClaimedNotice, NoticeChoice, NoticeClaim, NoticeClaimed, NoticeRelay,
+    CatchUpClient, CatchUpRoom, ClaimedNotice, DeferringRealm, NoticeChoice, NoticeClaim,
+    NoticeClaimed, NoticeRelay,
 };
 use saffui_core::events::relay::{ClaimedMessage, ExpiredMessage, Settled, Settlement};
 use saffui_core::ports::crypto::WrappedDataKey;
@@ -129,11 +130,28 @@ pub(crate) const REMOVE_UNCLAIMABLE: &str = "
       AND message.message_id = unclaimable.message_id
     RETURNING message.realm_id, message.message_id";
 
-/// The enabled realms that keep pairs to be signed later, `$1` at most, by
-/// their name: the relay reads no more of those pairs than their keys. Each
-/// realm that keeps some is found by one step down the key of the pairs, from
-/// the last one found, whatever it keeps, then read by its own key; a realm
-/// that keeps none costs nothing.
+/// The enabled realms that keep pairs to be signed later, `$1` at most: the
+/// relay reads no more of those pairs than their keys. Each realm that keeps
+/// some is found by one step down the key of the pairs, from the last one
+/// found, whatever it keeps, then read by its own key; a realm that keeps
+/// none costs nothing. Each comes with the tokens the catch-up wrote for its
+/// tenant still in the outbox that take its room of `$2`: those of clients
+/// an administrator made, counted to the first that leaves no room for `$4`
+/// more, and those of clients that registered themselves, `$3` at most, each
+/// counted once a tenant by the index of those tokens: its predicate is
+/// written as the index says it, never as a value bound, which a plan made
+/// for any value would not read by that index. Those of tenants with room
+/// come first, then the first realm of each tenant, then the second, each
+/// rank by name. Of the tenants listed alone, the same rows are read again,
+/// by the same predicate, counted by the tenant, the realm and the client
+/// they name, and joined to each realm by both its keys: a realm named in
+/// that predicate, the plan would read them by the key of the outbox.
+/// Measured over a thousand tenants whose room is full, fifteen clients
+/// each, with the visibility map of the outbox cleared, as a busy outbox
+/// leaves it: some 40 ms in the shared buffers of the database, the counts
+/// by client some 4 ms of it, and some 49 ms once those buffers held other
+/// pages; with each of their tokens delayed three times under a snapshot
+/// held open, every entry of the index read through, some 130 ms.
 pub(crate) const LIST_DEFERRING_REALMS: &str = "
     WITH RECURSIVE keeping AS (
         (SELECT tenant_id, realm_id FROM public.backchannel_deferred
@@ -146,15 +164,70 @@ pub(crate) const LIST_DEFERRING_REALMS: &str = "
             SELECT pair.tenant_id, pair.realm_id FROM public.backchannel_deferred AS pair
             WHERE (pair.tenant_id, pair.realm_id) > (keeping.tenant_id, keeping.realm_id)
             ORDER BY pair.tenant_id, pair.realm_id
-            LIMIT 1) AS next)
-    SELECT realm.name FROM keeping
-    CROSS JOIN LATERAL (
-        SELECT name FROM public.realms AS realm
-        WHERE realm.tenant_id = keeping.tenant_id AND realm.realm_id = keeping.realm_id
-          AND realm.enabled
-        LIMIT 1) AS realm
-    ORDER BY realm.name
-    LIMIT $1";
+            LIMIT 1) AS next),
+    listed AS MATERIALIZED (
+        SELECT realm.name, keeping.tenant_id, keeping.realm_id FROM keeping
+        CROSS JOIN LATERAL (
+            SELECT name FROM public.realms AS realm
+            WHERE realm.tenant_id = keeping.tenant_id AND realm.realm_id = keeping.realm_id
+              AND realm.enabled
+            LIMIT 1) AS realm),
+    unposted AS MATERIALIZED (
+        SELECT tenant.tenant_id,
+               (SELECT count(*) FROM (
+                    SELECT 1 FROM public.outbox_messages AS message
+                    WHERE message.tenant_id = tenant.tenant_id AND message.deferred
+                      AND NOT message.self_registered
+                    LIMIT $2::bigint - $4::bigint + 1) AS held) AS held_admin_made,
+               (SELECT count(*) FROM (
+                    SELECT 1 FROM public.outbox_messages AS message
+                    WHERE message.tenant_id = tenant.tenant_id AND message.deferred
+                      AND message.self_registered
+                    LIMIT $3) AS held) AS held_self_registered
+        FROM (SELECT DISTINCT tenant_id FROM listed) AS tenant),
+    chosen AS MATERIALIZED (
+        SELECT listed.name, listed.tenant_id, listed.realm_id,
+               unposted.held_admin_made + unposted.held_self_registered AS held,
+               unposted.held_self_registered,
+               row_number() OVER (PARTITION BY listed.tenant_id ORDER BY listed.name) AS rank
+        FROM listed
+        JOIN unposted ON unposted.tenant_id = listed.tenant_id
+        ORDER BY unposted.held_admin_made + unposted.held_self_registered > $2 - $4,
+                 row_number() OVER (PARTITION BY listed.tenant_id ORDER BY listed.name),
+                 listed.name
+        LIMIT $1),
+    by_client AS MATERIALIZED (
+        SELECT tenant.tenant_id, counted.realm_id, counted.client_id,
+               bool_or(counted.self_registered) AS self_registered, count(*) AS held
+        FROM (SELECT DISTINCT tenant_id FROM chosen) AS tenant
+        CROSS JOIN LATERAL (
+            (SELECT message.realm_id, message.client_id, message.self_registered
+             FROM public.outbox_messages AS message
+             WHERE message.tenant_id = tenant.tenant_id AND message.deferred
+               AND NOT message.self_registered
+             LIMIT $2::bigint - $4::bigint + 1)
+            UNION ALL
+            (SELECT message.realm_id, message.client_id, message.self_registered
+             FROM public.outbox_messages AS message
+             WHERE message.tenant_id = tenant.tenant_id AND message.deferred
+               AND message.self_registered
+             LIMIT $3)) AS counted
+        GROUP BY tenant.tenant_id, counted.realm_id, counted.client_id),
+    of_realm AS (
+        SELECT by_client.tenant_id, by_client.realm_id,
+               array_agg(by_client.client_id ORDER BY by_client.client_id) AS client_ids,
+               array_agg(by_client.self_registered ORDER BY by_client.client_id)
+                   AS self_registered,
+               array_agg(by_client.held ORDER BY by_client.client_id) AS held
+        FROM by_client
+        GROUP BY by_client.tenant_id, by_client.realm_id)
+    SELECT chosen.name, chosen.tenant_id, chosen.held, chosen.held_self_registered,
+           COALESCE(of_realm.client_ids, '{}'), COALESCE(of_realm.self_registered, '{}'),
+           COALESCE(of_realm.held, '{}')
+    FROM chosen
+    LEFT JOIN of_realm
+      ON of_realm.tenant_id = chosen.tenant_id AND of_realm.realm_id = chosen.realm_id
+    ORDER BY chosen.held > $2 - $4, chosen.rank, chosen.name";
 
 pub struct PgNoticeRelay {
     link: RelayLink,
@@ -233,6 +306,38 @@ fn decode_notice(row: &Row, token: Uuid) -> Result<ClaimedNotice, tokio_postgres
         message: decode_claimed(row, token)?,
         client_id: row.try_get(6)?,
         data_key,
+    })
+}
+
+/// Reads a realm a round lists. A count is no more than its bound: one that
+/// does not fit is a failure of the statement, never a room.
+fn decode_deferring_realm(row: &Row) -> Result<DeferringRealm, StorageError> {
+    let read_count = |at: usize| -> Result<u32, StorageError> {
+        let held: i64 = row.try_get(at).map_err(|error| report_failure(&error))?;
+        u32::try_from(held).map_err(|_| StorageError::Failed)
+    };
+    let client_ids: Vec<String> = row.try_get(4).map_err(|error| report_failure(&error))?;
+    let kinds: Vec<bool> = row.try_get(5).map_err(|error| report_failure(&error))?;
+    let held: Vec<i64> = row.try_get(6).map_err(|error| report_failure(&error))?;
+    if kinds.len() != client_ids.len() || held.len() != client_ids.len() {
+        return Err(StorageError::Failed);
+    }
+    let clients = client_ids.into_iter().zip(kinds).zip(held);
+    let clients = clients
+        .map(|((client_id, self_registered), held)| {
+            Ok(CatchUpClient {
+                client_id,
+                self_registered,
+                unposted: u32::try_from(held).map_err(|_| StorageError::Failed)?,
+            })
+        })
+        .collect::<Result<_, StorageError>>()?;
+    Ok(DeferringRealm {
+        name: row.try_get(0).map_err(|error| report_failure(&error))?,
+        tenant: row.try_get(1).map_err(|error| report_failure(&error))?,
+        unposted: read_count(2)?,
+        unposted_self_registered: read_count(3)?,
+        clients,
     })
 }
 
@@ -324,13 +429,57 @@ impl NoticeRelay for PgNoticeRelay {
             .map_err(|error| report_failure(&error))
     }
 
-    async fn list_deferring_realms(&self, most: u32) -> Result<Vec<String>, StorageError> {
-        let most = i64::from(most);
-        let listed = self.link.read_rows(LIST_DEFERRING_REALMS, &[&most]).await?;
-        listed
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<Result<_, tokio_postgres::Error>>()
-            .map_err(|error| report_failure(&error))
+    async fn list_deferring_realms(
+        &self,
+        most: u32,
+        room: CatchUpRoom,
+    ) -> Result<Vec<DeferringRealm>, StorageError> {
+        let (most, tokens) = (i64::from(most), i64::from(room.tokens));
+        let (self_registered, set) = (i64::from(room.self_registered), i64::from(room.set));
+        let values: [&(dyn ToSql + Sync); 4] = [&most, &tokens, &self_registered, &set];
+        let listed = self.link.read_rows(LIST_DEFERRING_REALMS, &values).await?;
+        listed.iter().map(decode_deferring_realm).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LIST_DEFERRING_REALMS;
+
+    fn read(statement: &str) -> String {
+        statement.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The tokens of the catch-up are counted once a tenant, never once a
+    /// realm, and by the predicate of their index as it is written; those of
+    /// the tenants listed alone again, by the same predicate and the same
+    /// bounds, grouped by the tenant, the realm and the client they name, and
+    /// given to a realm by both its keys.
+    #[test]
+    fn the_list_counts_each_tenant_once_by_the_index_of_the_catch_up() {
+        let list = read(LIST_DEFERRING_REALMS);
+        for counted in ["unposted AS MATERIALIZED", "by_client AS MATERIALIZED"] {
+            assert!(list.contains(counted), "{list}");
+        }
+        assert!(
+            list.contains("FROM (SELECT DISTINCT tenant_id FROM listed)"),
+            "{list}"
+        );
+        assert!(
+            list.contains("FROM (SELECT DISTINCT tenant_id FROM chosen)"),
+            "{list}"
+        );
+        let counted = "WHERE message.tenant_id = tenant.tenant_id AND message.deferred";
+        assert_eq!(list.matches(counted).count(), 4, "{list}");
+        assert_eq!(list.matches("LIMIT $2::bigint - $4::bigint + 1").count(), 2);
+        for keyed in [
+            "GROUP BY tenant.tenant_id, counted.realm_id, counted.client_id",
+            "GROUP BY by_client.tenant_id, by_client.realm_id",
+            "ON of_realm.tenant_id = chosen.tenant_id AND of_realm.realm_id = chosen.realm_id",
+        ] {
+            assert!(list.contains(keyed), "{list}");
+        }
+        assert!(!list.contains("deferred ="), "{list}");
+        assert!(!list.contains("message.realm_id ="), "{list}");
     }
 }

@@ -449,31 +449,72 @@ it after: the event of the end counts them (`backchannel_notices_deferred`).
 A pair names the session, the client and the person, never an address nor
 what the token says, read when it is signed. A node takes the pairs of a
 realm by sets of 25, those of clients an administrator made first, then
-those whose session ended first, the realms in turn among the first
-hundred by name that keep some, four sets of a realm a round at most while
+those whose session ended first, four sets of a realm a round at most while
 each is full, the first waiting for its places a second at most, the next
-taking theirs at once or ending the sets of the realm. It follows at once
-a round that left a full set behind, rests 200 ms after one that wrote,
-removed or put off pairs, and longer otherwise. It slows once a pass of a
-sender of the node, having settled some, claims as many tokens as a pass
-may or spends its minute, and until a pass of any sender finds none it may
-take, the one that takes only some clients included; a pass that ends
-otherwise changes nothing, and a round looks only as it starts. Slowed, it
-writes one set of a realm a round, 200 ms apart, never at once. It does
-not wait for the senders: what it writes before that, or faster than they
-post, waits in the outbox, where a token lives two minutes and is taken
-only while a call still ends before it expires, and those not posted by
-then expire there, signed and untold. Under a heavy backlog, toward slow
-clients or with several realms behind, a part of the tokens it signs
-expire so. How soon a
-pair is told depends on how many the realm keeps before it; past the first
-hundred realms by name, a realm is not served while the hundred before it
-keep pairs. A realm is signed by one node at a time: another that comes
-meanwhile waits for it, then finds nothing to take until its next round. A
-pair kept behind more than the node signs in ten minutes is removed untold.
-The tokens a request writes wait in the same outbox and are lost the same
-way: under a flood of endings, or while the catch-up writes, those the
-senders do not post in the two minutes a token lives expire there, untold.
+taking theirs at once or ending the sets of the realm. A round lists a
+hundred realms that keep pairs at most: those of tenants with room first,
+the first realm of each tenant before the second of any, then by name; it
+starts at one drawn at random among those with room.
+
+The room of a tenant is what its catch-up keeps in the outbox at most: a
+hundred tokens, twenty-five of them at most for clients that registered
+themselves, so that those of clients an administrator made always keep the
+rest, as each round reads it. A round reads, as it starts, the tokens the
+catch-up wrote for each tenant that are still in the outbox, whichever realm
+or node wrote them, those of clients that registered themselves to their
+twenty-five alone, and writes a set only while a whole one fits; a tenant
+without room is held back, none of its realms resolved nor given a unit. A
+token counts until it leaves the outbox, taken, refused, given up, or
+removed once no call would end before it expires: one that waits for another
+attempt still counts, and a token stays there about three minutes at most.
+The tokens a request writes, and those of other tenants, count for none of
+it. Past its room, the pairs of a tenant wait unsigned, where they live ten
+minutes, rather than signed in the outbox, where a token lives two.
+
+Of that room, a client of a realm holds twenty-five tokens at most, five if
+it registered itself, counted as the room is, whichever node wrote them; a
+client of the same identifier in another realm counts apart. A set takes no
+more pairs of a client than keep it within its bound, and none of a client
+at its bound: those wait, and the set takes the pairs of the other clients
+of the realm, in the same order. A set that left pairs to the bound of their
+client is followed by the next in the round, as a full one is.
+
+The room and the bound of a client are rules of each round, read as it
+starts: two nodes whose rounds cross may each write the room of a tenant, or
+the bound of a client, and a node of the version before writes outside of
+them for as long as it runs. A round that wrote tokens wakes the senders of
+its node whose last pass found nothing due; one whose node could not call
+rests whole. A node follows at once a round that left a full set behind with
+room for another, rests 200 ms after one that wrote, removed or put off
+pairs, a second after one that only held tenants back, of which the journal
+says nothing, and longer otherwise.
+
+A slow, silent or failing client holds its bound of the room until its
+tokens leave; several of a tenant hold the whole of it, and slow its
+catch-up, which may then last as long as its pairs live, ten minutes, rather
+than let the tokens it signed expire. The pairs of the other clients of a
+realm are written past one at its bound, and posted within seconds when the
+fourth sender serves them; a slow client behind a silent one reaches its
+bound in turn, and is passed over too. A client passed over long enough has
+its pairs removed untold, ten minutes after they were kept. An application
+alone with many pairs has them written a bound at a time, as its tokens
+leave the outbox, more slowly than the room would let: toward a slow one,
+more of its pairs reach their ten minutes untold. A realm whose pairs left
+are all of clients passed over still opens a unit of work at each round,
+which takes none of them. The senders of a node are shared, each realm
+having its part: a tenant some of whose clients
+are silent still loses tokens of its slow clients, several tenants behind
+toward slow clients lose a part of the tokens they sign, and a tenant that
+comes may wait for a call in progress to a silent client of another. A round
+lists its realms over the one link to the database that the senders of its
+node share: they wait while it reads. How soon a pair is told depends on how
+many its realm keeps before it; past the first hundred realms a round lists,
+a realm is not served while those before it keep pairs. A realm is signed by
+one node at a time: another that comes meanwhile waits for it, then finds
+nothing to take until its next round. A pair kept behind more than the node
+signs in ten minutes is removed untold. The tokens a request writes wait in
+the same outbox: under a flood of endings, those the senders do not post in
+the two minutes a token lives expire there, untold.
 
 A pair is removed untold, ten minutes after it was kept, or when its client
 is gone, disabled, without an address, or registered itself and moved its
@@ -496,20 +537,21 @@ of the node, in the order asked, a second at most for both: before any
 request that asks after it, of its tenant for the first, of any tenant for
 the second, which keeps its pairs meanwhile. Past the second, the realms of
 the tenant wait for the next round when its place did not come, and the
-round ends when the place of the node did not. A set of two pairs at most
-is signed as a request signs them, on its own thread.
+round ends when the place of the node did not. A set of the pairs kept is
+signed on its places whatever its size.
 
 A node posts a token within seconds of its writing, while it is not behind:
-its senders rest three to five seconds between two passes. Two of the four
-take the tokens of clients an administrator made before those of clients
-that registered themselves; the third takes the token due longest, whoever
-its client; the fourth takes those of clients an administrator made alone:
-of the clients it heard answer within a second first, then of those it never
-heard, never of one it heard answer late. A client that registered itself
-never holds that sender. One an administrator made holds it for its call,
-and for as long as its name is not answered, until it is heard late; a node
-keeps the pace of a thousand clients, and calls one it forgot as one never
-heard. A call is given ten seconds in all, its resolution included, on
+its senders rest three to five seconds between two passes, less, after a
+pass that found nothing due, once a round of the node wrote tokens. Two of
+the four take the tokens of clients an administrator made before those of
+clients that registered themselves; the third takes the token due longest,
+whoever its client; the fourth takes those of clients an administrator made
+alone: of the clients it heard answer within a second first, then of those
+it never heard, never of one it heard answer late. A client that registered
+itself never holds that sender. One an administrator made holds it for its
+call, and for as long as its name is not answered, until it is heard late; a
+node keeps the pace of a thousand clients, and calls one it forgot as one
+never heard. A call is given ten seconds in all, its resolution included, on
 places to resolve names of its own, one for that sender and three for the
 others. The names of the clients of a realm that registered themselves take
 two of those three places at most, from the moment they are asked until

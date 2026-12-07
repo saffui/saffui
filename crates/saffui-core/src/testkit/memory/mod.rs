@@ -4,7 +4,10 @@
 //!
 //! The double serializes nothing and enforces no row security: a property
 //! held by SQL is proven on Postgres, never here. A commit replaces the whole
-//! state, so what another writer changed meanwhile is lost or comes back.
+//! state, so what another writer changed meanwhile is lost or comes back; but
+//! the outbox and the pairs kept, which nodes change while units of work are
+//! open: a commit carries the rows it added and removed of them, and leaves
+//! the others as they are.
 
 mod audit;
 mod claims;
@@ -19,7 +22,8 @@ mod roles;
 mod tenancy;
 mod webhooks;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -233,6 +237,8 @@ pub struct MemoryStorage {
 pub struct MemoryUnitOfWork {
     scope: RealmScope,
     working: State,
+    /// The outbox and the pairs kept as the unit found them.
+    began: (Vec<outbox::KeptMessage>, HashMap<Uuid, Vec<KeptPair>>),
     shared: Arc<Mutex<State>>,
     reads: Arc<CountedReads>,
     /// As on a database, a refused statement ends the transaction: nothing
@@ -573,9 +579,11 @@ impl MemoryStorage {
             self.snapshots.fetch_add(1, Ordering::Relaxed);
         }
         self.live_units.fetch_add(1, Ordering::SeqCst);
+        let working = lock(&self.state).clone();
         Ok(Box::new(MemoryUnitOfWork {
             scope,
-            working: lock(&self.state).clone(),
+            began: (working.outbox.clone(), working.deferred_pairs.clone()),
+            working,
             shared: Arc::clone(&self.state),
             reads: Arc::clone(&self.reads),
             failed: false,
@@ -594,6 +602,24 @@ impl MemoryStorage {
             None => Ok(()),
         }
     }
+}
+
+/// The rows `shared` holds once a unit commits: those it holds, but those the
+/// unit removed of what it `began` with, and those it added by its end.
+fn carry_rows<T: Clone, K: Eq + Hash>(
+    began: &[T],
+    ended: &[T],
+    shared: &[T],
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let began: HashSet<K> = began.iter().map(&key).collect();
+    let ended_keys: HashSet<K> = ended.iter().map(&key).collect();
+    let kept = shared.iter().filter(|row| {
+        let row = key(row);
+        !began.contains(&row) || ended_keys.contains(&row)
+    });
+    let added = ended.iter().filter(|row| !began.contains(&key(row)));
+    kept.chain(added).cloned().collect()
 }
 
 /// A test that panicked while holding the lock must not hide its own failure
@@ -658,7 +684,34 @@ impl UnitOfWork for MemoryUnitOfWork {
         if refused.is_some_and(|kind| self.records_event(kind)) {
             return Err(StorageError::Unavailable(StorageUnavailable::Unreachable));
         }
-        *lock(&self.shared) = std::mem::take(&mut self.working);
+        let mut shared = lock(&self.shared);
+        let outbox = carry_rows(
+            &self.began.0,
+            &self.working.outbox,
+            &shared.outbox,
+            |kept| (kept.realm, kept.message.id),
+        );
+        let mut realms: HashSet<Uuid> = self.began.1.keys().copied().collect();
+        realms.extend(self.working.deferred_pairs.keys());
+        realms.extend(shared.deferred_pairs.keys());
+        let pairs = realms
+            .into_iter()
+            .map(|realm| {
+                let of = |pairs: &HashMap<Uuid, Vec<KeptPair>>| pairs.get(&realm).cloned();
+                let (began, ended, kept) = (
+                    of(&self.began.1).unwrap_or_default(),
+                    of(&self.working.deferred_pairs).unwrap_or_default(),
+                    of(&shared.deferred_pairs).unwrap_or_default(),
+                );
+                let carried = carry_rows(&began, &ended, &kept, |pair| {
+                    (pair.session, pair.client_id.clone())
+                });
+                (realm, carried)
+            })
+            .collect();
+        *shared = std::mem::take(&mut self.working);
+        shared.outbox = outbox;
+        shared.deferred_pairs = pairs;
         Ok(())
     }
 }
@@ -878,6 +931,78 @@ mod tests {
             storage.as_ref(),
             clock.as_ref(),
         ));
+    }
+
+    /// A unit of work that read a notice before the relay settled it, and
+    /// commits after: the notice does not come back.
+    #[test]
+    fn a_notice_settled_while_a_unit_was_open_stays_settled_once_it_commits() {
+        use crate::events::Channel;
+        use crate::events::backchannel::{NoticeChoice, NoticeClaim, NoticeClaimed, NoticeRelay};
+        use crate::events::relay::{Claim, Settled, Settlement};
+        use crate::ids::mint_id;
+        use crate::testkit::contract::notices::keep_pairs_to_tell;
+        use crate::testkit::fixtures::create_realm;
+
+        let (app, storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        complete(keep_pairs_to_tell(&app, scope, 1));
+        let round =
+            crate::events::backchannel::deferred::write_deferred_notices(&app, storage.as_ref());
+        assert_eq!(complete(round).map(|round| round.written), Ok(1));
+        let work = complete(app.storage.begin(scope)).expect("a unit of work");
+        let claim = Claim {
+            token: mint_id(&app).expect("an identifier"),
+            held_for: time::Duration::seconds(30),
+            passed_over: Vec::new(),
+        };
+        let asked = NoticeClaim {
+            claim: &claim,
+            left: time::Duration::seconds(15),
+            choice: NoticeChoice::AdminsFirst,
+            crowded: &[],
+        };
+        let Ok(NoticeClaimed::Notice(notice)) = complete(storage.claim_notice(&asked)) else {
+            panic!("the notice");
+        };
+        let left = time::Duration::seconds(15);
+        let settled = complete(storage.settle_notice(&notice.message, Settlement::Removed, left));
+        assert_eq!(settled, Ok(Settled::Written));
+
+        complete(work.commit()).expect("a commit");
+
+        assert!(storage.list_outbox(Channel::BackchannelLogout).is_empty());
+    }
+
+    /// A unit of work takes the pairs a realm keeps; a request keeps another
+    /// pair of that realm and commits before it: the pair it kept stays.
+    #[test]
+    fn a_pair_kept_while_a_unit_took_those_of_its_realm_stays_once_it_commits() {
+        use crate::testkit::contract::notices::{
+            NO_CLIENT_BOUND, keep_pairs_to_tell, keep_served_pairs, serve_clients_to_tell,
+        };
+        use crate::testkit::fixtures::create_realm;
+
+        let (app, _storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        complete(keep_pairs_to_tell(&app, scope, 1));
+        let kept = complete(serve_clients_to_tell(&app, scope, 1));
+        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+        let taken = complete(work.take_deferred_pairs(10, 10, &NO_CLIENT_BOUND, app.now()));
+        assert_eq!(taken.map(|taken| taken.pairs.len()), Ok(1));
+        complete(keep_served_pairs(&app, scope, &kept));
+
+        complete(work.commit()).expect("a commit");
+
+        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+        let left = complete(work.take_deferred_pairs(10, 10, &NO_CLIENT_BOUND, app.now()))
+            .expect("the pairs");
+        let told: Vec<&str> = left
+            .pairs
+            .iter()
+            .map(|pair| pair.client.client_id.as_str())
+            .collect();
+        assert_eq!(told, [kept.clients[0].as_str()]);
     }
 
     #[test]

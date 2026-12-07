@@ -268,6 +268,7 @@ async fn write_row_with(
         written("claimed_until", "NULL"),
         written("claim_token", "NULL"),
         written("created_at", "now()"),
+        written("deferred", "false"),
     ];
     for (named, kept) in &mut row {
         if let Some((_, value)) = values.iter().find(|(column, _)| column == named) {
@@ -329,6 +330,40 @@ async fn a_notice_names_its_client_and_whether_it_registered_itself_and_a_mail_n
             written,
             refused.map(broken),
             "{channel} for {client}, {itself}"
+        );
+    }
+}
+
+/// Only a notice is written by the catch-up: a mail it would count is
+/// refused, whoever writes it.
+#[tokio::test]
+async fn only_a_notice_is_written_by_the_catch_up() {
+    let (_app, database, scope) = prepare(0).await;
+    let owner = connect(&database, OWNER).await;
+
+    let (notice, mail, rule) = (
+        "'backchannel-logout'",
+        "'email'",
+        "outbox_messages_deferred_notices",
+    );
+    for (channel, client, itself, deferred, refused) in [
+        (notice, "'posted'", "false", "true", None),
+        (notice, "'posted'", "true", "true", None),
+        (notice, "'posted'", "false", "false", None),
+        (mail, "NULL", "NULL", "false", None),
+        (mail, "NULL", "NULL", "true", Some(rule)),
+    ] {
+        let values = [
+            ("channel", channel),
+            ("client_id", client),
+            ("self_registered", itself),
+            ("deferred", deferred),
+        ];
+        let written = write_row_with(&owner, scope, &values).await;
+        assert_eq!(
+            written,
+            refused.map(broken),
+            "{channel} written by the catch-up: {deferred}"
         );
     }
 }

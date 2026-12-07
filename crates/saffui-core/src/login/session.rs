@@ -15,6 +15,7 @@ use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
+use crate::events::NoticeSource;
 use crate::events::backchannel::LogoutNotice;
 use crate::events::backchannel::enqueue::enqueue_logout_notices;
 use crate::ids::mint_id;
@@ -574,7 +575,8 @@ pub(crate) async fn announce_ended_browser_sessions(
         tenant: work.scope().tenant(),
         deadline: std::time::Instant::now(),
     };
-    let Ok(written) = write_logout_notices(app, work, issuer, &telling, turn).await? else {
+    let ending = NoticeSource::Ending;
+    let Ok(written) = write_logout_notices(app, work, issuer, &telling, turn, ending).await? else {
         // No place free now: the pairs it was to tell are kept too.
         let kept = work
             .list_served_clients(sessions, 0, 0, Some(keeping))
@@ -593,11 +595,13 @@ pub(crate) async fn announce_ended_browser_sessions(
     Ok(announced)
 }
 
-/// Writes a logout token for each of `telling` in the outbox and says which
-/// were written. Up to [`MOST_SIGNED_ON_THE_REQUEST`] in all are signed on the
-/// thread of the request; more, every algorithm together, on the places of
-/// `turn`, or none is written, and which were taken is said. A token that
-/// cannot be signed, sealed or kept costs its client alone, and is said.
+/// Writes a logout token for each of `telling` in the outbox, as written by
+/// `source`, and says which were written. An ending signs up to
+/// [`MOST_SIGNED_ON_THE_REQUEST`] in all on the thread of the request; more,
+/// and every set of the catch-up whatever its size, are signed, every
+/// algorithm together, on the places of `turn`, or none is written, and
+/// which were taken is said. A token that cannot be signed, sealed or kept
+/// costs its client alone, and is said.
 ///
 /// # Errors
 ///
@@ -609,6 +613,7 @@ pub(crate) async fn write_logout_notices(
     issuer: &str,
     telling: &[Telling],
     turn: SigningTurn,
+    source: NoticeSource,
 ) -> Result<Result<Vec<bool>, PlacesTaken>, Failure> {
     let mut written = vec![false; telling.len()];
     if telling.is_empty() {
@@ -621,10 +626,11 @@ pub(crate) async fn write_logout_notices(
         }
     }
     let scope = work.scope();
-    let path = if telling.len() <= MOST_SIGNED_ON_THE_REQUEST {
-        SigningPath::OnTheRequest
-    } else {
-        SigningPath::OnTheLane(turn)
+    let path = match source {
+        NoticeSource::Ending if telling.len() <= MOST_SIGNED_ON_THE_REQUEST => {
+            SigningPath::OnTheRequest
+        }
+        NoticeSource::Ending | NoticeSource::Deferred => SigningPath::OnTheLane(turn),
     };
     let keys = open_logout_keys(app, work, &algorithms).await?;
     let mut of_sets: Vec<Vec<usize>> = Vec::with_capacity(keys.keys.len());
@@ -673,7 +679,7 @@ pub(crate) async fn write_logout_notices(
         return Ok(Ok(written));
     };
     let (places, notices): (Vec<usize>, Vec<LogoutNotice>) = notices.into_iter().unzip();
-    let kept = enqueue_logout_notices(app, work, &data_key, &notices).await?;
+    let kept = enqueue_logout_notices(app, work, &data_key, &notices, source).await?;
     for (at, kept) in places.into_iter().zip(kept) {
         written[at] = kept;
     }

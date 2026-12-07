@@ -583,13 +583,13 @@ mod tests {
     use crate::events::backchannel::enqueue::enqueue_logout_notices;
     use crate::events::backchannel::pace::NoticePaces;
     use crate::events::backchannel::{
-        LogoutNotice, NODE_SENDERS, NoticeClaim, NoticeClaimed, NoticeClient, NoticeLane,
-        NoticeRelay,
+        CatchUpRoom, DeferringRealm, LogoutNotice, NODE_SENDERS, NoticeClaim, NoticeClaimed,
+        NoticeClient, NoticeLane, NoticeRelay,
     };
     use crate::events::relay::{
         ClaimedMessage, ExpiredMessage, Parts, PassBounds, Settled, Settlement,
     };
-    use crate::events::{Channel, NoticeRecipient, OutboxMessage};
+    use crate::events::{Channel, NoticeRecipient, NoticeSource, OutboxMessage};
     use crate::ids::mint_id;
     use crate::ports::clock::Clock;
     use crate::ports::delivery::{CallFailure, LogoutCaller, LogoutRequest};
@@ -700,7 +700,9 @@ mod tests {
                 let mut work = self.app.storage.begin(scope).await.expect("a unit");
                 let key = work.read_data_key().await.expect("a read");
                 let key = key.expect("the data key of the realm");
-                let written = enqueue_logout_notices(&self.app, work.as_mut(), &key, notices);
+                let ending = NoticeSource::Ending;
+                let written =
+                    enqueue_logout_notices(&self.app, work.as_mut(), &key, notices, ending);
                 let written = written.await.expect("the notices");
                 assert!(written.iter().all(|written| *written));
                 work.commit().await.expect("a commit");
@@ -1007,8 +1009,12 @@ mod tests {
             self.kept.remove_expired_notices(most, left).await
         }
 
-        async fn list_deferring_realms(&self, most: u32) -> Result<Vec<String>, StorageError> {
-            self.kept.list_deferring_realms(most).await
+        async fn list_deferring_realms(
+            &self,
+            most: u32,
+            room: CatchUpRoom,
+        ) -> Result<Vec<DeferringRealm>, StorageError> {
+            self.kept.list_deferring_realms(most, room).await
         }
     }
 
@@ -1224,8 +1230,12 @@ mod tests {
             self.kept.remove_expired_notices(most, left).await
         }
 
-        async fn list_deferring_realms(&self, most: u32) -> Result<Vec<String>, StorageError> {
-            self.kept.list_deferring_realms(most).await
+        async fn list_deferring_realms(
+            &self,
+            most: u32,
+            room: CatchUpRoom,
+        ) -> Result<Vec<DeferringRealm>, StorageError> {
+            self.kept.list_deferring_realms(most, room).await
         }
     }
 
@@ -1293,8 +1303,12 @@ mod tests {
             self.kept.remove_expired_notices(most, left).await
         }
 
-        async fn list_deferring_realms(&self, most: u32) -> Result<Vec<String>, StorageError> {
-            self.kept.list_deferring_realms(most).await
+        async fn list_deferring_realms(
+            &self,
+            most: u32,
+            room: CatchUpRoom,
+        ) -> Result<Vec<DeferringRealm>, StorageError> {
+            self.kept.list_deferring_realms(most, room).await
         }
     }
 
@@ -1396,6 +1410,7 @@ mod tests {
                 recipient: Some(NoticeRecipient {
                     client_id: "unread".to_owned(),
                     self_registered: false,
+                    source: NoticeSource::Ending,
                 }),
                 sealed_content: b"not sealed".to_vec(),
                 lifetime: Duration::seconds(120),
@@ -1733,8 +1748,12 @@ mod tests {
             self.kept.remove_expired_notices(most, left).await
         }
 
-        async fn list_deferring_realms(&self, most: u32) -> Result<Vec<String>, StorageError> {
-            self.kept.list_deferring_realms(most).await
+        async fn list_deferring_realms(
+            &self,
+            most: u32,
+            room: CatchUpRoom,
+        ) -> Result<Vec<DeferringRealm>, StorageError> {
+            self.kept.list_deferring_realms(most, room).await
         }
     }
 

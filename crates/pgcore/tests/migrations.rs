@@ -900,6 +900,10 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
                 "webhook_deliveries_replay_after_start",
             ],
         ),
+        (
+            "0087_deferred_notices",
+            &["outbox_messages_deferred_notices"],
+        ),
     ] {
         let set_at = EMBEDDED
             .iter()
@@ -1116,6 +1120,83 @@ async fn a_client_made_before_its_method_was_kept_proves_itself_as_it_did_in_eve
             ("billing".to_owned(), "client_secret_basic".to_owned()),
             ("webapp".to_owned(), "none".to_owned()),
         ]
+    );
+}
+
+/// A notice and a mail written before the catch-up was told apart are none
+/// of what it wrote; the index of what it wrote holds its rows alone, by
+/// tenant, then whether their client registered itself.
+#[tokio::test]
+async fn a_row_of_the_outbox_written_before_the_catch_up_was_told_apart_is_none_of_it() {
+    let told_at = EMBEDDED
+        .iter()
+        .position(|migration| migration.name == "0087_deferred_notices")
+        .expect("the migration of the catch-up");
+    let database = TestDatabase::create(&EMBEDDED[..told_at]).await;
+    let owner = database.plan(OWNER);
+    let (tenant, realm) = (
+        "00000000-0000-0000-0000-000000000001",
+        "00000000-0000-0000-0000-000000000101",
+    );
+    owner
+        .connect_directly()
+        .await
+        .expect("a connection")
+        .batch_execute(&format!(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '{tenant}', true),
+                    set_config('saffui.realm', '{realm}', true);
+             INSERT INTO tenants VALUES ('{tenant}', 'Tenant', now());
+             INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
+             INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel, client_id,
+                                          self_registered, sealed_content, expires_at)
+                 VALUES ('{tenant}', '{realm}', gen_random_uuid(), 'email', NULL, NULL,
+                         '\\x00', now() + interval '1 minute'),
+                        ('{tenant}', '{realm}', gen_random_uuid(), 'backchannel-logout',
+                         'posted', false, '\\x00', now() + interval '1 minute');
+             COMMIT"
+        ))
+        .await
+        .expect("a mail and a notice");
+
+    apply_pending(&owner, EMBEDDED)
+        .await
+        .expect("the column, then its rule checked");
+
+    let superuser = database
+        .plan("postgres")
+        .connect_directly()
+        .await
+        .expect("a connection");
+    let rows: Vec<(String, bool)> = superuser
+        .query(
+            "SELECT channel, deferred FROM outbox_messages ORDER BY channel",
+            &[],
+        )
+        .await
+        .expect("the rows")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("backchannel-logout".to_owned(), false),
+            ("email".to_owned(), false)
+        ]
+    );
+    let index: String = superuser
+        .query_one(
+            "SELECT pg_get_indexdef('public.outbox_notices_deferred'::regclass)",
+            &[],
+        )
+        .await
+        .expect("the index")
+        .get(0);
+    assert_eq!(
+        index,
+        "CREATE INDEX outbox_notices_deferred ON public.outbox_messages \
+         USING btree (tenant_id, self_registered) WHERE deferred"
     );
 }
 

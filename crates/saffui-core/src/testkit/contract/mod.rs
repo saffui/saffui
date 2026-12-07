@@ -2554,6 +2554,7 @@ pub async fn check_served_clients_contract(app: &App) {
         DeferredPairs, EndingClients, ServedClient, ServedClients, ServedRecord,
     };
     use crate::ports::crypto::SignatureAlgorithm;
+    use crate::testkit::contract::notices::NO_CLIENT_BOUND;
     use crate::testkit::fixtures::{create_person, create_realm};
 
     let scope = create_realm(app, "contract-served").await;
@@ -2825,9 +2826,15 @@ pub async fn check_served_clients_contract(app: &App) {
             .collect()
     };
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    let first = work.take_deferred_pairs(1, now).await.expect("the pairs");
+    let first = work
+        .take_deferred_pairs(1, 1, &NO_CLIENT_BOUND, now)
+        .await
+        .expect("the pairs");
     assert_eq!(name_pairs(&first), [(live.id, "asking".to_owned(), ada.id)]);
-    let then = work.take_deferred_pairs(10, now).await.expect("the pairs");
+    let then = work
+        .take_deferred_pairs(10, 10, &NO_CLIENT_BOUND, now)
+        .await
+        .expect("the pairs");
     assert_eq!(
         name_pairs(&then),
         [(live.id, "itself".to_owned(), ada.id)],
@@ -2837,12 +2844,15 @@ pub async fn check_served_clients_contract(app: &App) {
     assert_eq!((first.dropped, then.dropped), (0, 0));
     drop(work);
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    let again = work.take_deferred_pairs(10, now).await.expect("the pairs");
+    let again = work
+        .take_deferred_pairs(10, 10, &NO_CLIENT_BOUND, now)
+        .await
+        .expect("the pairs");
     assert_eq!(again.pairs.len(), 2, "given back");
     drop(work);
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let gone = work
-        .take_deferred_pairs(10, until)
+        .take_deferred_pairs(10, 10, &NO_CLIENT_BOUND, until)
         .await
         .expect("the pairs");
     assert_eq!((gone.pairs.len(), gone.dropped), (0, 2), "expired");
@@ -2909,7 +2919,10 @@ pub async fn check_served_clients_contract(app: &App) {
     let sessions = [apart[0].id, apart[1].id];
     let kept = keep_pairs(work.as_mut(), &sessions, 0, ada.id, now, until);
     assert_eq!(kept.await, Ok(5));
-    let taken = work.take_deferred_pairs(2, now).await.expect("the pairs");
+    let taken = work
+        .take_deferred_pairs(2, 2, &NO_CLIENT_BOUND, now)
+        .await
+        .expect("the pairs");
     let named: Vec<(Uuid, &str)> = taken
         .pairs
         .iter()
@@ -2932,7 +2945,7 @@ pub async fn check_served_clients_contract(app: &App) {
     let mut named: Vec<(Uuid, String)> = Vec::new();
     for most in [2, 10] {
         let taken = work
-            .take_deferred_pairs(most, now)
+            .take_deferred_pairs(most, most, &NO_CLIENT_BOUND, now)
             .await
             .expect("the pairs");
         let pairs = taken.pairs.into_iter();
@@ -2957,6 +2970,42 @@ pub async fn check_served_clients_contract(app: &App) {
             (third.id, "itself"),
         ],
         "those an administrator made, then those ended first"
+    );
+
+    // Kept again, then taken with a bound on clients that registered
+    // themselves: those an administrator made are taken first, and as many
+    // of the others as the bound says, ended first.
+    let kept = keep_pairs(work.as_mut(), &[third.id], 0, ada.id, later, until).await;
+    assert_eq!(kept, Ok(2));
+    let kept = keep_pairs(work.as_mut(), &[live.id], 0, ada.id, now, until).await;
+    assert_eq!(kept, Ok(3));
+    let mut taken_by_bound: Vec<Vec<(Uuid, String)>> = Vec::new();
+    for most_self_registered in [1, 0, 10] {
+        let taken = work
+            .take_deferred_pairs(10, most_self_registered, &NO_CLIENT_BOUND, now)
+            .await
+            .expect("the pairs");
+        let pairs = taken.pairs.into_iter();
+        taken_by_bound.push(
+            pairs
+                .map(|pair| (pair.session, pair.client.client_id))
+                .collect(),
+        );
+    }
+    let named = |session: Uuid, client_id: &str| (session, client_id.to_owned());
+    assert_eq!(
+        taken_by_bound,
+        [
+            vec![
+                named(live.id, "asking"),
+                named(live.id, "told"),
+                named(third.id, "told"),
+                named(live.id, "itself"),
+            ],
+            vec![],
+            vec![named(third.id, "itself")],
+        ],
+        "of those that registered themselves, the bound"
     );
     drop(work);
 
@@ -3016,7 +3065,10 @@ pub async fn check_served_clients_contract(app: &App) {
         .map(|(at, _)| *at)
         .collect();
     assert_eq!(told_itself, [0, 1], "each session that served it since");
-    let taken = work.take_deferred_pairs(10, now).await.expect("the pairs");
+    let taken = work
+        .take_deferred_pairs(10, 10, &NO_CLIENT_BOUND, now)
+        .await
+        .expect("the pairs");
     let named: Vec<&str> = taken
         .pairs
         .iter()

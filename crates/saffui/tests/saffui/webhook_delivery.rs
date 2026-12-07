@@ -864,42 +864,30 @@ fn read_realm_order(database: &TestDatabase) -> Vec<String> {
     })
 }
 
-/// A realm whose look keeps failing, a row of it held by a hand for longer
-/// than the relay waits, keeps no realm after it waiting: the node says
-/// which, and sends to the next.
+/// A realm whose look keeps failing, a row of it holding an instant past what
+/// a node reads, keeps no realm after it waiting: the node says which, and
+/// sends to the next.
 #[test]
 fn a_realm_that_cannot_be_looked_at_is_said_and_keeps_none_after_it_waiting() {
     let database = database::create_database(EMBEDDED);
     let acme = bootstrap_realm(&database, "acme");
     let globex = bootstrap_realm(&database, "globex");
     let order = read_realm_order(&database);
-    let ((first, held), (second, sent)) = if order[0] == "acme" {
+    let ((first, unread), (second, sent)) = if order[0] == "acme" {
         (("acme", acme), ("globex", globex))
     } else {
         (("globex", globex), ("acme", acme))
     };
     let receiver = Receiver::start();
     let node = receiver.start_node(&database);
-    let there = Operator::sign_in(&node, first, &held.secret);
+    let there = Operator::sign_in(&node, first, &unread.secret);
     there.open(&receiver.write_url("/"), &["role.granted"]);
-    let (say_held, is_held) = mpsc::channel();
-    let (let_go, wait_to_let_go) = mpsc::channel::<()>();
-    let plan = database.plan(RELAY_ROLE);
-    let realm = held.realm.clone();
-    let hand = std::thread::spawn(move || {
-        run(async move {
-            let mut client = plan.connect_directly().await.expect("a connection");
-            let locking = client.transaction().await.expect("a transaction");
-            let rows =
-                format!("SELECT FROM webhook_deliveries WHERE realm_id = '{realm}' FOR UPDATE");
-            locking.batch_execute(&rows).await.expect("the rows held");
-            say_held.send(()).expect("told");
-            let _ = wait_to_let_go.recv();
-            locking.rollback().await.expect("the rows let go");
-        });
-    });
-    is_held.recv_timeout(PATIENCE).expect("the rows held");
-    // Asked for by nobody: the look would move past it, and waits for the row.
+    // As a hand writes it: the first day of the year 10000.
+    let realm = &unread.realm;
+    change_deliveries(
+        &database,
+        &format!("due_at = '10000-01-01 00:00:00+00' WHERE realm_id = '{realm}'"),
+    );
     there.make_person("ada");
     let here = Operator::sign_in(&node, second, &sent.secret);
     here.open(&receiver.write_url("/"), &["person.created"]);
@@ -910,9 +898,7 @@ fn a_realm_that_cannot_be_looked_at_is_said_and_keeps_none_after_it_waiting() {
     let body = read_json(&taken.body);
     let source = format!("{}/realms/{second}", node::PUBLIC_ORIGIN);
     assert_eq!(body["source"], source.as_str(), "{body}");
-    let parts = ["ERROR", "could not be looked at", &held.realm];
+    let parts = ["ERROR", "could not be looked at", &unread.realm];
     let said = node.wait_for_journal_line(&parts, PATIENCE);
     assert!(said.is_some(), "the realm that keeps failing is said");
-    let_go.send(()).expect("let go");
-    hand.join().expect("the hand");
 }

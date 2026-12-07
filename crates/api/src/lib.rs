@@ -807,8 +807,8 @@ pub struct WebhookView {
     pub created_at: String,
     /// The client of the administration plane that made it.
     pub created_by: String,
-    /// Whether it is sent what it asks for: not once it is stopped, until it
-    /// is enabled.
+    /// Whether it is sent what it asks for: not once it is stopped, until a
+    /// node takes the enable that was asked.
     pub enabled: bool,
     /// Why it is stopped, when it is: `gone`, its receiver answered 410, or
     /// `failures`, ten attempts in a row failed.
@@ -822,8 +822,8 @@ pub struct WebhookView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub last_status: Option<u16>,
-    /// When the next attempt is made, at the earliest: absent unless the last
-    /// one failed and others follow.
+    /// When the next attempt is made at the earliest, sooner for an enable that
+    /// waits: absent once it is due, and while it is stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(format = DateTime, nullable = false))]
     pub next_attempt_at: Option<String>,

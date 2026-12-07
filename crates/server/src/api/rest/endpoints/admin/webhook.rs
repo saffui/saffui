@@ -74,8 +74,8 @@ pub async fn delete_webhook(
     }
 }
 
-/// Has a webhook that was stopped, or whose last attempts failed, sent to
-/// again from the event it was at.
+/// Asks that a webhook that was stopped, whose last attempts failed or that
+/// waits be sent to again from the event it was at.
 #[post(
     "/admin/v1/realms/{realm}/webhooks/{webhook}/enable",
     wrap = "RequireCapability(Capability::EgressWrite)"

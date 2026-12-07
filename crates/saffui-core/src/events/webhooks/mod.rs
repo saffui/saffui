@@ -86,7 +86,7 @@ pub struct DeliveryState {
     pub failures: u8,
     /// The status the last attempt was answered, when it was.
     pub last_status: Option<u16>,
-    /// When the next attempt starts, while the last one failed.
+    /// When the next attempt starts, while it is not due yet and not stopped.
     pub next_attempt_at: Option<OffsetDateTime>,
 }
 
@@ -106,9 +106,10 @@ pub struct Webhook {
 /// What came of asking that a webhook be sent to again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Enabled {
-    /// It failed, or was stopped: it is due at once. Where it leads.
-    Resumed(String),
-    /// Nothing held it.
+    /// It failed, waits or was stopped: the next claim has it due at once; a
+    /// settlement under way counts its failure as the first. Where it leads.
+    Asked(String),
+    /// Nothing held it, or it was asked already.
     Unchanged,
 }
 

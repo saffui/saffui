@@ -188,7 +188,8 @@ query, which are sealed, never in the host.
 - `relation.guard_deleted`: a client no longer guards a type of object.
 - `webhook.created`: a webhook was created.
 - `webhook.deleted`: a webhook was deleted.
-- `webhook.enabled`: a webhook that failed or was stopped was enabled.
+- `webhook.enabled`: a webhook that failed, waited or was stopped is to be
+  sent to again.
 - `webhook.replayed`: a webhook is to be sent again what came after a rank,
   `after`.
 
@@ -291,19 +292,25 @@ A receiver answers 2xx to an event it does not read, or cannot use, rather
 than an error: anything else holds the events that follow.
 
 The list of the webhooks says how each goes: `enabled`, `disabled_because`,
-`failures`, `last_status` and `next_attempt_at`. Why an attempt was not
-answered is said in the journal of the node, and nowhere else; the list
-tells that it failed, and when it is tried again, and how long an attempt
-takes tells an address that answers from one that is mute. A target a node
-cannot open, or whose realm has lost its data key, is given back and tried
-again without end: it counts as no failure and does not show in the list,
-and the journal of the node alone says it.
+`failures`, `last_status` and `next_attempt_at`, there whenever a webhook
+that is not stopped is not due yet. Why an attempt was not answered is said
+in the journal of the node, and nowhere else; the list tells that it failed,
+and when it is tried again, and how long an attempt takes tells an address
+that answers from one that is mute. A target a node cannot open, or whose
+realm has lost its data key, is given back and tried again without end: it
+counts as no failure and does not show in the list, and the journal of the
+node alone says it.
 
-`POST /admin/v1/realms/{realm}/webhooks/{webhook}/enable` starts a webhook
-that was stopped again, and one whose last attempts failed: it goes on from
-the event it was at, and all that came since is sent. A replay that no
-attempt took yet waits through a stop: the webhook then goes on after its
-rank, or from where it was if that is before.
+`POST /admin/v1/realms/{realm}/webhooks/{webhook}/enable` asks that a
+webhook that was stopped, whose last attempts failed or that waits be sent
+to again at once: it goes on from the event it was at, and all that came
+since is sent. A node applies it at its next claim of the webhook, or at the
+end of the attempt under way: that attempt, if it fails, counts as the
+first, and stops the webhook only on a 410. Until then the list shows the
+webhook as its last attempt left it. An enable asked again before a node
+applied the first writes nothing. A replay that no attempt took yet waits
+through a stop: the webhook then goes on after its rank, or from where it
+was if that is before.
 
 `POST /admin/v1/realms/{realm}/webhooks/{webhook}/replay`, with
 `{"after": 41}`, has a webhook sent again what its receiver lost: each event
@@ -324,11 +331,13 @@ public origin of the deployment did not change: a receiver that drops an
 where the sending to the webhook started, the event that created it or, for
 a webhook created before saffui could replay, the rank its sending had
 reached at the upgrade, and at most the last of the chain; another is
-refused with `realm.webhook_replay_invalid`. A webhook that was stopped is
-enabled, and no attempt counts as failed but one under way. Each replay is
-written in the audit chain, with the rank. A node of the version before
-sends no replay: its relay stops at its next link to the database, and the
-replay waits for a node that does.
+refused with `realm.webhook_replay_invalid`. An enable is asked with it: a
+webhook that was stopped is enabled by that claim, and no attempt counts as
+failed but one under way, as the first. Each replay is written in the audit
+chain, with the rank. A relay of the version before keeps the link it
+opened: it sends a replay, but neither applies an enable nor forgets it, and
+a link it opens from now on is refused. A node of the version before no
+longer enables or replays a webhook: it is refused, and writes nothing.
 
 ### What is never sent
 

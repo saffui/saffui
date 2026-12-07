@@ -595,9 +595,9 @@ fn delete_webhook() {}
 #[utoipa::path(
     post,
     path = "/admin/v1/realms/{realm}/webhooks/{webhook}/enable",
-    description = "Has a webhook that was stopped, or whose last attempts failed, sent to again at once, from the event it was at, or after the rank of a replay no attempt took yet if that is before: nothing is lost. It requires `audit:read` beside `egress:write`, as its creation does.",
+    description = "Asks that a webhook that was stopped, whose last attempts failed or that waits be sent to again at once, from the event it was at, or after the rank of a replay no attempt took yet if that is before: nothing is lost. The next claim of a node, or the end of the attempt under way, applies it; until then the list shows the webhook as its last attempt left it. It requires `audit:read` beside `egress:write`, as its creation does.",
     security(("admin_token" = ["egress:write", "audit:read"])),
-    responses((status = 204, description = "The webhook is enabled, and no attempt counts as failed but one under way."), NotFound)
+    responses((status = 204, description = "The enable is asked for, unless nothing holds it or it was asked already: what applies it forgets the failures, the stop and the wait, and no attempt counts as failed but one under way, as the first."), NotFound)
 )]
 fn enable_webhook() {}
 
@@ -605,7 +605,7 @@ fn enable_webhook() {}
     post,
     path = "/admin/v1/realms/{realm}/webhooks/{webhook}/replay",
     request_body = WebhookReplay,
-    description = "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on: never one from before its sending started, and none it was not sent yet is passed over. A webhook that was stopped is enabled, and no attempt counts as failed but one under way. It requires `audit:read` beside `egress:write`, as its creation does.",
+    description = "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on: never one from before its sending started, and none it was not sent yet is passed over. An enable is asked with it: a webhook that was stopped is enabled by that claim, and no attempt counts as failed but one under way, as the first. It requires `audit:read` beside `egress:write`, as its creation does.",
     security(("admin_token" = ["egress:write", "audit:read"])),
     responses((status = 204, description = "The replay is asked for: the claim after the one under way, due at once unless that one fails, starts after the rank, or from where it was if that is before."), NotFound)
 )]

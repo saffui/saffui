@@ -186,10 +186,13 @@ pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
     Ok(())
 }
 
-/// Has a webhook sent to again, from the event it was at, or after the rank of
-/// a replay no claim took yet if that is before: a stop does not forget it.
-/// Nothing is lost, and all that came since goes. Nothing is written of one
-/// that nothing holds.
+/// Asks that a webhook be sent to again, from the event it was at, or after
+/// the rank of a replay no claim took yet if that is before: a stop does not
+/// forget it. The next claim forgets its failures, lifts its stop and has it
+/// due at once; the settlement of the one under way counts its failure as the
+/// first, and only a 410 stops it. Nothing is lost, and all that came since
+/// goes. Nothing is written of one that nothing holds, nor of one asked
+/// already.
 ///
 /// # Errors
 ///
@@ -202,7 +205,7 @@ pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
     let host = match work.enable_webhook(webhook).await? {
         None => return Err(Failure::new(ErrorCode::WebhookNotFound)),
         Some(Enabled::Unchanged) => return Ok(()),
-        Some(Enabled::Resumed(host)) => host,
+        Some(Enabled::Asked(host)) => host,
     };
     let told = json!({
         "actor": describe_actor(caller),
@@ -217,9 +220,10 @@ pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
 /// Has a webhook sent again, in order, every event it asks for after rank
 /// `after` of the chain, from its next claim on: what its receiver lost, or
 /// all it was sent since its sending started. Its cursor goes back there and
-/// never forward, so that what was not sent yet is sent all the same. One
-/// that was stopped is enabled, its failures forgotten. Each replay is in the
-/// chain, which also has every node look at the realm again.
+/// never forward, so that what was not sent yet is sent all the same. It is
+/// asked to go on as an enable asks it: one that was stopped is enabled, its
+/// failures forgotten. Each replay is in the chain, which also has every node
+/// look at the realm again.
 ///
 /// # Errors
 ///
@@ -669,6 +673,7 @@ mod tests {
         complete(enable_webhook(&scenario.app, caller, webhook)).map_err(|failure| failure.code)
     }
 
+    /// The next claim of a node applies what was asked.
     #[test]
     fn a_webhook_that_failed_or_was_stopped_is_enabled_and_the_chain_says_by_whom() {
         let (scenario, operator) = start();
@@ -676,11 +681,20 @@ mod tests {
         let state = |scenario: &Scenario| list(scenario)[0].delivery;
         for gone in [false, true] {
             fail(&scenario, webhook.id, gone);
-            assert_eq!(state(&scenario).failures, 1);
+            let failed = state(&scenario);
+            assert_eq!(failed.failures, 1);
             let events = read_events(&scenario).len();
 
             assert_eq!(enable(&scenario, &operator, webhook.id), Ok(()));
 
+            assert_eq!(state(&scenario), failed, "until a node claims it");
+            let row = scenario.storage.read_delivery(webhook.id);
+            assert!(row.expect("a delivery").resume_asked);
+            let claimed = claim(&scenario, webhook.id);
+            let returned = scenario
+                .storage
+                .settle_webhook(&claimed, Settlement::Returned);
+            assert!(complete(returned).is_ok());
             assert_eq!(
                 (state(&scenario).failures, state(&scenario).stopped),
                 (0, None)
@@ -697,7 +711,7 @@ mod tests {
                     "webhook_id": webhook.id.to_string(),
                 })
             );
-            // Nothing is left to change: nothing more is written.
+            // Nothing holds it any more: nothing more is written.
             assert_eq!(enable(&scenario, &operator, webhook.id), Ok(()));
             assert_eq!(read_events(&scenario).len(), events + 1);
         }
@@ -717,8 +731,8 @@ mod tests {
             Err(ErrorCode::StorageUnavailable)
         );
 
-        let state = list(&scenario)[0].delivery;
-        assert_eq!(state.stopped, Some(StopReason::Gone));
+        let row = scenario.storage.read_delivery(webhook.id);
+        assert!(!row.expect("a delivery").resume_asked, "nothing asked");
     }
 
     /// It sends the chain from then on: whoever may not read it enables none.
@@ -751,7 +765,8 @@ mod tests {
                 .iter()
                 .all(|event| event["kind"] != "webhook.enabled")
         );
-        assert_eq!(list(&scenario)[0].delivery.stopped, Some(StopReason::Gone));
+        let row = scenario.storage.read_delivery(webhook.id);
+        assert!(!row.expect("a delivery").resume_asked, "nothing asked");
         assert_eq!(enable(&scenario, &operator, webhook.id), Ok(()));
     }
 
@@ -1012,9 +1027,11 @@ mod tests {
 
         let row = scenario.storage.read_delivery(webhook.id);
         let row = row.expect("a delivery");
-        let asked = (row.cursor, row.failures, row.stopped, row.token);
-        assert_eq!(asked, (sent, 0, None, None), "enabled, and nothing moved");
-        assert_eq!(row.replay_after, Some(start), "for the next claim");
+        let held = (row.cursor, row.failures, row.stopped, row.token);
+        let stopped = (sent, 1, Some(StopReason::Gone), None);
+        assert_eq!(held, stopped, "asked, and nothing moved");
+        let asked = (row.replay_after, row.resume_asked);
+        assert_eq!(asked, (Some(start), true), "for the next claim");
         let written = read_events(&scenario);
         assert_eq!(written.len(), events + 1);
         let said = written.last().expect("an event");

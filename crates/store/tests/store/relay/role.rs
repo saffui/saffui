@@ -190,6 +190,7 @@ async fn a_relay_role_short_of_any_right_it_takes_is_refused() {
         ("UPDATE (last_status)", "webhook_deliveries"),
         ("UPDATE (disabled_because)", "webhook_deliveries"),
         ("UPDATE (replay_after)", "webhook_deliveries"),
+        ("UPDATE (resume_asked)", "webhook_deliveries"),
         ("SELECT (tenant_id)", "webhooks"),
         ("SELECT (realm_id)", "webhooks"),
         ("SELECT (webhook_id)", "webhooks"),

@@ -42,15 +42,18 @@ const START_DELIVERY: &str = "
     FROM audit_chain_heads AS head
     WHERE head.tenant_id = $1 AND head.realm_id = $2";
 
-/// Constant SQL: of two that ask at once, the second waits for the first, then
-/// finds nothing to change.
-const RESUME_DELIVERY: &str = "
+/// Constant SQL: what failed, waits or was stopped is asked once, and the
+/// relay applies it. Of two that ask at once, the second waits for the first,
+/// then finds it asked.
+const REQUEST_RESUME: &str = "
     UPDATE webhook_deliveries AS delivery
-    SET failures = 0, due_at = now(), disabled_because = NULL
+    SET resume_asked = true
     FROM webhooks AS webhook
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
       AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
-      AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL)
+      AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL
+           OR delivery.due_at > now())
+      AND NOT delivery.resume_asked
     RETURNING webhook.host";
 
 /// Constant SQL: from where the sending started to the head, in one read.
@@ -61,10 +64,11 @@ const READ_REPLAY_SPAN: &str = "
       AND head.tenant_id = $1 AND head.realm_id = $2";
 
 /// Constant SQL: a rank before its start breaks the rule of the table. The
-/// cursor and the claim are the relay's: the next claim takes the replay.
+/// cursor, the claim and what the attempts left are the relay's: the next
+/// claim takes the replay; the resume, the claim under way or the next one.
 const REQUEST_REPLAY: &str = "
     UPDATE webhook_deliveries AS delivery
-    SET replay_after = $4, failures = 0, due_at = now(), disabled_because = NULL
+    SET replay_after = $4, resume_asked = true
     FROM webhooks AS webhook
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
       AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
@@ -76,11 +80,12 @@ const FIND_WEBHOOK: &str = "
     SELECT FROM webhooks WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3";
 
 /// Constant SQL: a realm holds twenty at most, by the rules of the table, and
-/// each has its delivery, by a rule as well.
+/// each has its delivery, by a rule as well. Whether one is due is judged by
+/// the instant of the snapshot.
 const LIST_WEBHOOKS: &str = "
     SELECT webhook.webhook_id, webhook.host, webhook.kinds, webhook.created_by,
-        webhook.created_at, delivery.failures, delivery.due_at, delivery.last_status,
-        delivery.disabled_because
+        webhook.created_at, delivery.failures, delivery.due_at, delivery.due_at > now(),
+        delivery.last_status, delivery.disabled_because
     FROM webhooks AS webhook
     JOIN webhook_deliveries AS delivery
         ON delivery.tenant_id = $1 AND delivery.realm_id = $2
@@ -101,8 +106,9 @@ fn read_webhook(row: &Row) -> Result<Webhook, StorageError> {
     let unreadable = |_| StorageError::Failed;
     let failures: i16 = row.try_get(5).map_err(unreadable)?;
     let due_at: OffsetDateTime = row.try_get(6).map_err(unreadable)?;
-    let status: Option<i16> = row.try_get(7).map_err(unreadable)?;
-    let stopped: Option<&str> = row.try_get(8).map_err(unreadable)?;
+    let waits: bool = row.try_get(7).map_err(unreadable)?;
+    let status: Option<i16> = row.try_get(8).map_err(unreadable)?;
+    let stopped: Option<&str> = row.try_get(9).map_err(unreadable)?;
     let known = |name| StopReason::parse(name).ok_or(StorageError::Failed);
     let stopped = stopped.map(known).transpose()?;
     Ok(Webhook {
@@ -115,7 +121,7 @@ fn read_webhook(row: &Row) -> Result<Webhook, StorageError> {
             stopped,
             failures: u8::try_from(failures).map_err(|_| StorageError::Failed)?,
             last_status: status.and_then(|status| u16::try_from(status).ok()),
-            next_attempt_at: (failures > 0 && stopped.is_none()).then_some(due_at),
+            next_attempt_at: (waits && stopped.is_none()).then_some(due_at),
         },
     })
 }
@@ -163,12 +169,12 @@ impl WebhookStore for PgUnitOfWork {
 
     async fn enable_webhook(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        let resumed = self
-            .read_raw(RESUME_DELIVERY, &[&tenant, &realm, &webhook])
+        let asked = self
+            .read_raw(REQUEST_RESUME, &[&tenant, &realm, &webhook])
             .await?;
-        if let Some(row) = resumed.first() {
+        if let Some(row) = asked.first() {
             let host = row.try_get(0).map_err(|_| StorageError::Failed)?;
-            return Ok(Some(Enabled::Resumed(host)));
+            return Ok(Some(Enabled::Asked(host)));
         }
         let there = self
             .read_raw(FIND_WEBHOOK, &[&tenant, &realm, &webhook])
@@ -231,7 +237,7 @@ impl WebhookStore for PgUnitOfWork {
 mod tests {
     use super::{
         DELETE_WEBHOOK, FIND_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS, READ_REPLAY_SPAN,
-        REQUEST_REPLAY, RESUME_DELIVERY, START_DELIVERY,
+        REQUEST_REPLAY, REQUEST_RESUME, START_DELIVERY,
     };
 
     fn read(statement: &str) -> String {
@@ -256,8 +262,8 @@ mod tests {
         assert_eq!(
             read(LIST_WEBHOOKS),
             "SELECT webhook.webhook_id, webhook.host, webhook.kinds, webhook.created_by, \
-             webhook.created_at, delivery.failures, delivery.due_at, delivery.last_status, \
-             delivery.disabled_because FROM webhooks AS webhook \
+             webhook.created_at, delivery.failures, delivery.due_at, delivery.due_at > now(), \
+             delivery.last_status, delivery.disabled_because FROM webhooks AS webhook \
              JOIN webhook_deliveries AS delivery \
              ON delivery.tenant_id = $1 AND delivery.realm_id = $2 \
              AND delivery.webhook_id = webhook.webhook_id \
@@ -271,12 +277,14 @@ mod tests {
              WHERE head.tenant_id = $1 AND head.realm_id = $2"
         );
         assert_eq!(
-            read(RESUME_DELIVERY),
+            read(REQUEST_RESUME),
             "UPDATE webhook_deliveries AS delivery \
-             SET failures = 0, due_at = now(), disabled_because = NULL FROM webhooks AS webhook \
+             SET resume_asked = true FROM webhooks AS webhook \
              WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
              AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3 \
-             AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL) \
+             AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL \
+             OR delivery.due_at > now()) \
+             AND NOT delivery.resume_asked \
              RETURNING webhook.host"
         );
         assert_eq!(
@@ -289,7 +297,7 @@ mod tests {
         assert_eq!(
             read(REQUEST_REPLAY),
             "UPDATE webhook_deliveries AS delivery \
-             SET replay_after = $4, failures = 0, due_at = now(), disabled_because = NULL \
+             SET replay_after = $4, resume_asked = true \
              FROM webhooks AS webhook \
              WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
              AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3 \

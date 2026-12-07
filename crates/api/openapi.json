@@ -3356,11 +3356,11 @@
         }
       ],
       "post": {
-        "description": "Has a webhook that was stopped, or whose last attempts failed, sent to again at once, from the event it was at, or after the rank of a replay no attempt took yet if that is before: nothing is lost. It requires `audit:read` beside `egress:write`, as its creation does.",
+        "description": "Asks that a webhook that was stopped, whose last attempts failed or that waits be sent to again at once, from the event it was at, or after the rank of a replay no attempt took yet if that is before: nothing is lost. The next claim of a node, or the end of the attempt under way, applies it; until then the list shows the webhook as its last attempt left it. It requires `audit:read` beside `egress:write`, as its creation does.",
         "operationId": "enable_webhook",
         "responses": {
           "204": {
-            "description": "The webhook is enabled, and no attempt counts as failed but one under way."
+            "description": "The enable is asked for, unless nothing holds it or it was asked already: what applies it forgets the failures, the stop and the wait, and no attempt counts as failed but one under way, as the first."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -3407,7 +3407,7 @@
         }
       ],
       "post": {
-        "description": "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on: never one from before its sending started, and none it was not sent yet is passed over. A webhook that was stopped is enabled, and no attempt counts as failed but one under way. It requires `audit:read` beside `egress:write`, as its creation does.",
+        "description": "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on: never one from before its sending started, and none it was not sent yet is passed over. An enable is asked with it: a webhook that was stopped is enabled by that claim, and no attempt counts as failed but one under way, as the first. It requires `audit:read` beside `egress:write`, as its creation does.",
         "operationId": "replay_webhook",
         "requestBody": {
           "content": {
@@ -5013,7 +5013,7 @@
           },
           "enabled": {
             "type": "boolean",
-            "description": "Whether it is sent what it asks for: not once it is stopped, until it\nis enabled."
+            "description": "Whether it is sent what it asks for: not once it is stopped, until a\nnode takes the enable that was asked."
           },
           "failures": {
             "type": "integer",
@@ -5044,7 +5044,7 @@
           "next_attempt_at": {
             "type": "string",
             "format": "date-time",
-            "description": "When the next attempt is made, at the earliest: absent unless the last\none failed and others follow."
+            "description": "When the next attempt is made at the earliest, sooner for an enable that\nwaits: absent once it is due, and while it is stopped."
           }
         }
       },

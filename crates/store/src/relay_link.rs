@@ -17,10 +17,10 @@ use uuid::Uuid;
 use crate::fitness::{WorkRights, read_fitness};
 
 /// What the relay takes: the rows of the outbox and the deliveries of the
-/// webhooks, what a claim and a settlement change of them, a replay a claim
-/// takes included, the data keys that open both, of every realm, the events a
-/// webhook is sent, and which realms keep pairs of a session and its client
-/// to be signed later.
+/// webhooks, what a claim and a settlement change of them, a replay and a
+/// resume they apply included, the data keys that open both, of every realm,
+/// the events a webhook is sent, and which realms keep pairs of a session and
+/// its client to be signed later.
 const RELAY_RIGHTS: WorkRights = WorkRights {
     tables: &[
         ("outbox_messages", "SELECT"),
@@ -41,6 +41,7 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
         ("webhook_deliveries", "last_status", "UPDATE"),
         ("webhook_deliveries", "disabled_because", "UPDATE"),
         ("webhook_deliveries", "replay_after", "UPDATE"),
+        ("webhook_deliveries", "resume_asked", "UPDATE"),
         ("webhooks", "tenant_id", "SELECT"),
         ("webhooks", "realm_id", "SELECT"),
         ("webhooks", "webhook_id", "SELECT"),
@@ -225,7 +226,8 @@ mod tests {
     use tokio_postgres::types::ToSql;
     use uuid::Uuid;
 
-    use super::{READ_DATA_KEY, RelayLink, WRAPPED_KEY_MAX_BYTES};
+    use super::{READ_DATA_KEY, RELAY_RIGHTS, RelayLink, WRAPPED_KEY_MAX_BYTES};
+    use crate::fitness::{WorkRights, read_fitness};
 
     /// A statement of the relay waits a second for a row another holds, and
     /// no longer.
@@ -237,6 +239,37 @@ mod tests {
         let said = link.read_rows("SHOW lock_timeout", &[]).await;
         let said: String = said.expect("an answer")[0].get(0);
         assert_eq!(said, "1s");
+    }
+
+    /// A relay that does not ask for the right to forget a resume, as one of
+    /// the version before, finds the role holds one right more, and relays
+    /// nothing.
+    #[tokio::test]
+    async fn a_relay_that_does_not_apply_a_resume_finds_a_right_more_and_is_refused() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let mut link = database
+            .plan(pgcore::RELAY_ROLE)
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let before: Vec<_> = RELAY_RIGHTS
+            .columns
+            .iter()
+            .copied()
+            .filter(|(_, column, _)| *column != "resume_asked")
+            .collect();
+        assert_eq!(before.len() + 1, RELAY_RIGHTS.columns.len());
+        let before = WorkRights {
+            tables: RELAY_RIGHTS.tables,
+            columns: before.leak(),
+        };
+
+        let (_, fits) = read_fitness(&mut link, &before).await.expect("a check");
+        assert!(!fits, "a right it does not ask for");
+        let (_, fits) = read_fitness(&mut link, &RELAY_RIGHTS)
+            .await
+            .expect("a check");
+        assert!(fits, "the relay of this version");
     }
 
     /// A key is taken for one by its length, which is read where the row is:

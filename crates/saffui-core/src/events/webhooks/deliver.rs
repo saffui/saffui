@@ -15,7 +15,9 @@
 //! claim is held for bounds duplicates alone. Both are judged by the clock of
 //! the storage, as whether a webhook is due. A replay an administrator asks
 //! for waits for the next claim, which moves the cursor back to it and never
-//! forward: the claim at hand goes on as it was.
+//! forward: the claim at hand goes on as it was. So does a resume, which the
+//! next claim applies, or the settlement of the one at hand, and no look:
+//! when a webhook is due and whether it is stopped are the relay's.
 //!
 //! The head a claim read is never gone past: every rank up to it is there,
 //! and one after it may not be yet.
@@ -123,16 +125,16 @@ pub struct Examined {
     /// is gone, or has no webhook any more.
     pub head: Option<i64>,
     /// Whether every webhook of it that is not stopped is at that head, held
-    /// by nobody, and has no replay waiting.
+    /// by nobody, and has no replay or resume waiting.
     pub clean: bool,
     /// Those held by nobody that have an event to send, were just moved and
-    /// are still behind, or have a replay waiting, and those whose claim ran
-    /// out, when they are due.
+    /// are still behind, or have a replay or a resume waiting, and those whose
+    /// claim ran out, when they are due.
     pub due: Vec<DueWebhook>,
     /// How many were moved past what none of them asks for.
     pub moved: u32,
     /// How long the storage took to answer, not counting the wait for the
-    /// link: the wait for a row another holds is in it.
+    /// link.
     pub spent: std::time::Duration,
 }
 
@@ -191,16 +193,20 @@ pub trait WebhookRelay: Send + Sync {
     /// Looks at the webhooks of a realm, in one operation. Those held by
     /// nobody, not stopped and behind the head share a budget of ranks, each a
     /// window of its own: one whose window holds no event it asks for is moved
-    /// to the end of it, and keeps when it is due and what failed. Told are
-    /// those held by nobody that have an event to send, were just moved and
-    /// are still behind, or have a replay waiting, even at the head, and those
-    /// whose claim ran out, when they are due: a claim takes each, and goes
-    /// on window after window.
+    /// to the end of it, and keeps when it is due and what failed. A resume
+    /// asked of one has it due and not stopped, but one stopped and asked to
+    /// go on is not moved by a look: its claim moves it. Told are those held
+    /// by nobody that have an event to send, were just moved and are still
+    /// behind, or have a replay or a resume waiting, even at the head, and
+    /// those whose claim ran out, when they are due: a claim takes each, and
+    /// goes on window after window. A row another holds is passed over.
     async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError>;
 
-    /// Claims a webhook that is due, behind the head or with a replay
-    /// waiting, and takes that replay: the cursor goes back to it, never
-    /// forward. One operation: no two claims hold one.
+    /// Claims a webhook that is due, or that a resume was asked of even
+    /// stopped, behind the head or with a replay or a resume waiting, and
+    /// applies both: the cursor goes back to the replay, never forward, and a
+    /// resume forgets the failures, the stop and the wait. One operation: no
+    /// two claims hold one.
     async fn claim_webhook(&self, claim: &WebhookClaim) -> Result<Claimed, StorageError>;
 
     /// The events of its realm a claimed webhook asks for, after its cursor
@@ -213,7 +219,8 @@ pub trait WebhookRelay: Send + Sync {
     ) -> Result<Vec<ChainEvent>, StorageError>;
 
     /// Settles a claimed webhook, as long as it is held under the token it was
-    /// claimed with. A claim that ran out and that nobody took since settles.
+    /// claimed with, and applies a resume asked since. A claim that ran out
+    /// and that nobody took since settles.
     async fn settle_webhook(
         &self,
         claimed: &ClaimedWebhook,

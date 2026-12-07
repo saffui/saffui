@@ -45,10 +45,11 @@ impl MemoryUnitOfWork {
     }
 
     fn show_delivery(&self, webhook: Uuid) -> DeliveryState {
+        let now = read_clock(&self.clock);
         self.working
             .webhook_deliveries
             .get(&(self.scope.realm().as_uuid(), webhook))
-            .map(KeptDelivery::show)
+            .map(|kept| kept.show(now))
             .unwrap_or_default()
     }
 
@@ -140,11 +141,12 @@ impl WebhookStore for MemoryUnitOfWork {
         let key = (self.scope.realm().as_uuid(), webhook);
         let delivery = self.working.webhook_deliveries.get_mut(&key);
         Ok(Some(match delivery {
-            Some(held) if held.failures > 0 || held.stopped.is_some() => {
-                held.failures = 0;
-                held.stopped = None;
-                held.due_at = now;
-                Enabled::Resumed(kept.host)
+            Some(held)
+                if !held.resume_asked
+                    && (held.failures > 0 || held.stopped.is_some() || held.due_at > now) =>
+            {
+                held.resume_asked = true;
+                Enabled::Asked(kept.host)
             }
             _ => Enabled::Unchanged,
         }))
@@ -173,7 +175,6 @@ impl WebhookStore for MemoryUnitOfWork {
         let Some(kept) = webhooks.into_iter().find(|kept| kept.id == webhook) else {
             return Ok(None);
         };
-        let now = read_clock(&self.clock);
         let key = (self.scope.realm().as_uuid(), webhook);
         let Some(held) = self.working.webhook_deliveries.get_mut(&key) else {
             return Ok(None);
@@ -183,9 +184,7 @@ impl WebhookStore for MemoryUnitOfWork {
             return self.record_refusal(Err(StorageError::Failed));
         }
         held.replay_after = Some(after);
-        held.failures = 0;
-        held.stopped = None;
-        held.due_at = now;
+        held.resume_asked = true;
         Ok(Some(kept.host))
     }
 

@@ -157,7 +157,7 @@ impl Ledger for PgLedger {
             .relay
             .query_opt(
                 "SELECT cursor, failures, claim_token, coalesce(claimed_until > now(), false),
-                        disabled_because, replay_after
+                        disabled_because, replay_after, resume_asked
                  FROM webhook_deliveries WHERE webhook_id = $1",
                 &[&webhook],
             )
@@ -171,7 +171,20 @@ impl Ledger for PgLedger {
             held: row.get(3),
             stopped: stopped.map(|name| StopReason::parse(name).expect("a reason")),
             replay_after: row.get(5),
+            resume_asked: row.get(6),
         })
+    }
+
+    async fn put_off_row(&self, webhook: uuid::Uuid, wait: time::Duration) {
+        let put_off = self
+            .relay
+            .execute(
+                "UPDATE webhook_deliveries SET due_at = now() + make_interval(secs => $2)
+                 WHERE webhook_id = $1",
+                &[&webhook, &wait.as_seconds_f64()],
+            )
+            .await;
+        assert_eq!(put_off.expect("a change"), 1);
     }
 
     async fn disable_realm(&self, realm: uuid::Uuid) {
@@ -194,7 +207,7 @@ pub fn write_relay_grants(role: &str) -> String {
              ON outbox_messages TO {role};
          GRANT SELECT ON realm_data_keys TO {role};
          GRANT SELECT, UPDATE (cursor, failures, due_at, claimed_until, claim_token, last_status,
-                               disabled_because, replay_after)
+                               disabled_because, replay_after, resume_asked)
              ON webhook_deliveries TO {role};
          GRANT SELECT (tenant_id, realm_id, webhook_id, sealed_target, kinds) ON webhooks TO {role};
          GRANT SELECT (tenant_id, realm_id, seq) ON audit_chain_heads TO {role};

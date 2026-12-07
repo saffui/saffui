@@ -24,6 +24,8 @@ pub(crate) struct KeptDelivery {
     pub(crate) start_rank: i64,
     /// A replay asked for, until a claim takes it.
     pub(crate) replay_after: Option<i64>,
+    /// A resume asked for, until a claim or a settlement applies it.
+    pub(crate) resume_asked: bool,
     pub(crate) failures: u8,
     pub(crate) due_at: OffsetDateTime,
     /// Until when, and under which token.
@@ -39,6 +41,7 @@ impl KeptDelivery {
             cursor,
             start_rank: cursor,
             replay_after: None,
+            resume_asked: false,
             failures: 0,
             due_at: now,
             claim: None,
@@ -47,8 +50,8 @@ impl KeptDelivery {
         }
     }
 
-    pub(crate) fn show(&self) -> DeliveryState {
-        let waits = self.failures > 0 && self.stopped.is_none();
+    pub(crate) fn show(&self, now: OffsetDateTime) -> DeliveryState {
+        let waits = self.due_at > now && self.stopped.is_none();
         DeliveryState {
             stopped: self.stopped,
             failures: self.failures,
@@ -57,12 +60,27 @@ impl KeptDelivery {
         }
     }
 
+    /// Held by nobody, and asked to go on or due and not stopped.
     fn is_due(&self, now: OffsetDateTime) -> bool {
         let held = self.claim.is_some_and(|(until, _)| until > now);
-        self.stopped.is_none() && self.due_at <= now && !held
+        let due = self.stopped.is_none() && self.due_at <= now;
+        !held && (self.resume_asked || due)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.is_some() && !self.resume_asked
+    }
+
+    /// Whether a replay or a resume waits for the next claim.
+    fn is_asked(&self) -> bool {
+        self.replay_after.is_some() || self.resume_asked
     }
 
     fn settle(&mut self, settlement: Settlement, now: OffsetDateTime) -> Settled {
+        // A resume asked since the claim: no failure is left of it.
+        if std::mem::take(&mut self.resume_asked) {
+            self.failures = 0;
+        }
         match settlement {
             Settlement::Taken {
                 cursor,
@@ -119,7 +137,7 @@ impl State {
     }
 
     /// Whether more was written in the chain of an enabled realm than what a
-    /// webhook of it was sent, or a replay of it waits.
+    /// webhook of it was sent, or a replay or a resume of it waits.
     fn has_more(&self, key: WebhookKey, kept: &KeptDelivery) -> bool {
         let enabled = self
             .realms
@@ -128,7 +146,7 @@ impl State {
         enabled
             && self
                 .find_head(key.realm)
-                .is_some_and(|head| kept.cursor < head || kept.replay_after.is_some())
+                .is_some_and(|head| kept.cursor < head || kept.is_asked())
     }
 
     /// The delivery of a webhook, as long as its token is this one.
@@ -210,6 +228,7 @@ impl MemoryStorage {
                 held: kept.claim.is_some_and(|(until, _)| until > now),
                 stopped: kept.stopped,
                 replay_after: kept.replay_after,
+                resume_asked: kept.resume_asked,
             })
     }
 }
@@ -218,6 +237,15 @@ impl MemoryStorage {
 impl Ledger for MemoryStorage {
     async fn read_row(&self, webhook: Uuid) -> Option<DeliveryRow> {
         self.read_delivery(webhook)
+    }
+
+    async fn put_off_row(&self, webhook: Uuid, wait: time::Duration) {
+        let now = read_clock(&self.clock);
+        let mut state = lock(&self.state);
+        let kept = state.webhook_deliveries.iter_mut();
+        for (_, kept) in kept.filter(|((_, known), _)| *known == webhook) {
+            kept.due_at = now + wait;
+        }
     }
 
     async fn disable_realm(&self, realm: Uuid) {
@@ -286,9 +314,7 @@ impl WebhookRelay for MemoryStorage {
             .webhook_deliveries
             .iter()
             .filter(|(id, kept)| of_realm(id, kept))
-            .filter(|(_, kept)| {
-                kept.claim.is_none() && kept.stopped.is_none() && kept.cursor < head
-            })
+            .filter(|(_, kept)| kept.claim.is_none() && !kept.is_stopped() && kept.cursor < head)
             .count();
         if !state
             .webhook_deliveries
@@ -324,8 +350,8 @@ impl WebhookRelay for MemoryStorage {
             if *realm != key.realm || kept.tenant != key.tenant {
                 continue;
             }
-            let replaying = kept.replay_after.is_some();
-            if kept.stopped.is_some() || (kept.cursor >= head && !replaying) {
+            let asked_for = kept.is_asked();
+            if kept.is_stopped() || (kept.cursor >= head && !asked_for) {
                 continue;
             }
             let end = kept.cursor.saturating_add(share).min(head);
@@ -336,23 +362,27 @@ impl WebhookRelay for MemoryStorage {
             let asked = kinds_of.iter().any(|(seq, kind)| {
                 *seq > kept.cursor && *seq <= end && kinds.is_some_and(|kinds| kinds.contains(kind))
             });
-            let due = kept.due_at <= now;
+            let due = kept.due_at <= now || kept.resume_asked;
+            // As the claim that applies a resume leaves it.
             let told = DueWebhook {
                 key: WebhookKey {
                     tenant: key.tenant,
                     realm: key.realm,
                     webhook: *webhook,
                 },
-                failing: kept.failures > 0,
-                due_at: kept.due_at,
+                failing: kept.failures > 0 && !kept.resume_asked,
+                due_at: if kept.resume_asked { now } else { kept.due_at },
             };
             match kept.claim {
                 None if !asked => {
-                    examined.moved += u32::from(kept.cursor < end);
-                    kept.cursor = kept.cursor.max(end);
+                    // A webhook stopped and asked to go on is moved by its claim.
+                    if kept.stopped.is_none() {
+                        examined.moved += u32::from(kept.cursor < end);
+                        kept.cursor = kept.cursor.max(end);
+                    }
                     // Still behind, its claim goes on window after window; at
-                    // the head, a replay waits for one.
-                    if (end < head || replaying) && due {
+                    // the head, a request waits for one.
+                    if (end < head || asked_for) && due {
                         examined.due.push(told);
                     }
                 }
@@ -366,8 +396,8 @@ impl WebhookRelay for MemoryStorage {
             .iter()
             .filter(|((realm, _), kept)| *realm == key.realm && kept.tenant == key.tenant)
             .all(|(_, kept)| {
-                let free = kept.claim.is_none() && kept.replay_after.is_none();
-                kept.stopped.is_some() || (kept.cursor == head && free)
+                let free = kept.claim.is_none() && !kept.is_asked();
+                kept.is_stopped() || (kept.cursor == head && free)
             });
         examined.due.sort_by_key(|due| due.key);
         Ok(examined)
@@ -415,6 +445,12 @@ impl WebhookRelay for MemoryStorage {
             kept.claim = Some((now + claim.held_for, claim.token));
             kept.cursor = cursor;
             kept.replay_after = None;
+            // A resume forgets the failures, the stop and the wait.
+            if std::mem::take(&mut kept.resume_asked) {
+                kept.failures = 0;
+            }
+            kept.stopped = None;
+            kept.due_at = kept.due_at.min(now);
         }
         Ok(Claimed::Webhook(claimed))
     }

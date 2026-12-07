@@ -54,11 +54,14 @@ const FIND_HEADS: &str = "
 /// apart, up to the first event it asks for, and a look reads `$3` ranks at
 /// most wherever the cursors are. Each moves less a look the more there are;
 /// one moved and still behind is told, and its claim goes on window after
-/// window. Each whose window holds none moves to the end of it, unless it was
-/// taken or moved meanwhile, the rows locked in the order of their webhook.
-/// What a window adds is bounded by the head before it is added. Each row is
-/// told as it is after, with the replay that waits for it; none of a realm
-/// that is not enabled.
+/// window. Each whose window holds none moves to the end of it, unless it is
+/// stopped, even asked to go on, or its lock finds it taken, stopped or moved
+/// since it was read, the rows locked in the order of their webhook; a row
+/// another transaction holds is passed over, and looked at again by the next
+/// look. What a window adds is bounded by the head before it is added. A
+/// resume asked of one has it due, and not stopped, whatever its wait. Each
+/// row is told as it is after, with the requests that wait for it; none of a
+/// realm that is not enabled.
 const EXAMINE: &str = "
     WITH realm AS (
         SELECT head.seq AS head FROM public.audit_chain_heads AS head
@@ -67,12 +70,14 @@ const EXAMINE: &str = "
                WHERE realm.tenant_id = $1 AND realm.realm_id = $2)
     ), delivery AS MATERIALIZED (
         SELECT delivery.webhook_id, delivery.cursor, delivery.failures, delivery.due_at,
-            delivery.due_at <= now() AS due, delivery.claim_token IS NOT NULL AS claimed,
+            delivery.due_at <= now() OR delivery.resume_asked AS due,
+            delivery.claim_token IS NOT NULL AS claimed,
             coalesce(delivery.claimed_until > now(), false) AS held,
-            delivery.disabled_because IS NOT NULL AS stopped,
-            delivery.replay_after,
+            delivery.disabled_because IS NOT NULL AND NOT delivery.resume_asked AS stopped,
+            delivery.replay_after, delivery.resume_asked,
             count(*) FILTER (WHERE delivery.claim_token IS NULL
-                AND delivery.disabled_because IS NULL AND delivery.cursor < realm.head) OVER ()
+                AND (delivery.disabled_because IS NULL OR delivery.resume_asked)
+                AND delivery.cursor < realm.head) OVER ()
                 AS behind,
             webhook.kinds, realm.head
         FROM realm, public.webhook_deliveries AS delivery, public.webhooks AS webhook
@@ -97,39 +102,52 @@ const EXAMINE: &str = "
                 ELSE false
             END AS asks
         FROM windowed
+    ), locked AS MATERIALIZED (
+        SELECT free.webhook_id FROM public.webhook_deliveries AS free, judged
+        WHERE free.tenant_id = $1 AND free.realm_id = $2 AND free.webhook_id = judged.webhook_id
+          AND NOT judged.asks AND judged.cursor < judged.window_end
+          AND free.claim_token IS NULL AND free.disabled_because IS NULL
+          AND free.cursor = judged.cursor
+        ORDER BY free.webhook_id
+        FOR NO KEY UPDATE OF free SKIP LOCKED
     ), moved AS (
         UPDATE public.webhook_deliveries AS row SET cursor = judged.window_end
-        FROM (SELECT * FROM judged ORDER BY judged.webhook_id) AS judged
-        WHERE row.tenant_id = $1 AND row.realm_id = $2 AND row.webhook_id = judged.webhook_id
-          AND NOT judged.stopped AND NOT judged.claimed AND NOT judged.asks
-          AND judged.cursor < judged.window_end
-          AND row.claim_token IS NULL AND row.disabled_because IS NULL
-          AND row.cursor = judged.cursor
+        FROM locked, judged
+        WHERE row.tenant_id = $1 AND row.realm_id = $2 AND row.webhook_id = locked.webhook_id
+          AND judged.webhook_id = locked.webhook_id
         RETURNING row.webhook_id, row.cursor
     )
     SELECT judged.webhook_id, coalesce(moved.cursor, judged.cursor), moved.cursor IS NOT NULL,
-        judged.head, judged.failures, judged.due_at, judged.due, judged.claimed, judged.held,
-        judged.stopped, judged.asks, judged.replay_after
+        judged.head, judged.failures,
+        CASE WHEN judged.resume_asked THEN now() ELSE judged.due_at END, judged.due,
+        judged.claimed, judged.held, judged.stopped, judged.asks, judged.replay_after,
+        judged.resume_asked
     FROM judged LEFT JOIN moved ON moved.webhook_id = judged.webhook_id";
 
-/// Takes a webhook that is due, by its key. A row another transaction holds,
-/// the claim of another node or a change an administrator has not committed,
-/// is passed over at once and taken at a later pass: the link, which every
-/// realm shares, waits for none. The head is the one this statement sees:
-/// every rank up to it committed. A replay that waits is taken with it: the
-/// cursor goes back to it, never forward, and it is forgotten.
+/// Takes a webhook that is due, by its key, or that a resume was asked of,
+/// even stopped. A row another transaction holds, the claim of another node
+/// or a change an administrator has not committed, is passed over at once and
+/// taken at a later pass: the link, which every realm shares, waits for none.
+/// The head is the one this statement sees: every rank up to it committed.
+/// What was asked is applied and forgotten: the cursor goes back to a replay
+/// that waits, never forward; a resume forgets the failures, the stop and the
+/// wait. A replay alone takes no webhook that is stopped.
 const CLAIM: &str = "
     UPDATE public.webhook_deliveries AS delivery
     SET claimed_until = now() + make_interval(secs => $5), claim_token = $4,
-        cursor = least(delivery.cursor, delivery.replay_after), replay_after = NULL
+        cursor = least(delivery.cursor, delivery.replay_after), replay_after = NULL,
+        failures = CASE WHEN delivery.resume_asked THEN 0 ELSE delivery.failures END,
+        due_at = least(delivery.due_at, now()), disabled_because = NULL, resume_asked = false
     FROM public.audit_chain_heads AS head, public.webhooks AS webhook, public.realms AS realm
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
       AND head.tenant_id = $1 AND head.realm_id = $2
       AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
       AND realm.tenant_id = $1 AND realm.realm_id = $2 AND realm.enabled
-      AND delivery.disabled_because IS NULL AND delivery.due_at <= now()
+      AND (delivery.resume_asked
+           OR (delivery.disabled_because IS NULL AND delivery.due_at <= now()))
       AND (delivery.claimed_until IS NULL OR delivery.claimed_until <= now())
-      AND (delivery.cursor < head.seq OR delivery.replay_after IS NOT NULL)
+      AND (delivery.cursor < head.seq OR delivery.replay_after IS NOT NULL
+           OR delivery.resume_asked)
       AND delivery.webhook_id = (
           SELECT free.webhook_id FROM public.webhook_deliveries AS free
           WHERE free.tenant_id = $1 AND free.realm_id = $2 AND free.webhook_id = $3
@@ -148,42 +166,48 @@ const READ_EVENTS: &str = "
     LIMIT $6";
 
 /// Each settles a delivery as long as it is held under the token of the claim,
-/// whether or not it ran out.
+/// whether or not it ran out, and applies a resume asked since the claim: no
+/// failure is left of it, and a replay that waits is kept for the next claim.
 const TAKE_AND_HOLD: &str = "
     UPDATE public.webhook_deliveries
-    SET cursor = $5, failures = 0, last_status = $6,
+    SET cursor = $5, failures = 0, last_status = $6, resume_asked = false,
         claimed_until = now() + make_interval(secs => $7)
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because";
 
 const TAKE_AND_LET_GO: &str = "
     UPDATE public.webhook_deliveries
-    SET cursor = $5, failures = 0, last_status = $6, due_at = now(),
+    SET cursor = $5, failures = 0, last_status = $6, due_at = now(), resume_asked = false,
         claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because";
 
 const SKIP: &str = "
     UPDATE public.webhook_deliveries
-    SET cursor = $5, due_at = now(), claimed_until = NULL, claim_token = NULL
+    SET cursor = $5, failures = CASE WHEN resume_asked THEN 0 ELSE failures END,
+        due_at = now(), resume_asked = false, claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because";
 
-/// The row tells which failure this is, and so how long it waits: whoever
-/// enabled it meanwhile has it count from the first. Past the last wait, it
-/// is stopped.
+/// The row tells which failure this is, and so how long it waits: a resume
+/// asked meanwhile has it count from the first, and only a 410 stops it then.
+/// Past the last wait, it is stopped.
 const PUT_OFF: &str = "
     UPDATE public.webhook_deliveries
-    SET failures = LEAST(failures, 9) + 1, last_status = $5,
-        due_at = now() + make_interval(secs => COALESCE(($6::float8[])[failures + 1], 0)),
-        disabled_because = CASE WHEN $7 THEN 'gone' WHEN failures >= 9 THEN 'failures' END,
-        claimed_until = NULL, claim_token = NULL
+    SET failures = CASE WHEN resume_asked THEN 1 ELSE LEAST(failures, 9) + 1 END,
+        last_status = $5,
+        due_at = now() + make_interval(secs => COALESCE(
+            ($6::float8[])[CASE WHEN resume_asked THEN 1 ELSE failures + 1 END], 0)),
+        disabled_because = CASE WHEN $7 THEN 'gone'
+            WHEN failures >= 9 AND NOT resume_asked THEN 'failures' END,
+        resume_asked = false, claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because";
 
 const RETURN: &str = "
     UPDATE public.webhook_deliveries
-    SET due_at = now(), claimed_until = NULL, claim_token = NULL
+    SET failures = CASE WHEN resume_asked THEN 0 ELSE failures END, due_at = now(),
+        resume_asked = false, claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because";
 
@@ -273,6 +297,16 @@ enum Hold {
     RanOut,
 }
 
+/// What waits for the next claim of a delivery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Nothing,
+    /// A replay alone.
+    Replay,
+    /// A resume, with a replay or without.
+    Resume,
+}
+
 /// A delivery as a look left it.
 struct Looked {
     webhook: Uuid,
@@ -284,8 +318,7 @@ struct Looked {
     due: bool,
     hold: Hold,
     asks: bool,
-    /// The rank a replay waits to go back to.
-    replay_after: Option<i64>,
+    asked: Asked,
 }
 
 fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
@@ -295,6 +328,12 @@ fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
         (false, false, _) => Hold::Free,
         (false, true, true) => Hold::Held,
         (false, true, false) => Hold::RanOut,
+    };
+    let requests: (Option<i64>, bool) = (row.try_get(11)?, row.try_get(12)?);
+    let asked = match requests {
+        (_, true) => Asked::Resume,
+        (Some(_), false) => Asked::Replay,
+        (None, false) => Asked::Nothing,
     };
     Ok(Looked {
         webhook: row.try_get(0)?,
@@ -306,14 +345,16 @@ fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
         due: row.try_get(6)?,
         hold,
         asks: row.try_get(10)?,
-        replay_after: row.try_get(11)?,
+        asked,
     })
 }
 
 /// What a look at a realm found: those held by nobody that have an event to
-/// send, were just moved and are still behind, or have a replay waiting, and
+/// send, were just moved and are still behind, or have a request waiting, and
 /// those whose claim ran out, when they are due; and whether every one that is
-/// not stopped is at the head, held by nobody and has no replay waiting.
+/// not stopped is at the head, held by nobody and has no request waiting. One
+/// a resume was asked of goes as the claim leaves it: failing no more, and
+/// due now.
 fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
     let Some(head) = rows.first().map(|row| row.head) else {
         return Examined::default();
@@ -322,11 +363,11 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
         let to_send = match row.hold {
             Hold::Stopped | Hold::Held => false,
             // Moved and still behind: its claim goes on, window after window.
-            Hold::Free => row.asks || row.moved || row.replay_after.is_some(),
+            Hold::Free => row.asks || row.moved || row.asked != Asked::Nothing,
             // A claim takes it again, and moves past what is not asked for.
             Hold::RanOut => true,
         };
-        to_send && (row.cursor < head || row.replay_after.is_some()) && row.due
+        to_send && (row.cursor < head || row.asked != Asked::Nothing) && row.due
     });
     let mut due: Vec<DueWebhook> = due
         .map(|row| DueWebhook {
@@ -335,13 +376,13 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
                 realm: realm.realm,
                 webhook: row.webhook,
             },
-            failing: row.failures > 0,
+            failing: row.failures > 0 && row.asked != Asked::Resume,
             due_at: row.due_at,
         })
         .collect();
     due.sort_unstable_by_key(|due| due.key);
     let clean = rows.iter().all(|row| {
-        let free = row.hold == Hold::Free && row.replay_after.is_none();
+        let free = row.hold == Hold::Free && row.asked == Asked::Nothing;
         row.hold == Hold::Stopped || (free && row.cursor == head)
     });
     let moved = rows.iter().filter(|row| row.moved).count();
@@ -534,7 +575,7 @@ impl WebhookRelay for PgWebhookRelay {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use pgcore::migrate::EMBEDDED;
     use pgcore::testkit::TestDatabase;
@@ -582,7 +623,9 @@ mod tests {
             assert!(claim.contains(&named), "{table}: {claim}");
         }
         let examine = read(EXAMINE);
-        for table in ["head", "realm", "delivery", "webhook", "event", "row"] {
+        for table in [
+            "head", "realm", "delivery", "webhook", "event", "free", "row",
+        ] {
             let named = format!("{table}.tenant_id = $1 AND {table}.realm_id = $2");
             assert!(examine.contains(&named), "{table}: {examine}");
         }
@@ -604,8 +647,9 @@ mod tests {
         let look = read(FIND_HEADS);
         let steps = look.matches("ORDER BY delivery.tenant_id, delivery.realm_id LIMIT 1");
         assert_eq!(steps.count(), 2, "the first and each next");
-        // The rows a look moves are locked in the order of their webhook.
-        let sorted = "FROM (SELECT * FROM judged ORDER BY judged.webhook_id) AS judged";
+        // The rows a look moves are locked in the order of their webhook, and
+        // one another holds is passed over.
+        let sorted = "ORDER BY free.webhook_id FOR NO KEY UPDATE OF free SKIP LOCKED";
         assert!(read(EXAMINE).contains(sorted));
     }
 
@@ -851,21 +895,24 @@ mod tests {
         assert!(read >= 1.0, "{read}");
     }
 
-    /// Waits until a session of the relay waits on a lock, for as long as a
-    /// machine under load takes, or until the look is done.
-    async fn wait_for_look_to_wait<T>(observer: &Client, look: &JoinHandle<T>) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !look.is_finished() && Instant::now() < deadline {
-            let waiting: i64 = observer
+    /// The key of the lock a look waits for in a race: no lock of the product
+    /// takes it.
+    const PAUSE: i64 = 0x7361_6666_7569_0100;
+
+    /// Waits until the look of `pid` waits for the lock that holds it, or is
+    /// done.
+    async fn wait_for_the_pause<T>(observer: &Client, pid: i32, look: &JoinHandle<T>) -> bool {
+        while !look.is_finished() {
+            let waits: bool = observer
                 .query_one(
-                    "SELECT count(*) FROM pg_stat_activity
-                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                    &[],
+                    "SELECT count(*) > 0 FROM pg_stat_activity
+                     WHERE pid = $1 AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+                    &[&pid],
                 )
                 .await
-                .expect("a count")
+                .expect("an answer")
                 .get(0);
-            if waiting > 0 {
+            if waits {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -873,8 +920,10 @@ mod tests {
         false
     }
 
-    /// A look, on a link of its own that waits half a minute for a row; and
-    /// the cursor of the one delivery after it.
+    /// A look whose snapshot is taken before `change` to the one delivery
+    /// commits, and whose lock comes after: a lock put in its text, which
+    /// `observer` holds until the change commits, keeps it between the two.
+    /// Whether it moved the row, and the cursor after both.
     async fn race_a_look(change: &str) -> (Vec<bool>, i64) {
         let database = fill_realm(20_010, &[10], "SELECT 1").await;
         let plan = database.plan("saffui_relay");
@@ -884,27 +933,48 @@ mod tests {
             .batch_execute(change)
             .await
             .expect("a row changed, and not yet for good");
-        let looker = plan.connect_directly().await.expect("a connection");
-        looker
-            .batch_execute("SET lock_timeout = '30s'; SET search_path = pg_catalog")
+        let observer = plan.connect_directly().await.expect("a connection");
+        observer
+            .execute("SELECT pg_advisory_lock($1)", &[&PAUSE])
             .await
-            .expect("a patient link");
+            .expect("the lock that holds the look");
+        let read = "FROM realm, public.webhook_deliveries AS delivery";
+        let pause = format!(
+            "FROM realm, pg_catalog.pg_advisory_xact_lock_shared({PAUSE}), \
+             public.webhook_deliveries AS delivery"
+        );
+        let paused_look = EXAMINE.replace(read, &pause);
+        assert_ne!(paused_look, EXAMINE, "a lock where the look reads the rows");
+        let looker = plan.connect_directly().await.expect("a connection");
+        // If `observer` never sees it wait, the look fails instead of hanging.
+        looker
+            .batch_execute("SET lock_timeout = '30s'")
+            .await
+            .expect("a bound on the look");
+        let pid: i32 = looker
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("a session")
+            .get(0);
         let looking = tokio::spawn(async move {
             let tenant: Uuid = TENANT.parse().expect("a tenant");
             let realm: Uuid = REALM.parse().expect("a realm");
             let rows = looker
-                .query(EXAMINE, &[&tenant, &realm, &WINDOW_RANKS])
+                .query(&paused_look, &[&tenant, &realm, &WINDOW_RANKS])
                 .await;
             let rows = rows.expect("a look");
             rows.iter()
                 .map(|row| row.get::<_, bool>(2))
                 .collect::<Vec<bool>>()
         });
-        let observer = plan.connect_directly().await.expect("a connection");
-        let waited = wait_for_look_to_wait(&observer, &looking).await;
+        let paused = wait_for_the_pause(&observer, pid, &looking).await;
+        assert!(paused, "the look waits");
         unsettled.commit().await.expect("the change");
+        observer
+            .execute("SELECT pg_advisory_unlock($1)", &[&PAUSE])
+            .await
+            .expect("the look let go");
 
-        assert!(waited, "{change}: the look waits for the row");
         let moved = looking.await.expect("a look");
         let cursor = observer
             .query_one("SELECT cursor FROM public.webhook_deliveries", &[])
@@ -914,28 +984,62 @@ mod tests {
         (moved, cursor)
     }
 
-    /// A settlement takes the row and moves it to the head, while a look that
-    /// read it before would move it ten thousand ranks: what it read is not
-    /// written over what was settled since.
+    /// A row another node settles, sends back to a replay, claims or stops
+    /// after a look read it, and before the look locks it to move it ten
+    /// thousand ranks, is not moved: what was written since stands.
     #[tokio::test]
-    async fn a_look_never_moves_back_past_a_settlement_it_waited_for() {
-        let settled = "UPDATE public.webhook_deliveries SET cursor = 20010";
-        let (moved, cursor) = race_a_look(settled).await;
-        assert_eq!((moved, cursor), (vec![false], 20_010), "never back");
+    async fn a_look_moves_no_row_settled_claimed_or_stopped_since_it_read_it() {
+        let claimed = "claim_token = gen_random_uuid(),
+            claimed_until = now() + interval '75 seconds'";
+        for (set, cursor) in [
+            ("cursor = 20010", 20_010),
+            ("cursor = 5", 5),
+            (claimed, 10),
+            ("disabled_because = 'failures'", 10),
+        ] {
+            let change = format!("UPDATE public.webhook_deliveries SET {set}");
+            let moved = race_a_look(&change).await;
+            assert_eq!(moved, (vec![false], cursor), "{change}");
+        }
     }
 
-    /// A row another node claims or stops while a look waits for it is not
-    /// moved: what the look read of it before no longer holds.
+    /// A look locks no row it may not move: one stopped and asked to go on is
+    /// left to its claim, and whoever changes it waits for no look.
     #[tokio::test]
-    async fn a_look_moves_no_row_claimed_or_stopped_while_it_waited() {
-        for change in [
-            "UPDATE public.webhook_deliveries SET claim_token = gen_random_uuid(),
-                 claimed_until = now() + interval '75 seconds'",
-            "UPDATE public.webhook_deliveries SET disabled_because = 'failures'",
-        ] {
-            let (moved, cursor) = race_a_look(change).await;
-            assert_eq!((moved, cursor), (vec![false], 10), "{change}");
-        }
+    async fn a_look_locks_no_row_of_a_webhook_stopped_and_asked_to_go_on() {
+        let asked = format!(
+            "UPDATE webhook_deliveries SET disabled_because = 'gone', resume_asked = true
+             {AT_PLACE} = 1"
+        );
+        let database = fill_realm(10_010, &[10, 10], &asked).await;
+        let plan = database.plan("saffui_relay");
+        let looker = plan.connect_directly().await.expect("a connection");
+        let tenant: Uuid = TENANT.parse().expect("a tenant");
+        let realm: Uuid = REALM.parse().expect("a realm");
+        looker.batch_execute("BEGIN").await.expect("a transaction");
+        let rows = looker
+            .query(EXAMINE, &[&tenant, &realm, &WINDOW_RANKS])
+            .await;
+        let moved = rows
+            .expect("a look")
+            .iter()
+            .filter(|row| row.get(2))
+            .count();
+        assert_eq!(moved, 1, "the other, locked till the look commits");
+
+        let other_node = plan.connect_directly().await.expect("a connection");
+        let free: Vec<bool> = other_node
+            .query(
+                "SELECT disabled_because IS NOT NULL FROM public.webhook_deliveries
+                 FOR NO KEY UPDATE SKIP LOCKED",
+                &[],
+            )
+            .await
+            .expect("the rows no session holds")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(free, [true], "the stopped one alone");
     }
 
     /// One behind with others stopped, held or at the head takes the whole
@@ -951,6 +1055,19 @@ mod tests {
         );
         let cursors = [1, 1, 1, 30_003, 3];
         let read = count_events_a_look_reads(30_003, &cursors, &change).await;
+        let window = i32::try_from(WINDOW_RANKS).map(f64::from);
+        assert!((read - window.expect("a few")).abs() < 1.0, "{read}");
+    }
+
+    /// One stopped and asked to go on is behind as the others are: it takes
+    /// its share of the window.
+    #[tokio::test]
+    async fn a_look_shares_its_window_with_one_stopped_and_asked_to_go_on() {
+        let asked = format!(
+            "UPDATE webhook_deliveries SET disabled_because = 'gone', resume_asked = true
+             {AT_PLACE} = 1"
+        );
+        let read = count_events_a_look_reads(20_003, &[3, 3], &asked).await;
         let window = i32::try_from(WINDOW_RANKS).map(f64::from);
         assert!((read - window.expect("a few")).abs() < 1.0, "{read}");
     }

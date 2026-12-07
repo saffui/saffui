@@ -1214,6 +1214,8 @@ pub(crate) mod webhook_deliveries {
     pub(crate) const START_RANK: Column = Column("start_rank");
     /// bigint, nullable
     pub(crate) const REPLAY_AFTER: Column = Column("replay_after");
+    /// boolean
+    pub(crate) const RESUME_ASKED: Column = Column("resume_asked");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -1227,6 +1229,7 @@ pub(crate) mod webhook_deliveries {
         DISABLED_BECAUSE,
         START_RANK,
         REPLAY_AFTER,
+        RESUME_ASKED,
     ];
 }
 

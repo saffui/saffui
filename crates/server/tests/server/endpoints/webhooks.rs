@@ -560,18 +560,20 @@ async fn the_list_tells_the_attempts_that_failed_and_nothing_of_why_one_was_not_
     assert_eq!(shown["last_status"], 410);
     assert!(shown.get("next_attempt_at").is_none(), "{shown}");
 
+    // Shown as the last attempt left it until a node takes what was asked.
+    let stopped = shown;
     let enable = format!("{WEBHOOKS}/{id}/enable");
     for _ in 0..2 {
         let (_, token) = watched.watch().await;
         let enabled = send(&watched.product, &token, Method::POST, &enable, None).await;
         assert_eq!(enabled.status, StatusCode::NO_CONTENT, "{}", enabled.body);
         let (shown, _) = watched.watch().await;
-        assert_eq!(shown["enabled"], true, "{shown}");
-        assert_eq!(shown["failures"], 0);
-        assert!(shown.get("disabled_because").is_none(), "{shown}");
-        assert!(shown.get("next_attempt_at").is_none(), "{shown}");
+        assert_eq!(shown, stopped);
     }
     let shown = watched.attempt().await;
+    assert_eq!(shown["enabled"], true, "{shown}");
     assert_eq!(shown["failures"], 0, "{shown}");
     assert_eq!(shown["last_status"], 204);
+    assert!(shown.get("disabled_because").is_none(), "{shown}");
+    assert!(shown.get("next_attempt_at").is_none(), "{shown}");
 }

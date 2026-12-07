@@ -42,9 +42,8 @@ pub trait WebhookStore {
     /// webhook without it.
     async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<(), StorageError>;
 
-    /// Forgets what failed at a webhook and what stopped it, and makes it due
-    /// at once, from the event it was at or a replay that waits. `None` when
-    /// there is no such one.
+    /// Asks the relay, once, to forget what failed, stopped or holds back a
+    /// webhook, at the claim under way or the next one. `None` for none.
     async fn enable_webhook(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError>;
 
     /// Where a replay of a webhook of the realm may start: from where its
@@ -54,9 +53,8 @@ pub trait WebhookStore {
         webhook: Uuid,
     ) -> Result<Option<RangeInclusive<i64>>, StorageError>;
 
-    /// Asks the next claim to move the cursor of a webhook back to `after`,
-    /// never forward, in place of a replay that waits, and enables it at once.
-    /// Refuses a rank before its start. Answers its host, `None` for none.
+    /// Moves a webhook back to `after` at its next claim, never forward, with
+    /// an enable's resume; refuses a rank before its start. Its host or `None`.
     async fn request_replay(
         &mut self,
         webhook: Uuid,

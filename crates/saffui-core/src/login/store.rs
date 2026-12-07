@@ -85,6 +85,20 @@ pub struct DeferredPairs {
     /// Kept past their lifetime, or of a client gone, disabled, without an
     /// address now, or moved to another host since the session ended.
     pub dropped: u64,
+    /// Some were taken, and some read were left past what their client is
+    /// allowed: those of other clients may follow.
+    pub cut_short: bool,
+}
+
+/// How many pairs of each client of the realm a take removes at most:
+/// `admin_made` of a client an administrator made, `self_registered` of one
+/// that registered itself, but what `named` gives a client of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientAllowances {
+    pub admin_made: u32,
+    pub self_registered: u32,
+    /// A client allowed none is passed over: none of its pairs is read.
+    pub named: Vec<(String, u32)>,
 }
 
 /// The sessions of a person a factor ended, and those another request held
@@ -195,15 +209,21 @@ pub trait SessionStore {
     /// Removes the pairs kept of the realm that live no longer than `now`, a
     /// thousand at most, those that expire first; then removes the first
     /// `most` of the others, those of clients an administrator made first,
-    /// then kept longest first, and answers each still to be told with its
-    /// client as it is now: one gone, disabled, without an address, or that
-    /// registered itself and moved its address since the session ended is
-    /// counted with those removed. A unit that does not commit gives them
-    /// back; another that takes them meanwhile waits for it, and finds them
-    /// gone.
+    /// then `most_self_registered` at most of clients that registered
+    /// themselves, each kept longest first, and answers each still to be told
+    /// with its client as it is now: one gone, disabled, without an address,
+    /// or that registered itself and moved its address since the session
+    /// ended is counted with those removed. It reads the first `most` of each
+    /// kind of the clients `allowed` lets have any, none that registered
+    /// themselves when `most_self_registered` is none, and of each no more
+    /// than it lets. A unit that does not commit gives them back; another that
+    /// takes them meanwhile waits for it, and finds them gone. The statements
+    /// the unit runs after it are planned for their values, as its own are.
     async fn take_deferred_pairs(
         &mut self,
         most: u32,
+        most_self_registered: u32,
+        allowed: &ClientAllowances,
         now: OffsetDateTime,
     ) -> Result<DeferredPairs, StorageError>;
 }

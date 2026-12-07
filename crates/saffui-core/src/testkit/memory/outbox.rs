@@ -1,16 +1,19 @@
+use std::collections::{BTreeMap, HashMap};
+
 use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{MemoryStorage, MemoryUnitOfWork, lock};
 use crate::events::backchannel::{
-    ClaimedNotice, NoticeChoice, NoticeClaim, NoticeClaimed, NoticeClient, NoticeRelay,
+    CatchUpClient, CatchUpRoom, ClaimedNotice, DeferringRealm, NoticeChoice, NoticeClaim,
+    NoticeClaimed, NoticeClient, NoticeRelay,
 };
 use crate::events::relay::{
     Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement,
 };
 use crate::events::store::OutboxStore;
-use crate::events::{Channel, OutboxMessage};
+use crate::events::{Channel, NoticeSource, OutboxMessage};
 use crate::ports::clock::Clock;
 use crate::ports::crypto::WrappedDataKey;
 use crate::ports::storage::StorageError;
@@ -315,19 +318,83 @@ impl NoticeRelay for MemoryStorage {
         self.remove_rows_ending_by(Channel::BackchannelLogout, most, left)
     }
 
-    async fn list_deferring_realms(&self, most: u32) -> Result<Vec<String>, StorageError> {
+    async fn list_deferring_realms(
+        &self,
+        most: u32,
+        room: CatchUpRoom,
+    ) -> Result<Vec<DeferringRealm>, StorageError> {
         self.check_reachable()?;
         let state = lock(&self.state);
-        let mut names: Vec<String> = state
+        // As the statement: the tokens of the catch-up of a tenant of clients
+        // an administrator made, to one past room for a set, and of the others
+        // to their share.
+        let held_by = |tenant: Uuid, self_registered: bool| {
+            state.outbox.iter().filter(move |kept| {
+                let recipient = kept.message.recipient.as_ref();
+                kept.tenant == tenant
+                    && recipient.is_some_and(|recipient| {
+                        recipient.source == NoticeSource::Deferred
+                            && recipient.self_registered == self_registered
+                    })
+            })
+        };
+        let count = |tenant: Uuid, self_registered: bool, bound: u32| {
+            let held = held_by(tenant, self_registered).count();
+            u32::try_from(held).unwrap_or(u32::MAX).min(bound)
+        };
+        let past_room = room.tokens.saturating_sub(room.set).saturating_add(1);
+        // As the statement: the rows counted for the tenant, by the client of
+        // the realm they name.
+        let count_clients = |tenant: Uuid, realm: Uuid| {
+            let mut clients: BTreeMap<String, CatchUpClient> = BTreeMap::new();
+            for (itself, bound) in [(false, past_room), (true, room.self_registered)] {
+                let counted = held_by(tenant, itself).take(usize::try_from(bound).unwrap_or(0));
+                let named = counted.filter(|kept| kept.realm == realm);
+                for recipient in named.filter_map(|kept| kept.message.recipient.as_ref()) {
+                    let id = recipient.client_id.clone();
+                    let client = clients.entry(id.clone()).or_insert(CatchUpClient {
+                        client_id: id,
+                        self_registered: false,
+                        unposted: 0,
+                    });
+                    client.self_registered |= itself;
+                    client.unposted += 1;
+                }
+            }
+            clients.into_values().collect()
+        };
+        let mut listed: Vec<DeferringRealm> = state
             .deferred_pairs
             .iter()
             .filter(|(_, pairs)| !pairs.is_empty())
             .filter_map(|(realm, _)| state.realms.get(realm))
             .filter(|realm| realm.enabled)
-            .map(|realm| realm.name.as_str().to_owned())
+            .map(|realm| {
+                let tenant = realm.tenant.as_uuid();
+                let self_registered = count(tenant, true, room.self_registered);
+                DeferringRealm {
+                    name: realm.name.as_str().to_owned(),
+                    tenant,
+                    unposted: count(tenant, false, past_room) + self_registered,
+                    unposted_self_registered: self_registered,
+                    clients: count_clients(tenant, realm.id.as_uuid()),
+                }
+            })
             .collect();
-        names.sort();
-        names.truncate(usize::try_from(most).unwrap_or(usize::MAX));
-        Ok(names)
+        listed.sort_by(|one, other| one.name.cmp(&other.name));
+        let mut ranks: HashMap<Uuid, u32> = HashMap::new();
+        let mut ranked: Vec<(bool, u32, DeferringRealm)> = listed
+            .into_iter()
+            .map(|realm| {
+                let rank = ranks.entry(realm.tenant).or_default();
+                *rank += 1;
+                (room.holds_back(realm.unposted), *rank, realm)
+            })
+            .collect();
+        ranked.sort_by(|one, other| {
+            (one.0, one.1, &one.2.name).cmp(&(other.0, other.1, &other.2.name))
+        });
+        ranked.truncate(usize::try_from(most).unwrap_or(usize::MAX));
+        Ok(ranked.into_iter().map(|(_, _, realm)| realm).collect())
     }
 }

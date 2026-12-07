@@ -698,6 +698,8 @@ pub(crate) mod outbox_messages {
     pub(crate) const CLIENT_ID: Column = Column("client_id");
     /// boolean, nullable
     pub(crate) const SELF_REGISTERED: Column = Column("self_registered");
+    /// boolean
+    pub(crate) const DEFERRED: Column = Column("deferred");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -712,6 +714,7 @@ pub(crate) mod outbox_messages {
         CREATED_AT,
         CLIENT_ID,
         SELF_REGISTERED,
+        DEFERRED,
     ];
 }
 

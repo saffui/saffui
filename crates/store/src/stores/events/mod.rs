@@ -3,8 +3,8 @@
 mod webhooks;
 
 use async_trait::async_trait;
-use saffui_core::events::OutboxMessage;
 use saffui_core::events::store::OutboxStore;
+use saffui_core::events::{NoticeSource, OutboxMessage};
 use saffui_core::ports::storage::StorageError;
 use uuid::Uuid;
 
@@ -31,7 +31,16 @@ impl OutboxStore for PgUnitOfWork {
             .map(|recipient| recipient.map(|recipient| recipient.client_id.as_str()))
             .collect();
         let self_registered: Vec<Option<bool>> = recipients
+            .clone()
             .map(|recipient| recipient.map(|recipient| recipient.self_registered))
+            .collect();
+        let deferred: Vec<bool> = recipients
+            .map(|recipient| {
+                recipient.is_some_and(|recipient| match recipient.source {
+                    NoticeSource::Ending => false,
+                    NoticeSource::Deferred => true,
+                })
+            })
             .collect();
         let contents: Vec<&[u8]> = messages
             .iter()
@@ -45,13 +54,15 @@ impl OutboxStore for PgUnitOfWork {
         // neither when a message is due nor when it expires.
         self.execute_raw(
             "INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel, client_id,
-                                          self_registered, sealed_content, expires_at)
+                                          self_registered, sealed_content, expires_at,
+                                          deferred)
              SELECT $1, $2, message.id, message.channel, message.client_id,
                     message.self_registered, message.content,
-                    now() + make_interval(secs => message.lifetime)
+                    now() + make_interval(secs => message.lifetime), message.deferred
              FROM unnest($3::uuid[], $4::text[], $5::text[], $6::bool[], $7::bytea[],
-                         $8::float8[])
-                 AS message (id, channel, client_id, self_registered, content, lifetime)",
+                         $8::float8[], $9::bool[])
+                 AS message (id, channel, client_id, self_registered, content, lifetime,
+                             deferred)",
             &[
                 &tenant,
                 &realm,
@@ -61,6 +72,7 @@ impl OutboxStore for PgUnitOfWork {
                 &self_registered,
                 &contents,
                 &lifetimes,
+                &deferred,
             ],
         )
         .await

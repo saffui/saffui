@@ -5,8 +5,8 @@ use saffui_core::login::session::{
     AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
 };
 use saffui_core::login::store::{
-    DeferredPair, DeferredPairs, EndedOrHeld, EndingClients, Keeping, ServedClient, ServedClients,
-    ServedRecord, SessionStore,
+    ClientAllowances, DeferredPair, DeferredPairs, EndedOrHeld, EndingClients, Keeping,
+    ServedClient, ServedClients, ServedRecord, SessionStore,
 };
 use saffui_core::ports::crypto::SignatureAlgorithm;
 use saffui_core::ports::storage::StorageError;
@@ -117,6 +117,12 @@ const LIST_SERVED_CLIENTS: &str = concat!(
     ORDER BY session_id, rank"
 );
 
+/// Constant SQL: each statement after it in the unit is planned for the
+/// values it is given. Past five runs on a connection, a plan made once for
+/// any value read every pair of a realm to take a set: some 75 ms a set in a
+/// realm of twenty thousand, measured, against under 1 ms.
+const PLAN_FOR_THE_VALUES: &str = "SET LOCAL plan_cache_mode = force_custom_plan";
+
 /// Constant SQL: removes `$4` pairs at most of the realm that live no longer
 /// than `$3`, those that expire first, by the index of their expiry; and says
 /// how many.
@@ -134,20 +140,59 @@ const DROP_EXPIRED_PAIRS: &str = "
 
 /// Constant SQL: removes the first `$4` pairs of the realm that live past
 /// `$3`, in the order an ending tells: those of clients an administrator made
-/// first, then kept longest first; and answers each with its client as it is
-/// now, read at the same instant, and whether it is still to be told: one
-/// gone, disabled, without an address, or that registered itself and moved
-/// its address since the session ended is not. A removal locks without a
-/// right to update: another unit that takes the same pairs waits for this
-/// one, then finds them gone.
+/// first, then `$5` at most of clients that registered themselves, each kept
+/// longest first; and answers each with its client as it is now, read at
+/// the same instant, and whether it is still to be told: one gone, disabled,
+/// without an address, or that registered itself and moved its address since
+/// the session ended is not. It reads the first `$4` of each kind by the
+/// index of that order, none of the second when `$5` is none, past the
+/// clients `$6` passes over, and takes of each client those whose rank among
+/// its own is within what `$7` and `$8` allow it, or `$9` and `$10` by its
+/// kind; each row taken says whether one read was left past that. A removal
+/// locks without a right to update: another unit that takes the same pairs
+/// waits for this one, then finds them gone.
 const TAKE_DEFERRED_PAIRS: &str = "
-    WITH taken AS (
+    WITH allowed AS (
+        SELECT candidate.*,
+               row_number() OVER (PARTITION BY candidate.client_id
+                                  ORDER BY candidate.self_registered, candidate.ended_at,
+                                           candidate.session_id) AS rank,
+               COALESCE(named.most,
+                        CASE WHEN candidate.self_registered THEN $10::bigint
+                             ELSE $9::bigint END) AS most
+        FROM (
+            (SELECT kept.self_registered, kept.ended_at, kept.session_id, kept.client_id
+             FROM backchannel_deferred AS kept
+             WHERE kept.tenant_id = $1 AND kept.realm_id = $2
+               AND NOT kept.self_registered AND kept.expires_at > $3
+               AND kept.client_id <> ALL ($6::text[])
+             ORDER BY kept.ended_at, kept.session_id, kept.client_id
+             LIMIT $4)
+            UNION ALL
+            (SELECT kept.self_registered, kept.ended_at, kept.session_id, kept.client_id
+             FROM backchannel_deferred AS kept
+             WHERE kept.tenant_id = $1 AND kept.realm_id = $2
+               AND kept.self_registered AND kept.expires_at > $3
+               AND kept.client_id <> ALL ($6::text[])
+             ORDER BY kept.ended_at, kept.session_id, kept.client_id
+             LIMIT CASE WHEN $5::bigint > 0 THEN $4 ELSE 0 END)) AS candidate
+        LEFT JOIN unnest($7::text[], $8::bigint[]) AS named (client_id, most)
+          ON named.client_id = candidate.client_id),
+    chosen AS (
+        SELECT allowed.*,
+               row_number() OVER (PARTITION BY allowed.self_registered
+                                  ORDER BY allowed.ended_at, allowed.session_id,
+                                           allowed.client_id) AS turn
+        FROM allowed
+        WHERE allowed.rank <= allowed.most),
+    taken AS (
         DELETE FROM backchannel_deferred AS pair
         WHERE pair.tenant_id = $1 AND pair.realm_id = $2
           AND (pair.session_id, pair.client_id) IN (
-              SELECT kept.session_id, kept.client_id FROM backchannel_deferred AS kept
-              WHERE kept.tenant_id = $1 AND kept.realm_id = $2 AND kept.expires_at > $3
-              ORDER BY kept.self_registered, kept.ended_at, kept.session_id, kept.client_id
+              SELECT chosen.session_id, chosen.client_id FROM chosen
+              WHERE NOT chosen.self_registered OR chosen.turn <= $5
+              ORDER BY chosen.self_registered, chosen.ended_at, chosen.session_id,
+                       chosen.client_id
               LIMIT $4)
         RETURNING pair.session_id, pair.client_id, pair.person_id, pair.self_registered,
                   pair.ended_at)
@@ -156,7 +201,8 @@ const TAKE_DEFERRED_PAIRS: &str = "
            client.self_registered,
            client.enabled AND client.backchannel_logout_uri IS NOT NULL
                AND (client.self_registered
-                    AND client.backchannel_host_changed_at > taken.ended_at) IS NOT TRUE
+                    AND client.backchannel_host_changed_at > taken.ended_at) IS NOT TRUE,
+           EXISTS (SELECT 1 FROM allowed WHERE allowed.rank > allowed.most)
     FROM taken
     LEFT JOIN clients AS client
       ON client.tenant_id = $1 AND client.realm_id = $2 AND client.client_id = taken.client_id
@@ -505,9 +551,12 @@ impl SessionStore for PgUnitOfWork {
     async fn take_deferred_pairs(
         &mut self,
         most: u32,
+        most_self_registered: u32,
+        allowed: &ClientAllowances,
         now: OffsetDateTime,
     ) -> Result<DeferredPairs, StorageError> {
         let (tenant, realm) = self.scope_keys();
+        self.execute_raw(PLAN_FOR_THE_VALUES, &[]).await?;
         let expired = self
             .read_raw(
                 DROP_EXPIRED_PAIRS,
@@ -516,16 +565,47 @@ impl SessionStore for PgUnitOfWork {
             .await?;
         let expired: i64 = expired.first().ok_or(StorageError::Failed)?.get(0);
         let mut dropped = u64::try_from(expired).map_err(|_| StorageError::Failed)?;
-        let most = i64::from(most);
+        let (most, most_self_registered) = (i64::from(most), i64::from(most_self_registered));
+        let (named, named_most): (Vec<&str>, Vec<i64>) = allowed
+            .named
+            .iter()
+            .map(|(client_id, most)| (client_id.as_str(), i64::from(*most)))
+            .unzip();
+        // Empty, never null: against a null array no pair would be read.
+        let passed: Vec<&str> = named
+            .iter()
+            .zip(&named_most)
+            .filter_map(|(client_id, most)| (*most == 0).then_some(*client_id))
+            .collect();
+        let (admin_made, self_registered) = (
+            i64::from(allowed.admin_made),
+            i64::from(allowed.self_registered),
+        );
         let rows = self
-            .read_raw(TAKE_DEFERRED_PAIRS, &[&tenant, &realm, &now, &most])
+            .read_raw(
+                TAKE_DEFERRED_PAIRS,
+                &[
+                    &tenant,
+                    &realm,
+                    &now,
+                    &most,
+                    &most_self_registered,
+                    &passed,
+                    &named,
+                    &named_most,
+                    &admin_made,
+                    &self_registered,
+                ],
+            )
             .await?;
         let read_algorithm = |name: Option<String>| {
             name.map(|name| SignatureAlgorithm::parse(&name).ok_or(StorageError::Failed))
                 .transpose()
         };
         let mut pairs = Vec::with_capacity(rows.len());
+        let mut cut_short = false;
         for row in &rows {
+            cut_short |= row.get::<_, bool>(8);
             let to_tell: Option<bool> = row.get(7);
             if to_tell != Some(true) {
                 dropped += 1;
@@ -543,7 +623,11 @@ impl SessionStore for PgUnitOfWork {
                 },
             });
         }
-        Ok(DeferredPairs { pairs, dropped })
+        Ok(DeferredPairs {
+            pairs,
+            dropped,
+            cut_short,
+        })
     }
 
     async fn end_browser_sessions_past(

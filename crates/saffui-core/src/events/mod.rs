@@ -82,4 +82,16 @@ pub struct NoticeRecipient {
     /// It registered itself: no sender takes it before one an administrator
     /// made, and the quick one never.
     pub self_registered: bool,
+    pub source: NoticeSource,
+}
+
+/// What wrote a logout notice. The catch-up keeps no more than its room of
+/// the notices it wrote for a tenant in the outbox; those a request wrote
+/// count for none of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeSource {
+    /// The request that ended its session.
+    Ending,
+    /// A round of the catch-up, from a pair kept past what a request signs.
+    Deferred,
 }

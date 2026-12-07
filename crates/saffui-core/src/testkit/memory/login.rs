@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
@@ -14,10 +15,10 @@ use crate::login::session::{
     AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
 };
 use crate::login::store::{
-    AuthenticatorStore, DeferredPair, DeferredPairs, EndedOrHeld, EndingClients, Keeping,
-    KnownBrowser, KnownBrowserStore, PendingTotp, SecurityKey, SecurityKeyStore, ServedClient,
-    ServedClients, ServedRecord, SessionStore, ThrottleStore, TotpAuthenticator, TotpConfirmation,
-    TotpStanding,
+    AuthenticatorStore, ClientAllowances, DeferredPair, DeferredPairs, EndedOrHeld, EndingClients,
+    Keeping, KnownBrowser, KnownBrowserStore, PendingTotp, SecurityKey, SecurityKeyStore,
+    ServedClient, ServedClients, ServedRecord, SessionStore, ThrottleStore, TotpAuthenticator,
+    TotpConfirmation, TotpStanding,
 };
 use crate::oidc::code::{
     AuthorizationCode, CodeStore, PendingAuthorization, PendingKeyProof, ReplayedCode,
@@ -490,6 +491,8 @@ impl SessionStore for MemoryUnitOfWork {
     async fn take_deferred_pairs(
         &mut self,
         most: u32,
+        most_self_registered: u32,
+        allowed: &ClientAllowances,
         now: OffsetDateTime,
     ) -> Result<DeferredPairs, StorageError> {
         let outcome = self.refuse_in_snapshot();
@@ -531,16 +534,45 @@ impl SessionStore for MemoryUnitOfWork {
                 &other.client_id,
             ))
         });
-        let mut taken = Vec::new();
-        let mut left = Vec::new();
+        // As the statement: the first `most` of each kind of the clients not
+        // passed over are read, none of the second without a share, ranked
+        // among those of their client.
+        let allowance = |pair: &KeptPair| {
+            let named = allowed.named.iter().find(|(id, _)| *id == pair.client_id);
+            let kind = [allowed.admin_made, allowed.self_registered];
+            named.map_or(kind[usize::from(pair.self_registered)], |(_, most)| *most)
+        };
+        let passed = |pair: &KeptPair| {
+            let mut named = allowed.named.iter();
+            named.any(|(id, most)| *id == pair.client_id && *most == 0)
+        };
+        let most = usize::try_from(most).unwrap_or(usize::MAX);
+        let readable = [most, if most_self_registered > 0 { most } else { 0 }];
+        let (mut read, mut ranks) = ([0_usize; 2], HashMap::<String, u32>::new());
+        let (mut taken, mut left, mut self_registered) = (Vec::new(), Vec::new(), 0);
+        let mut cut_short = false;
         for pair in kept.drain(..) {
-            if taken.len() < usize::try_from(most).unwrap_or(usize::MAX) && pair.until > now {
+            let kind = usize::from(pair.self_registered);
+            if pair.until <= now || passed(&pair) || read[kind] >= readable[kind] {
+                left.push(pair);
+                continue;
+            }
+            read[kind] += 1;
+            let rank = ranks.entry(pair.client_id.clone()).or_default();
+            *rank += 1;
+            let shared = !pair.self_registered || self_registered < most_self_registered;
+            if *rank > allowance(&pair) {
+                cut_short = true;
+                left.push(pair);
+            } else if taken.len() < most && shared {
+                self_registered += u32::from(pair.self_registered);
                 taken.push(pair);
             } else {
                 left.push(pair);
             }
         }
         *kept = left;
+        let cut_short = cut_short && !taken.is_empty();
         let mut pairs = Vec::new();
         for pair in taken {
             let Some(client) = find_told(&pair) else {
@@ -559,7 +591,11 @@ impl SessionStore for MemoryUnitOfWork {
                 },
             });
         }
-        Ok(DeferredPairs { pairs, dropped })
+        Ok(DeferredPairs {
+            pairs,
+            dropped,
+            cut_short,
+        })
     }
 
     async fn end_browser_sessions_past(

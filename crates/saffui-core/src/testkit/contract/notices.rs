@@ -1,17 +1,20 @@
 use time::Duration;
+use uuid::Uuid;
 
 use super::outbox::Passage;
 use crate::app::App;
+use crate::clients::register::ClientChecker;
 use crate::events::backchannel::{
-    ClaimedNotice, NoticeChoice, NoticeClaim, NoticeClaimed, NoticeClient, NoticeRelay,
+    CatchUpClient, CatchUpRoom, ClaimedNotice, DeferringRealm, NoticeChoice, NoticeClaim,
+    NoticeClaimed, NoticeClient, NoticeRelay,
 };
 use crate::events::relay::{Claim, Claimed, ClaimedMessage, Relay, Settled, Settlement};
-use crate::events::{Channel, NoticeRecipient, OutboxMessage};
+use crate::events::{Channel, NoticeRecipient, NoticeSource, OutboxMessage};
 use crate::ids::mint_id;
-use crate::login::store::Keeping;
+use crate::login::store::{ClientAllowances, DeferredPairs, Keeping};
 use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
-use crate::testkit::fixtures::create_realm;
+use crate::testkit::fixtures::{create_person, create_realm};
 
 /// What a claim asks be left of a notice: a call of ten seconds that starts
 /// within five. And the life of a notice.
@@ -21,10 +24,18 @@ const LEASE: Duration = Duration::seconds(30);
 /// More than a step of the contract takes on a database, whose clock runs.
 const MARGIN: Duration = Duration::seconds(5);
 
+/// What a take may remove of each client, when none is bounded.
+pub const NO_CLIENT_BOUND: ClientAllowances = ClientAllowances {
+    admin_made: u32::MAX,
+    self_registered: u32::MAX,
+    named: Vec::new(),
+};
+
 fn describe(app: &App, channel: Channel) -> OutboxMessage {
     let recipient = (channel == Channel::BackchannelLogout).then(|| NoticeRecipient {
         client_id: "posted".to_owned(),
         self_registered: false,
+        source: NoticeSource::Ending,
     });
     OutboxMessage {
         id: mint_id(app).expect("an identifier"),
@@ -45,6 +56,7 @@ fn describe_of(app: &App, client_id: &str, self_registered: bool) -> OutboxMessa
         recipient: Some(NoticeRecipient {
             client_id: client_id.to_owned(),
             self_registered,
+            source: NoticeSource::Ending,
         }),
         ..describe(app, Channel::BackchannelLogout)
     }
@@ -150,8 +162,244 @@ pub async fn check_notices_contract(
     check_that_a_notice_waits_only_when_a_call_ends_before_it_expires(app, relay, passage, scope)
         .await;
     check_that_a_claim_that_ran_out_settles_nothing(app, relay, passage, scope).await;
-    check_that_the_realms_that_keep_pairs_are_listed_by_name(app, relay).await;
+    check_that_the_realms_that_keep_pairs_are_listed_tenants_with_room_first(app, relay).await;
+    check_that_a_client_is_counted_in_its_own_realm_alone(app, relay).await;
     check_that_the_pair_of_a_client_disabled_since_is_removed_untold(app).await;
+    check_that_a_take_passes_over_a_client_allowed_none_and_bounds_the_others(app, passage).await;
+    check_that_a_take_without_the_share_reads_no_pair_of_clients_that_registered_themselves(app)
+        .await;
+    check_that_a_take_reads_past_a_client_that_registered_itself_passed_over(app, passage).await;
+}
+
+/// A client allowed none: none of its pairs is taken, kept first and more
+/// than a take reads though they are; of the others, as many as each is
+/// allowed, by its name or by its kind, those kept first, and the take says
+/// it left some, of a client an administrator made or of one that registered
+/// itself. None allowed any, none is taken and none said left; each allowed
+/// any, the rest is taken, and none left.
+async fn check_that_a_take_passes_over_a_client_allowed_none_and_bounds_the_others(
+    app: &App,
+    passage: &dyn Passage,
+) {
+    let scope = create_realm(app, "contract-pairs-allowed").await;
+    let administrator = ClientChecker::Administrator(scope.tenant());
+    let mut clients = Vec::new();
+    for checker in [
+        administrator,
+        administrator,
+        administrator,
+        ClientChecker::Registration(scope.realm()),
+    ] {
+        clients.push(register_client_to_tell(app, scope, checker).await);
+    }
+    keep_pairs_of_client(app, scope, &clients[0], 30).await;
+    let mut oldest = keep_pairs_of_client(app, scope, &clients[1], 2).await;
+    passage.let_pass(Duration::seconds(1)).await;
+    for (client_id, pairs) in clients[1..].iter().zip([1, 1, 3]) {
+        keep_pairs_of_client(app, scope, client_id, pairs).await;
+    }
+    let allowed = ClientAllowances {
+        admin_made: 25,
+        self_registered: 1,
+        named: vec![(clients[0].clone(), 0), (clients[1].clone(), 2)],
+    };
+    let count_of = |taken: &DeferredPairs| -> Vec<usize> {
+        let count = |id: &String| {
+            let of_client = taken
+                .pairs
+                .iter()
+                .filter(|pair| pair.client.client_id == *id);
+            of_client.count()
+        };
+        clients.iter().map(count).collect()
+    };
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+
+    let taken = work.take_deferred_pairs(25, 0, &allowed, app.now()).await;
+
+    let taken = taken.expect("the pairs");
+    assert_eq!(
+        (count_of(&taken), taken.cut_short),
+        (vec![0, 2, 1, 0], true),
+        "the share spent, a client an administrator made alone left some"
+    );
+    let mut bounded: Vec<Uuid> = taken
+        .pairs
+        .iter()
+        .filter(|pair| pair.client.client_id == clients[1])
+        .map(|pair| pair.session)
+        .collect();
+    bounded.sort_unstable();
+    oldest.sort_unstable();
+    assert_eq!(bounded, oldest, "the pairs of a bounded client kept first");
+    let shared = work.take_deferred_pairs(25, 25, &allowed, app.now()).await;
+    let shared = shared.expect("the pairs");
+    assert_eq!(
+        (count_of(&shared), shared.cut_short),
+        (vec![0, 1, 0, 1], true),
+        "a client that registered itself alone left some"
+    );
+    let none = ClientAllowances::default();
+    let untaken = work.take_deferred_pairs(25, 25, &none, app.now()).await;
+    let untaken = untaken.expect("the pairs");
+    assert_eq!(
+        (count_of(&untaken), untaken.cut_short),
+        (vec![0; 4], false),
+        "none taken, none said left"
+    );
+    let rest = work
+        .take_deferred_pairs(50, 50, &NO_CLIENT_BOUND, app.now())
+        .await
+        .expect("the pairs");
+    assert_eq!(
+        (count_of(&rest), rest.cut_short),
+        (vec![30, 0, 0, 2], false)
+    );
+    work.commit().await.expect("a commit");
+}
+
+/// The share of clients that registered themselves spent, a take reads none
+/// of their pairs: those of one past its allowance alone, it takes none and
+/// is not cut short; beside them, it takes those of a client an
+/// administrator made allowed as many as it keeps, and is not cut short.
+async fn check_that_a_take_without_the_share_reads_no_pair_of_clients_that_registered_themselves(
+    app: &App,
+) {
+    let scope = create_realm(app, "contract-pairs-no-share").await;
+    let checker = ClientChecker::Registration(scope.realm());
+    let itself = register_client_to_tell(app, scope, checker).await;
+    keep_pairs_of_client(app, scope, &itself, 30).await;
+    let allowed = |named| ClientAllowances {
+        admin_made: 25,
+        self_registered: 5,
+        named,
+    };
+    let unnamed = allowed(Vec::new());
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+
+    let alone = work.take_deferred_pairs(25, 0, &unnamed, app.now()).await;
+
+    let alone = alone.expect("the pairs");
+    assert_eq!((alone.pairs.len(), alone.cut_short), (0, false));
+    work.commit().await.expect("a commit");
+    let checker = ClientChecker::Administrator(scope.tenant());
+    let made = register_client_to_tell(app, scope, checker).await;
+    keep_pairs_of_client(app, scope, &made, 3).await;
+    let exactly = allowed(vec![(made.clone(), 3)]);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+
+    let beside = work.take_deferred_pairs(25, 0, &exactly, app.now()).await;
+
+    let beside = beside.expect("the pairs");
+    let told: Vec<&str> = beside
+        .pairs
+        .iter()
+        .map(|pair| pair.client.client_id.as_str())
+        .collect();
+    assert_eq!((told, beside.cut_short), (vec![made.as_str(); 3], false));
+    work.commit().await.expect("a commit");
+}
+
+/// A client that registered itself allowed none, whose pairs were kept
+/// first and more than a take reads: the take reads past them, and answers
+/// the pair of another that registered itself.
+async fn check_that_a_take_reads_past_a_client_that_registered_itself_passed_over(
+    app: &App,
+    passage: &dyn Passage,
+) {
+    let scope = create_realm(app, "contract-pairs-passed-itself").await;
+    let checker = ClientChecker::Registration(scope.realm());
+    let passed = register_client_to_tell(app, scope, checker).await;
+    let other = register_client_to_tell(app, scope, checker).await;
+    keep_pairs_of_client(app, scope, &passed, 30).await;
+    passage.let_pass(Duration::seconds(1)).await;
+    keep_pairs_of_client(app, scope, &other, 1).await;
+    let allowed = ClientAllowances {
+        admin_made: 25,
+        self_registered: 5,
+        named: vec![(passed, 0)],
+    };
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+
+    let taken = work.take_deferred_pairs(25, 25, &allowed, app.now()).await;
+
+    let taken = taken.expect("the pairs");
+    let told: Vec<&str> = taken
+        .pairs
+        .iter()
+        .map(|pair| pair.client.client_id.as_str())
+        .collect();
+    assert_eq!((told, taken.cut_short), (vec![other.as_str()], false));
+    work.commit().await.expect("a commit");
+}
+
+/// Two realms of one tenant whose tokens of the catch-up name a client of
+/// one identifier: each realm is listed with those of its own.
+async fn check_that_a_client_is_counted_in_its_own_realm_alone(app: &App, relay: &dyn NoticeRelay) {
+    let first = create_realm(app, "contract-twins-one").await;
+    let second = create_realm_beside(app, first, "contract-twins-two").await;
+    for (scope, count) in [(first, 25), (second, 3)] {
+        keep_pairs_to_tell(app, scope, 1).await;
+        let tokens: Vec<OutboxMessage> = (0..count)
+            .map(|_| describe_deferred(app, "twin", false, NoticeSource::Deferred))
+            .collect();
+        write(app, scope, &tokens.iter().collect::<Vec<_>>()).await;
+    }
+    let bounds = CatchUpRoom {
+        tokens: 100,
+        self_registered: 25,
+        set: 25,
+    };
+
+    let listed = relay.list_deferring_realms(100, bounds).await;
+
+    let twins: Vec<(String, Vec<CatchUpClient>)> = listed
+        .expect("the realms")
+        .into_iter()
+        .filter(|realm| realm.name.starts_with("contract-twins"))
+        .map(|realm| (realm.name, realm.clients))
+        .collect();
+    let twin = |unposted| CatchUpClient {
+        client_id: "twin".to_owned(),
+        self_registered: false,
+        unposted,
+    };
+    assert_eq!(
+        twins,
+        [
+            ("contract-twins-one".to_owned(), vec![twin(25)]),
+            ("contract-twins-two".to_owned(), vec![twin(3)]),
+        ]
+    );
+}
+
+/// Creates a realm of that name in the tenant of `scope`, born as the first
+/// realm of a tenant is, and returns its scope.
+async fn create_realm_beside(app: &App, scope: RealmScope, name: &str) -> RealmScope {
+    use crate::audit::EventKind;
+    use crate::audit::append::record_event;
+    use crate::keys::generate::{create_first_keys, generate_first_keys};
+    use crate::tenancy::{Realm, RealmId, RealmName};
+
+    let realm = Realm {
+        id: RealmId::from_uuid(mint_id(app).expect("an identifier")),
+        tenant: scope.tenant(),
+        name: RealmName::parse(name).expect("a realm name"),
+        enabled: true,
+        created_at: app.now(),
+    };
+    let beside = RealmScope::bind(realm.tenant, realm.id);
+    let keys = generate_first_keys(app).await.expect("its keys");
+    let mut work = app.storage.begin(beside).await.expect("a unit of work");
+    work.insert_realm(&realm).await.expect("a realm");
+    let created = serde_json::json!({ "name": name });
+    let recorded = record_event(app, work.as_mut(), EventKind::RealmCreated, created).await;
+    recorded.expect("its creation");
+    create_first_keys(app, work.as_mut(), keys)
+        .await
+        .expect("its keys");
+    work.commit().await.expect("a commit");
+    beside
 }
 
 /// A client disabled since its pair was kept: the pair is removed unsigned,
@@ -162,7 +410,9 @@ async fn check_that_the_pair_of_a_client_disabled_since_is_removed_untold(app: &
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     assert_eq!(work.disable_client(&names[0]).await, Ok(true));
 
-    let taken = work.take_deferred_pairs(10, app.now()).await;
+    let taken = work
+        .take_deferred_pairs(10, 10, &NO_CLIENT_BOUND, app.now())
+        .await;
 
     let taken = taken.expect("the pairs");
     let told: Vec<&str> = taken
@@ -181,58 +431,219 @@ async fn check_that_the_pair_of_a_client_disabled_since_is_removed_untold(app: &
 ///
 /// Panics when the pairs cannot be kept.
 pub async fn keep_pairs_to_tell(app: &App, scope: RealmScope, clients: usize) -> Vec<String> {
-    use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
-    use crate::testkit::fixtures::create_person;
+    keep_pairs_of(
+        app,
+        scope,
+        clients,
+        ClientChecker::Administrator(scope.tenant()),
+    )
+    .await
+}
 
-    // Its own person and clients: a realm may keep the pairs of many.
+/// As [`keep_pairs_to_tell`], of clients that registered themselves.
+///
+/// # Panics
+///
+/// Panics when the pairs cannot be kept.
+pub async fn keep_self_registered_pairs_to_tell(
+    app: &App,
+    scope: RealmScope,
+    clients: usize,
+) -> Vec<String> {
+    keep_pairs_of(
+        app,
+        scope,
+        clients,
+        ClientChecker::Registration(scope.realm()),
+    )
+    .await
+}
+
+/// A session of a person of its own, and the clients an administrator made
+/// that it served, none of them told yet.
+pub struct ServedToTell {
+    pub person: Uuid,
+    pub session: Uuid,
+    pub clients: Vec<String>,
+}
+
+/// Registers `clients` clients an administrator made, each posted its logout
+/// tokens, and a session that served them all, in the realm of `scope`: no
+/// pair is kept yet.
+///
+/// # Panics
+///
+/// Panics when they cannot be written.
+pub async fn serve_clients_to_tell(app: &App, scope: RealmScope, clients: usize) -> ServedToTell {
+    let checker = ClientChecker::Administrator(scope.tenant());
+    let person = create_person_of_its_own(app, scope).await;
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let served = serve_in(app, work.as_mut(), (person, clients), checker).await;
+    work.commit().await.expect("a commit");
+    served
+}
+
+/// Keeps the pairs of a session and each client it served, as an ending past
+/// the hundred tokens it signs does: the unit writes nothing else.
+///
+/// # Panics
+///
+/// Panics when the pairs cannot be kept.
+pub async fn keep_served_pairs(app: &App, scope: RealmScope, served: &ServedToTell) {
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    keep_in(app, work.as_mut(), served).await;
+    work.commit().await.expect("a commit");
+}
+
+async fn keep_pairs_of(
+    app: &App,
+    scope: RealmScope,
+    clients: usize,
+    checker: ClientChecker,
+) -> Vec<String> {
+    let person = create_person_of_its_own(app, scope).await;
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let served = serve_in(app, work.as_mut(), (person, clients), checker).await;
+    keep_in(app, work.as_mut(), &served).await;
+    work.commit().await.expect("a commit");
+    served.clients
+}
+
+/// Its own person: a realm may keep the pairs of many.
+async fn create_person_of_its_own(app: &App, scope: RealmScope) -> Uuid {
     let tag = mint_id(app).expect("an identifier").simple().to_string();
     let username = format!("p{tag}");
     let person = create_person(app, scope, &username, "correct horse battery").await;
+    person.id
+}
+
+/// Registers the clients of `person`, as `checker` would, and a session of
+/// hers that served them.
+async fn serve_in(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    (person, clients): (Uuid, usize),
+    checker: ClientChecker,
+) -> ServedToTell {
     // The head of an identifier is the instant it was made, which two calls
     // may share: its tail is drawn.
+    let tag = mint_id(app).expect("an identifier").simple().to_string();
     let names: Vec<String> = (0..clients)
         .map(|at| format!("posted-{at}-{}", &tag[tag.len() - 12..]))
         .collect();
-    let mut work = app.storage.begin(scope).await.expect("a unit of work");
     for name in &names {
-        register_posted(app, work.as_mut(), scope, name).await;
+        register_posted(app, work, name, checker).await;
     }
     let now = app.now();
-    let session = Session {
-        id: mint_id(app).expect("an identifier"),
-        person: person.id,
-        secret_digest: vec![4; 32],
-        state: SessionState::Active,
-        kind: SessionKind::Browser,
-        methods: vec![AuthenticationMethod::Password],
-        authenticated_at: now - Duration::hours(1),
-        expires_at: now + Duration::hours(1),
-    };
+    let session = describe_session(app, person);
     work.insert_session(&session).await.expect("a session");
     for name in &names {
         work.record_served_client(session.id, name, now)
             .await
             .expect("a line");
     }
-    let until = now + crate::login::session::DEFERRED_LIFETIME;
-    let sessions = [session.id];
-    let keeping = Keeping {
-        person: person.id,
-        ended: now,
-        until,
-    };
-    let kept = work
-        .list_served_clients(&sessions, 0, 0, Some(keeping))
-        .await;
-    let kept = kept.map(|listed| listed.kept);
-    assert_eq!(kept, Ok(u64::try_from(clients).expect("a count")));
-    work.commit().await.expect("a commit");
-    names
+    ServedToTell {
+        person,
+        session: session.id,
+        clients: names,
+    }
 }
 
-/// Registers `client_id`, made by an administrator, posted its logout tokens.
-async fn register_posted(app: &App, work: &mut dyn UnitOfWork, scope: RealmScope, client_id: &str) {
-    use crate::clients::register::{ClientChecker, NewClient, check_new_client, register_client};
+/// An active browser session of `person`, opened an hour ago.
+fn describe_session(app: &App, person: Uuid) -> crate::login::session::Session {
+    use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+
+    let now = app.now();
+    Session {
+        id: mint_id(app).expect("an identifier"),
+        person,
+        secret_digest: vec![4; 32],
+        state: SessionState::Active,
+        kind: SessionKind::Browser,
+        methods: vec![AuthenticationMethod::Password],
+        authenticated_at: now - Duration::hours(1),
+        expires_at: now + Duration::hours(1),
+    }
+}
+
+/// Registers one client posted its logout tokens in the realm of `scope`, as
+/// `checker` would, and returns its identifier.
+///
+/// # Panics
+///
+/// Panics when it cannot be written.
+pub async fn register_client_to_tell(
+    app: &App,
+    scope: RealmScope,
+    checker: ClientChecker,
+) -> String {
+    let tag = mint_id(app).expect("an identifier").simple().to_string();
+    let client_id = format!("one-{}", &tag[tag.len() - 12..]);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    register_posted(app, work.as_mut(), &client_id, checker).await;
+    work.commit().await.expect("a commit");
+    client_id
+}
+
+/// Keeps the pairs of `sessions` sessions of a person of its own, each
+/// served by `client_id` alone, as endings past the hundred tokens they sign
+/// do: one client, as many pairs. Returns those sessions.
+///
+/// # Panics
+///
+/// Panics when the pairs cannot be kept.
+pub async fn keep_pairs_of_client(
+    app: &App,
+    scope: RealmScope,
+    client_id: &str,
+    sessions: usize,
+) -> Vec<Uuid> {
+    let person = create_person_of_its_own(app, scope).await;
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let now = app.now();
+    let mut ended = Vec::with_capacity(sessions);
+    for _ in 0..sessions {
+        let session = describe_session(app, person);
+        work.insert_session(&session).await.expect("a session");
+        let served = work.record_served_client(session.id, client_id, now).await;
+        served.expect("a line");
+        ended.push(session.id);
+    }
+    let keeping = Keeping {
+        person,
+        ended: now,
+        until: now + crate::login::session::DEFERRED_LIFETIME,
+    };
+    let kept = work.list_served_clients(&ended, 0, 0, Some(keeping)).await;
+    let count = u64::try_from(sessions).expect("a count");
+    assert_eq!(kept.map(|listed| listed.kept), Ok(count));
+    work.commit().await.expect("a commit");
+    ended
+}
+
+async fn keep_in(app: &App, work: &mut dyn UnitOfWork, served: &ServedToTell) {
+    let now = app.now();
+    let keeping = Keeping {
+        person: served.person,
+        ended: now,
+        until: now + crate::login::session::DEFERRED_LIFETIME,
+    };
+    let kept = work
+        .list_served_clients(&[served.session], 0, 0, Some(keeping))
+        .await;
+    let kept = kept.map(|listed| listed.kept);
+    let clients = u64::try_from(served.clients.len()).expect("a count");
+    assert_eq!(kept, Ok(clients));
+}
+
+/// Registers `client_id`, posted its logout tokens, as `checker` would.
+async fn register_posted(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    client_id: &str,
+    checker: ClientChecker,
+) {
+    use crate::clients::register::{NewClient, check_new_client, register_client};
 
     let callbacks = ["https://app.example.org/cb".to_owned()];
     let scopes = ["openid".to_owned()];
@@ -258,7 +669,6 @@ async fn register_posted(app: &App, work: &mut dyn UnitOfWork, scope: RealmScope
         require_pkce: true,
         created_by: None,
     };
-    let checker = ClientChecker::Administrator(scope.tenant());
     let allowed = check_new_client(app, checker, wanted)
         .await
         .expect("a client");
@@ -267,13 +677,19 @@ async fn register_posted(app: &App, work: &mut dyn UnitOfWork, scope: RealmScope
         .expect("an application");
 }
 
-/// The realms of every tenant that keep pairs are listed, by their name, as
-/// many as asked; one that keeps none is not.
-async fn check_that_the_realms_that_keep_pairs_are_listed_by_name(
+/// The realms of every tenant that keep pairs are listed, as many as asked,
+/// each with the tokens of the catch-up of its tenant in the outbox, those of
+/// clients an administrator made counted to one past room for a set and the
+/// others to their share, of them those of clients that registered
+/// themselves, and those same tokens by client: those of tenants with room
+/// for a set first, then by name. One that keeps none is not listed; a token
+/// a request wrote counts for none.
+async fn check_that_the_realms_that_keep_pairs_are_listed_tenants_with_room_first(
     app: &App,
     relay: &dyn NoticeRelay,
 ) {
     let names = [
+        "contract-keeps-c",
         "contract-keeps-b",
         "contract-keeps-a",
         "contract-keeps-none",
@@ -283,22 +699,96 @@ async fn check_that_the_realms_that_keep_pairs_are_listed_by_name(
         scopes.push(create_realm(app, name).await);
     }
     assert_ne!(scopes[0].tenant(), scopes[1].tenant(), "two tenants");
-    for scope in &scopes[..2] {
+    for scope in &scopes[..3] {
         keep_pairs_to_tell(app, *scope, 1).await;
     }
+    // Past its room, thirty of them of clients that registered themselves.
+    let full: Vec<OutboxMessage> = (0..120)
+        .map(|at| {
+            let (client_id, itself) = [("admin", false), ("itself", true)][usize::from(at < 30)];
+            describe_deferred(app, client_id, itself, NoticeSource::Deferred)
+        })
+        .collect();
+    write(app, scopes[2], &full.iter().collect::<Vec<_>>()).await;
+    // Room for one set exactly, beside what requests wrote.
+    let room: Vec<OutboxMessage> = (0..125)
+        .map(|at| {
+            let source = [NoticeSource::Deferred, NoticeSource::Ending][usize::from(at >= 75)];
+            describe_deferred(app, "posted", false, source)
+        })
+        .collect();
+    write(app, scopes[1], &room.iter().collect::<Vec<_>>()).await;
+    // Of clients that registered themselves alone: their share takes the room.
+    let shared: Vec<OutboxMessage> = (0..60)
+        .map(|_| describe_deferred(app, "posted", true, NoticeSource::Deferred))
+        .collect();
+    write(app, scopes[0], &shared.iter().collect::<Vec<_>>()).await;
+    let client = |client_id: &str, self_registered, unposted| CatchUpClient {
+        client_id: client_id.to_owned(),
+        self_registered,
+        unposted,
+    };
+    let listed = |name: &str, scope: RealmScope, counts: (u32, u32), clients| DeferringRealm {
+        name: name.to_owned(),
+        tenant: scope.tenant().as_uuid(),
+        unposted: counts.0,
+        unposted_self_registered: counts.1,
+        clients,
+    };
+    let bounds = CatchUpRoom {
+        tokens: 100,
+        self_registered: 25,
+        set: 25,
+    };
+    let first = || {
+        listed(
+            "contract-keeps-b",
+            scopes[1],
+            (75, 0),
+            vec![client("posted", false, 75)],
+        )
+    };
 
     assert_eq!(
-        relay.list_deferring_realms(10).await,
+        relay.list_deferring_realms(10, bounds).await,
         Ok(vec![
-            "contract-keeps-a".to_owned(),
-            "contract-keeps-b".to_owned()
+            first(),
+            listed(
+                "contract-keeps-c",
+                scopes[0],
+                (25, 25),
+                vec![client("posted", true, 25)]
+            ),
+            listed(
+                "contract-keeps-a",
+                scopes[2],
+                (76 + 25, 25),
+                vec![client("admin", false, 76), client("itself", true, 25)]
+            ),
         ])
     );
     assert_eq!(
-        relay.list_deferring_realms(1).await,
-        Ok(vec!["contract-keeps-a".to_owned()]),
+        relay.list_deferring_realms(1, bounds).await,
+        Ok(vec![first()]),
         "as many as asked"
     );
+}
+
+/// A notice of `client_id`, written by `source`.
+fn describe_deferred(
+    app: &App,
+    client_id: &str,
+    self_registered: bool,
+    source: NoticeSource,
+) -> OutboxMessage {
+    OutboxMessage {
+        recipient: Some(NoticeRecipient {
+            client_id: client_id.to_owned(),
+            self_registered,
+            source,
+        }),
+        ..describe(app, Channel::BackchannelLogout)
+    }
 }
 
 async fn check_that_each_channel_is_taken_by_its_own_relay(

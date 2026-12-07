@@ -123,6 +123,52 @@ pub enum NoticeClaimed {
     Nothing,
 }
 
+/// How much of the outbox the catch-up of a tenant takes at most: `tokens`
+/// in all, `self_registered` of them for clients that registered themselves.
+/// A tenant has room once `set` more fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatchUpRoom {
+    pub tokens: u32,
+    pub self_registered: u32,
+    pub set: u32,
+}
+
+impl CatchUpRoom {
+    /// Whether a tenant whose tokens of the catch-up are `unposted` has no
+    /// room for a whole set.
+    #[must_use]
+    pub fn holds_back(self, unposted: u32) -> bool {
+        self.tokens.saturating_sub(unposted) < self.set
+    }
+}
+
+/// A realm that keeps pairs to be signed later, and what the catch-up of its
+/// tenant holds in the outbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferringRealm {
+    pub name: String,
+    pub tenant: Uuid,
+    /// The tokens of its tenant that take its room: of clients an administrator
+    /// made, counted to one past room for a set, and the share of the others.
+    pub unposted: u32,
+    /// Of them, those of clients that registered themselves, counted to
+    /// their share at most.
+    pub unposted_self_registered: u32,
+    /// Of the tokens counted for its tenant, those of each client of this
+    /// realm that has some, in the order of their identifiers.
+    pub clients: Vec<CatchUpClient>,
+}
+
+/// A client of a realm a round lists, and its tokens of the catch-up that
+/// wait in the outbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatchUpClient {
+    pub client_id: String,
+    /// One of those tokens says it registered itself.
+    pub self_registered: bool,
+    pub unposted: u32,
+}
+
 /// What the passes of the notices read and write across realms.
 #[async_trait]
 pub trait NoticeRelay: Send + Sync {
@@ -152,6 +198,13 @@ pub trait NoticeRelay: Send + Sync {
     ) -> Result<Vec<ExpiredMessage>, StorageError>;
 
     /// The enabled realms that keep pairs of a session and its client to be
-    /// signed later, `most` at most, by their name.
-    async fn list_deferring_realms(&self, most: u32) -> Result<Vec<String>, StorageError>;
+    /// signed later, `most` at most, each with what the catch-up of its
+    /// tenant holds in the outbox, counted once a tenant, and of it what each
+    /// client of the realm holds: those of tenants with room for a set first,
+    /// then the first realm of each tenant before its second, then by name.
+    async fn list_deferring_realms(
+        &self,
+        most: u32,
+        room: CatchUpRoom,
+    ) -> Result<Vec<DeferringRealm>, StorageError>;
 }

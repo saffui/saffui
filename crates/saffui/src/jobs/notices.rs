@@ -5,14 +5,12 @@
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use actix_rt::task::JoinHandle;
 use saffui_core::app::App;
-use saffui_core::events::backchannel::deferred::{
-    DeferredReport, MOST_SETS_PER_REALM, write_deferred_notices_by,
-};
+use saffui_core::events::backchannel::deferred::{DeferredReport, write_deferred_notices};
 use saffui_core::events::backchannel::pace::NoticePaces;
 use saffui_core::events::backchannel::send::{
     NoticePassEnd, NoticeReport, NoticeSender, run_notice_pass,
@@ -22,16 +20,19 @@ use saffui_core::events::relay::{Parts, PassBounds};
 use saffui_core::ports::delivery::LogoutCaller;
 use tracing::{error, info};
 
-use super::{RELAY_RESTS, draw_rest, wait_unless_stopping};
+use super::{RELAY_RESTS, STOP_SLICE, draw_rest, wait_unless_stopping};
 
 /// How long a pass goes on claiming. What expired is removed between two.
 const NOTICE_BUDGET: Duration = Duration::from_mins(1);
 
 /// The rest after a round that wrote or removed pairs kept, or put a realm
-/// off, and after one that left a full set behind while the senders are
-/// behind: the next takes the pairs it left. None follows a round that left
-/// one while they keep up.
+/// off: the next takes the pairs it left.
 const DEFERRED_REST: Duration = Duration::from_millis(200);
+
+/// The rest after a round that only held back tenants whose room the outbox
+/// holds: it opens as the senders post, and the list a round reads takes the
+/// link they share.
+const HELD_BACK_REST: Duration = Duration::from_secs(1);
 
 /// Starts the senders of the notices on the runtime of the caller. Each pass
 /// is a task of its own: one that panics is said, and the next follows. Once
@@ -71,7 +72,7 @@ fn start_notices_by(
         stopping,
         rests,
         paces: NoticePaces::default(),
-        behind: AtomicBool::new(false),
+        rounds_written: AtomicU64::new(0),
     });
     let mut senders: Vec<JoinHandle<()>> = lanes
         .into_iter()
@@ -94,9 +95,9 @@ struct Sending {
     rests: RangeInclusive<Duration>,
     /// How quick each client was, as its senders heard.
     paces: NoticePaces,
-    /// Raised by a pass that likely leaves notices due, lowered by one of any
-    /// sender that finds none it may take: the catch-up slows meanwhile.
-    behind: AtomicBool,
+    /// How many rounds of the catch-up wrote tokens: a sender that found
+    /// nothing due goes once it moves, a room opening only as tokens leave.
+    rounds_written: AtomicU64,
 }
 
 /// Runs passes of `lane` for as long as the node runs, each realm having its
@@ -104,6 +105,8 @@ struct Sending {
 async fn keep_sending(sending: Arc<Sending>, lane: NoticeLane) {
     let mut parts = Parts::default();
     while !sending.stopping.load(Ordering::Relaxed) {
+        // Read before the pass: what a round writes while it runs wakes it.
+        let seen = sending.rounds_written.load(Ordering::Relaxed);
         let shared = Arc::clone(&sending);
         let mut lent = std::mem::take(&mut parts);
         let pass = actix_rt::spawn(async move {
@@ -133,91 +136,98 @@ async fn keep_sending(sending: Arc<Sending>, lane: NoticeLane) {
             Err(_) => error!("notice pass panicked"),
         }
         let report = passed.as_ref().ok().and_then(|passed| passed.as_ref().ok());
-        if let Some(report) = report {
-            if leaves_notices_due(report) {
-                sending.behind.store(true, Ordering::Relaxed);
-            } else if report.end == NoticePassEnd::NothingDue {
-                sending.behind.store(false, Ordering::Relaxed);
-            }
+        if report.is_some_and(is_followed_at_once) {
+            continue;
         }
-        if !report.is_some_and(is_followed_at_once) {
-            let rest = draw_rest(sending.app.random.as_ref(), &sending.rests);
+        let rest = draw_rest(sending.app.random.as_ref(), &sending.rests);
+        // Only a pass that found nothing due goes once a round writes; any
+        // other rests whole, one whose node could not call above all.
+        if report.is_some_and(|report| report.end == NoticePassEnd::NothingDue) {
+            let written = &sending.rounds_written;
+            rest_unless_written(rest, &sending.stopping, written, seen).await;
+        } else {
             wait_unless_stopping(rest, &sending.stopping).await;
         }
     }
 }
 
+/// Rests `rest`, or less: until the node stops, or `written` moves past the
+/// count `seen`.
+async fn rest_unless_written(
+    rest: Duration,
+    stopping: &AtomicBool,
+    written: &AtomicU64,
+    seen: u64,
+) {
+    let ends_at = Instant::now() + rest;
+    while !stopping.load(Ordering::Relaxed) && written.load(Ordering::Relaxed) == seen {
+        let left = ends_at.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        actix_rt::time::sleep(left.min(STOP_SLICE)).await;
+    }
+}
+
 /// Signs and writes the pairs kept past the most a request writes, a round
-/// after another for as long as the node runs: at once after a round that
-/// left a full set behind, soon after one that wrote or removed some, or put
-/// a realm off, and after the rest of the senders otherwise. While the
-/// senders are behind, it slows: one set of each realm a round, never at
-/// once. It does not wait for them: what it writes faster than they post
-/// waits in the outbox, and what they do not post within two minutes of its
-/// writing expires there.
+/// after another for as long as the node runs, resting as
+/// [`choose_deferred_rest`] says. A round that wrote tokens wakes the senders
+/// of the node that found nothing due. One that only held tenants back says
+/// nothing.
 async fn keep_writing_deferred(sending: Arc<Sending>) {
     while !sending.stopping.load(Ordering::Relaxed) {
         let shared = Arc::clone(&sending);
-        let behind = sending.behind.load(Ordering::Relaxed);
-        let most_sets = count_sets(behind);
         let round = actix_rt::spawn(async move {
-            let relay = shared.relay.as_ref();
-            write_deferred_notices_by(&shared.app, relay, most_sets).await
+            write_deferred_notices(&shared.app, shared.relay.as_ref()).await
         });
-        let (written, ready) = match round.await {
+        let rest = match round.await {
             Ok(Ok(report)) => {
-                if report != DeferredReport::default() {
+                if report.written > 0 {
+                    sending.rounds_written.fetch_add(1, Ordering::Relaxed);
+                }
+                let moved = report.written > 0
+                    || report.dropped > 0
+                    || report.put_off > 0
+                    || report.failed > 0;
+                if moved {
                     info!(
                         written = report.written,
                         dropped = report.dropped,
                         put_off = report.put_off,
+                        held_back = report.held_back,
                         "deferred logout notices"
                     );
                 }
-                let wrote = report.written > 0 || report.dropped > 0 || report.put_off > 0;
-                (wrote, report.ready)
+                choose_deferred_rest(&report)
             }
             Ok(Err(failure)) => {
                 error!(code = failure.code.slug(), "deferred notices failed");
-                (false, false)
+                None
             }
             Err(_) => {
                 error!("deferred notices panicked");
-                (false, false)
+                None
             }
         };
-        let rest = choose_deferred_rest(ready, written, behind)
-            .unwrap_or_else(|| draw_rest(sending.app.random.as_ref(), &sending.rests));
+        let rest = rest.unwrap_or_else(|| draw_rest(sending.app.random.as_ref(), &sending.rests));
         wait_unless_stopping(rest, &sending.stopping).await;
     }
 }
 
-/// How many sets of a realm a round writes at most: one while the senders
-/// are behind.
-fn count_sets(behind: bool) -> u32 {
-    if behind { 1 } else { MOST_SETS_PER_REALM }
-}
-
 /// The rest after a round of the pairs kept: none after one that left a full
-/// set behind while the senders keep up, [`DEFERRED_REST`] after one that
-/// left one while they are behind or did something, and the rest of the
-/// senders, `None`, otherwise.
-fn choose_deferred_rest(ready: bool, written: bool, behind: bool) -> Option<Duration> {
-    if ready && !behind {
+/// set behind, [`DEFERRED_REST`] after one that wrote, removed or put off
+/// pairs, [`HELD_BACK_REST`] after one that only held tenants back, and the
+/// rest of the senders, `None`, otherwise.
+fn choose_deferred_rest(report: &DeferredReport) -> Option<Duration> {
+    if report.ready {
         Some(Duration::ZERO)
-    } else if written || ready {
+    } else if report.written > 0 || report.dropped > 0 || report.put_off > 0 {
         Some(DEFERRED_REST)
+    } else if report.held_back > 0 {
+        Some(HELD_BACK_REST)
     } else {
         None
     }
-}
-
-/// Whether a pass ended with notices likely still due: it settled some, and
-/// claimed as many as a pass may or spent its budget.
-fn leaves_notices_due(report: &NoticeReport) -> bool {
-    let settled = report.taken + report.refused + report.delayed + report.given_up;
-    let spent = [NoticePassEnd::NoticesSpent, NoticePassEnd::BudgetSpent].contains(&report.end);
-    spent && settled > 0
 }
 
 /// Whether another pass follows at once: others may be due after as many as
@@ -248,13 +258,18 @@ mod tests {
 
     use async_trait::async_trait;
     use saffui_core::app::App;
-    use saffui_core::events::Channel;
-    use saffui_core::events::backchannel::LogoutNotice;
-    use saffui_core::events::backchannel::NoticeLane;
+    use saffui_core::clients::register::ClientChecker;
     use saffui_core::events::backchannel::enqueue::enqueue_logout_notices;
     use saffui_core::events::backchannel::send::{NoticePassEnd, NoticeReport};
+    use saffui_core::events::backchannel::{
+        CatchUpRoom, DeferringRealm, LogoutNotice, NoticeClaim, NoticeClaimed, NoticeLane,
+        NoticeRelay,
+    };
+    use saffui_core::events::relay::{ClaimedMessage, ExpiredMessage, Settled, Settlement};
     use saffui_core::events::webhooks::turns::Lane;
+    use saffui_core::events::{Channel, NoticeSource};
     use saffui_core::ports::delivery::{CallFailure, LogoutCaller, LogoutRequest};
+    use saffui_core::ports::storage::StorageError;
     use saffui_core::tenancy::RealmScope;
     use saffui_core::testkit::fixtures::create_realm;
     use saffui_core::testkit::memory::MemoryStorage;
@@ -319,7 +334,8 @@ mod tests {
             .collect();
         let mut work = app.storage.begin(scope).await.expect("a unit of work");
         let key = work.read_data_key().await.expect("a read").expect("a key");
-        let written = enqueue_logout_notices(app, work.as_mut(), &key, &notices).await;
+        let ending = NoticeSource::Ending;
+        let written = enqueue_logout_notices(app, work.as_mut(), &key, &notices, ending).await;
         assert!(written.expect("the notices").iter().all(|written| *written));
         work.commit().await.expect("a commit");
     }
@@ -373,8 +389,6 @@ mod tests {
 
     /// Three pairs kept in a realm, on a node whose signer gives a tenant one
     /// place: the node signs, writes and posts each of them, by itself, once.
-    /// One realm: a unit of the double writes back all it read, and would
-    /// undo what the senders settled meanwhile for another.
     #[test]
     fn a_node_posts_the_pairs_kept_by_itself() {
         use crypto::adapters::open_provider;
@@ -557,8 +571,7 @@ mod tests {
 
     /// Four hundred pairs kept before the last, posted to clients that answer
     /// in 50 ms: the last is posted within half a minute, after at least as
-    /// many calls as pairs. It says nothing of the pace of the catch-up: it
-    /// holds without the slowing too.
+    /// many calls as pairs.
     #[test]
     fn the_last_of_pairs_kept_ahead_is_posted_to_clients_that_answer_in_fifty_milliseconds() {
         let within = Duration::from_secs(30);
@@ -569,46 +582,40 @@ mod tests {
         assert!(posted >= 401, "{posted}");
     }
 
-    /// While the senders are behind, a round writes one set of a realm and
-    /// never follows at once; otherwise four, and at once after a round that
-    /// left a full set behind. These two choices alone, not the flag that
-    /// feeds them.
+    /// A round that left a full set behind is followed at once; one that
+    /// wrote, removed or put off pairs, soon; one that only held tenants
+    /// back, after a second; and one that did nothing, after the rest of the
+    /// senders.
     #[test]
-    fn while_the_senders_are_behind_a_round_writes_one_set_of_a_realm_and_never_follows_at_once() {
-        use super::{DEFERRED_REST, choose_deferred_rest, count_sets};
+    fn a_round_rests_by_what_it_did() {
+        use saffui_core::events::backchannel::deferred::DeferredReport;
 
-        assert_eq!((count_sets(false), count_sets(true)), (4, 1));
-        assert_eq!(
-            choose_deferred_rest(true, true, false),
-            Some(Duration::ZERO)
-        );
-        assert_eq!(choose_deferred_rest(true, true, true), Some(DEFERRED_REST));
-        assert_eq!(choose_deferred_rest(false, true, true), Some(DEFERRED_REST));
-        assert_eq!(choose_deferred_rest(false, false, false), None);
-        assert_eq!(choose_deferred_rest(false, false, true), None);
-    }
+        use super::{DEFERRED_REST, HELD_BACK_REST, choose_deferred_rest};
 
-    /// A pass leaves notices due when it settled some and claimed or spent
-    /// as much as a pass may; not when it found nothing, nor when it only
-    /// gave notices back.
-    #[test]
-    fn a_pass_that_claimed_all_it_may_says_its_senders_are_behind() {
-        use super::leaves_notices_due;
-
-        let pass = |end, taken, given_back| NoticeReport {
-            taken,
-            given_back,
-            end,
-            ..NoticeReport::default()
+        let did = |written, dropped, put_off, held_back, ready| DeferredReport {
+            written,
+            dropped,
+            put_off,
+            held_back,
+            ready,
+            ..DeferredReport::default()
         };
-        assert!(leaves_notices_due(&pass(NoticePassEnd::NoticesSpent, 1, 0)));
-        assert!(leaves_notices_due(&pass(NoticePassEnd::BudgetSpent, 1, 0)));
-        assert!(!leaves_notices_due(&pass(
-            NoticePassEnd::NoticesSpent,
-            0,
-            3
-        )));
-        assert!(!leaves_notices_due(&pass(NoticePassEnd::NothingDue, 1, 0)));
+        let soon = Some(DEFERRED_REST);
+        for (round, rest) in [
+            (did(100, 0, 0, 3, true), Some(Duration::ZERO)),
+            (did(0, 100, 0, 0, true), Some(Duration::ZERO)),
+            (did(1, 0, 0, 3, false), soon),
+            (did(0, 1, 0, 3, false), soon),
+            (did(0, 0, 1, 3, false), soon),
+            (did(0, 0, 0, 3, false), Some(HELD_BACK_REST)),
+            (did(0, 0, 0, 0, false), None),
+        ] {
+            assert_eq!(choose_deferred_rest(&round), rest, "{round:?}");
+        }
+        assert_eq!(
+            (DEFERRED_REST, HELD_BACK_REST),
+            (Duration::from_millis(200), Duration::from_secs(1))
+        );
     }
 
     /// A hundred pairs of clients removed since, then one of a client still
@@ -686,25 +693,93 @@ mod tests {
         });
     }
 
-    /// Thirty pairs kept, more than a set signs: the node writes the second
-    /// set soon after the first, without the rest of its senders between.
+    /// The audience of the logout token a request posts: its client.
+    fn read_audience(request: &LogoutRequest) -> String {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let body = std::str::from_utf8(&request.body).expect("a form");
+        let token = body.strip_prefix("logout_token=").expect("a logout token");
+        let claims = token.split('.').nth(1).expect("claims");
+        let claims = URL_SAFE_NO_PAD.decode(claims).expect("base64url");
+        let claims: serde_json::Value = serde_json::from_slice(&claims).expect("JSON");
+        claims["aud"].as_str().expect("an audience").to_owned()
+    }
+
+    /// How many notices of `clients` the outbox holds, those claimed included.
+    fn count_held_of(storage: &MemoryStorage, clients: &[String]) -> usize {
+        let held = storage.list_outbox(Channel::BackchannelLogout);
+        let recipients = held
+            .iter()
+            .filter_map(|(message, _)| message.recipient.as_ref());
+        recipients
+            .filter(|recipient| clients.contains(&recipient.client_id))
+            .count()
+    }
+
+    /// Clients of one tenant that never answer, and those of another that
+    /// answer at once.
+    #[derive(Default)]
+    struct SilentFor {
+        silent: std::sync::Mutex<Vec<String>>,
+        answering: AtomicBool,
+    }
+
+    #[async_trait]
+    impl LogoutCaller for SilentFor {
+        fn budget(&self) -> Duration {
+            Duration::from_secs(10)
+        }
+
+        async fn post_logout(&self, request: LogoutRequest) -> Result<u16, CallFailure> {
+            let audience = read_audience(&request);
+            let silent = self.silent.lock().expect("the silent").contains(&audience);
+            while silent && !self.answering.load(Ordering::SeqCst) {
+                actix_rt::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(200)
+        }
+    }
+
+    /// Five hundred pairs of a tenant whose clients never answer fill its
+    /// room; a hundred of another kept after: those are written within the
+    /// second or so of their rounds, and the first keeps a hundred in the
+    /// outbox.
     #[test]
-    fn a_round_that_wrote_pairs_is_followed_soon_by_the_next() {
-        use saffui_core::testkit::contract::notices::keep_pairs_to_tell;
+    fn a_tenant_whose_clients_never_answer_takes_nothing_of_the_room_of_another() {
+        use saffui_core::testkit::contract::notices::{
+            keep_pairs_to_tell, keep_served_pairs, serve_clients_to_tell,
+        };
 
         actix_rt::System::new().block_on(async {
             let (app, storage) = MemoryStorage::wire();
-            let scope = create_realm(&app, "acme").await;
-            keep_pairs_to_tell(&app, scope, 30).await;
-            let caller = Arc::new(Held::default());
+            let silent = create_realm(&app, "silent").await;
+            let mut held = Vec::new();
+            for _ in 0..5 {
+                held.extend(keep_pairs_to_tell(&app, silent, 100).await);
+            }
+            let other = create_realm(&app, "other").await;
+            let others = serve_clients_to_tell(&app, other, 100).await;
+            let caller = Arc::new(SilentFor::default());
+            caller.silent.lock().expect("the silent").clone_from(&held);
             let stopping = Arc::new(AtomicBool::new(false));
 
-            let notices =
-                super::start_notices(app, storage.clone(), caller.clone(), Arc::clone(&stopping));
+            let notices = super::start_notices(
+                app.clone(),
+                storage.clone(),
+                caller.clone(),
+                Arc::clone(&stopping),
+            );
+            wait_until(|| count_held_of(&storage, &held) >= 100).await;
 
-            // Held, a notice the senders claimed stays in the outbox.
-            actix_rt::time::sleep(Duration::from_millis(1_500)).await;
-            let soon = storage.list_outbox(Channel::BackchannelLogout).len();
+            keep_served_pairs(&app, other, &others).await;
+            let (started, mut most) = (Instant::now(), 0);
+            while started.elapsed() < Duration::from_secs(3) {
+                most = most.max(count_held_of(&storage, &held));
+                actix_rt::time::sleep(Duration::from_millis(50)).await;
+            }
+            let left = count_held_of(&storage, &others.clients);
+            let kept = complete_take(&app, other).await;
             stopping.store(true, Ordering::SeqCst);
             caller.answering.store(true, Ordering::SeqCst);
             let relaying = Relaying {
@@ -713,8 +788,310 @@ mod tests {
                 notices,
             };
             wait_for_relay(relaying, Duration::from_secs(20)).await;
-            assert_eq!(soon, 30, "both sets within a second and a half");
+            assert_eq!(
+                kept, 0,
+                "every pair of the other was written, {left} still held"
+            );
+            assert!(most <= 100, "{most}");
         });
+    }
+
+    /// How many pairs the realm of `scope` still keeps, read by a unit that
+    /// gives them back.
+    async fn complete_take(app: &App, scope: RealmScope) -> usize {
+        use saffui_core::testkit::contract::notices::NO_CLIENT_BOUND;
+
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let taken = work
+            .take_deferred_pairs(1_000, 1_000, &NO_CLIENT_BOUND, app.now())
+            .await;
+        taken.expect("the pairs").pairs.len()
+    }
+
+    /// Three thousand pairs of a tenant kept, posted to clients that answer
+    /// in 50 ms; ten of another kept once the first are being posted. Says
+    /// how long the ten took to be posted, `within` at most, and the most
+    /// tokens of the first the outbox held at a look, every 50 ms.
+    fn post_ten_behind_three_thousand(within: Duration) -> (Duration, usize) {
+        use saffui_core::testkit::clock::MachineClock;
+        use saffui_core::testkit::contract::notices::{keep_served_pairs, serve_clients_to_tell};
+
+        actix_rt::System::new().block_on(async {
+            let (mut app, storage) = MemoryStorage::wire();
+            app.clock = Arc::new(MachineClock::default());
+            let ahead = create_realm(&app, "ahead").await;
+            keep_many_pairs(&app, ahead, 29).await;
+            let behind = create_realm(&app, "behind").await;
+            let late = serve_clients_to_tell(&app, behind, 10).await;
+            let caller = Arc::new(Answering {
+                delay: Duration::from_millis(50),
+                posted: std::sync::Mutex::default(),
+            });
+            let stopping = Arc::new(AtomicBool::new(false));
+            let notices = super::start_notices(
+                app.clone(),
+                storage.clone(),
+                caller.clone(),
+                Arc::clone(&stopping),
+            );
+            let count_posted = || caller.posted.lock().expect("the posted").len();
+            while count_posted() == 0 {
+                actix_rt::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            keep_served_pairs(&app, behind, &late).await;
+            let started = Instant::now();
+            let is_posted = || {
+                let posted = caller.posted.lock().expect("the posted");
+                late.clients.iter().all(|client| posted.contains(client))
+            };
+            let mut most = 0;
+            while !is_posted() && started.elapsed() < within {
+                let held = storage.list_outbox(Channel::BackchannelLogout);
+                let recipients = held
+                    .iter()
+                    .filter_map(|(message, _)| message.recipient.as_ref());
+                let ahead =
+                    recipients.filter(|recipient| !late.clients.contains(&recipient.client_id));
+                most = most.max(ahead.count());
+                actix_rt::time::sleep(Duration::from_millis(50)).await;
+            }
+            let took = started.elapsed();
+            stopping.store(true, Ordering::SeqCst);
+            let relaying = Relaying {
+                mail: actix_rt::spawn(async {}),
+                webhooks: actix_rt::spawn(async {}),
+                notices,
+            };
+            wait_for_relay(relaying, Duration::from_secs(20)).await;
+            (took, most)
+        })
+    }
+
+    /// Ten pairs of a tenant kept while three thousand of another are posted
+    /// to clients that answer in 50 ms: the ten are posted within seconds,
+    /// and the outbox holds a hundred tokens of the other at most.
+    #[test]
+    fn ten_pairs_of_a_tenant_are_posted_within_seconds_behind_three_thousand_of_another() {
+        // Three times what the ten took when nothing bounded the other.
+        let within = Duration::from_secs(5);
+
+        let (took, most) = post_ten_behind_three_thousand(within);
+
+        assert!(took < within, "{took:?}");
+        assert!(most <= 100, "{most}");
+    }
+
+    /// `pairs` pairs of one client an administrator made, posted to it
+    /// answering after `delay`: says how long they all took, `within` at most,
+    /// and how many tokens were posted then.
+    fn post_the_pairs_of_one_client(
+        pairs: usize,
+        delay: Duration,
+        within: Duration,
+    ) -> (Duration, usize) {
+        use saffui_core::testkit::clock::MachineClock;
+        use saffui_core::testkit::contract::notices::{
+            keep_pairs_of_client, register_client_to_tell,
+        };
+
+        actix_rt::System::new().block_on(async {
+            let (mut app, storage) = MemoryStorage::wire();
+            app.clock = Arc::new(MachineClock::default());
+            let scope = create_realm(&app, "acme").await;
+            let administrator = ClientChecker::Administrator(scope.tenant());
+            let one = register_client_to_tell(&app, scope, administrator).await;
+            keep_pairs_of_client(&app, scope, &one, pairs).await;
+            let caller = Arc::new(Answering {
+                delay,
+                posted: std::sync::Mutex::default(),
+            });
+            let stopping = Arc::new(AtomicBool::new(false));
+            let started = Instant::now();
+
+            let notices = super::start_notices(
+                app.clone(),
+                storage.clone(),
+                caller.clone(),
+                Arc::clone(&stopping),
+            );
+            let count_posted = || caller.posted.lock().expect("the posted").len();
+            while count_posted() < pairs && started.elapsed() < within {
+                actix_rt::time::sleep(Duration::from_millis(50)).await;
+            }
+            let (took, posted) = (started.elapsed(), count_posted());
+            stopping.store(true, Ordering::SeqCst);
+            let relaying = Relaying {
+                mail: actix_rt::spawn(async {}),
+                webhooks: actix_rt::spawn(async {}),
+                notices,
+            };
+            wait_for_relay(relaying, Duration::from_secs(20)).await;
+            (took, posted)
+        })
+    }
+
+    /// Two thousand and one pairs of one client an administrator made, which
+    /// answers at once: one node posts every one of them within a minute.
+    #[test]
+    fn two_thousand_pairs_of_one_client_are_posted_within_a_minute() {
+        // Three times what they took on a machine at rest, some 17 seconds.
+        let within = Duration::from_mins(1);
+
+        let (took, posted) = post_the_pairs_of_one_client(2_001, Duration::ZERO, within);
+
+        assert!(took < within, "{took:?}");
+        assert!(posted >= 2_001, "{posted}");
+    }
+
+    /// Five hundred and one of them, to a client that answers in 50 ms: all
+    /// posted.
+    #[test]
+    fn five_hundred_pairs_of_one_client_that_answers_in_fifty_milliseconds_are_all_posted() {
+        // Three times what they took on a machine at rest, some 7 seconds.
+        let within = Duration::from_secs(21);
+
+        let (took, posted) = post_the_pairs_of_one_client(501, Duration::from_millis(50), within);
+
+        assert!(took < within, "{took:?}");
+        assert!(posted >= 501, "{posted}");
+    }
+
+    /// Clients that answer 503 when they are `failing`, and every other at
+    /// once, and the audience of each token those others were posted.
+    struct FailingFor {
+        failing: String,
+        posted: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl LogoutCaller for FailingFor {
+        fn budget(&self) -> Duration {
+            Duration::from_secs(10)
+        }
+
+        async fn post_logout(&self, request: LogoutRequest) -> Result<u16, CallFailure> {
+            let audience = read_audience(&request);
+            if audience == self.failing {
+                return Ok(503);
+            }
+            self.posted.lock().expect("the posted").push(audience);
+            Ok(200)
+        }
+    }
+
+    /// A client `checker` registers answers 503 to each call, three hundred of
+    /// its pairs kept ahead and more as it goes; a second after the outbox
+    /// holds `bound` of its tokens, a pair of another client it registers in
+    /// the same realm is kept. Says how long that pair took to be written, then posted,
+    /// `within` at most, and the most tokens of the first the outbox held at
+    /// a look, every 50 ms.
+    fn post_one_beside_a_failing_client(
+        checker: fn(RealmScope) -> ClientChecker,
+        bound: usize,
+        within: Duration,
+    ) -> (Duration, Duration, usize) {
+        use saffui_core::testkit::clock::MachineClock;
+        use saffui_core::testkit::contract::notices::{
+            keep_pairs_of_client, register_client_to_tell,
+        };
+
+        actix_rt::System::new().block_on(async {
+            let (mut app, storage) = MemoryStorage::wire();
+            app.clock = Arc::new(MachineClock::default());
+            let scope = create_realm(&app, "acme").await;
+            let failing = register_client_to_tell(&app, scope, checker(scope)).await;
+            keep_pairs_of_client(&app, scope, &failing, 300).await;
+            let caller = Arc::new(FailingFor {
+                failing: failing.clone(),
+                posted: std::sync::Mutex::default(),
+            });
+            let stopping = Arc::new(AtomicBool::new(false));
+            let notices = super::start_notices(
+                app.clone(),
+                storage.clone(),
+                caller.clone(),
+                Arc::clone(&stopping),
+            );
+            let keeping = {
+                let (app, stopping) = (app.clone(), Arc::clone(&stopping));
+                let failing = failing.clone();
+                actix_rt::spawn(async move {
+                    while !stopping.load(Ordering::SeqCst) {
+                        keep_pairs_of_client(&app, scope, &failing, 2).await;
+                        actix_rt::time::sleep(Duration::from_millis(200)).await;
+                    }
+                })
+            };
+            let held = [failing];
+            wait_until(|| count_held_of(&storage, &held) >= bound).await;
+            actix_rt::time::sleep(Duration::from_secs(1)).await;
+
+            let other = [register_client_to_tell(&app, scope, checker(scope)).await];
+            let started = Instant::now();
+            keep_pairs_of_client(&app, scope, &other[0], 1).await;
+            let (mut written, mut most) = (None, 0);
+            let is_posted = || {
+                caller
+                    .posted
+                    .lock()
+                    .expect("the posted")
+                    .contains(&other[0])
+            };
+            while !is_posted() && started.elapsed() < within {
+                if written.is_none() && count_held_of(&storage, &other) > 0 {
+                    written = Some(started.elapsed());
+                }
+                most = most.max(count_held_of(&storage, &held));
+                actix_rt::time::sleep(Duration::from_millis(50)).await;
+            }
+            let posted = started.elapsed();
+            stopping.store(true, Ordering::SeqCst);
+            keeping.await.expect("the pairs kept");
+            let relaying = Relaying {
+                mail: actix_rt::spawn(async {}),
+                webhooks: actix_rt::spawn(async {}),
+                notices,
+            };
+            wait_for_relay(relaying, Duration::from_secs(20)).await;
+            (written.unwrap_or(posted), posted, most)
+        })
+    }
+
+    /// A client an administrator made answers 503 to each call, its pairs
+    /// kept ahead by the hundreds and more as it goes: the pair of another
+    /// client of its realm is written and posted within seconds, and the
+    /// outbox holds twenty-five tokens of the first at most.
+    #[test]
+    fn a_failing_client_holds_up_no_other_client_of_its_realm() {
+        // Three times the longest rest of a round that writes nothing.
+        let within = Duration::from_secs(15);
+        let administrator = |scope: RealmScope| ClientChecker::Administrator(scope.tenant());
+
+        let (written, posted, most) = post_one_beside_a_failing_client(administrator, 25, within);
+
+        assert!(
+            posted < within,
+            "written in {written:?}, posted in {posted:?}"
+        );
+        assert!(most <= 25, "{most}");
+    }
+
+    /// The same of clients that registered themselves: the outbox holds five
+    /// tokens of the failing one at most, and the rest of their share is the
+    /// others'.
+    #[test]
+    fn a_failing_client_that_registered_itself_holds_up_no_other_of_their_share() {
+        let within = Duration::from_secs(15);
+        let itself = |scope: RealmScope| ClientChecker::Registration(scope.realm());
+
+        let (written, posted, most) = post_one_beside_a_failing_client(itself, 5, within);
+
+        assert!(
+            posted < within,
+            "written in {written:?}, posted in {posted:?}"
+        );
+        assert!(most <= 5, "{most}");
     }
 
     /// Twelve notices of a client that holds its calls, then one of a client
@@ -808,6 +1185,175 @@ mod tests {
             };
             wait_for_relay(relaying, Duration::from_secs(20)).await;
             assert_eq!(posted, 1);
+        });
+    }
+
+    /// A rest ends once a round writes, 50 ms in, within the slice the rest
+    /// looks at; with none, it lasts whole.
+    #[test]
+    fn a_rest_ends_once_a_round_writes_and_lasts_whole_otherwise() {
+        use std::sync::atomic::AtomicU64;
+
+        use super::rest_unless_written;
+
+        actix_rt::System::new().block_on(async {
+            let stopping = AtomicBool::new(false);
+            let written = Arc::new(AtomicU64::new(3));
+            let writing = {
+                let written = Arc::clone(&written);
+                actix_rt::spawn(async move {
+                    actix_rt::time::sleep(Duration::from_millis(50)).await;
+                    written.fetch_add(1, Ordering::Relaxed);
+                })
+            };
+
+            let started = Instant::now();
+            rest_unless_written(Duration::from_secs(2), &stopping, &written, 3).await;
+            let woken = started.elapsed();
+            writing.await.expect("the round");
+            let started = Instant::now();
+            let unmoved = Duration::from_millis(500);
+            rest_unless_written(unmoved, &stopping, &written, 4).await;
+            let whole = started.elapsed();
+
+            assert!(woken < Duration::from_millis(300), "{woken:?}");
+            assert!(whole >= unmoved, "{whole:?}");
+        });
+    }
+
+    /// The notices as the storage holds them, each claim answered 50 ms after
+    /// it was decided: a round writes meanwhile.
+    struct LateAnswers(Arc<MemoryStorage>);
+
+    #[async_trait]
+    impl NoticeRelay for LateAnswers {
+        async fn claim_notice(
+            &self,
+            claim: &NoticeClaim<'_>,
+        ) -> Result<NoticeClaimed, StorageError> {
+            let claimed = self.0.claim_notice(claim).await;
+            actix_rt::time::sleep(Duration::from_millis(50)).await;
+            claimed
+        }
+
+        async fn settle_notice(
+            &self,
+            claimed: &ClaimedMessage,
+            settlement: Settlement,
+            left: time::Duration,
+        ) -> Result<Settled, StorageError> {
+            self.0.settle_notice(claimed, settlement, left).await
+        }
+
+        async fn remove_expired_notices(
+            &self,
+            most: u32,
+            left: time::Duration,
+        ) -> Result<Vec<ExpiredMessage>, StorageError> {
+            self.0.remove_expired_notices(most, left).await
+        }
+
+        async fn list_deferring_realms(
+            &self,
+            most: u32,
+            room: CatchUpRoom,
+        ) -> Result<Vec<DeferringRealm>, StorageError> {
+            self.0.list_deferring_realms(most, room).await
+        }
+    }
+
+    /// The senders of a node rest ten seconds; a round writes three pairs
+    /// kept while each of them, having found nothing due, ends its pass: they
+    /// go once it wrote, and post the three within seconds.
+    #[test]
+    fn senders_that_found_nothing_due_go_once_a_round_writes() {
+        use saffui_core::testkit::contract::notices::keep_pairs_to_tell;
+
+        actix_rt::System::new().block_on(async {
+            let (app, storage) = MemoryStorage::wire();
+            let scope = create_realm(&app, "acme").await;
+            keep_pairs_to_tell(&app, scope, 3).await;
+            let caller = Arc::new(Held::default());
+            caller.answering.store(true, Ordering::SeqCst);
+            let stopping = Arc::new(AtomicBool::new(false));
+            let long = Duration::from_secs(10)..=Duration::from_secs(10);
+            let relay = Arc::new(LateAnswers(Arc::clone(&storage)));
+            let (started, within) = (Instant::now(), Duration::from_secs(3));
+
+            let notices =
+                start_notices_resting(app, relay, caller.clone(), Arc::clone(&stopping), long);
+
+            while caller.answered.load(Ordering::SeqCst) < 3 && started.elapsed() < within {
+                actix_rt::time::sleep(Duration::from_millis(5)).await;
+            }
+            let took = started.elapsed();
+            stopping.store(true, Ordering::SeqCst);
+            let relaying = Relaying {
+                mail: actix_rt::spawn(async {}),
+                webhooks: actix_rt::spawn(async {}),
+                notices,
+            };
+            wait_for_relay(relaying, Duration::from_secs(20)).await;
+            assert!(took < within, "{took:?}");
+        });
+    }
+
+    /// Calls this node cannot make, of the senders of any client, and
+    /// clients that answer the quick one at once.
+    #[derive(Default)]
+    struct BusyButQuick {
+        busy: AtomicUsize,
+        posted: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LogoutCaller for BusyButQuick {
+        fn budget(&self) -> Duration {
+            Duration::from_secs(10)
+        }
+
+        async fn post_logout(&self, request: LogoutRequest) -> Result<u16, CallFailure> {
+            if request.lane == Lane::Any {
+                self.busy.fetch_add(1, Ordering::SeqCst);
+                return Err(CallFailure::Busy);
+            }
+            self.posted.fetch_add(1, Ordering::SeqCst);
+            Ok(200)
+        }
+    }
+
+    /// The senders of any client find this node busy, and the quick one posts
+    /// what rounds write, round after round: each of the three, its pass
+    /// ended busy, rests whole, three seconds at least, and calls once at most
+    /// in two seconds and a half.
+    #[test]
+    fn a_sender_whose_node_was_busy_rests_whole_while_rounds_write() {
+        actix_rt::System::new().block_on(async {
+            let (app, storage) = MemoryStorage::wire();
+            let scope = create_realm(&app, "acme").await;
+            keep_many_pairs(&app, scope, 4).await;
+            let caller = Arc::new(BusyButQuick::default());
+            let stopping = Arc::new(AtomicBool::new(false));
+
+            let notices = super::start_notices(
+                app.clone(),
+                storage.clone(),
+                caller.clone(),
+                Arc::clone(&stopping),
+            );
+
+            actix_rt::time::sleep(Duration::from_millis(2_500)).await;
+            let busy = caller.busy.load(Ordering::SeqCst);
+            let posted = caller.posted.load(Ordering::SeqCst);
+            stopping.store(true, Ordering::SeqCst);
+            let relaying = Relaying {
+                mail: actix_rt::spawn(async {}),
+                webhooks: actix_rt::spawn(async {}),
+                notices,
+            };
+            wait_for_relay(relaying, Duration::from_secs(20)).await;
+            assert!(posted > 100, "rounds wrote after the first: {posted}");
+            assert!(busy <= 3, "{busy}");
         });
     }
 

@@ -3,7 +3,7 @@ use uuid::Uuid;
 use super::LogoutNotice;
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
-use crate::events::{Channel, NoticeRecipient, OutboxMessage, locate_content};
+use crate::events::{Channel, NoticeRecipient, NoticeSource, OutboxMessage, locate_content};
 use crate::ids::mint_id;
 use crate::ports::crypto::WrappedDataKey;
 use crate::ports::storage::UnitOfWork;
@@ -16,9 +16,9 @@ const MOST_SEALED_BYTES: usize = 16 * 1024;
 
 /// Writes notices in the outbox, in the unit of work that ended the sessions
 /// they tell of, in one statement: each sealed under `data_key` for its row,
-/// its client named in the clear, due at once, and alive as long as its
-/// token, by the clock of the storage. Returns, for each, whether it was
-/// written.
+/// its client and what wrote it named in the clear, due at once, and alive as
+/// long as its token, by the clock of the storage. Returns, for each, whether
+/// it was written.
 ///
 /// What cannot be sealed is written for nobody, and said: the sessions end
 /// whatever their clients are told. A notice larger than the outbox keeps is
@@ -32,6 +32,7 @@ pub async fn enqueue_logout_notices(
     work: &mut dyn UnitOfWork,
     data_key: &WrappedDataKey,
     notices: &[LogoutNotice],
+    source: NoticeSource,
 ) -> Result<Vec<bool>, Failure> {
     let scope = work.scope();
     let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
@@ -59,6 +60,7 @@ pub async fn enqueue_logout_notices(
             recipient: Some(NoticeRecipient {
                 client_id: notice.client_id.clone(),
                 self_registered: notice.public_only,
+                source,
             }),
             sealed_content,
             lifetime: LOGOUT_TOKEN_LIFETIME,
@@ -89,7 +91,7 @@ mod tests {
     use super::enqueue_logout_notices;
     use crate::app::App;
     use crate::events::backchannel::LogoutNotice;
-    use crate::events::{Channel, locate_content};
+    use crate::events::{Channel, NoticeSource, locate_content};
     use crate::secret::Secret;
     use crate::tenancy::RealmScope;
     use crate::testkit::drive::complete;
@@ -111,7 +113,8 @@ mod tests {
             let mut work = app.storage.begin(scope).await.expect("a unit of work");
             let key = work.read_data_key().await.expect("a read");
             let key = key.expect("the data key of the realm");
-            let written = enqueue_logout_notices(app, work.as_mut(), &key, notices).await;
+            let ending = NoticeSource::Ending;
+            let written = enqueue_logout_notices(app, work.as_mut(), &key, notices, ending).await;
             work.commit().await.expect("a commit");
             written.expect("an answer")
         })
@@ -135,6 +138,7 @@ mod tests {
         let recipient = message.recipient.as_ref().expect("a recipient");
         assert_eq!(recipient.client_id, "posted", "in the clear");
         assert!(!recipient.self_registered);
+        assert_eq!(recipient.source, NoticeSource::Ending);
         assert!(*expires_at > app.now() + Duration::seconds(119));
         assert_ne!(held[0].0.id, held[1].0.id, "a row of its own each");
         assert!(enqueue(&app, scope, &[]).is_empty(), "nothing to write");

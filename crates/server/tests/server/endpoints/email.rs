@@ -327,22 +327,72 @@ async fn no_page_of_one_person_shows_or_proves_the_address_of_another() {
 async fn a_code_asked_too_soon_or_once_too_often_is_refused_and_the_last_still_taken() {
     let scene = Scene::start().await;
     let session = scene.sign_in("ada").await;
-    let refuse = async |told: &str| {
-        let refused = scene.send(&session).await;
+    let refuse = async |session: &str, told: &str| {
+        let refused = scene.send(session).await;
         assert_page(&refused, StatusCode::TOO_MANY_REQUESTS);
         assert!(refused.body.contains(told), "{}", refused.body);
         assert!(refused.body.contains("name=\"code\""), "{}", refused.body);
     };
-    let mut code = String::new();
-    for _ in 1..=10 {
-        assert_page(&scene.send(&session).await, StatusCode::OK);
-        // Told within the minute, at the tenth as before it.
-        refuse("A code was sent less than a minute ago.").await;
-        code = scene.read_code().await;
-        scene.clock.advance(Duration::from_mins(1));
+    let receive_codes = async |session: &str, codes: u32| {
+        let mut code = String::new();
+        for _ in 0..codes {
+            assert_page(&scene.send(session).await, StatusCode::OK);
+            // Told within the minute, at the last as before it.
+            refuse(session, "A code was sent less than a minute ago.").await;
+            code = scene.read_code().await;
+            scene.clock.advance(Duration::from_mins(1));
+        }
+        code
+    };
+    let code = receive_codes(&session, 3).await;
+    let spent = "This sign-in asked for as many codes as it may in a day.";
+    refuse(&session, spent).await;
+
+    // Other sign-ins of hers take the rest of her ten.
+    for codes in [3, 3, 1] {
+        let elsewhere = scene.sign_in("ada").await;
+        receive_codes(&elsewhere, codes).await;
     }
-    refuse("This account asked for as many codes as it may in a day.").await;
+    let elsewhere = scene.sign_in("ada").await;
+    refuse(
+        &elsewhere,
+        "This account asked for as many codes as it may in a day.",
+    )
+    .await;
     assert_page(&scene.confirm(&session, &code).await, StatusCode::OK);
+}
+
+/// Two sign-ins of one person: a code is taken in the one that asked for it
+/// alone, and refused in the other as a wrong one.
+#[actix_web::test]
+async fn a_code_is_taken_in_the_sign_in_that_asked_for_it_alone() {
+    let scene = Scene::start().await;
+    let (first, second) = (scene.sign_in("ada").await, scene.sign_in("ada").await);
+    assert_page(&scene.send(&first).await, StatusCode::OK);
+    let code = scene.read_code().await;
+
+    let elsewhere = scene.confirm(&second, &code).await;
+
+    assert_page(&elsewhere, StatusCode::UNAUTHORIZED);
+    assert!(
+        elsewhere.body.contains(
+            "The code is wrong, expired, tried too often, or was asked for in another sign-in."
+        ),
+        "{}",
+        elsewhere.body
+    );
+    assert!(
+        elsewhere.body.contains("name=\"code\""),
+        "{}",
+        elsewhere.body
+    );
+    let unchanged = scene.show(&second).await;
+    assert!(
+        unchanged.body.contains("is not verified."),
+        "{}",
+        unchanged.body
+    );
+    assert_page(&scene.confirm(&first, &code).await, StatusCode::OK);
 }
 
 #[actix_web::test]

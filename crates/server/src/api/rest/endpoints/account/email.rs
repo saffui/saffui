@@ -132,6 +132,7 @@ pub async fn send_code(
                 failure.code,
                 ErrorCode::EmailCodeTooSoon
                     | ErrorCode::EmailCodesSpent
+                    | ErrorCode::EmailSessionCodesSpent
                     | ErrorCode::EmailRealmCodesSpent
             ) =>
         {

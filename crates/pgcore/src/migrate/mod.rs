@@ -110,6 +110,8 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(86, "0086_webhook_resume"),
     embed!(87, "0087_deferred_notices"),
     embed!(88, "0088_deferred_notices_checked"),
+    embed!(89, "0089_session_email_challenges"),
+    embed!(90, "0090_email_challenges_retired"),
 ];
 
 /// One numbered step of the schema, as SQL text.

@@ -1,5 +1,7 @@
 //! The proof of an address, asked for twice at once: of two requests of one
-//! person, the second waits for the first, then is judged by what it left.
+//! session, the second waits for the first, then is judged by what it left.
+//! Two sessions of one person wait for each other only for the counter of
+//! their person.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -8,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use pgcore::pool::PoolSettings;
 use pgcore::testkit::TestDatabase;
-use pgcore::{APP_ROLE, RELAY_ROLE};
+use pgcore::{APP_ROLE, MAINTENANCE_ROLE, RELAY_ROLE, RETENTION_ROLE};
 use saffui_core::app::App;
 use saffui_core::audit::EventKind;
 use saffui_core::directory::email::{
@@ -74,13 +76,32 @@ impl Scene {
     /// Opens a session for one more person of the realm.
     async fn sign_in_another(&self, name: &str) -> Arc<SessionTicket> {
         let person = create_person(&self.app, self.scope, name, "a password").await;
+        self.sign_in_as(person.id).await
+    }
+
+    /// Opens another session of `person`.
+    async fn sign_in_as(&self, person: Uuid) -> Arc<SessionTicket> {
         let mut work = (self.app.storage.begin(self.scope).await).expect("a unit of work");
         let methods = [AuthenticationMethod::Password];
-        let (_, ticket, _) = open_session(&self.app, work.as_mut(), person.id, &methods)
+        let (_, ticket, _) = open_session(&self.app, work.as_mut(), person, &methods)
             .await
             .expect("a session");
         work.commit().await.expect("a commit");
         Arc::new(ticket)
+    }
+
+    /// A challenge of the session of the scene, sent now, whose digests are
+    /// made of `digest`.
+    fn describe(&self, digest: u8) -> EmailChallenge {
+        let now = self.app.now();
+        EmailChallenge {
+            session: self.ticket.session,
+            person: self.person,
+            address_digest: vec![digest; 32],
+            code_digest: vec![digest; 32],
+            sent_at: now,
+            expires_at: now + EMAIL_CODE_LIFETIME,
+        }
     }
 
     fn send(&self) -> impl Future<Output = Result<(), ErrorCode>> + Send + 'static {
@@ -117,7 +138,11 @@ impl Scene {
     }
 
     async fn receive_code(&self) -> String {
-        self.send().await.expect("a code");
+        self.receive_code_as(&self.ticket).await
+    }
+
+    async fn receive_code_as(&self, ticket: &Arc<SessionTicket>) -> String {
+        self.send_as(ticket).await.expect("a code");
         let relay = support::open_relay(&self.database, RELAY_ROLE);
         let mailer = RecordingMailer::default();
         run_unhurried_pass(&self.app, &relay, Some(&mailer))
@@ -132,6 +157,22 @@ impl Scene {
     /// A transaction of the serving role in the realm, left open.
     async fn begin_by_hand(&self) -> Client {
         let session = connect(&self.database, APP_ROLE).await;
+        session
+            .batch_execute(&format!(
+                "BEGIN; SELECT set_config('saffui.tenant', '{}', true), \
+                 set_config('saffui.realm', '{}', true)",
+                self.scope.tenant().as_uuid(),
+                self.scope.realm().as_uuid()
+            ))
+            .await
+            .expect("a scoped transaction");
+        session
+    }
+
+    /// A transaction of the owner in the realm, left open: bound by row
+    /// security as any role.
+    async fn begin_as_owner(&self) -> Client {
+        let session = connect(&self.database, "saffui_owner").await;
         session
             .batch_execute(&format!(
                 "BEGIN; SELECT set_config('saffui.tenant', '{}', true), \
@@ -204,11 +245,38 @@ async fn two_codes_asked_for_at_once_are_one_message_and_one_challenge() {
     assert_eq!(first, Ok(()));
     assert_eq!(second, Err(ErrorCode::EmailCodeTooSoon));
     assert_eq!(scene.count_messages().await, 1);
-    assert_eq!(scene.count("email_challenges").await, 1);
+    assert_eq!(scene.count("session_email_challenges").await, 1);
     assert_eq!(
         scene.count("login_failures WHERE failures = 1").await,
+        3,
+        "the code that was refused is counted for none of its session, person and realm"
+    );
+}
+
+/// Two sessions of one person ask at once: each is sent its code, and the
+/// second waits for the first only to count the codes of their person.
+#[tokio::test]
+async fn two_sessions_of_a_person_that_ask_at_once_are_each_sent_a_code() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scene = Scene::start_on(app, database).await;
+    let elsewhere = scene.sign_in_as(scene.person).await;
+
+    let (waited, first, second) = race_two_writers(
+        &scene.database,
+        OUTBOX_READ_ONLY,
+        scene.send(),
+        scene.send_as(&elsewhere),
+    )
+    .await;
+
+    assert!(waited, "the second waits for the counter of the person");
+    assert_eq!((first, second), (Ok(()), Ok(())));
+    assert_eq!(scene.count_messages().await, 2);
+    assert_eq!(scene.count("session_email_challenges").await, 2);
+    assert_eq!(
+        scene.count("login_failures WHERE failures = 2").await,
         2,
-        "the code that was refused is counted for neither the person nor the realm"
+        "of the person, and of the realm"
     );
 }
 
@@ -219,22 +287,15 @@ async fn a_challenge_is_judged_by_the_one_that_is_there_when_it_is_written() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scene = Scene::start_on(app, database).await;
     let now = scene.app.now();
-    let challenge = |byte: u8| EmailChallenge {
-        person: scene.person,
-        address_digest: vec![byte; 32],
-        code_digest: vec![byte; 32],
-        sent_at: now,
-        expires_at: now + EMAIL_CODE_LIFETIME,
-    };
     let wait = EMAIL_CODE_WAIT;
     let mut first = (scene.app.storage.begin(scene.scope).await).expect("a unit of work");
     let written = first
-        .replace_email_challenge(&challenge(1), now - wait)
+        .replace_email_challenge(&scene.describe(1), now - wait)
         .await;
     assert_eq!(written, Ok(true));
     let observer = connect(&scene.database, APP_ROLE).await;
 
-    let (app, scope, other) = (scene.app.clone(), scene.scope, challenge(2));
+    let (app, scope, other) = (scene.app.clone(), scene.scope, scene.describe(2));
     let second = tokio::spawn(async move {
         let mut work = app.storage.begin(scope).await.expect("a unit of work");
         work.replace_email_challenge(&other, now - wait).await
@@ -246,29 +307,34 @@ async fn a_challenge_is_judged_by_the_one_that_is_there_when_it_is_written() {
     assert_eq!(second.await.expect("the second writer"), Ok(false));
     assert_eq!(
         scene
-            .count("email_challenges WHERE code_digest = decode(repeat('01', 32), 'hex')")
+            .count("session_email_challenges WHERE code_digest = decode(repeat('01', 32), 'hex')")
             .await,
         1
     );
 }
 
-/// Nine codes were sent in the day, and two are asked for at once: ten leave.
+/// Nine codes were sent in the day, three in each of three sessions, and two
+/// more sessions ask for one at once: ten leave.
 #[tokio::test]
 async fn the_codes_of_a_day_are_ten_whoever_asks_for_the_last_at_once() {
     let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let clock = Arc::new(FixedClock::default());
     app.clock = clock.clone();
     let scene = Scene::start_on(app, database).await;
-    for _ in 0..9 {
-        assert_eq!(scene.send().await, Ok(()));
-        clock.advance(Duration::from_mins(1));
+    for _ in 0..3 {
+        let elsewhere = scene.sign_in_as(scene.person).await;
+        for _ in 0..3 {
+            assert_eq!(scene.send_as(&elsewhere).await, Ok(()));
+            clock.advance(Duration::from_mins(1));
+        }
     }
+    let elsewhere = scene.sign_in_as(scene.person).await;
 
     let (waited, first, second) = race_two_writers(
         &scene.database,
         OUTBOX_READ_ONLY,
         scene.send(),
-        scene.send(),
+        scene.send_as(&elsewhere),
     )
     .await;
 
@@ -311,14 +377,22 @@ async fn the_last_code_of_a_realm_is_sent_once_whoever_asks_for_it_at_once() {
     assert_eq!(scene.count_messages().await, 3);
 }
 
-/// Each takes the counter of its person, then the one of the realm, then the
-/// challenge: however they cross, none waits for one that waits for it.
+/// Each takes the counter of its session, then of its person, then the one
+/// of the realm, then the challenge: however they cross, none waits for one
+/// that waits for it. Each person has two sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn people_of_one_realm_who_ask_and_type_at_once_wait_for_each_other_in_one_order() {
     let scene = Scene::start().await;
-    let mut tickets = vec![Arc::clone(&scene.ticket)];
+    let mut tickets = vec![
+        Arc::clone(&scene.ticket),
+        scene.sign_in_as(scene.person).await,
+    ];
     for number in 0..3 {
-        tickets.push(scene.sign_in_another(&format!("person-{number}")).await);
+        let name = format!("person-{number}");
+        let person = create_person(&scene.app, scene.scope, &name, "a password").await;
+        for _ in 0..2 {
+            tickets.push(scene.sign_in_as(person.id).await);
+        }
     }
     let mut asked = Vec::new();
     for round in 0..4 {
@@ -339,8 +413,8 @@ async fn people_of_one_realm_who_ask_and_type_at_once_wait_for_each_other_in_one
         }
     }
 
-    assert_eq!(sent, 4, "one code for each person");
-    assert_eq!(scene.count_messages().await, 4);
+    assert_eq!(sent, 8, "one code for each session");
+    assert_eq!(scene.count_messages().await, 8);
 }
 
 /// Counts the codes compared with the one that was sent, and holds each
@@ -357,7 +431,7 @@ impl WatchfulDigester {
         let sent = scene
             .begin_by_hand()
             .await
-            .query_one("SELECT code_digest FROM email_challenges", &[])
+            .query_one("SELECT code_digest FROM session_email_challenges", &[])
             .await
             .expect("the challenge")
             .get(0);
@@ -428,7 +502,7 @@ async fn of_twelve_codes_typed_at_once_five_are_judged() {
     let observer = connect(&scene.database, APP_ROLE).await;
     let holder = scene.begin_by_hand().await;
     holder
-        .batch_execute("SELECT FROM email_challenges FOR UPDATE")
+        .batch_execute("SELECT FROM session_email_challenges FOR UPDATE")
         .await
         .expect("the row held");
     let typed: Vec<_> = (0..12)
@@ -451,7 +525,12 @@ async fn of_twelve_codes_typed_at_once_five_are_judged() {
     }
 
     assert_eq!(digester.count_judged(), 5);
-    assert_eq!(scene.count("email_challenges WHERE attempts = 5").await, 1);
+    assert_eq!(
+        scene
+            .count("session_email_challenges WHERE attempts = 5")
+            .await,
+        1
+    );
     let exhausted = scene
         .count_events(EventKind::PersonEmailCodeExhausted)
         .await;
@@ -495,7 +574,8 @@ async fn a_last_attempt_cut_while_it_waits_for_the_chain_was_not_judged_and_is_n
             .await
             .expect("the chain let go");
         assert_eq!(digester.count_judged(), 4, "right or wrong, not judged");
-        assert_eq!(scene.count("email_challenges WHERE attempts = 4").await, 1);
+        let left = scene.count("session_email_challenges WHERE attempts = 4");
+        assert_eq!(left.await, 1);
     }
 
     let fifth = scene.confirm(&mistype(&code)).await;
@@ -532,7 +612,7 @@ async fn a_right_code_judged_twice_at_once_proves_the_address_once() {
     answers.sort_by_key(Result::is_err);
     assert_eq!(answers, [Ok(()), Err(ErrorCode::EmailCodeRejected)]);
     assert_eq!(scene.count_proofs().await, 1);
-    assert_eq!(scene.count("email_challenges").await, 0);
+    assert_eq!(scene.count("session_email_challenges").await, 0);
     assert!(scene.is_verified().await);
 }
 
@@ -549,15 +629,8 @@ async fn a_code_replaced_once_it_was_judged_proves_nothing() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let now = scene.app.now();
-    let other = EmailChallenge {
-        person: scene.person,
-        address_digest: vec![1; 32],
-        code_digest: vec![2; 32],
-        sent_at: now,
-        expires_at: now + EMAIL_CODE_LIFETIME,
-    };
     let mut work = (scene.app.storage.begin(scene.scope).await).expect("a unit of work");
-    let written = work.replace_email_challenge(&other, now).await;
+    let written = work.replace_email_challenge(&scene.describe(2), now).await;
     assert_eq!(written, Ok(true));
     work.commit().await.expect("a commit");
     digester.let_go();
@@ -566,7 +639,7 @@ async fn a_code_replaced_once_it_was_judged_proves_nothing() {
 
     assert_eq!(refused, Err(ErrorCode::EmailCodeRejected));
     assert_eq!(scene.count_proofs().await, 0);
-    let kept = "email_challenges WHERE code_digest = decode(repeat('02', 32), 'hex')";
+    let kept = "session_email_challenges WHERE code_digest = decode(repeat('02', 32), 'hex')";
     assert_eq!(scene.count(kept).await, 1, "the other is not spent");
     assert_eq!(scene.count("persons WHERE email_verified").await, 0);
 }
@@ -579,7 +652,7 @@ async fn a_code_refused_for_the_wait_locks_and_writes_nothing() {
     assert_eq!(scene.send().await, Ok(()));
     let holder = connect(&scene.database, "saffui_owner").await;
     holder
-        .batch_execute("BEGIN; LOCK TABLE login_failures, email_challenges IN SHARE MODE")
+        .batch_execute("BEGIN; LOCK TABLE login_failures, session_email_challenges IN SHARE MODE")
         .await
         .expect("the tables held");
 
@@ -590,7 +663,7 @@ async fn a_code_refused_for_the_wait_locks_and_writes_nothing() {
     }
 
     holder.batch_execute("ROLLBACK").await.expect("let go");
-    assert_eq!(scene.count("login_failures WHERE failures = 1").await, 2);
+    assert_eq!(scene.count("login_failures WHERE failures = 1").await, 3);
     assert_eq!(scene.count_messages().await, 1);
 }
 
@@ -612,7 +685,12 @@ async fn a_code_waits_for_the_one_before_it_to_be_counted() {
         .await
         .expect("a unit of work");
     let counted = fifth
-        .count_email_attempt(scene.person, scene.app.now(), MAX_EMAIL_CODE_ATTEMPTS)
+        .count_email_attempt(
+            scene.ticket.session,
+            scene.person,
+            scene.app.now(),
+            MAX_EMAIL_CODE_ATTEMPTS,
+        )
         .await;
     assert!(matches!(counted, Ok(Some(_))), "{counted:?}");
 
@@ -649,7 +727,7 @@ async fn a_code_typed_twice_at_once_proves_the_address_once() {
     assert_eq!(first, Ok(()));
     assert_eq!(second, Err(ErrorCode::EmailCodeRejected));
     assert_eq!(scene.count_proofs().await, 1);
-    assert_eq!(scene.count("email_challenges").await, 0);
+    assert_eq!(scene.count("session_email_challenges").await, 0);
     assert!(scene.is_verified().await);
 }
 
@@ -661,20 +739,15 @@ async fn a_code_replaced_while_it_is_typed_proves_nothing() {
     let code = scene.receive_code().await;
     let observer = connect(&scene.database, APP_ROLE).await;
     let now = scene.app.now();
-    let other = EmailChallenge {
-        person: scene.person,
-        address_digest: vec![1; 32],
-        code_digest: vec![2; 32],
-        sent_at: now,
-        expires_at: now + EMAIL_CODE_LIFETIME,
-    };
     let mut replacing = scene
         .app
         .storage
         .begin(scene.scope)
         .await
         .expect("a unit of work");
-    let written = replacing.replace_email_challenge(&other, now).await;
+    let written = replacing
+        .replace_email_challenge(&scene.describe(2), now)
+        .await;
     assert_eq!(written, Ok(true));
 
     let typed = tokio::spawn(scene.confirm(&code));
@@ -687,7 +760,8 @@ async fn a_code_replaced_while_it_is_typed_proves_nothing() {
         Err(ErrorCode::EmailCodeRejected)
     );
     assert!(!scene.is_verified().await);
-    assert_eq!(scene.count("email_challenges WHERE attempts = 1").await, 1);
+    let counted = scene.count("session_email_challenges WHERE attempts = 1");
+    assert_eq!(counted.await, 1);
 }
 
 /// The address changes after the proof has read it and before it is marked:
@@ -720,7 +794,7 @@ async fn an_address_that_changes_while_its_code_is_typed_is_not_proven() {
     );
     assert!(!scene.is_verified().await);
     assert_eq!(scene.count_proofs().await, 0);
-    assert_eq!(scene.count("email_challenges").await, 0);
+    assert_eq!(scene.count("session_email_challenges").await, 0);
     assert_eq!(scene.count("persons WHERE email_verified").await, 0);
 }
 
@@ -760,5 +834,289 @@ async fn an_address_that_changes_is_to_be_proven_again_whatever_the_statement_sa
         "UPDATE persons SET email = NULL",
     ] {
         assert!(!verified_after(changed).await, "{changed}");
+    }
+}
+
+/// What counts at a challenge and what spends it ask its session again:
+/// once the session ended or expired, its challenge is neither counted at
+/// nor spent, while the challenge of a session still active is.
+#[tokio::test]
+async fn a_challenge_of_a_session_that_ended_or_expired_is_neither_counted_nor_spent() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scene = Scene::start_on(app, database).await;
+    let now = scene.app.now();
+    let ended = scene.sign_in_as(scene.person).await;
+    let expired = scene.sign_in_as(scene.person).await;
+    let sessions = [scene.ticket.session, ended.session, expired.session];
+    let mut work = (scene.app.storage.begin(scene.scope).await).expect("a unit of work");
+    for (session, digest) in sessions.into_iter().zip(1..) {
+        let challenge = EmailChallenge {
+            session,
+            ..scene.describe(digest)
+        };
+        assert_eq!(
+            work.replace_email_challenge(&challenge, now).await,
+            Ok(true)
+        );
+    }
+    work.commit().await.expect("a commit");
+    // A hand in the database, behind the product.
+    let hand = scene.begin_as_owner().await;
+    let state = "UPDATE sessions SET state = 'ended' WHERE session_id = $1";
+    assert_eq!(hand.execute(state, &[&ended.session]).await.ok(), Some(1));
+    let past = now - time::Duration::seconds(1);
+    let expiry = "UPDATE sessions SET expires_at = $1 WHERE session_id = $2";
+    let changed = hand.execute(expiry, &[&past, &expired.session]).await;
+    assert_eq!(changed.ok(), Some(1));
+    hand.batch_execute("COMMIT").await.expect("a commit");
+
+    let mut work = (scene.app.storage.begin(scene.scope).await).expect("a unit of work");
+    for (session, digest) in [(ended.session, 2), (expired.session, 3)] {
+        let counted = work
+            .count_email_attempt(session, scene.person, now, 5)
+            .await;
+        assert_eq!(counted, Ok(None), "counted at {digest}");
+        let code_digest = [digest; 32];
+        let spent = work.spend_email_challenge(session, scene.person, &code_digest, now);
+        assert_eq!(spent.await, Ok(false), "spent at {digest}");
+    }
+    let session = scene.ticket.session;
+    let counted = work
+        .count_email_attempt(session, scene.person, now, 5)
+        .await;
+    assert!(matches!(counted, Ok(Some(_))), "{counted:?}");
+    let spent = work.spend_email_challenge(session, scene.person, &[1; 32], now);
+    assert_eq!(spent.await, Ok(true), "the session still active");
+    work.commit().await.expect("a commit");
+    let untouched = scene.count("session_email_challenges WHERE attempts = 0");
+    assert_eq!(untouched.await, 2);
+}
+
+/// A session that asked for its codes of the day is refused at once while
+/// another session of the person holds the counter of their person: the
+/// refusal locks nothing, and reads that count without a lock.
+#[tokio::test]
+async fn a_session_that_asked_for_its_codes_is_refused_without_waiting_for_another() {
+    let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let clock = Arc::new(FixedClock::default());
+    app.clock = clock.clone();
+    let scene = Scene::start_on(app, database).await;
+    for _ in 0..3 {
+        assert_eq!(scene.send().await, Ok(()));
+        clock.advance(Duration::from_mins(1));
+    }
+    let elsewhere = scene.sign_in_as(scene.person).await;
+    let observer = connect(&scene.database, APP_ROLE).await;
+    let operator = connect(&scene.database, "saffui_owner").await;
+    operator
+        .batch_execute(&format!("BEGIN; {OUTBOX_READ_ONLY}"))
+        .await
+        .expect("the outbox held");
+    let holding = tokio::spawn(scene.send_as(&elsewhere));
+    let held = wait_for_waiter(&observer, ON_A_TABLE, &holding).await;
+    assert!(held, "the other session holds the counters it took");
+
+    let refused = tokio::time::timeout(Duration::from_secs(3), scene.send()).await;
+
+    let refused = refused.expect("a refusal that waits for nobody");
+    assert_eq!(refused, Err(ErrorCode::EmailSessionCodesSpent));
+    operator.batch_execute("ROLLBACK").await.expect("let go");
+    assert_eq!(holding.await.expect("an answer"), Ok(()));
+    assert_eq!(
+        scene.count("login_failures WHERE failures = 4").await,
+        2,
+        "of the person and of the realm: the refusal counted nothing"
+    );
+}
+
+/// One, two or three other sessions of the person ask for codes and type
+/// wrong ones, and hers, at once, while she types her own: she proves her
+/// address, and no other session does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_sessions_that_ask_and_type_at_once_leave_a_person_her_proof() {
+    for others in 1..=3 {
+        let scene = Scene::start().await;
+        let code = scene.receive_code().await;
+        let mut tickets = Vec::new();
+        for _ in 0..others {
+            tickets.push(scene.sign_in_as(scene.person).await);
+        }
+        let (mut sent, mut typed) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            for ticket in &tickets {
+                sent.push(tokio::spawn(scene.send_as(ticket)));
+                typed.push(tokio::spawn(scene.confirm_as(ticket, &mistype(&code))));
+                typed.push(tokio::spawn(scene.confirm_as(ticket, &code)));
+            }
+        }
+
+        let proven = scene.confirm(&code).await;
+
+        for answer in sent {
+            let answer = answer.await.expect("an answer");
+            let told = [ErrorCode::EmailCodeTooSoon, ErrorCode::EmailAlreadyVerified];
+            assert!(
+                answer.is_ok() || told.contains(&answer.unwrap_err()),
+                "{answer:?}"
+            );
+        }
+        for answer in typed {
+            let answer = answer.await.expect("an answer").unwrap_err();
+            let told = [
+                ErrorCode::EmailCodeRejected,
+                ErrorCode::EmailAlreadyVerified,
+            ];
+            assert!(told.contains(&answer), "{answer:?}");
+        }
+        assert_eq!(proven, Ok(()), "{others} other sessions");
+        assert_eq!(scene.count_proofs().await, 1);
+        assert!(scene.is_verified().await);
+    }
+}
+
+/// The statements of the version before on the codes sent to prove an
+/// address, word for word.
+const STATEMENTS_OF_THE_VERSION_BEFORE: [&str; 4] = [
+    "INSERT INTO email_challenges (tenant_id, realm_id, person_id, address_digest,
+                                   code_digest, sent_at, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (tenant_id, realm_id, person_id) DO UPDATE
+         SET address_digest = EXCLUDED.address_digest,
+             code_digest = EXCLUDED.code_digest,
+             attempts = 0,
+             sent_at = EXCLUDED.sent_at,
+             expires_at = EXCLUDED.expires_at
+         WHERE email_challenges.sent_at <= $8",
+    "UPDATE email_challenges SET attempts = attempts + 1
+     WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+       AND expires_at > $4 AND attempts < $5
+     RETURNING address_digest, code_digest, attempts",
+    "SELECT sent_at FROM email_challenges
+     WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3",
+    "DELETE FROM email_challenges
+     WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+       AND code_digest = $4",
+];
+
+/// A database of the version before, where `ada` of `acme` was sent a code
+/// she has not typed yet. Answers the keys of the realm and of `ada`, and
+/// the statement that sets them as the scope of a transaction.
+async fn prepare_version_before() -> (TestDatabase, [Uuid; 3], String) {
+    use pgcore::migrate::EMBEDDED;
+
+    let before = EMBEDDED
+        .iter()
+        .position(|migration| migration.name == "0089_session_email_challenges")
+        .expect("the migration");
+    let database = TestDatabase::create(&EMBEDDED[..before]).await;
+    let (tenant, realm, ada) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+    let scoped = format!(
+        "BEGIN; SELECT set_config('saffui.tenant', '{tenant}', true), \
+         set_config('saffui.realm', '{realm}', true)"
+    );
+    connect(&database, "saffui_owner")
+        .await
+        .batch_execute(&format!(
+            "{scoped};
+             INSERT INTO tenants VALUES ('{tenant}', 'acme', now());
+             INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
+             INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified,
+                                  enabled, created_at, attributes)
+             VALUES ('{tenant}', '{realm}', '{ada}', 'ada', false, true, now(), '{{}}');
+             INSERT INTO email_challenges (tenant_id, realm_id, person_id, address_digest,
+                                           code_digest, sent_at, expires_at)
+             VALUES ('{tenant}', '{realm}', '{ada}', '\\x01', '\\x02', now(),
+                     now() + interval '10 minutes');
+             COMMIT"
+        ))
+        .await
+        .expect("a realm of the version before");
+    (database, [tenant, realm, ada], scoped)
+}
+
+#[tokio::test]
+async fn the_upgrade_lets_go_of_the_codes_of_the_version_before_and_of_every_right_on_them() {
+    use pgcore::migrate::{EMBEDDED, apply_pending};
+
+    let (database, ..) = prepare_version_before().await;
+
+    apply_pending(&database.plan("saffui_owner"), EMBEDDED)
+        .await
+        .expect("the migrations");
+
+    let superuser = connect(&database, "postgres").await;
+    let left: i64 = superuser
+        .query_one("SELECT count(*) FROM email_challenges", &[])
+        .await
+        .expect("a count")
+        .get(0);
+    assert_eq!(left, 0, "a code asked for before is asked for again");
+    for role in [
+        "public",
+        APP_ROLE,
+        MAINTENANCE_ROLE,
+        RETENTION_ROLE,
+        RELAY_ROLE,
+    ] {
+        let held: (bool, bool) = superuser
+            .query_one(
+                "SELECT has_table_privilege($1, 'email_challenges',
+                            'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'),
+                        has_any_column_privilege($1, 'email_challenges',
+                            'SELECT, INSERT, UPDATE, REFERENCES')",
+                &[&role],
+            )
+            .await
+            .map(|row| (row.get(0), row.get(1)))
+            .expect("the rights of the role");
+        assert_eq!(held, (false, false), "{role}");
+    }
+}
+
+/// A node of the version before prepared its statements before the upgrade,
+/// as it keeps them on a connection: run after it, each fails.
+#[tokio::test]
+async fn the_statements_of_the_version_before_fail_once_the_upgrade_is_done() {
+    use pgcore::migrate::{EMBEDDED, apply_pending};
+    use tokio_postgres::error::SqlState;
+    use tokio_postgres::types::ToSql;
+
+    let (database, [tenant, realm, ada], scoped) = prepare_version_before().await;
+    let node = connect(&database, APP_ROLE).await;
+    node.batch_execute(&scoped).await.expect("a scope");
+    let mut prepared = Vec::new();
+    for statement in STATEMENTS_OF_THE_VERSION_BEFORE {
+        let statement = node.prepare(statement).await;
+        prepared.push(statement.expect("a statement of the version before"));
+    }
+    let read = node.query(&prepared[2], &[&tenant, &realm, &ada]).await;
+    assert_eq!(
+        read.map(|rows| rows.len()).ok(),
+        Some(1),
+        "the code it sent"
+    );
+    node.batch_execute("COMMIT").await.expect("a commit");
+
+    apply_pending(&database.plan("saffui_owner"), EMBEDDED)
+        .await
+        .expect("the migrations");
+
+    let (now, digest, most) = (time::OffsetDateTime::now_utc(), vec![2_u8], 5_i32);
+    let parameters: [&[&(dyn ToSql + Sync)]; 4] = [
+        &[&tenant, &realm, &ada, &digest, &digest, &now, &now, &now],
+        &[&tenant, &realm, &ada, &now, &most],
+        &[&tenant, &realm, &ada],
+        &[&tenant, &realm, &ada, &digest],
+    ];
+    for (statement, parameters) in prepared.iter().zip(parameters) {
+        node.batch_execute(&scoped).await.expect("a scope");
+        let refused = node.execute(statement, parameters).await;
+        let refused = refused.expect_err("a statement of the version before");
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+            "{refused}"
+        );
+        node.batch_execute("ROLLBACK").await.expect("a rollback");
     }
 }

@@ -2,11 +2,11 @@
 //! expiry can never be finished, a session past its expiry answers nothing,
 //! nor do its refresh tokens, and no client it served is told it ended, a
 //! browser kept past its mark proves nothing, the enrollment of a key
-//! nobody finished in time finishes nothing, the code sent to an address and
-//! not typed back in time proves nothing, a message of the outbox past its
+//! nobody finished in time finishes nothing, a message of the outbox past its
 //! expiry is sent by no relay, the identifier of an assertion past its expiry
 //! guards nothing, and a counter of the brake older than every window that
-//! reads it counts for nothing.
+//! reads it counts for nothing. A code sent to an address goes with the
+//! session that asked for it.
 //! A spent code is kept while what it obtained could still be taken back.
 //! A client whose registration ended goes a month later, with what its keys
 //! take along: until then it counts against the bound of its realm.
@@ -44,8 +44,8 @@ pub const ENDED_REGISTRATIONS_KEPT: Duration = Duration::days(30);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PurgeCutoffs {
     /// Pending requests, sessions, refresh tokens, known browsers,
-    /// enrollments of keys, codes sent to an address and identifiers of
-    /// assertions that expired before this.
+    /// enrollments of keys and identifiers of assertions that expired
+    /// before this.
     pub expired_before: OffsetDateTime,
     /// Codes that expired before this.
     pub codes_before: OffsetDateTime,
@@ -101,8 +101,6 @@ pub struct PurgeReport {
     pub known_browsers: TablePurge,
     pub failure_counters: TablePurge,
     pub key_enrollments: TablePurge,
-    /// The codes sent to prove an address.
-    pub email_challenges: TablePurge,
     /// Messages no relay removed.
     pub outbox_messages: TablePurge,
     pub client_assertions: TablePurge,
@@ -113,7 +111,7 @@ pub struct PurgeReport {
 impl PurgeReport {
     /// Each table under the name the journal gives it, in the order of a pass.
     #[must_use]
-    pub fn list_tables(&self) -> [(&'static str, TablePurge); 12] {
+    pub fn list_tables(&self) -> [(&'static str, TablePurge); 11] {
         [
             ("pending_requests", self.pending_requests),
             ("codes", self.codes),
@@ -123,7 +121,6 @@ impl PurgeReport {
             ("known_browsers", self.known_browsers),
             ("failure_counters", self.failure_counters),
             ("key_enrollments", self.key_enrollments),
-            ("email_challenges", self.email_challenges),
             ("outbox_messages", self.outbox_messages),
             ("client_assertions", self.client_assertions),
             ("registered_clients", self.registered_clients),

@@ -611,14 +611,19 @@ async fn a_row_the_relay_cannot_decode_stops_no_pass() {
     assert_eq!(held, 1, "the row it cannot decode is left held");
 }
 
-/// A code nobody typed back goes with its person.
+/// A code nobody typed back goes with its person, by her sessions.
 #[tokio::test]
 async fn the_challenge_of_a_person_goes_with_them() {
+    use saffui_core::login::session::{AuthenticationMethod, open_session};
+
     let (app, database, scope) = prepare(0).await;
     let ada = create_person(&app, scope, "ada", "correct horse battery").await;
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let methods = [AuthenticationMethod::Password];
+    let opened = open_session(&app, work.as_mut(), ada.id, &methods).await;
     let now = app.now();
     let challenge = EmailChallenge {
+        session: opened.expect("a session").0.id,
         person: ada.id,
         address_digest: vec![1; 32],
         code_digest: vec![2; 32],
@@ -632,7 +637,7 @@ async fn the_challenge_of_a_person_goes_with_them() {
     open_scope(&owner, scope).await;
     let count = async || -> i64 {
         owner
-            .query_one("SELECT count(*) FROM email_challenges", &[])
+            .query_one("SELECT count(*) FROM session_email_challenges", &[])
             .await
             .expect("a count")
             .get(0)

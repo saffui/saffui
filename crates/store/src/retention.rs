@@ -40,8 +40,6 @@ const RETENTION_RIGHTS: WorkRights = WorkRights {
         ("login_failures", "DELETE"),
         ("key_enrollments", "SELECT"),
         ("key_enrollments", "DELETE"),
-        ("email_challenges", "SELECT"),
-        ("email_challenges", "DELETE"),
         ("client_assertions", "SELECT"),
         ("client_assertions", "DELETE"),
         ("client_registrations", "SELECT"),
@@ -115,7 +113,7 @@ const BATCH_ROWS: i64 = 1_000;
 /// use left, and nothing else, finds it by an index, and asks again of each
 /// row it removes whether it still has none: a row made to live longer
 /// meanwhile stays. Names are qualified: no search path decides them.
-const PURGES: [(&str, &str); 12] = [
+const PURGES: [(&str, &str); 11] = [
     (
         "authorization_requests",
         "DELETE FROM public.authorization_requests
@@ -192,13 +190,6 @@ const PURGES: [(&str, &str); 12] = [
         "key_enrollments",
         "DELETE FROM public.key_enrollments
          WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.key_enrollments
-                                 WHERE expires_at < $1 LIMIT $2))
-           AND expires_at < $1",
-    ),
-    (
-        "email_challenges",
-        "DELETE FROM public.email_challenges
-         WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.email_challenges
                                  WHERE expires_at < $1 LIMIT $2))
            AND expires_at < $1",
     ),
@@ -352,17 +343,16 @@ impl PgRetention {
             cutoffs.expired_before,
             cutoffs.counters_before,
             cutoffs.expired_before,
-            cutoffs.expired_before,
             cutoffs.messages_before,
             cutoffs.expired_before,
             cutoffs.registrations_ended_before,
         ];
         let started = Instant::now();
-        let mut purged = [TablePurge::default(); 12];
+        let mut purged = [TablePurge::default(); 11];
         // Each table is given an equal part of what is left: one that anybody
         // can fill spends its own part only, and one done early leaves its
         // part to the tables after it. Each gets a batch at least.
-        let mut tables_left = 12_u32;
+        let mut tables_left = 11_u32;
         let tables = PURGES.into_iter().zip(cutoff_of_each);
         for (slot, ((table, statement), before)) in purged.iter_mut().zip(tables) {
             let share = budget.saturating_sub(started.elapsed()) / tables_left;
@@ -388,7 +378,6 @@ impl PgRetention {
             known_browsers,
             failure_counters,
             key_enrollments,
-            email_challenges,
             outbox_messages,
             client_assertions,
             registered_clients,
@@ -402,7 +391,6 @@ impl PgRetention {
             known_browsers,
             failure_counters,
             key_enrollments,
-            email_challenges,
             outbox_messages,
             client_assertions,
             registered_clients,

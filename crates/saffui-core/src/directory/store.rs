@@ -50,38 +50,45 @@ pub trait PersonStore {
 
     async fn read_password(&mut self, person: Uuid) -> Result<Option<String>, StorageError>;
 
-    /// Keeps a challenge, with no attempt counted, in place of the one its
-    /// person had, unless that one was sent after `sent_until`. Answers
-    /// whether it was kept. One operation: of two at once, one is.
+    /// Keeps a challenge in its session, with no attempt counted, in place of
+    /// the one the session had, unless that one was sent after `sent_until`
+    /// or is of another person. Answers whether it was kept. One operation:
+    /// of two at once, one is.
     async fn replace_email_challenge(
         &mut self,
         challenge: &EmailChallenge,
         sent_until: OffsetDateTime,
     ) -> Result<bool, StorageError>;
 
-    /// Counts an attempt at the challenge of a person and reads what it is
-    /// judged against, or nothing when none is alive at `now` or `most` were
-    /// counted. One operation: no attempt past `most` is ever judged.
+    /// Counts an attempt at the challenge of a session and reads what it is
+    /// judged against, or nothing unless the challenge is of `person`, alive
+    /// at `now` with fewer than `most` counted, and the session active and
+    /// unexpired then and hers. One operation: no attempt past `most` is ever
+    /// judged.
     async fn count_email_attempt(
         &mut self,
+        session: Uuid,
         person: Uuid,
         now: OffsetDateTime,
         most: u32,
     ) -> Result<Option<EmailProof>, StorageError>;
 
-    /// When the code a person has now was sent, if they have one. It locks
+    /// When the code a session has now was sent, if it has one. It locks
     /// nothing: whether another may be is judged again where it is kept.
     async fn read_email_code_instant(
         &mut self,
-        person: Uuid,
+        session: Uuid,
     ) -> Result<Option<OffsetDateTime>, StorageError>;
 
-    /// Spends the challenge of a person, while it is the one whose code has
-    /// that digest. Answers whether it was. One operation.
+    /// Spends the challenge of a session, while it is the one of `person`
+    /// whose code has that digest, alive at `now`, and the session active and
+    /// unexpired then and hers. Answers whether it was. One operation.
     async fn spend_email_challenge(
         &mut self,
+        session: Uuid,
         person: Uuid,
         code_digest: &[u8],
+        now: OffsetDateTime,
     ) -> Result<bool, StorageError>;
 
     /// Says the address of a person verified, while it is `address` and is

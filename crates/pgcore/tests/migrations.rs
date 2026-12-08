@@ -713,6 +713,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0069_webhooks",
         "0072_webhook_deliveries",
         "0073_backchannel_logout",
+        "0089_session_email_challenges",
     ];
     let first = EMBEDDED
         .iter()

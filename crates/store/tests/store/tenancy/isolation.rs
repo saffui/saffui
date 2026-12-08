@@ -947,6 +947,7 @@ async fn an_operator_the_serving_role_plants_does_not_unbind_a_change_of_method(
             auth_method: Some(ClientAuthMethod::ClientSecretJwt),
             jwks: None,
             jwks_uri: None,
+            request_uris: &[],
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -1443,7 +1444,60 @@ async fn a_client_turned_off_stays_off_and_only_a_live_registration_is_rewritten
             );
         }
     }
+    // Each column the trigger guards, one by one, written by the owner, whom
+    // no grant stops: the list is made again each time a column joins it.
+    let guarded = [
+        "name",
+        "scopes",
+        "redirect_uris",
+        "post_logout_redirect_uris",
+        "id_token_signed_response_alg",
+        "auth_signing_alg",
+        "jwks",
+        "frontchannel_logout_uri",
+        "backchannel_logout_uri",
+        "backchannel_host_changed_at",
+        "jwks_uri",
+        "request_uris",
+    ];
     let owner = connect(&database, OWNER).await;
+    for column in guarded {
+        owner
+            .batch_execute(&format!(
+                "BEGIN; SELECT set_config('saffui.tenant', '{tenant}', true), \
+                 set_config('saffui.realm', '{realm}', true)"
+            ))
+            .await
+            .expect("a scoped transaction");
+        let refused = owner
+            .execute(&rewrite(&format!("{column} = {column}")), &[])
+            .await
+            .expect_err("a column of a client an administrator made");
+        owner.batch_execute("ROLLBACK").await.expect("a rollback");
+        assert_eq!(
+            refused.as_db_error().map(DbError::message),
+            kept_by_the_trigger,
+            "{column}: {refused}"
+        );
+    }
+    let listed: Vec<String> = owner
+        .query(
+            "SELECT attribute.attname::text FROM pg_trigger AS guard \
+             JOIN pg_attribute AS attribute ON attribute.attrelid = guard.tgrelid \
+                 AND attribute.attnum = ANY (guard.tgattr::int2[]) \
+             WHERE guard.tgname = 'clients_rewritten_when_registered'",
+            &[],
+        )
+        .await
+        .expect("the columns of the trigger")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let mut expected = guarded.map(str::to_owned).to_vec();
+    expected.sort_unstable();
+    let mut listed = listed;
+    listed.sort_unstable();
+    assert_eq!(listed, expected, "the trigger guards these and no other");
     for function in [
         "saffui_keep_client_disabled()",
         "saffui_rewrite_registered_clients_only()",
@@ -1487,6 +1541,8 @@ async fn plant_registered_client(
         post_logout_redirect_uris: Vec::new(),
         frontchannel_logout_uri: None,
         backchannel_logout_uri: None,
+        jwks_uri: None,
+        request_uris: Vec::new(),
         requires_consent: true,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),

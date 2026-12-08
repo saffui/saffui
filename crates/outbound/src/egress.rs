@@ -16,7 +16,7 @@ use saffui_core::ports::transport::{HandshakeFailure, SecureStream, SecureTransp
 use saffui_core::settings::PublicOrigin;
 
 use crate::link::{TcpLink, Waits};
-use crate::lookup::{Lookups, alternate_families};
+use crate::lookup::{Crowd, Lookups, alternate_families};
 
 /// How many names are asked for at once by the calls of a node. A resolver
 /// that does not answer keeps its place until it does.
@@ -117,14 +117,14 @@ impl Egress {
     /// it is, and tells the address that was judged and connected to. Every
     /// wait of it is one of `waits`. With `public_only`, no range the operator
     /// opened is: the name and every address are judged as the public
-    /// network alone admits them. A name of a `crowd` is not asked while as
-    /// many of it as may are unanswered, in their calls or past them.
+    /// network alone admits them. A name of `crowds` is not asked while as
+    /// many of one of them as may are unanswered, in their calls or past them.
     pub(crate) fn open(
         &self,
         url: &str,
         waits: &Waits,
         public_only: bool,
-        crowd: Option<u128>,
+        crowds: &[Crowd],
     ) -> Result<(Box<dyn SecureStream>, SocketAddr), CallFailure> {
         let ranges = if public_only {
             &self.public_ranges
@@ -135,7 +135,7 @@ impl Egress {
         if !admits_host(&destination.host, ranges) || destination.is_of_origin(&self.origin) {
             return Err(CallFailure::AddressRefused);
         }
-        let found = self.find_addresses(&destination, waits, crowd)?;
+        let found = self.find_addresses(&destination, waits, crowds)?;
         let reaches: Option<Vec<Reach>> = found
             .iter()
             .map(|address| (self.judge)(address.ip(), ranges))
@@ -161,7 +161,7 @@ impl Egress {
         &self,
         destination: &Destination,
         waits: &Waits,
-        crowd: Option<u128>,
+        crowds: &[Crowd],
     ) -> Result<Vec<SocketAddr>, CallFailure> {
         let name = match &destination.host {
             ServerName::Address(address) => {
@@ -171,10 +171,11 @@ impl Egress {
             // have names of its own to search it under.
             ServerName::Name(name) => format!("{}.", name.as_str()),
         };
-        let crowd = crowd
-            .map(|crowd| self.lookups.join_crowd(crowd).ok_or(CallFailure::Crowded))
-            .transpose()?;
-        let found = self.lookups.find(name, destination.port, waits, crowd);
+        let crowds = crowds
+            .iter()
+            .map(|crowd| self.lookups.join_crowd(*crowd).ok_or(CallFailure::Crowded))
+            .collect::<Result<Vec<_>, _>>()?;
+        let found = self.lookups.find(name, destination.port, waits, crowds);
         let found = found.map_err(|error| match error.kind() {
             io::ErrorKind::ResourceBusy => CallFailure::Busy,
             io::ErrorKind::NotFound => CallFailure::NameUnknown,
@@ -282,7 +283,7 @@ mod tests {
     const PATIENT: Duration = Duration::from_secs(30);
 
     fn open(egress: &Egress, url: &str) -> Result<SocketAddr, CallFailure> {
-        let opened = egress.open(url, &wait_for(PATIENT), false, None);
+        let opened = egress.open(url, &wait_for(PATIENT), false, &[]);
         opened.map(|(_, address)| address)
     }
 
@@ -621,7 +622,7 @@ mod tests {
         };
         let egress = Egress::for_a_test(LOOPBACK, mute, veils.lend(), judge_address);
         for _ in 0..16 {
-            let opened = egress.open(url, &wait_for(Duration::from_millis(50)), false, None);
+            let opened = egress.open(url, &wait_for(Duration::from_millis(50)), false, &[]);
             let failure = opened.map(|_| ()).expect_err("no address");
             assert_eq!(failure, CallFailure::TimedOut);
         }
@@ -656,7 +657,7 @@ mod tests {
         let veils = Veils::default();
         let egress = Egress::for_a_test(LOOPBACK, lookup, veils.lend(), judge_address);
         let started = Instant::now();
-        let opened = egress.open(&url, &wait_for(Duration::from_millis(300)), false, None);
+        let opened = egress.open(&url, &wait_for(Duration::from_millis(300)), false, &[]);
         assert_eq!(opened.map(|_| ()).err(), Some(CallFailure::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(5));
     }

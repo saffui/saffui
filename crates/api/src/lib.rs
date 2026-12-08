@@ -250,6 +250,11 @@ pub struct ClientView {
     /// ends.
     #[cfg_attr(feature = "openapi", schema(required))]
     pub backchannel_logout_uri: Option<String>,
+    /// Where it publishes the keys it signs with, read in place of `jwks`.
+    #[cfg_attr(feature = "openapi", schema(required))]
+    pub jwks_uri: Option<String>,
+    /// Where it publishes request objects, each read when a request names it.
+    pub request_uris: Vec<String>,
     /// What it may ask the authorization endpoint to hand back.
     pub response_types: Vec<String>,
     /// Whether each person is asked before it gets a code in their name.
@@ -338,9 +343,19 @@ pub struct NewClient {
     /// The public keys of a client that proves itself with a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks: Option<serde_json::Value>,
-    /// Refused: a client gives its keys inline, in `jwks`.
+    /// Where a client of a key publishes its keys, in place of `jwks`: an
+    /// `https` URL this server reads, as it calls a back-channel address. The
+    /// client names the algorithm of its assertions and holds no capability,
+    /// and an administrator who names it takes `egress:write`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_uri: Option<String>,
+    /// Where an application that signs its requests publishes them: one to
+    /// ten `https` URLs of 512 bytes at most, without a fragment, each read
+    /// only when a request names it exactly. An administrator who names them
+    /// takes `egress:write`.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = json!([])))]
+    pub request_uris: Vec<String>,
     /// The one algorithm its assertions may be signed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_endpoint_auth_signing_alg: Option<String>,
@@ -1065,6 +1080,8 @@ mod tests {
                 post_logout_redirect_uris: Vec::new(),
                 frontchannel_logout_uri: None,
                 backchannel_logout_uri: None,
+                jwks_uri: None,
+                request_uris: Vec::new(),
                 response_types: vec!["code".to_owned()],
                 consent: false,
                 scopes: Vec::new(),

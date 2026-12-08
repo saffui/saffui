@@ -5,6 +5,7 @@ pub mod assertion;
 pub mod authenticate;
 pub mod manage;
 pub mod metadata;
+pub mod published;
 pub mod register;
 pub mod registration;
 pub mod store;
@@ -135,6 +136,12 @@ pub struct Client {
     /// Where this server posts it a logout token when a session it served
     /// ends.
     pub backchannel_logout_uri: Option<String>,
+    /// Where it publishes the keys it signs with, read by this node in place
+    /// of keys the realm keeps. Named by an administrator alone.
+    pub jwks_uri: Option<String>,
+    /// Where it publishes request objects, each read only when a request
+    /// names it exactly. Named by an administrator alone.
+    pub request_uris: Vec<String>,
     /// Each person is asked before the client gets a code in their name, and
     /// asked again for a scope they did not allow it.
     pub requires_consent: bool,
@@ -194,7 +201,8 @@ pub struct KeptProof {
     /// A secret the client signs its assertions with, sealed for its row.
     pub sealed_secret: Option<Vec<u8>>,
     /// The public keys of a client that signs with a key, each written with
-    /// the one algorithm it verifies in.
+    /// the one algorithm it verifies in: for one that publishes them, the
+    /// key read for the request at hand alone.
     pub jwks: Option<serde_json::Value>,
 }
 
@@ -485,8 +493,18 @@ pub fn check_backchannel_logout_uri(
     settings: &Settings,
     public_only: bool,
 ) -> Result<(), Failure> {
-    let refused =
-        || Failure::with_detail(ErrorCode::ClientMetadataInvalid, "backchannel_logout_uri");
+    check_called_address(text, settings, public_only, "backchannel_logout_uri")
+}
+
+/// Checks an address this server calls for a client as
+/// [`check_backchannel_logout_uri`] does, and refuses it naming `member`.
+pub(crate) fn check_called_address(
+    text: &str,
+    settings: &Settings,
+    public_only: bool,
+    member: &'static str,
+) -> Result<(), Failure> {
+    let refused = || Failure::with_detail(ErrorCode::ClientMetadataInvalid, member);
     let destination = Destination::parse(text).ok_or_else(refused)?;
     let public = EgressRanges {
         permit: Vec::new(),
@@ -857,6 +875,8 @@ mod tests {
             post_logout_redirect_uris: Vec::new(),
             frontchannel_logout_uri: None,
             backchannel_logout_uri: None,
+            jwks_uri: None,
+            request_uris: Vec::new(),
             requires_consent: false,
             scopes: Vec::new(),
             capabilities: Vec::new(),

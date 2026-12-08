@@ -61,6 +61,8 @@ pub(super) fn show_client(client: &Client) -> ClientView {
         post_logout_redirect_uris: client.post_logout_redirect_uris.clone(),
         frontchannel_logout_uri: client.frontchannel_logout_uri.clone(),
         backchannel_logout_uri: client.backchannel_logout_uri.clone(),
+        jwks_uri: client.jwks_uri.clone(),
+        request_uris: client.request_uris.clone(),
         response_types: client
             .response_types
             .iter()

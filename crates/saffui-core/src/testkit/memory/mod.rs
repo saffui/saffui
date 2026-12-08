@@ -305,10 +305,13 @@ impl MemoryStorage {
             hasher: Arc::new(InstantHasher),
             one_time_codes: Arc::new(PredictableCodes::default()),
             security_keys: Arc::new(TrustingKeys::default()),
+            documents: Arc::new(crate::testkit::documents::PublishingClients::default()),
+            published_keys: Arc::default(),
             hashing_shares: Arc::new(crate::login::fairness::HashingShares::new(4)),
             decision_shares: Arc::default(),
             key_shares: Arc::default(),
             registration_key_shares: Arc::default(),
+            published_key_shares: Arc::default(),
             decoy_hash: Arc::new(OnceLock::new()),
         };
         (app, storage, clock)
@@ -319,6 +322,16 @@ impl MemoryStorage {
         for client in lock(&self.state).clients.values_mut().flatten() {
             if client.client_id == client_id {
                 client.enabled = false;
+            }
+        }
+    }
+
+    /// Rewrites the client of that identifier in every realm, as someone
+    /// with a hand in the database would.
+    pub fn rewrite_client(&self, client_id: &str, rewrite: impl Fn(&mut Client)) {
+        for client in lock(&self.state).clients.values_mut().flatten() {
+            if client.client_id == client_id {
+                rewrite(client);
             }
         }
     }

@@ -1,7 +1,10 @@
 //! Request objects on Postgres, each signed for real, by a key or a secret
-//! the cryptography of the product makes as the test runs. What an object
-//! says is the request, and an object that does not stand is believed in
-//! nothing: its refusal goes where the query alone says, if anywhere.
+//! the cryptography of the product makes as the test runs, sent by value or
+//! read at an address the client registered. What an object says is the
+//! request, and an object that does not stand is believed in nothing: its
+//! refusal goes where the query alone says, if anywhere.
+
+use std::sync::{Arc, mpsc};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,7 +24,10 @@ use saffui_core::oidc::response::ResponseMode;
 use saffui_core::ports::crypto::{Digester, GeneratedSigningKey, SignatureAlgorithm, Signer};
 use saffui_core::secret::Secret;
 use saffui_core::tenancy::RealmScope;
+use saffui_core::testkit::documents::PublishingClients;
 use serde_json::{Value, json};
+use tokio::runtime::Handle;
+use tokio::task::block_in_place;
 
 use crate::support::jws::write_input;
 use crate::support::product;
@@ -41,9 +47,30 @@ struct Realm {
     signer: JoseSigner,
     es256: GeneratedSigningKey,
     secret: Secret,
-    _database: TestDatabase,
+    published: Arc<PublishingClients>,
+    database: TestDatabase,
 }
 
+/// Where a client of these tests publishes its requests.
+fn write_address(client_id: &str) -> String {
+    format!("https://app.saffui.github.io/requests/{client_id}")
+}
+
+/// Where a client of these tests that proves itself by a key it is not
+/// given publishes its keys.
+fn write_keys_address(client_id: &str) -> String {
+    format!("https://keys.saffui.github.io/{client_id}")
+}
+
+/// How a request carries its object.
+#[derive(Clone, Copy, Debug)]
+enum Carriage {
+    ByValue,
+    ByReference,
+}
+
+/// Registers `client_id`, which publishes its requests when it names how it
+/// signs them, and its keys when it proves itself by a key it is not given.
 async fn register(
     app: &App,
     scope: RealmScope,
@@ -55,6 +82,14 @@ async fn register(
 ) -> Option<Secret> {
     let scopes = ["openid", "email"].map(str::to_owned);
     let callbacks = [CALLBACK, ELSEWHERE].map(str::to_owned);
+    let publishes = method == ClientAuthMethod::PrivateKeyJwt && jwks.is_none();
+    let jwks_uri = publishes.then(|| write_keys_address(client_id));
+    let addresses = [write_address(client_id)];
+    let request_uris = if request_object_signing_alg.is_some() {
+        &addresses[..]
+    } else {
+        &[]
+    };
     let checked = check_new_client(
         app,
         ClientChecker::Administrator(scope.tenant()),
@@ -73,8 +108,9 @@ async fn register(
             id_token_signed_response_alg: None,
             auth_method: Some(method),
             jwks,
-            jwks_uri: None,
-            auth_signing_alg: None,
+            jwks_uri: jwks_uri.as_deref(),
+            request_uris,
+            auth_signing_alg: request_object_signing_alg.filter(|_| publishes),
             request_object_signing_alg,
             require_signed_request_object,
             require_pkce: true,
@@ -93,6 +129,11 @@ async fn register(
 
 async fn prepare_realm() -> Realm {
     let (app, database) = product::wire_on_postgres().await;
+    let published = Arc::new(PublishingClients::default());
+    let app = App {
+        documents: published.clone(),
+        ..app
+    };
     let scope = product::create_realm(&app, "acme").await;
     let signer = JoseSigner::new(open_provider().expect("a provider"));
     let es256 = signer
@@ -122,7 +163,8 @@ async fn prepare_realm() -> Realm {
         signer,
         es256,
         secret,
-        _database: database,
+        published,
+        database,
     }
 }
 
@@ -186,6 +228,25 @@ impl Realm {
             &json!({}),
             &self.write_claims("keyed", changes),
         )
+    }
+
+    /// Sends `object` of `client_id` as `carriage` says, with a query that
+    /// names where the client is answered.
+    async fn send_carried(&self, carriage: Carriage, client_id: &str, object: &str) -> Outcome {
+        let address = write_address(client_id);
+        let query = match carriage {
+            Carriage::ByValue => send_answerable(client_id, object),
+            Carriage::ByReference => {
+                let body = object.as_bytes().to_vec();
+                self.published.publish(&address, Ok(body));
+                AuthorizationParameters {
+                    request: None,
+                    request_uri: Some(&address),
+                    ..send_answerable(client_id, "")
+                }
+            }
+        };
+        self.begin(&query).await
     }
 
     async fn begin(&self, parameters: &AuthorizationParameters<'_>) -> Outcome {
@@ -430,11 +491,18 @@ async fn an_object_is_read_only_in_the_algorithm_and_by_the_key_its_client_regis
             "a client that named no algorithm of requests",
         ),
     ] {
-        assert_eq!(
-            realm.begin(&send_answerable(client_id, &object)).await,
-            refused_in_query("invalid_request_object"),
-            "{why}"
-        );
+        for carriage in [Carriage::ByValue, Carriage::ByReference] {
+            // A client that names no algorithm publishes no request either.
+            let error = match (carriage, client_id) {
+                (Carriage::ByReference, "plain") => "invalid_request_uri",
+                _ => "invalid_request_object",
+            };
+            assert_eq!(
+                realm.send_carried(carriage, client_id, &object).await,
+                refused_in_query(error),
+                "{why}, {carriage:?}"
+            );
+        }
     }
     assert!(
         matches!(
@@ -477,13 +545,14 @@ async fn an_object_made_for_another_provider_another_client_or_another_time_is_r
         ),
         (json!({ "scope": ["openid"] }), "a scope that is no text"),
     ] {
-        assert_eq!(
-            realm
-                .begin(&send_answerable("keyed", &realm.sign_keyed(&changes)))
-                .await,
-            refused_in_query("invalid_request_object"),
-            "{why}"
-        );
+        let object = realm.sign_keyed(&changes);
+        for carriage in [Carriage::ByValue, Carriage::ByReference] {
+            assert_eq!(
+                realm.send_carried(carriage, "keyed", &object).await,
+                refused_in_query("invalid_request_object"),
+                "{why}, {carriage:?}"
+            );
+        }
     }
     for (changes, why) in [
         (json!({ "aud": [ISSUER] }), "this provider alone, in a list"),
@@ -591,7 +660,7 @@ async fn a_refusal_of_an_object_goes_back_only_where_the_query_names_an_address_
 }
 
 #[tokio::test]
-async fn an_address_of_a_request_is_never_fetched_and_a_client_that_requires_objects_sends_no_other()
+async fn an_address_a_client_did_not_register_is_never_read_and_a_client_that_requires_objects_sends_no_other()
  {
     let realm = prepare_realm().await;
     let object = realm.sign_keyed(&json!({}));
@@ -603,7 +672,7 @@ async fn an_address_of_a_request_is_never_fetched_and_a_client_that_requires_obj
     };
     assert_eq!(
         realm.begin(&by_reference).await,
-        refused_in_query("request_uri_not_supported")
+        refused_in_query("invalid_request_uri")
     );
     assert_eq!(
         realm
@@ -623,7 +692,7 @@ async fn an_address_of_a_request_is_never_fetched_and_a_client_that_requires_obj
                 ..send("keyed", "")
             })
             .await,
-        Outcome::Shown(ErrorCode::RequestInvalid),
+        Outcome::Shown(ErrorCode::RequestObjectInvalid),
         "nowhere trusted to send the refusal"
     );
 
@@ -676,4 +745,79 @@ async fn an_address_of_a_request_is_never_fetched_and_a_client_that_requires_obj
         ),
         "a parameter sent without a value is one that was not sent"
     );
+    assert!(realm.published.list_read().is_empty(), "nothing is read");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_by_value_or_at_its_address_is_verified_by_a_key_its_client_publishes_read_while_its_one_connection_serves_another()
+ {
+    let mut realm = prepare_realm().await;
+    realm.app.storage = product::store_on_one_connection(&realm.database);
+    let (served, answered) = mpsc::channel();
+    for algorithm in [
+        SignatureAlgorithm::Rs256,
+        SignatureAlgorithm::Es256,
+        SignatureAlgorithm::Ps256,
+    ] {
+        let key = realm
+            .signer
+            .generate_key(algorithm, Box::new(()))
+            .await
+            .expect("a key");
+        let client_id = format!("published-{}", algorithm.name());
+        let keys_at = write_keys_address(&client_id);
+        let keys = json!({ "keys": [key.public_jwk] }).to_string();
+        realm.published.publish(&keys_at, Ok(keys.into_bytes()));
+        register(
+            &realm.app,
+            realm.scope,
+            &client_id,
+            ClientAuthMethod::PrivateKeyJwt,
+            None,
+            Some(AssertionAlgorithm::Signed(algorithm)),
+            false,
+        )
+        .await;
+        let object = realm.sign_with_key(
+            &key,
+            &json!({}),
+            &realm.write_claims(&client_id, &json!({})),
+        );
+
+        // By value, its keys alone are read; then they are kept.
+        for (carriage, read) in [
+            (Carriage::ByValue, &keys_at),
+            (Carriage::ByReference, &write_address(&client_id)),
+        ] {
+            let before = realm.published.list_read().len();
+            let (app, served) = (realm.app.clone(), served.clone());
+            realm.published.act_before_next_read(move || {
+                let other = AuthorizationParameters {
+                    response_type: Some("code"),
+                    scope: Some("openid"),
+                    nonce: Some("n"),
+                    code_challenge: Some(CHALLENGE),
+                    code_challenge_method: Some("S256"),
+                    ..send_answerable("keyed", "")
+                };
+                let other = begin_authorization(&app, "acme", other, None);
+                let other = block_in_place(|| Handle::current().block_on(other));
+                served.send(other.is_ok()).expect("the test");
+            });
+            let outcome = realm.send_carried(carriage, &client_id, &object).await;
+
+            assert!(
+                matches!(outcome, Outcome::Waiting(_)),
+                "{client_id}, {carriage:?}: {outcome:?}"
+            );
+            let read_now = realm.published.list_read().split_off(before);
+            assert_eq!(read_now, [(read.clone(), 0)], "{client_id}, {carriage:?}");
+            let other = answered.try_recv();
+            assert_eq!(
+                other,
+                Ok(true),
+                "{client_id}, {carriage:?}: another request"
+            );
+        }
+    }
 }

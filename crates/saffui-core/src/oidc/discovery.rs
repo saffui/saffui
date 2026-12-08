@@ -68,6 +68,8 @@ pub struct ProviderMetadata {
     /// mean yes, and the two others no.
     pub request_parameter_supported: bool,
     pub request_uri_parameter_supported: bool,
+    /// An address a client did not register is never read.
+    pub require_request_uri_registration: bool,
     pub claims_parameter_supported: bool,
     /// A sign-out loads each client that registered an address in a frame,
     /// with `iss` and `sid`, which every identity token carries.
@@ -175,7 +177,8 @@ pub fn describe_provider(
         response_modes_supported: ResponseMode::ALL.map(ResponseMode::name).to_vec(),
         request_object_signing_alg_values_supported: assertion_algorithms,
         request_parameter_supported: true,
-        request_uri_parameter_supported: false,
+        request_uri_parameter_supported: true,
+        require_request_uri_registration: true,
         claims_parameter_supported: true,
         frontchannel_logout_supported: true,
         frontchannel_logout_session_supported: true,
@@ -300,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_object_is_read_by_value_in_what_this_build_serves_and_never_fetched() {
+    fn a_request_object_is_read_by_value_or_at_an_address_its_client_registered() {
         let settings = Settings::reached_directly(
             PublicOrigin::parse("https://id.example.org").expect("an origin"),
         );
@@ -310,16 +313,17 @@ mod tests {
         let document = describe_provider(&settings, &realm, &[SignatureAlgorithm::Es256], &served);
 
         assert!(document.request_parameter_supported);
-        assert!(
-            !document.request_uri_parameter_supported,
-            "an absent member would mean yes"
-        );
         assert_eq!(
             document.request_object_signing_alg_values_supported,
             ["HS256", "ES256", "EdDSA"],
             "never none"
         );
         let written = serde_json::to_value(&document).expect("a document");
+        assert_eq!(written["request_uri_parameter_supported"], true);
+        assert_eq!(
+            written["require_request_uri_registration"], true,
+            "an address the client did not register is never read"
+        );
         assert!(
             written.get("require_signed_request_object").is_none(),
             "a client says it of itself"

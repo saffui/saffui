@@ -15,6 +15,7 @@ use saffui_core::events::webhooks::turns::Lane;
 use saffui_core::ports::delivery::{CallFailure, LogoutCaller, LogoutRequest};
 
 use crate::egress::Egress;
+use crate::lookup::{Crowd, MOST_IN_A_CROWD};
 use crate::webhook::{call_on_a_thread, post_request};
 
 /// How long a call may take, from its name to the head of its answer: a
@@ -55,7 +56,10 @@ impl LogoutCaller for HttpsLogoutCaller {
             Lane::Any => &self.any,
             Lane::Quick => &self.quick,
         });
-        let crowd = request.crowd.map(|realm| realm.as_u128());
+        let crowd = request.crowd.map(|realm| Crowd {
+            key: realm.as_u128(),
+            most: MOST_IN_A_CROWD,
+        });
         let answered = call_on_a_thread(self.patience, move |waits| {
             post_request(
                 &egress,
@@ -64,7 +68,7 @@ impl LogoutCaller for HttpsLogoutCaller {
                 &request.body,
                 waits,
                 request.public_only,
-                crowd,
+                crowd.as_slice(),
             )
         })
         .await?;

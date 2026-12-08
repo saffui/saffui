@@ -126,7 +126,8 @@ async fn postgres_passes_the_keys_contract() {
 async fn postgres_passes_the_clients_contract() {
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
 
-    check_clients_contract(&app).await;
+    // Boxed: the contract holds many clients across its awaits.
+    Box::pin(check_clients_contract(&app)).await;
 }
 
 #[tokio::test]

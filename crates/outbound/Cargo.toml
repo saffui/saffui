@@ -1,6 +1,6 @@
 [package]
 name = "outbound"
-description = "What saffui says outside the deployment: the mail it hands over to a relay, what it posts to webhooks, and the logout tokens it posts to clients."
+description = "What saffui says outside the deployment: the mail it hands over to a relay, what it posts to webhooks, the logout tokens it posts to clients, and what it reads that clients publish."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,8 @@ base64.workspace = true
 saffui-core.workspace = true
 thiserror.workspace = true
 time.workspace = true
-# A message is handed over, and a webhook called, on a blocking thread.
+# A message is handed over, and a webhook called, on a blocking thread; a
+# read of keys goes on in a task of its own.
 tokio.workspace = true
 # HTTP/1.1 over a link that is judged, opened and secured here.
 ureq.workspace = true

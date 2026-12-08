@@ -110,6 +110,7 @@ pub enum ErrorCode {
     ResponseTypesInvalid = 331,
     AnswerPostedToDeployment = 332,
     RequestObjectInvalid = 333,
+    ClientDocumentsBusy = 334,
     AdminAuthenticationFailed = 400,
     CapabilityMissing = 401,
     SignInFailed = 402,
@@ -155,7 +156,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 119] = [
+    pub const ALL: [Self; 120] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -275,6 +276,7 @@ impl ErrorCode {
         Self::SecondFactorNowRequired,
         Self::WebhookReplayInvalid,
         Self::EmailSessionCodesSpent,
+        Self::ClientDocumentsBusy,
     ];
 
     #[must_use]
@@ -294,7 +296,8 @@ impl ErrorCode {
             | Self::SignInRequestsTooFrequent
             | Self::RegistrationsTooFrequent
             | Self::MailUnavailable
-            | Self::KeyMakingBusy => ErrorKind::Unavailable,
+            | Self::KeyMakingBusy
+            | Self::ClientDocumentsBusy => ErrorKind::Unavailable,
             Self::Conflict
             | Self::RealmNameTaken
             | Self::ClientIdentifierTaken
@@ -480,6 +483,7 @@ impl ErrorCode {
             Self::ResponseTypesInvalid => "client.response_types_invalid",
             Self::AnswerPostedToDeployment => "client.answer_posted_to_deployment",
             Self::RequestObjectInvalid => "client.request_object_invalid",
+            Self::ClientDocumentsBusy => "client.documents_busy",
             Self::TokenInvalid => "token.invalid",
             Self::GrantInvalid => "token.grant_invalid",
             Self::TokenScopeInsufficient => "token.scope_insufficient",
@@ -567,7 +571,7 @@ impl ErrorCode {
             }
             Self::PasswordUnacceptable => "A password is 8 to 1024 bytes long.",
             Self::SignInFailed => "The name or the password is wrong.",
-            Self::HashingBusy | Self::KeyMakingBusy => {
+            Self::HashingBusy | Self::KeyMakingBusy | Self::ClientDocumentsBusy => {
                 "The service is busy. Try again in a moment."
             }
             Self::AuthorizationRequestExpired => {
@@ -681,7 +685,7 @@ impl ErrorCode {
                 "Another mapper of this client writes this claim or reads this source for one of these targets."
             }
             Self::ClientJwksInvalid => {
-                "A client that proves itself with a key gives one to ten public keys inline, of a type and size this realm reads: no other client gives keys, and no address of keys is read."
+                "A client that proves itself with a key gives one to ten public keys inline, of a type and size this realm reads, or the address it publishes them at with the algorithm it signs in, and then holds no capability: no other client gives keys."
             }
             Self::AuthMethodInvalid => {
                 "This way of proving the client, or the algorithm it signs in, does not fit it."
@@ -991,6 +995,7 @@ mod tests {
         SecondFactorNowRequired => 116,
         WebhookReplayInvalid => 117,
         EmailSessionCodesSpent => 118,
+        ClientDocumentsBusy => 119,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

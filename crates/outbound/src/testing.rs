@@ -213,7 +213,8 @@ fn is_whole(request: &[u8]) -> bool {
     let length = head
         .lines()
         .find_map(|line| line.strip_prefix("content-length: "));
-    length.and_then(|length| length.parse().ok()) == Some(body.len())
+    // A request that says no length, as a GET, has no body.
+    length.map_or(Some(0), |length| length.parse().ok()) == Some(body.len())
 }
 
 /// A receiver that treats each who connects and shakes hands as it is told,

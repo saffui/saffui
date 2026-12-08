@@ -5,11 +5,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use time::OffsetDateTime;
 
 use crate::authz::shares::DecisionShares;
+use crate::clients::published::PublishedKeys;
 use crate::error::{ErrorCode, Failure};
 use crate::keys::shares::KeyMakingShares;
 use crate::login::fairness::HashingShares;
 use crate::ports::clock::Clock;
 use crate::ports::crypto::{Digester, OneTimeCodes, PasswordHasher, Sealer, SecurityKeys, Signer};
+use crate::ports::documents::ClientDocuments;
 use crate::ports::random::Random;
 use crate::ports::storage::Storage;
 use crate::secret::Secret;
@@ -29,6 +31,10 @@ pub struct App {
     pub hasher: Arc<dyn PasswordHasher>,
     pub one_time_codes: Arc<dyn OneTimeCodes>,
     pub security_keys: Arc<dyn SecurityKeys>,
+    /// Who reads what a client publishes at an address it registered.
+    pub documents: Arc<dyn ClientDocuments>,
+    /// The keys clients publish, as this node read them.
+    pub published_keys: Arc<PublishedKeys>,
     /// What each realm may take of the hashers at once.
     pub hashing_shares: Arc<HashingShares>,
     /// What each tenant, and the node, may have answered by the point of
@@ -39,6 +45,9 @@ pub struct App {
     /// The keys each realm checks for a client that registers itself: one
     /// set at a time, apart from the share of its tenant.
     pub registration_key_shares: Arc<KeyMakingShares<RealmId>>,
+    /// The keys each tenant checks that a client published: one set at a
+    /// time, apart from the keys it makes.
+    pub published_key_shares: Arc<KeyMakingShares>,
     /// A hash nobody's password matches, made once per process. Start it empty.
     pub decoy_hash: Arc<OnceLock<String>>,
 }

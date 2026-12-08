@@ -45,7 +45,7 @@ use crate::config::serving::{
 };
 use crate::telemetry;
 use crate::wiring::{
-    Sealing, StartupRefusal, Wired, WiredRelay, WiringError, wire_product, wire_relay,
+    Reading, Sealing, StartupRefusal, Wired, WiredRelay, WiringError, wire_product, wire_relay,
 };
 
 #[derive(Args)]
@@ -230,6 +230,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         &database,
         pool,
         Sealing::UnderRootKey(&root_key),
+        Reading::Egress(&trust_roots),
         password_hashers,
     )
     .map_err(ServeError::Wiring)?;

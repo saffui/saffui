@@ -3,7 +3,7 @@
 //! settings of the realm. A member this version does not know is passed
 //! over. A member it knows and does not honor is refused when it asks for
 //! something: a client that expects its tokens bound to a key, encrypted or
-//! signed again, or its keys fetched, would be served less than it asked.
+//! signed again, would be served less than it asked.
 
 use serde_json::{Map, Value};
 
@@ -14,9 +14,9 @@ use crate::secret::Secret;
 use crate::tenancy::settings::RealmSettings;
 
 /// Known, and not honored. Each asks for a safeguard or a path this realm
-/// does not hold.
+/// does not hold, or holds for an administrator alone.
 pub const UNHONORED_MEMBERS: [&str; 28] = [
-    // Keys and lists fetched from an address of the client.
+    // Addresses of the client: those a node reads, an administrator alone names.
     "jwks_uri",
     "sector_identifier_uri",
     "request_uris",

@@ -14,7 +14,7 @@ pub enum OAuthError {
     UnsupportedResponseType,
     UnsupportedResponseMode,
     InvalidRequestObject,
-    RequestUriNotSupported,
+    InvalidRequestUri,
     LoginRequired,
     ConsentRequired,
     /// Registered by OpenID Connect Unmet Authentication Requirements 1.0.
@@ -38,7 +38,7 @@ impl OAuthError {
             Self::UnsupportedResponseType => "unsupported_response_type",
             Self::UnsupportedResponseMode => "unsupported_response_mode",
             Self::InvalidRequestObject => "invalid_request_object",
-            Self::RequestUriNotSupported => "request_uri_not_supported",
+            Self::InvalidRequestUri => "invalid_request_uri",
             Self::LoginRequired => "login_required",
             Self::ConsentRequired => "consent_required",
             Self::UnmetAuthenticationRequirements => "unmet_authentication_requirements",
@@ -68,8 +68,8 @@ impl OAuthError {
             Self::InvalidRequestObject => {
                 "The request object cannot be read, or was not made for this request."
             }
-            Self::RequestUriNotSupported => {
-                "A request is read by value, never fetched from an address."
+            Self::InvalidRequestUri => {
+                "The address of the request is not one the client registered, or was not read."
             }
             Self::LoginRequired => "The person must sign in.",
             Self::ConsentRequired => "The person must allow the client first.",

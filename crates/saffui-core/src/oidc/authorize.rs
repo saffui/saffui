@@ -20,7 +20,7 @@ use super::discovery::name_issuer;
 use super::errors::OAuthError;
 use super::implicit::{AnswerSubject, AuthorizationSigning, sign_at_authorization};
 use super::pkce::is_well_formed_challenge;
-use super::request_object::{CarriedParameters, read_signed_request};
+use super::request_object::{CarriedParameters, name_request_signer, read_signed_request};
 use super::response::{
     AuthorizationResponse, ResponseMode, ResponseType, choose_refusal_mode, choose_response_mode,
 };
@@ -30,12 +30,14 @@ use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::claims::request::{ClaimsRequest, read_claims_parameter};
 use crate::claims::rules::list_claims_owing_consent;
+use crate::clients::published::{find_published_key, prove_with_published_key, with_key};
 use crate::clients::{
     Client, KeptProof, check_scope_token, is_loopback_host, is_on_origin, read_named_client,
     read_named_client_with_proof, read_redirect_host,
 };
 use crate::consent::{Allowance, ConsentHold, ConsentTerms, is_consent_owed, list_covering_scopes};
 use crate::error::{ErrorCode, Failure};
+use crate::events::webhooks::target::Destination;
 use crate::ids::mint_id;
 use crate::login::assurance::{Assurance, RequiredLevel};
 use crate::login::device::DeviceMark;
@@ -45,6 +47,7 @@ use crate::login::flow::{
 use crate::login::session::{Session, SessionTicket, close_session, find_answering_session};
 use crate::login::store::ServedRecord;
 use crate::login::throttle::admit_pending_sign_in;
+use crate::ports::documents::{DocumentKind, DocumentRequest};
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
 use crate::tenancy::resolve::resolve_realm;
@@ -79,7 +82,8 @@ pub struct AuthorizationParameters<'a> {
     pub id_token_hint: Option<&'a str>,
     /// The request itself, signed by its client: read in place of the rest.
     pub request: Option<&'a str>,
-    /// An address to fetch the request from: refused, it is never fetched.
+    /// An address the client registered, to read the request from in place
+    /// of the rest.
     pub request_uri: Option<&'a str>,
     /// The claims the client names one by one, as JSON.
     pub claims: Option<&'a str>,
@@ -138,7 +142,7 @@ impl fmt::Debug for Authorization {
 }
 
 // Written by hand: an identity token hint says who the person is, and so
-// may a request object or the claims it names.
+// may a request object or the claims it names; an address may carry a token.
 impl fmt::Debug for AuthorizationParameters<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -156,7 +160,7 @@ impl fmt::Debug for AuthorizationParameters<'_> {
             .field("max_age", &self.max_age)
             .field("id_token_hint", &self.id_token_hint.map(|_| ".."))
             .field("request", &self.request.map(|_| ".."))
-            .field("request_uri", &self.request_uri)
+            .field("request_uri", &self.request_uri.map(|_| ".."))
             .field("claims", &self.claims.map(|_| ".."))
             .field("caller", &self.caller)
             .field("known_browsers", &self.known_browsers)
@@ -188,6 +192,8 @@ struct TrustedRequest {
     id_token_hint: Option<String>,
     /// The claims the request names one by one, when it names any.
     claims: Option<ClaimsRequest>,
+    /// Whether its caller was counted already, before its object was read.
+    caller_counted: bool,
 }
 
 /// What `prompt` and `max_age` ask of the session that would answer.
@@ -477,12 +483,9 @@ async fn read_carried_request(
                     )
                 })
         }
-        // Fetching an address a caller names is a request made in its name,
-        // from inside, to wherever it points.
-        (None, Some(_)) => Err(refuse(
-            OAuthError::RequestUriNotSupported,
-            ErrorCode::RequestInvalid,
-        )),
+        // Read by `trust_request` before any unit of work, and carried by
+        // value from then on.
+        (None, Some(_)) => Err(Failure::new(ErrorCode::Internal).into()),
         (Some(_), Some(_)) => Err(refuse(
             OAuthError::InvalidRequest,
             ErrorCode::RequestInvalid,
@@ -518,6 +521,170 @@ fn read_named_claims(
     Ok(claims)
 }
 
+/// A request object read at the address a request names, believed in
+/// nothing yet, and what it was read for.
+struct FetchedRequest {
+    text: String,
+    /// The address as its client registered it.
+    address: String,
+    jwks_uri: Option<String>,
+    /// The key its client publishes that is to verify it, when it does.
+    key: Option<Value>,
+}
+
+impl FetchedRequest {
+    /// The query of the request, the object it read in place of its address.
+    fn carry<'a>(&'a self, query: &AuthorizationParameters<'a>) -> AuthorizationParameters<'a> {
+        AuthorizationParameters {
+            request: Some(&self.text),
+            request_uri: None,
+            ..*query
+        }
+    }
+}
+
+/// Reads the request object at the address `asked`, its fragment left out,
+/// when the client registered it as it is written: never a prefix (RFC
+/// 9101, section 10.4.2). The client is read, and the caller counted as one
+/// that leaves a sign-in waiting, in a unit of work that commits before
+/// anything is read: no connection waits on the network, and no caller has
+/// this node read more than its sign-ins would. The keys the client
+/// publishes are found or read then too, once what costs nothing is judged.
+/// A refusal goes where the query alone says, and tells nothing of why.
+async fn fetch_request_object(
+    app: &App,
+    scope: RealmScope,
+    issuer: &str,
+    query: &AuthorizationParameters<'_>,
+    asked: &str,
+) -> Result<FetchedRequest, AuthorizationRefusal> {
+    let mut work = app.storage.begin(scope).await.map_err(Failure::from)?;
+    let (client, _) = read_requesting_client(work.as_mut(), query).await?;
+    let refuse = |error, shown| refuse_on_query(app, &client, query, issuer, error, shown);
+    let address = asked.split_once('#').map_or(asked, |(before, _)| before);
+    if !client.request_uris.iter().any(|known| known == address) {
+        return Err(refuse(
+            OAuthError::InvalidRequestUri,
+            ErrorCode::RequestObjectInvalid,
+        ));
+    }
+    admit_pending_sign_in(app, work.as_mut(), query.caller, query.known_browsers).await?;
+    work.commit().await.map_err(Failure::from)?;
+    let unread = || {
+        refuse(
+            OAuthError::InvalidRequestUri,
+            ErrorCode::RequestObjectInvalid,
+        )
+    };
+    let busy = || {
+        refuse(
+            OAuthError::TemporarilyUnavailable,
+            ErrorCode::ClientDocumentsBusy,
+        )
+    };
+    let request = DocumentRequest::for_client(&client, scope, address, DocumentKind::RequestObject);
+    let text = match app.documents.read_document(request).await {
+        Ok(body) => String::from_utf8(body).map_err(|_| unread())?,
+        Err(failure) if failure.is_busy() => return Err(busy()),
+        Err(failure) => {
+            let host = Destination::parse(address).map(|found| found.describe());
+            tracing::warn!(host, %failure, "a request object was not read");
+            return Err(unread());
+        }
+    };
+    let invalid = || {
+        refuse(
+            OAuthError::InvalidRequestObject,
+            ErrorCode::RequestObjectInvalid,
+        )
+    };
+    let carried = AuthorizationParameters {
+        request: Some(&text),
+        request_uri: None,
+        ..*query
+    };
+    let (algorithm, key_id) =
+        name_request_signer(app, &client, issuer, &carried).ok_or_else(invalid)?;
+    let signed = (algorithm, key_id.as_deref());
+    let key = find_published_key(app, scope, &client, signed, &mut None)
+        .await
+        .map_err(|_| busy())?;
+    if client.jwks_uri.is_some() && key.is_none() {
+        return Err(invalid());
+    }
+    Ok(FetchedRequest {
+        address: address.to_owned(),
+        jwks_uri: client.jwks_uri.clone(),
+        key,
+        text,
+    })
+}
+
+/// Reads the client a request names, with what proves it when the request
+/// is signed, in the unit of work the request goes on in. After an object
+/// read at an address, the client is read again whole, and the object is
+/// believed only at an address and of keys it still registers. For an
+/// object by value of a client that publishes its keys, the key that signed
+/// it is found, or read with no unit of work open.
+async fn read_signing_client(
+    app: &App,
+    scope: RealmScope,
+    issuer: &str,
+    query: &AuthorizationParameters<'_>,
+    fetched: Option<&FetchedRequest>,
+) -> Result<(Client, Option<KeptProof>, Box<dyn UnitOfWork>), AuthorizationRefusal> {
+    let mut work = app.storage.begin(scope).await.map_err(Failure::from)?;
+    // Shown, never returned: there is nowhere trusted to return to yet.
+    let (client, kept) = read_requesting_client(work.as_mut(), query).await?;
+    let refuse = |client: &Client, error| {
+        refuse_on_query(
+            app,
+            client,
+            query,
+            issuer,
+            error,
+            ErrorCode::RequestObjectInvalid,
+        )
+    };
+    match (fetched, kept) {
+        (Some(fetched), Some(held)) => {
+            let registered = client.request_uris.contains(&fetched.address);
+            if !registered || client.jwks_uri != fetched.jwks_uri {
+                return Err(refuse(&client, OAuthError::InvalidRequestUri));
+            }
+            let kept = match &fetched.key {
+                Some(key) => with_key(held, key.clone()),
+                None => held,
+            };
+            Ok((client, Some(kept), work))
+        }
+        (None, Some(held)) if client.jwks_uri.is_some() => {
+            let Some((algorithm, key_id)) = name_request_signer(app, &client, issuer, query) else {
+                return Err(refuse(&client, OAuthError::InvalidRequestObject));
+            };
+            let named = client.clone();
+            let signing_key = (algorithm, key_id.as_deref());
+            let proven = prove_with_published_key(app, scope, work, (client, held), signing_key)
+                .await
+                .map_err(|failure| match failure.code {
+                    ErrorCode::ClientDocumentsBusy => {
+                        let busy = OAuthError::TemporarilyUnavailable;
+                        refuse_on_query(app, &named, query, issuer, busy, failure.code)
+                    }
+                    _ => failure.into(),
+                })?;
+            let Some((again, held, again_work)) = proven else {
+                return Err(refuse(&named, OAuthError::InvalidRequestObject));
+            };
+            if !again.enabled || !again.allows_authorization_code {
+                return Err(Failure::new(ErrorCode::ClientNotFound).into());
+            }
+            Ok((again, Some(held), again_work))
+        }
+        (_, kept) => Ok((client, kept, work)),
+    }
+}
+
 async fn trust_request(
     app: &App,
     realm: &str,
@@ -525,8 +692,6 @@ async fn trust_request(
     work_slot: &mut Option<Box<dyn UnitOfWork>>,
 ) -> Result<TrustedRequest, AuthorizationRefusal> {
     let (realm, scope) = resolve_realm(app, realm).await?;
-    let work = work_slot.insert(app.storage.begin(scope).await.map_err(Failure::from)?);
-
     // A parameter sent without a value is one that was not sent (RFC 6749, 3.1).
     let query = AuthorizationParameters {
         request: query.request.filter(|text| !text.is_empty()),
@@ -535,9 +700,19 @@ async fn trust_request(
         code_challenge_method: query.code_challenge_method.filter(|text| !text.is_empty()),
         ..*query
     };
-    // Shown, never returned: there is nowhere trusted to return to yet.
-    let (client, kept) = read_requesting_client(work.as_mut(), &query).await?;
     let issuer = name_issuer(&app.settings, &realm);
+    let fetched = match (query.request, query.request_uri) {
+        (None, Some(asked)) => {
+            Some(fetch_request_object(app, scope, &issuer, &query, asked).await?)
+        }
+        _ => None,
+    };
+    let query = fetched
+        .as_ref()
+        .map_or(query, |fetched| fetched.carry(&query));
+    let (client, kept, work) =
+        read_signing_client(app, scope, &issuer, &query, fetched.as_ref()).await?;
+    let work = work_slot.insert(work);
     let carried =
         read_carried_request(app, work.as_mut(), &client, kept.as_ref(), &issuer, &query).await?;
     let parameters = carried
@@ -621,6 +796,7 @@ async fn trust_request(
             .filter(|hint| !hint.is_empty())
             .map(str::to_owned),
         claims,
+        caller_counted: fetched.is_some(),
     })
 }
 
@@ -880,7 +1056,8 @@ async fn keep_pending_authorization(
 
 /// Leaves a request waiting, as [`keep_pending_authorization`] keeps it, and
 /// commits. Each keeps a row for ten minutes: it is counted against the
-/// caller first, whether it waits for a sign-in or for a consent.
+/// caller first, whether it waits for a sign-in or for a consent, unless it
+/// was before its object was read.
 async fn leave_request_waiting(
     app: &App,
     work_slot: &mut Option<Box<dyn UnitOfWork>>,
@@ -890,13 +1067,15 @@ async fn leave_request_waiting(
     consent_session: Option<Uuid>,
 ) -> Result<(Uuid, Secret), Failure> {
     let mut work = work_slot.take().ok_or(Failure::new(ErrorCode::Internal))?;
-    admit_pending_sign_in(
-        app,
-        work.as_mut(),
-        parameters.caller,
-        parameters.known_browsers,
-    )
-    .await?;
+    if !trusted.caller_counted {
+        admit_pending_sign_in(
+            app,
+            work.as_mut(),
+            parameters.caller,
+            parameters.known_browsers,
+        )
+        .await?;
+    }
     let (request, browser_secret) = keep_pending_authorization(
         app,
         work.as_mut(),
@@ -1520,6 +1699,7 @@ mod tests {
     use crate::oidc::errors::OAuthError;
     use crate::oidc::token::{TokenRequest, TokenResponse, grant_token};
     use crate::ports::crypto::Digester;
+    use crate::ports::documents::DocumentFailure;
     use crate::secret::Secret;
     use crate::testkit::digest::WeakDigester;
     use crate::testkit::drive::complete;
@@ -1905,6 +2085,7 @@ mod tests {
                 auth_method: None,
                 jwks: None,
                 jwks_uri: None,
+                request_uris: &[],
                 auth_signing_alg: None,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -2882,6 +3063,7 @@ mod tests {
             auth_method: None,
             jwks: None,
             jwks_uri: None,
+            request_uris: &[],
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -3263,6 +3445,7 @@ mod tests {
                 auth_method: Some(ClientAuthMethod::ClientSecretJwt),
                 jwks: None,
                 jwks_uri: None,
+                request_uris: &[],
                 auth_signing_alg: None,
                 request_object_signing_alg: Some(AssertionAlgorithm::Hs256),
                 require_signed_request_object: false,
@@ -3382,6 +3565,194 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scenario, read from top to bottom"
+    )]
+    fn a_request_is_read_at_an_address_its_client_registered_as_written_with_no_unit_of_work_open()
+    {
+        use std::sync::Arc;
+
+        use crate::clients::register::NewClient;
+        use crate::clients::{AssertionAlgorithm, ClientAuthMethod};
+        use crate::testkit::documents::PublishingClients;
+        use crate::testkit::fixtures::check_and_register_client;
+
+        const ADDRESS: &str = "https://app.saffui.github.io/requests/one";
+        let (mut app, storage, _clock, _secret) = start(false);
+        let published = Arc::new(PublishingClients::watching(Arc::clone(&storage)));
+        app.documents = published.clone();
+        // As many as this test leaves waiting, or reads and refuses.
+        app.settings.address_bounds.pending_sign_ins = 5;
+        let (_, scope) =
+            complete(crate::tenancy::resolve::resolve_realm(&app, "acme")).expect("the realm");
+        let (scopes, callbacks) = (["openid".to_owned()], [CALLBACK.to_owned()]);
+        let addresses = [ADDRESS.to_owned()];
+        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+        let wanted = NewClient {
+            client_id: "signer",
+            name: "signer",
+            scopes: &scopes,
+            capabilities: &[],
+            redirect_uris: &callbacks,
+            post_logout_redirect_uris: &[],
+            frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
+            response_types: &[],
+            public: false,
+            requires_consent: false,
+            id_token_signed_response_alg: None,
+            auth_method: Some(ClientAuthMethod::ClientSecretJwt),
+            jwks: None,
+            jwks_uri: None,
+            request_uris: &addresses,
+            auth_signing_alg: None,
+            request_object_signing_alg: Some(AssertionAlgorithm::Hs256),
+            require_signed_request_object: false,
+            require_pkce: true,
+            created_by: None,
+        };
+        let (_, secret) = complete(check_and_register_client(&app, work.as_mut(), wanted))
+            .expect("a client that publishes its requests");
+        complete(work.commit()).expect("a commit");
+        let secret = secret.expect("a secret");
+        let created = storage.read_audit_envelopes(scope.realm());
+        let said = &created.last().expect("its creation")["payload"];
+        let hosts = serde_json::json!(["app.saffui.github.io"]);
+        assert_eq!(
+            said["request_uri_hosts"], hosts,
+            "their hosts alone: {said}"
+        );
+        let object = sign_request(&app, &secret, &serde_json::json!({}));
+        let send = |asked: &str, redirect_uri: Option<&str>| {
+            let parameters = AuthorizationParameters {
+                client_id: Some("signer"),
+                request_uri: Some(asked),
+                redirect_uri,
+                caller: Some("203.0.113.7".parse().expect("an address")),
+                ..AuthorizationParameters::default()
+            };
+            complete(begin_authorization(&app, "acme", parameters, None))
+        };
+
+        for asked in [
+            "https://app.saffui.github.io/requests/on",
+            "https://app.saffui.github.io/requests/one/",
+            "https://app.saffui.github.io/requests/ONE",
+            "https://APP.saffui.github.io/requests/one",
+            "https://app.saffui.github.io/requests/%6Fne",
+            "https://app.saffui.github.io:443/requests/one",
+        ] {
+            let refused = read_outcome(send(asked, Some(CALLBACK)));
+            assert_eq!(refused, "invalid_request_uri", "{asked}");
+        }
+        assert!(
+            matches!(
+                send("https://app.saffui.github.io/requests/on", None),
+                Err(AuthorizationRefusal::Shown(_))
+            ),
+            "nowhere trusted to return to"
+        );
+        assert!(
+            published.list_read().is_empty(),
+            "nothing unregistered is read"
+        );
+        published.publish(ADDRESS, Err(DocumentFailure::Busy));
+        let busy = read_outcome(send(ADDRESS, Some(CALLBACK)));
+        assert_eq!(busy, "temporarily_unavailable", "no place to read");
+        published.publish(ADDRESS, Ok(object.into_bytes()));
+        for asked in [ADDRESS, "https://app.saffui.github.io/requests/one#part"] {
+            assert_eq!(read_outcome(send(asked, None)), "sign in", "{asked}");
+        }
+        assert_eq!(
+            published.list_read(),
+            vec![(ADDRESS.to_owned(), 0); 3],
+            "read without its fragment, by no request that holds a unit of work"
+        );
+        // Read again whole after: what changed meanwhile is believed.
+        let changes: [fn(&mut crate::clients::Client); 2] = [
+            |client| client.request_uris.clear(),
+            |client| client.jwks_uri = Some("https://keys.saffui.github.io/jwks".to_owned()),
+        ];
+        for change in changes {
+            let (held, read) = (Arc::clone(&storage), ADDRESS.to_owned());
+            published.act_before_next_read(move || held.rewrite_client("signer", change));
+            let refused = read_outcome(send(ADDRESS, Some(CALLBACK)));
+            assert_eq!(refused, "invalid_request_uri");
+            storage.rewrite_client("signer", |client| {
+                client.request_uris = vec![read.clone()];
+                client.jwks_uri = None;
+            });
+        }
+        // Counted and kept before its object is read: one too many reads nothing.
+        let refused = send(ADDRESS, Some(CALLBACK));
+        let too_many = ErrorCode::SignInRequestsTooFrequent;
+        assert!(
+            matches!(refused, Err(AuthorizationRefusal::Shown(failure)) if failure.code == too_many),
+            "the caller left too many waiting"
+        );
+        assert_eq!(published.list_read().len(), 5);
+    }
+
+    #[test]
+    fn an_object_sent_by_value_is_verified_by_a_key_its_client_publishes_read_with_no_unit_open() {
+        use std::sync::Arc;
+
+        use crate::clients::{AssertionAlgorithm, ClientAuthMethod};
+        use crate::ports::crypto::SignatureAlgorithm;
+        use crate::testkit::documents::PublishingClients;
+
+        const KEYS: &str = "https://keys.saffui.github.io/jwks";
+        let (mut app, storage, _clock, _secret) = start(false);
+        let published = Arc::new(PublishingClients::watching(Arc::clone(&storage)));
+        app.documents = published.clone();
+        let es256 = SignatureAlgorithm::Es256;
+        let key = complete(app.signer.generate_key(es256, Box::new(()))).expect("a key");
+        storage.rewrite_client("webapp", |client| {
+            client.auth_method = ClientAuthMethod::PrivateKeyJwt;
+            client.jwks_uri = Some(KEYS.to_owned());
+            client.auth_signing_alg = AssertionAlgorithm::parse("ES256");
+            client.request_object_signing_alg = client.auth_signing_alg;
+        });
+        let claims = serde_json::json!({
+            "iss": "webapp", "aud": ISSUER, "exp": app.now().unix_timestamp() + 60,
+            "response_type": "code", "redirect_uri": CALLBACK, "scope": "openid",
+            "code_challenge": challenge(), "code_challenge_method": "S256",
+        });
+        let header = serde_json::json!({ "alg": "ES256", "kid": key.key_id });
+        let input = [header, claims].map(|part| URL_SAFE_NO_PAD.encode(part.to_string()));
+        let input = input.join(".");
+        let signature = app.signer.sign(es256, &key.private_key, input.as_bytes());
+        let object = format!(
+            "{input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.expect("a signature"))
+        );
+        let send = || {
+            let parameters = AuthorizationParameters {
+                client_id: Some("webapp"),
+                request: Some(&object),
+                redirect_uri: Some(CALLBACK),
+                ..AuthorizationParameters::default()
+            };
+            complete(begin_authorization(&app, "acme", parameters, None))
+        };
+
+        published.publish(KEYS, Err(DocumentFailure::Busy));
+        assert_eq!(read_outcome(send()), "temporarily_unavailable");
+        let set = serde_json::json!({ "keys": [key.public_jwk] });
+        published.publish(KEYS, Ok(set.to_string().into_bytes()));
+        let held = Arc::clone(&storage);
+        published.act_before_next_read(move || held.disable_client("webapp"));
+        assert!(
+            matches!(send(), Err(AuthorizationRefusal::Shown(failure)) if failure.code == ErrorCode::ClientNotFound),
+            "the client is read again after its keys"
+        );
+        storage.rewrite_client("webapp", |client| client.enabled = true);
+        assert_eq!(read_outcome(send()), "sign in", "its keys kept");
+        assert_eq!(published.list_read(), vec![(KEYS.to_owned(), 0); 2]);
+    }
+
+    #[test]
     fn a_hint_a_signed_request_carries_holds_the_session_to_its_person_as_in_a_query() {
         let realm = SigningRealm::prepare();
         let silent_for_ada = serde_json::json!({ "prompt": "none", "id_token_hint": realm.of_ada });
@@ -3449,11 +3820,12 @@ mod tests {
     }
 
     #[test]
-    fn the_parameters_of_a_request_print_no_identity_token_hint() {
+    fn the_parameters_of_a_request_print_no_identity_token_hint_nor_the_address_of_an_object() {
         let parameters = AuthorizationParameters {
             client_id: Some("webapp"),
             id_token_hint: Some("eyJhbGciOiJFUzI1NiJ9.e30.c2ln"),
             claims: Some(r#"{"id_token":{"sub":{"value":"someone"}}}"#),
+            request_uri: Some("https://app.example.org/requests/T0KEN"),
             ..AuthorizationParameters::default()
         };
 
@@ -3464,6 +3836,10 @@ mod tests {
         assert!(
             !printed.contains("someone"),
             "the claims may name a person: {printed}"
+        );
+        assert!(
+            !printed.contains("T0KEN") && printed.contains("request_uri: Some"),
+            "an address may carry a token of its own: {printed}"
         );
         assert!(printed.contains("webapp"), "{printed}");
     }
@@ -4054,6 +4430,7 @@ mod tests {
             auth_method: None,
             jwks: None,
             jwks_uri: None,
+            request_uris: &[],
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -4141,6 +4518,8 @@ mod tests {
             post_logout_redirect_uris: Vec::new(),
             frontchannel_logout_uri: None,
             backchannel_logout_uri: None,
+            jwks_uri: None,
+            request_uris: Vec::new(),
             requires_consent: true,
             scopes: vec!["openid".to_owned()],
             capabilities: Vec::new(),
@@ -4305,6 +4684,7 @@ mod tests {
             auth_method: None,
             jwks: None,
             jwks_uri: None,
+            request_uris: &[],
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,

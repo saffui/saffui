@@ -26,6 +26,7 @@ use ureq::{Agent, Error};
 
 use crate::egress::{Egress, judge_link};
 use crate::link::Waits;
+use crate::lookup::Crowd;
 
 /// How long a call may take, from its name to the head of its answer: its
 /// resolution, its connection, its handshake and its answer, taken together.
@@ -33,7 +34,7 @@ pub const CALL_PATIENCE: Duration = Duration::from_secs(15);
 
 /// The longest head of an answer, and the most headers it holds.
 const MOST_HEAD_BYTES: usize = 16 * 1024;
-const MOST_HEADERS: usize = 64;
+pub(crate) const MOST_HEADERS: usize = 64;
 
 /// What is read of an answer at once: more than its head may be, so that one
 /// that is too long is told.
@@ -83,7 +84,7 @@ impl WebhookCaller for HttpsCaller {
                 &request.body,
                 waits,
                 false,
-                None,
+                &[],
             )
         })
         .await
@@ -93,21 +94,25 @@ impl WebhookCaller for HttpsCaller {
 /// Runs a call on a blocking thread, each of its waits bounded `patience`
 /// from now: a thread that is waited for is a part of it. The thread is told
 /// once nobody waits for it any more.
-pub(crate) async fn call_on_a_thread<T: Send + 'static>(
+pub(crate) async fn call_on_a_thread<T, E>(
     patience: Duration,
-    call: impl FnOnce(&Waits) -> Result<T, CallFailure> + Send + 'static,
-) -> Result<T, CallFailure> {
+    call: impl FnOnce(&Waits) -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<CallFailure> + Send + 'static,
+{
     let dropped = Arc::new(AtomicBool::new(false));
     let waiting = Waiting(Arc::clone(&dropped));
     let deadline = Instant::now() + patience;
     let called = tokio::task::spawn_blocking(move || call(&Waits { deadline, dropped })).await;
     drop(waiting);
-    called.unwrap_or(Err(CallFailure::Abandoned))
+    called.unwrap_or_else(|_| Err(CallFailure::Abandoned.into()))
 }
 
 /// Posts `headers` and `body` to where `url` leads, once it is judged, on
 /// the public network alone when `public_only` says so, its name asked as
-/// one of `crowd`, and the other end proved who it is.
+/// one of `crowds`, and the other end proved who it is.
 pub(crate) fn post_request(
     egress: &Egress,
     url: &Secret,
@@ -115,10 +120,10 @@ pub(crate) fn post_request(
     body: &[u8],
     waits: &Waits,
     public_only: bool,
-    crowd: Option<u128>,
+    crowds: &[Crowd],
 ) -> Result<WebhookAnswer, CallFailure> {
     let url = std::str::from_utf8(url.expose()).map_err(|_| CallFailure::Unreadable)?;
-    let (stream, address) = egress.open(url, waits, public_only, crowd)?;
+    let (stream, address) = egress.open(url, waits, public_only, crowds)?;
     exchange(stream, address, url, headers, body, waits).map_err(|error| judge_error(&error))
 }
 
@@ -131,6 +136,33 @@ fn exchange(
     body: &[u8],
     waits: &Waits,
 ) -> Result<WebhookAnswer, Error> {
+    let agent = make_agent(stream, address, waits);
+    let mut post = agent.post(url).header(CONNECTION, "close");
+    for (name, value) in headers {
+        post = post.header(*name, value);
+    }
+    let answer = post.send(body)?;
+    let headers = answer.headers();
+    if headers.len() > MOST_HEADERS {
+        return Err(Error::LargeResponseHeader(headers.len(), MOST_HEADERS));
+    }
+    let retry_after = headers
+        .get(RETRY_AFTER)
+        .and_then(|asked| asked.to_str().ok());
+    Ok(WebhookAnswer {
+        status: answer.status().as_u16(),
+        retry_after: retry_after.map(str::to_owned),
+    })
+}
+
+/// An agent that makes its one call over a link that is ready, and over no
+/// other: no proxy, no redirection followed, nothing said that the request
+/// does not, nothing decompressed, every wait one of `waits`.
+pub(crate) fn make_agent(
+    stream: Box<dyn SecureStream>,
+    address: SocketAddr,
+    waits: &Waits,
+) -> Agent {
     let transport = SecuredTransport {
         stream: Mutex::new(stream),
         buffers: LazyBuffers::new(INPUT_BYTES, OUTPUT_BYTES),
@@ -153,27 +185,11 @@ fn exchange(
         .accept_encoding("")
         .build();
     let ready = ReadyTransport(Mutex::new(Some(transport)));
-    let agent = Agent::with_parts(config, ready, JudgedAddress(address));
-    let mut post = agent.post(url).header(CONNECTION, "close");
-    for (name, value) in headers {
-        post = post.header(*name, value);
-    }
-    let answer = post.send(body)?;
-    let headers = answer.headers();
-    if headers.len() > MOST_HEADERS {
-        return Err(Error::LargeResponseHeader(headers.len(), MOST_HEADERS));
-    }
-    let retry_after = headers
-        .get(RETRY_AFTER)
-        .and_then(|asked| asked.to_str().ok());
-    Ok(WebhookAnswer {
-        status: answer.status().as_u16(),
-        retry_after: retry_after.map(str::to_owned),
-    })
+    Agent::with_parts(config, ready, JudgedAddress(address))
 }
 
 /// Why nothing was answered. Nothing of what was read is kept.
-fn judge_error(error: &Error) -> CallFailure {
+pub(crate) fn judge_error(error: &Error) -> CallFailure {
     match error {
         Error::Io(error) => judge_link(error),
         Error::Timeout(_) => judge_link(&io::ErrorKind::TimedOut.into()),

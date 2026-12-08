@@ -16,6 +16,7 @@ use crypto::adapters::sign::JoseSigner;
 use crypto::adapters::tls::OpensslTransport;
 use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
 use deadpool_postgres::Pool;
+use outbound::document::{HttpsDocumentReader, RefusingDocuments};
 use outbound::egress::{Egress, EgressTransports};
 use outbound::logout::HttpsLogoutCaller;
 use outbound::mail::SmtpMailer;
@@ -35,6 +36,7 @@ use saffui_core::login::fairness::HashingShares;
 use saffui_core::ports::clock::Clock;
 use saffui_core::ports::crypto::{Sealer, cut_signing_places};
 use saffui_core::ports::delivery::{LogoutCaller, Mailer, WebhookCaller};
+use saffui_core::ports::documents::ClientDocuments;
 use saffui_core::ports::storage::StorageUnavailable;
 use saffui_core::ports::transport::SecureTransport;
 use saffui_core::secret::Secret;
@@ -67,6 +69,16 @@ impl Clock for SystemClock {
 pub(crate) enum Sealing<'a> {
     UnderRootKey(&'a Secret),
     /// For a command that seals and opens nothing, run without the root key.
+    Refused,
+}
+
+/// What reads the documents clients publish.
+#[derive(Clone, Copy)]
+pub(crate) enum Reading<'a> {
+    /// Out of the deployment as its egress judges, the authorities of the
+    /// system and these vouching.
+    Egress(&'a TrustRoots),
+    /// For a command that serves no request.
     Refused,
 }
 
@@ -112,13 +124,15 @@ pub(crate) enum StartupRefusal {
     RelayRole,
 }
 
-/// Wires the product on its database, its secrets sealed as `sealing` says.
-/// No connection is opened yet.
+/// Wires the product on its database, its secrets sealed as `sealing` says
+/// and what clients publish read as `reading` says, whether the node relays
+/// or not. No connection is opened yet.
 pub(crate) fn wire_product(
     settings: Settings,
     database: &ConnectionPlan,
     pool: PoolSettings,
     sealing: Sealing<'_>,
+    reading: Reading<'_>,
     password_hashers: usize,
 ) -> Result<Wired, WiringError> {
     // Before anything draws: a library that fails its own vector draws nothing.
@@ -143,6 +157,13 @@ pub(crate) fn wire_product(
     let storage = PgStorage::new(pool.clone(), SchemaWindow::of_exactly(EMBEDDED));
     let security_keys = WebauthnSecurityKeys::for_origin(settings.public_origin.as_str());
     let security_keys_refused = describe_unserved_keys(security_keys.describe_service());
+    let documents: Arc<dyn ClientDocuments> = match reading {
+        Reading::Egress(roots) => {
+            let egress = wire_egress(&settings, wire_transport(&roots.0)?)?;
+            Arc::new(HttpsDocumentReader::new(egress))
+        }
+        Reading::Refused => Arc::new(RefusingDocuments),
+    };
     Ok(Wired {
         security_keys_refused,
         app: App {
@@ -155,10 +176,13 @@ pub(crate) fn wire_product(
             hasher: Arc::new(hasher),
             one_time_codes: Arc::new(ProviderOneTimeCodes::new(Arc::clone(&provider))),
             security_keys: Arc::new(security_keys),
+            documents,
+            published_keys: Arc::default(),
             hashing_shares: Arc::new(hashing_shares),
             decision_shares: Arc::new(DecisionShares::for_pool(connections)),
             key_shares: Arc::default(),
             registration_key_shares: Arc::default(),
+            published_key_shares: Arc::default(),
             decoy_hash: Arc::new(OnceLock::new()),
             signer: Arc::new(signer),
         },
@@ -211,12 +235,7 @@ pub(crate) fn wire_relay(
     // The authorities of the deployment vouch for its mail relay, and for what
     // it opened to webhooks: for nobody of the public network.
     let opened = wire_transport(&roots.0)?;
-    let transports = EgressTransports {
-        public: wire_transport(&[])?,
-        opened: Arc::clone(&opened),
-    };
-    let origin = settings.public_origin.clone();
-    let egress = Egress::new(settings.egress.clone(), origin, transports);
+    let egress = wire_egress(settings, Arc::clone(&opened))?;
     let logout_caller = HttpsLogoutCaller::for_lanes(&egress, &list_notice_lanes());
     Ok(Some(WiredRelay {
         outbox: Arc::new(PgRelay::new(link.clone(), RELAY_LINK_PATIENCE)),
@@ -233,6 +252,20 @@ pub(crate) fn wire_relay(
 /// other lane and from the webhooks.
 fn list_notice_lanes() -> [Lane; 4] {
     NODE_SENDERS.map(NoticeLane::places)
+}
+
+/// An egress as the deployment says where it calls, `opened` vouching for
+/// what it opened and the authorities of the system for the rest.
+fn wire_egress(
+    settings: &Settings,
+    opened: Arc<dyn SecureTransport>,
+) -> Result<Egress, WiringError> {
+    let transports = EgressTransports {
+        public: wire_transport(&[])?,
+        opened,
+    };
+    let origin = settings.public_origin.clone();
+    Ok(Egress::new(settings.egress.clone(), origin, transports))
 }
 
 /// TLS that trusts the authorities of the system, and these.
@@ -308,7 +341,7 @@ mod tests {
 
     use saffui_core::events::webhooks::turns::Lane;
 
-    use super::{Sealing, describe_unserved_keys, list_notice_lanes, wire_product};
+    use super::{Reading, Sealing, describe_unserved_keys, list_notice_lanes, wire_product};
 
     const WHO_CANNOT: &str = "a person who holds only a key cannot sign in";
 
@@ -359,6 +392,7 @@ mod tests {
             &plan,
             PoolSettings::default(),
             Sealing::Refused,
+            Reading::Refused,
             1,
         )
         .expect("a product");

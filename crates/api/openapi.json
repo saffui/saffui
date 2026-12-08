@@ -3509,6 +3509,8 @@
           "post_logout_redirect_uris",
           "frontchannel_logout_uri",
           "backchannel_logout_uri",
+          "jwks_uri",
+          "request_uris",
           "response_types",
           "consent",
           "scopes",
@@ -3564,6 +3566,13 @@
             ],
             "description": "The algorithm of its identity tokens. Null: the default of the realm."
           },
+          "jwks_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where it publishes the keys it signs with, read in place of `jwks`."
+          },
           "name": {
             "type": "string"
           },
@@ -3589,6 +3598,13 @@
               "null"
             ],
             "description": "The one algorithm its request objects are read in. Null: none is read."
+          },
+          "request_uris": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Where it publishes request objects, each read when a request names it."
           },
           "require_pkce": {
             "type": "boolean",
@@ -4105,7 +4121,7 @@
               "string",
               "null"
             ],
-            "description": "Refused: a client gives its keys inline, in `jwks`."
+            "description": "Where a client of a key publishes its keys, in place of `jwks`: an\n`https` URL this server reads, as it calls a back-channel address. The\nclient names the algorithm of its assertions and holds no capability,\nand an administrator who names it takes `egress:write`."
           },
           "name": {
             "type": [
@@ -4140,6 +4156,14 @@
               "null"
             ],
             "description": "The one algorithm its request objects are read in: HS256 for a client\nthat signs with its secret, a signature of its keys for one with keys."
+          },
+          "request_uris": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Where an application that signs its requests publishes them: one to\nten `https` URLs of 512 bytes at most, without a fragment, each read\nonly when a request names it exactly. An administrator who names them\ntakes `egress:write`.",
+            "default": []
           },
           "require_pkce": {
             "type": "boolean",

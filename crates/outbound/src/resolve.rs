@@ -112,7 +112,7 @@ impl Resolver {
     ) -> io::Result<Vec<SocketAddr>> {
         let found = self
             .lookups
-            .find(name.as_str().to_owned(), port, waits, None)?;
+            .find(name.as_str().to_owned(), port, waits, Vec::new())?;
         Ok(order_addresses(found, &self.lock_known()))
     }
 }

@@ -8,6 +8,7 @@ pub mod contract;
 pub mod crypto;
 pub mod delivery;
 pub mod digest;
+pub mod documents;
 pub mod drive;
 pub mod fixtures;
 pub mod layout;

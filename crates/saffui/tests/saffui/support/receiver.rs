@@ -1,5 +1,5 @@
-//! A receiver of webhooks on this machine, over TLS, which keeps what it is
-//! posted.
+//! A receiver of webhooks, or a client that publishes documents, on this
+//! machine, over TLS, which keeps what it is asked.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use crypto::adapters::soft_server::{SoftServer, SoftStream};
+use crypto::adapters::soft_server::{Certified, SoftAuthority, SoftServer, SoftStream, Speech};
 
 /// A request, as it was written.
 #[derive(Clone, Debug)]
@@ -58,6 +58,24 @@ pub fn start_receiver(
     (address, requests)
 }
 
+/// A server of the loopback over TLS 1.3, and the authority a node trusts it by.
+pub fn certify_loopback() -> (SoftServer, SoftAuthority) {
+    let authority = SoftAuthority::make("the authority of the deployment");
+    let own = ["127.0.0.1".parse().expect("an address")];
+    let server = authority.certify(&Certified::by_addresses(&own), Speech::Tls13);
+    (server, authority)
+}
+
+/// Answers 200 with `body`, of `media_type`.
+pub fn answer_document(stream: &mut SoftStream, media_type: &str, body: &str) {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: {media_type}\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+
 /// Answers with a status alone.
 pub fn answer_status(stream: &mut SoftStream, status: u16) {
     let answer = format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\n\r\n");
@@ -77,8 +95,12 @@ fn read_request(stream: &mut SoftStream) -> Option<TakenRequest> {
         .filter_map(|line| line.split_once(": "))
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
-    let length = headers.iter().find(|(name, _)| name == "content-length")?;
-    let mut body = vec![0; length.1.parse().ok()?];
+    // A request that says no length, as a GET, has no body.
+    let length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .map_or(Some(0), |(_, length)| length.parse().ok())?;
+    let mut body = vec![0; length];
     stream.read_exact(&mut body).ok()?;
     Some(TakenRequest {
         line,

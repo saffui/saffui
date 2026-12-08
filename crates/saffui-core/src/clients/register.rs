@@ -8,8 +8,9 @@ use super::assertion::read_key_set;
 use super::authenticate::CLIENT_SECRET_PURPOSE;
 use super::{
     AssertionAlgorithm, Client, ClientAuthMethod, KeptProof, check_backchannel_logout_uri,
-    check_client_identifier, check_frontchannel_logout_uri, check_redirect_uri, check_scope_token,
-    is_deployment_page, is_loopback_host, is_unshowable, read_redirect_host,
+    check_called_address, check_client_identifier, check_frontchannel_logout_uri,
+    check_redirect_uri, check_scope_token, is_deployment_page, is_loopback_host, is_unshowable,
+    read_redirect_host,
 };
 use crate::app::App;
 use crate::audit::EventKind;
@@ -71,8 +72,12 @@ pub struct NewClient<'a> {
     pub auth_method: Option<ClientAuthMethod>,
     /// The public keys of a client that proves itself with a key.
     pub jwks: Option<&'a Value>,
-    /// An address to fetch keys from: refused, keys are given inline.
+    /// Where it publishes the keys it signs with, in place of `jwks`: an
+    /// address this server reads, named by an administrator alone.
     pub jwks_uri: Option<&'a str>,
+    /// Where it publishes request objects: addresses this server reads,
+    /// each only when a request names it exactly.
+    pub request_uris: &'a [String],
     /// The one algorithm its assertions may be signed in.
     pub auth_signing_alg: Option<AssertionAlgorithm>,
     /// The one algorithm its request objects are read in.
@@ -92,6 +97,11 @@ pub struct NewServiceClient<'a> {
     pub scopes: &'a [String],
     pub capabilities: &'a [Capability],
 }
+
+/// The most addresses of request objects a client registers, and the
+/// longest: a request names one as it is written (RFC 9101, section 10.4.2).
+const MOST_REQUEST_URIS: usize = 10;
+const LONGEST_REQUEST_URI: usize = 512;
 
 /// Chooses how a client proves itself, from what it asked: a public client
 /// proves nothing, and a confidential one presents a secret in the Basic
@@ -165,10 +175,12 @@ fn check_request_object_signing(
             }
             let verifies_in =
                 |key: &Value| key.get("alg").and_then(Value::as_str) == Some(signed.name());
-            let kept = jwks
-                .and_then(|jwks| jwks.get("keys"))
-                .and_then(Value::as_array)
-                .is_some_and(|keys| keys.iter().any(verifies_in));
+            // Keys it publishes are judged for the algorithm as they are read.
+            let kept = wanted.jwks_uri.is_some()
+                || jwks
+                    .and_then(|jwks| jwks.get("keys"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|keys| keys.iter().any(verifies_in));
             if kept {
                 Ok(())
             } else {
@@ -177,6 +189,54 @@ fn check_request_object_signing(
         }
         _ => Err(Failure::new(ErrorCode::AuthMethodInvalid)),
     }
+}
+
+/// Checks where a client publishes what this server reads, for a client an
+/// administrator names: keys in place of `jwks`, for a client of a key that
+/// names the algorithm of its assertions and holds no capability, which
+/// whoever serves at the address would hold; request objects for a client
+/// that sends people through the authorization endpoint and names how it
+/// signs them. Each address leads where this deployment calls, as a
+/// back-channel address does, and nothing is read here.
+fn check_published_documents(
+    app: &App,
+    wanted: &NewClient<'_>,
+    method: ClientAuthMethod,
+    checker: ClientChecker,
+) -> Result<(), Failure> {
+    let administered = matches!(checker, ClientChecker::Administrator(_));
+    if let Some(uri) = wanted.jwks_uri {
+        let fits = administered
+            && method == ClientAuthMethod::PrivateKeyJwt
+            && wanted.jwks.is_none()
+            && wanted.capabilities.is_empty()
+            && matches!(wanted.auth_signing_alg, Some(AssertionAlgorithm::Signed(_)));
+        if !fits {
+            return Err(Failure::with_detail(
+                ErrorCode::ClientJwksInvalid,
+                "jwks_uri",
+            ));
+        }
+        check_called_address(uri, &app.settings, false, "jwks_uri")?;
+    }
+    if wanted.request_uris.is_empty() {
+        return Ok(());
+    }
+    let refused = || Failure::with_detail(ErrorCode::ClientMetadataInvalid, "request_uris");
+    let fits = administered
+        && !wanted.redirect_uris.is_empty()
+        && wanted.request_object_signing_alg.is_some()
+        && wanted.request_uris.len() <= MOST_REQUEST_URIS;
+    if !fits {
+        return Err(refused());
+    }
+    for uri in wanted.request_uris {
+        if uri.len() > LONGEST_REQUEST_URI {
+            return Err(refused());
+        }
+        check_called_address(uri, &app.settings, false, "request_uris")?;
+    }
+    Ok(())
 }
 
 /// The key set a client is kept with: given inline, by a client that proves
@@ -405,13 +465,8 @@ pub async fn check_new_client<'a>(
     if !wanted.redirect_uris.is_empty() && !wanted.capabilities.is_empty() {
         return Err(Failure::new(ErrorCode::RequestInvalid));
     }
-    // An address of keys is to be read from outside, away from any unit of
-    // work, by the one path that reaches outside: none reads it yet. Keys
-    // read there pass `Signer::check_client_keys` before they serve.
-    if wanted.jwks_uri.is_some() {
-        return Err(Failure::new(ErrorCode::ClientJwksInvalid));
-    }
     let method = choose_auth_method(&wanted)?;
+    check_published_documents(app, &wanted, method, checker)?;
     // A client that proves nothing, or whatever listens on this machine,
     // holds a code that only its verifier binds to the request (RFC 9700,
     // section 2.1.1; RFC 8252, section 8.1).
@@ -435,7 +490,13 @@ pub async fn check_new_client<'a>(
         check_backchannel_logout_uri(uri, &app.settings, public_only)?;
     }
     check_assertion_algorithm(app, method, wanted.auth_signing_alg)?;
-    let jwks = keep_client_keys(app, checker, method, wanted.jwks, wanted.auth_signing_alg).await?;
+    // Keys published are read, and checked, as they serve.
+    let jwks = match wanted.jwks_uri {
+        Some(_) => None,
+        None => {
+            keep_client_keys(app, checker, method, wanted.jwks, wanted.auth_signing_alg).await?
+        }
+    };
     check_request_object_signing(app, &wanted, method, jwks.as_ref(), checker)?;
     Ok(CheckedClient {
         wanted,
@@ -572,6 +633,8 @@ pub(crate) async fn insert_checked_client(
         post_logout_redirect_uris: wanted.post_logout_redirect_uris.to_vec(),
         frontchannel_logout_uri: wanted.frontchannel_logout_uri.map(str::to_owned),
         backchannel_logout_uri: wanted.backchannel_logout_uri.map(str::to_owned),
+        jwks_uri: wanted.jwks_uri.map(str::to_owned),
+        request_uris: wanted.request_uris.to_vec(),
         requires_consent: wanted.requires_consent,
         scopes: wanted.scopes.to_vec(),
         capabilities: wanted.capabilities.to_vec(),
@@ -610,11 +673,7 @@ pub(crate) async fn insert_checked_client(
     if let Some(algorithm) = client.id_token_signed_response_alg {
         created["id_token_signed_response_alg"] = json!(algorithm.name());
     }
-    // Where this server will post, by its host, as the chain keeps every
-    // destination.
-    if let Some(host) = describe_backchannel_host(&client) {
-        created["backchannel_logout_host"] = json!(host);
-    }
+    describe_called_hosts(&client, &mut created);
     if let Some(algorithm) = client.request_object_signing_alg {
         created["request_object_signing_alg"] = json!(algorithm.name());
         created["require_signed_request_object"] = json!(client.require_signed_request_object);
@@ -633,6 +692,26 @@ pub(crate) async fn insert_checked_client(
         created["require_pkce"] = json!(false);
     }
     Ok((client, secret, created))
+}
+
+/// Says where this server calls a client, by host alone, as the chain keeps
+/// every destination: where it posts, and where it reads.
+fn describe_called_hosts(client: &Client, created: &mut Value) {
+    if let Some(host) = describe_backchannel_host(client) {
+        created["backchannel_logout_host"] = json!(host);
+    }
+    let describe = |uri: &str| Destination::parse(uri).map(|destination| destination.describe());
+    if let Some(host) = client.jwks_uri.as_deref().and_then(describe) {
+        created["jwks_uri_host"] = json!(host);
+    }
+    if !client.request_uris.is_empty() {
+        let hosts: Vec<String> = client
+            .request_uris
+            .iter()
+            .filter_map(|uri| describe(uri))
+            .collect();
+        created["request_uri_hosts"] = json!(hosts);
+    }
 }
 
 /// The host a client is posted its logout tokens on, with its port when it is
@@ -726,6 +805,7 @@ pub async fn register_service_client(
             auth_method: None,
             jwks: None,
             jwks_uri: None,
+            request_uris: &[],
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -862,6 +942,7 @@ mod tests {
                 auth_method: None,
                 jwks: None,
                 jwks_uri: None,
+                request_uris: &[],
                 auth_signing_alg: None,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -912,6 +993,7 @@ mod tests {
                     auth_method: None,
                     jwks: None,
                     jwks_uri: None,
+                    request_uris: &[],
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1017,6 +1099,7 @@ mod tests {
                     auth_method: None,
                     jwks: None,
                     jwks_uri: None,
+                    request_uris: &[],
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1068,6 +1151,7 @@ mod tests {
                 auth_method: None,
                 jwks: None,
                 jwks_uri: None,
+                request_uris: &[],
                 auth_signing_alg: None,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -1162,6 +1246,7 @@ mod tests {
                     auth_method: None,
                     jwks: None,
                     jwks_uri: None,
+                    request_uris: &[],
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1220,6 +1305,7 @@ mod tests {
                     auth_method: None,
                     jwks: None,
                     jwks_uri: None,
+                    request_uris: &[],
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1293,6 +1379,7 @@ mod tests {
                     auth_method: None,
                     jwks: None,
                     jwks_uri: None,
+                    request_uris: &[],
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1357,6 +1444,7 @@ mod tests {
                     auth_method: None,
                     jwks: None,
                     jwks_uri: None,
+                    request_uris: &[],
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1422,6 +1510,7 @@ mod tests {
                 auth_method: proof.method,
                 jwks: proof.jwks,
                 jwks_uri: proof.jwks_uri,
+                request_uris: &[],
                 auth_signing_alg: proof.signing,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -1752,6 +1841,7 @@ mod tests {
                     auth_method: Some(method),
                     jwks: None,
                     jwks_uri: None,
+                    request_uris: &[],
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1814,6 +1904,7 @@ mod tests {
                 auth_method: Some(wanted.method),
                 jwks: wanted.jwks,
                 jwks_uri: None,
+                request_uris: &[],
                 auth_signing_alg: None,
                 request_object_signing_alg: wanted.algorithm,
                 require_signed_request_object: wanted.required,

@@ -69,9 +69,9 @@ pub async fn find_client(app: &App, scope: RealmScope, client_id: &str) -> Resul
 /// Returns [`ErrorCode::CapabilityMissing`] when the caller would grant a
 /// capability it does not hold itself, or a scope that makes tokens say what
 /// it may not read: nobody hands out more than they have. So too when it
-/// names a back-channel logout address and may not send out of the
-/// deployment: the node would post there. Otherwise as [`check_new_client`]
-/// and [`register_client`].
+/// names an address of the client this server calls, to post a logout token
+/// or to read keys or requests, and may not send out of the deployment.
+/// Otherwise as [`check_new_client`] and [`register_client`].
 pub async fn create_client(
     app: &App,
     caller: &AdminCaller,
@@ -80,7 +80,10 @@ pub async fn create_client(
     let held = &caller.client.capabilities;
     check_capabilities_held(held, wanted.capabilities)?;
     check_scope_capabilities(wanted.scopes, held)?;
-    if wanted.backchannel_logout_uri.is_some() {
+    let calls_out = wanted.backchannel_logout_uri.is_some()
+        || wanted.jwks_uri.is_some()
+        || !wanted.request_uris.is_empty();
+    if calls_out {
         check_capabilities_held(held, &[Capability::EgressWrite])?;
     }
     let wanted = NewClient {
@@ -218,7 +221,9 @@ pub async fn change_client_auth_method(
 ///
 /// Returns [`ErrorCode::RealmNotFound`], [`ErrorCode::ClientNotFound`],
 /// [`ErrorCode::RequestInvalid`] for an application, which acts in the name
-/// of people and holds no capability, or the storage failure.
+/// of people and holds no capability, and for a client that publishes its
+/// keys, whose capabilities whoever serves at their address would hold; or
+/// the storage failure.
 pub async fn grant_capabilities_as_operator(
     app: &App,
     realm: &str,
@@ -236,7 +241,7 @@ pub async fn grant_capabilities_as_operator(
         return Err(not_found());
     }
     let mut client = work.read_client(client_id).await?.ok_or_else(not_found)?;
-    if client.allows_authorization_code {
+    if client.allows_authorization_code || client.jwks_uri.is_some() {
         return Err(Failure::new(ErrorCode::RequestInvalid));
     }
     let added: Vec<Capability> = Capability::ALL
@@ -390,6 +395,7 @@ mod tests {
             auth_method: None,
             jwks: None,
             jwks_uri: None,
+            request_uris: &[],
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -501,6 +507,60 @@ mod tests {
             .capabilities;
         assert!(held.is_empty(), "{held:?}");
         assert!(read_grants(&storage, scope).is_empty());
+    }
+
+    #[test]
+    fn the_operator_gives_a_client_that_publishes_its_keys_nothing() {
+        use crate::clients::AssertionAlgorithm;
+        use crate::testkit::fixtures::check_and_register_client;
+
+        let (app, storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+        let wanted = NewClient {
+            client_id: "published",
+            name: "Published",
+            scopes: &[],
+            capabilities: &[],
+            redirect_uris: &[],
+            post_logout_redirect_uris: &[],
+            frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
+            response_types: &[],
+            public: false,
+            requires_consent: false,
+            id_token_signed_response_alg: None,
+            auth_method: Some(ClientAuthMethod::PrivateKeyJwt),
+            jwks: None,
+            jwks_uri: Some("https://keys.saffui.github.io/jwks"),
+            request_uris: &[],
+            auth_signing_alg: AssertionAlgorithm::parse("ES256"),
+            request_object_signing_alg: None,
+            require_signed_request_object: false,
+            require_pkce: true,
+            created_by: None,
+        };
+        complete(check_and_register_client(&app, work.as_mut(), wanted)).expect("a client");
+        complete(work.commit()).expect("a commit");
+
+        let refused = complete(grant_capabilities_as_operator(
+            &app,
+            "acme",
+            "published",
+            &[Capability::ClientRead],
+        ))
+        .map(|_| ())
+        .map_err(|failure| failure.code);
+
+        assert_eq!(refused, Err(ErrorCode::RequestInvalid));
+        assert!(read_grants(&storage, scope).is_empty());
+        let created = storage.read_audit_envelopes(scope.realm());
+        let said = &created.last().expect("its creation")["payload"];
+        assert_eq!(said["jwks_uri_host"], "keys.saffui.github.io", "{said}");
+        assert!(
+            !said.to_string().contains("/jwks"),
+            "its host alone: {said}"
+        );
     }
 
     #[test]
@@ -796,6 +856,7 @@ mod tests {
                     auth_method: Some(ClientAuthMethod::PrivateKeyJwt),
                     jwks: Some(&jwks),
                     jwks_uri: None,
+                    request_uris: &[],
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -940,6 +1001,7 @@ mod tests {
             auth_method: Some(ClientAuthMethod::PrivateKeyJwt),
             jwks: Some(jwks),
             jwks_uri: None,
+            request_uris: &[],
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,

@@ -82,6 +82,8 @@ const CLIENT: &[Column] = &[
     clients::FRONTCHANNEL_LOGOUT_URI,
     clients::REQUIRE_PKCE,
     clients::BACKCHANNEL_LOGOUT_URI,
+    clients::JWKS_URI,
+    clients::REQUEST_URIS,
 ];
 
 /// Constant SQL: the columns of [`CLIENT`], in its order, and the row stays
@@ -92,7 +94,7 @@ const READ_CLIENT_FOR_UPDATE: &str = "
         post_logout_redirect_uris, requires_consent, id_token_signed_response_alg, auth_method,
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
-        backchannel_logout_uri
+        backchannel_logout_uri, jwks_uri, request_uris
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR NO KEY UPDATE";
@@ -106,7 +108,7 @@ const READ_CLIENT_FOR_SHARE: &str = "
         post_logout_redirect_uris, requires_consent, id_token_signed_response_alg, auth_method,
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
-        backchannel_logout_uri
+        backchannel_logout_uri, jwks_uri, request_uris
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR SHARE";
@@ -138,6 +140,8 @@ const CLIENT_WITH_PROOF: &[Column] = &[
     clients::FRONTCHANNEL_LOGOUT_URI,
     clients::REQUIRE_PKCE,
     clients::BACKCHANNEL_LOGOUT_URI,
+    clients::JWKS_URI,
+    clients::REQUEST_URIS,
     clients::SECRET_DIGEST,
     clients::SEALED_SECRET,
     clients::JWKS,
@@ -170,6 +174,8 @@ fn read_client_row(row: &Row) -> Result<Client, StorageError> {
         post_logout_redirect_uris: row.get(10),
         frontchannel_logout_uri: row.get(19),
         backchannel_logout_uri: row.get(21),
+        jwks_uri: row.get(22),
+        request_uris: row.get(23),
         requires_consent: row.get(11),
         scopes: row.get(4),
         capabilities: capabilities
@@ -274,6 +280,8 @@ impl ClientStore for PgUnitOfWork {
                     clients::BACKCHANNEL_LOGOUT_URI,
                     &client.backchannel_logout_uri,
                 ),
+                col(clients::JWKS_URI, &client.jwks_uri),
+                col(clients::REQUEST_URIS, &client.request_uris),
                 col(clients::REQUIRES_CONSENT, &client.requires_consent),
                 col(clients::SELF_REGISTERED, &client.self_registered),
                 col(clients::SCOPES, &client.scopes),
@@ -506,8 +514,9 @@ mod tests {
         let ordered = order_clients(ListWindow { first: 0, max: 10 }, ClientOrder::default());
         let page = select_client_page(&ordered);
 
+        let read: Vec<&str> = page.sql.split([' ', ',']).collect();
         for proof in ["secret_digest", "sealed_secret", "jwks"] {
-            assert!(!page.sql.contains(proof), "{proof} in {}", page.sql);
+            assert!(!read.contains(&proof), "{proof} in {}", page.sql);
         }
         assert!(page.sql.contains("auth_method"), "{}", page.sql);
     }

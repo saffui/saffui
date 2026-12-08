@@ -3,6 +3,7 @@
 //! the one crate that sees the store and the cryptography together.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crypto::adapters::digest::ProviderDigester;
 use crypto::adapters::open_provider;
@@ -18,6 +19,7 @@ use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
 use saffui_core::login::fairness::HashingShares;
+use saffui_core::ports::storage::Storage;
 use saffui_core::secret::Secret;
 use saffui_core::settings::{PublicOrigin, Settings};
 use saffui_core::tenancy::RealmScope;
@@ -49,13 +51,28 @@ pub fn wire_app(database: &TestDatabase, root_key: &Secret) -> App {
         hasher: Arc::new(hasher),
         one_time_codes: Arc::new(ProviderOneTimeCodes::new(Arc::clone(&provider))),
         security_keys: Arc::new(WebauthnSecurityKeys::for_origin("https://id.example.test")),
+        documents: Arc::new(saffui_core::testkit::documents::PublishingClients::default()),
+        published_keys: Arc::default(),
         hashing_shares: Arc::new(hashing_shares),
         decision_shares: Arc::default(),
         key_shares: Arc::default(),
         registration_key_shares: Arc::default(),
+        published_key_shares: Arc::default(),
         signer: Arc::new(JoseSigner::new(provider)),
         decoy_hash: Arc::new(std::sync::OnceLock::new()),
     }
+}
+
+/// Storage on `database` of one connection, waited for a second at most: a
+/// request that held it would leave every other none.
+pub fn store_on_one_connection(database: &TestDatabase) -> Arc<dyn Storage> {
+    let settings = PoolSettings {
+        max_size: 1,
+        wait_timeout: Duration::from_secs(1),
+        ..PoolSettings::default()
+    };
+    let pool = build_pool(&database.plan(APP_ROLE), settings).expect("a pool");
+    Arc::new(PgStorage::new(pool, SchemaWindow::of_exactly(EMBEDDED)))
 }
 
 /// The product on a migrated database of its own.

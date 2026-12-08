@@ -1,8 +1,11 @@
 //! Journeys through the real binary: clients prove themselves with
 //! assertions signed by their secret or by their key, once each, their keys
-//! are read at registration as a verification reads them, and an
-//! administrator turns a secret over.
+//! are read at registration as a verification reads them, or at the address
+//! an administrator registered, and an administrator turns a secret over.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -19,7 +22,12 @@ use saffui_core::ports::crypto::{Digester, GeneratedSigningKey, SignatureAlgorit
 use saffui_core::secret::Secret;
 use serde_json::{Value, json};
 
+use crate::support::http::read_header;
 use crate::support::jws::write_input;
+use crate::support::mail::PrivateFile;
+use crate::support::receiver::{
+    TakenRequest, answer_document, answer_status, certify_loopback, start_receiver,
+};
 use crate::support::{self, database, http, node, read_json};
 
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
@@ -275,7 +283,7 @@ fn clients_prove_themselves_with_assertions_signed_by_their_secret_or_their_key_
         ),
         (
             json!({ "jwks_uri": "https://keys.example.org/jwks" }),
-            "an address of keys",
+            "an address of keys that names no algorithm",
         ),
     ] {
         let mut wanted = wanted;
@@ -321,4 +329,163 @@ fn clients_prove_themselves_with_assertions_signed_by_their_secret_or_their_key_
         401,
         "the old secret proves nothing"
     );
+}
+
+/// A client of the loopback that publishes documents by path, each with its
+/// type, behind an authority the node trusts, and tells each path asked.
+struct Publisher {
+    address: SocketAddr,
+    requests: mpsc::Receiver<TakenRequest>,
+    roots: PrivateFile,
+}
+
+impl Publisher {
+    fn start(published: HashMap<&'static str, (&'static str, String)>) -> Self {
+        let (server, authority) = certify_loopback();
+        let (address, requests) = start_receiver(server, move |request, stream| {
+            let path = request.line.split(' ').nth(1).unwrap_or_default();
+            match published.get(path) {
+                Some((media_type, body)) => answer_document(stream, media_type, body),
+                None => answer_status(stream, 404),
+            }
+        });
+        let roots = PrivateFile::write(&authority.write_pem());
+        Self {
+            address,
+            requests,
+            roots,
+        }
+    }
+
+    fn write_url(&self, path: &str) -> String {
+        format!("https://{}{path}", self.address)
+    }
+
+    /// The lines of the requests it was sent, in their order: each is kept
+    /// before it is answered, so before the node answers its own caller.
+    fn take_asked(&self) -> Vec<String> {
+        self.requests
+            .try_iter()
+            .map(|request| request.line)
+            .collect()
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one journey, read from top to bottom"
+)]
+fn a_client_is_read_at_the_addresses_an_administrator_registered_once_for_many_uses() {
+    let database = database::create_database(EMBEDDED);
+    let secret = bootstrap_with_administrator(&database);
+    let signer = JoseSigner::new(open_provider().expect("a provider"));
+    let key = make_key(&signer, SignatureAlgorithm::Es256);
+    let mut claims = write_claims("referenced", "unused", ISSUER);
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    for (name, value) in [
+        ("client_id", "referenced"),
+        ("response_type", "code"),
+        ("redirect_uri", "https://app.example.test/callback"),
+        ("scope", "openid"),
+        ("nonce", "signed-nonce"),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+    ] {
+        claims[name] = json!(value);
+    }
+    for name in ["sub", "jti"] {
+        claims.as_object_mut().expect("claims").remove(name);
+    }
+    let keys = json!({ "keys": [key.public_jwk] }).to_string();
+    let request = sign_with_key(&signer, &key, &claims);
+    let publisher = Publisher::start(HashMap::from([
+        ("/jwks", ("application/json", keys)),
+        ("/requests/one", ("application/jwt", request)),
+    ]));
+    // A node that relays nothing reads all the same.
+    let mut command = support::saffui_command();
+    command
+        .env("SAFFUI_EGRESS_PERMIT", "127.0.0.1/32")
+        .env("SAFFUI_TRUST_ROOTS", publisher.roots.refer());
+    let node = node::Node::start(command, &database);
+    let bearer = start_administering(&node, &secret);
+
+    // Keys read at their address once, and for every assertion after.
+    let jwks_uri = publisher.write_url("/jwks");
+    let created = call(
+        &node,
+        &bearer,
+        CLIENTS,
+        &json!({
+            "client_id": "published",
+            "scopes": ["reports:read"],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "token_endpoint_auth_signing_alg": "ES256",
+            "jwks_uri": jwks_uri,
+        })
+        .to_string(),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    assert_eq!(read_json(&created.body)["client"]["jwks_uri"], jwks_uri);
+    for jti in ["p-1", "p-2"] {
+        let assertion = sign_with_key(&signer, &key, &write_claims("published", jti, ISSUER));
+        let answered = present(&node, &assertion);
+        assert_eq!(answered.status, 200, "{jti}: {}", answered.body);
+    }
+    assert_eq!(publisher.take_asked(), ["GET /jwks HTTP/1.1"], "read once");
+
+    // A request read at an address the client registered, its keys too.
+    let request_uri = publisher.write_url("/requests/one");
+    let created = call(
+        &node,
+        &bearer,
+        CLIENTS,
+        &json!({
+            "client_id": "referenced",
+            "scopes": ["openid"],
+            "redirect_uris": ["https://app.example.test/callback"],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "token_endpoint_auth_signing_alg": "ES256",
+            "jwks_uri": jwks_uri,
+            "request_object_signing_alg": "ES256",
+            "request_uris": [request_uri],
+        })
+        .to_string(),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    assert_eq!(
+        read_json(&created.body)["client"]["request_uris"],
+        json!([request_uri])
+    );
+    let escape = |text: &str| text.replace(':', "%3A").replace('/', "%2F");
+    let asking = format!(
+        "/realms/acme/oauth2/authorize?client_id=referenced&request_uri={}",
+        escape(&request_uri)
+    );
+    let answered = http::get(node.data, &asking).expect("an answer");
+    assert_eq!(answered.status, 303, "{}", answered.body);
+    let location = read_header(&answered, "location").expect("a location");
+    assert!(
+        location.contains("/login"),
+        "a sign-in is asked: {location}"
+    );
+    let asked = ["GET /requests/one HTTP/1.1", "GET /jwks HTTP/1.1"];
+    assert_eq!(publisher.take_asked(), asked);
+
+    // An address the client did not register is never read.
+    let unregistered = format!(
+        "/realms/acme/oauth2/authorize?client_id=referenced&request_uri={}\
+         &redirect_uri={}&state=query-state",
+        escape(&publisher.write_url("/requests/two")),
+        escape("https://app.example.test/callback")
+    );
+    let answered = http::get(node.data, &unregistered).expect("an answer");
+    assert_eq!(answered.status, 303, "{}", answered.body);
+    let location = read_header(&answered, "location").expect("a location");
+    assert!(
+        location.starts_with("https://app.example.test/callback?error=invalid_request_uri"),
+        "{location}"
+    );
+    assert_eq!(publisher.take_asked(), Vec::<String>::new());
 }

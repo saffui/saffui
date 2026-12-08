@@ -27,7 +27,7 @@ use crate::config::database::{
 use crate::config::hashing::PASSWORD_HASHERS;
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
 use crate::telemetry;
-use crate::wiring::{Sealing, StartupRefusal, WiringError, wire_product};
+use crate::wiring::{Reading, Sealing, StartupRefusal, WiringError, wire_product};
 
 #[derive(Args)]
 pub(crate) struct BootstrapOptions {
@@ -122,6 +122,7 @@ fn provision_from_options(options: &BootstrapOptions) -> Result<String, Bootstra
         &database,
         one_connection,
         Sealing::UnderRootKey(&root_key),
+        Reading::Refused,
         PASSWORD_HASHERS.default,
     )?;
 

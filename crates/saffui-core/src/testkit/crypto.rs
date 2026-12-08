@@ -109,8 +109,8 @@ pub struct WeakSigner {
     generated: AtomicU64,
     /// An algorithm it does not sign in, as a build that refuses one.
     refused: Option<SignatureAlgorithm>,
-    /// How many turns it refuses before it signs: every place to sign is
-    /// taken, past any patience.
+    /// How many turns it refuses before it signs, and checks of published
+    /// keys before it checks: every place is taken, past any patience.
     busy_for: AtomicU32,
     /// Each turn it was asked to sign in, in the order asked.
     turns: Mutex<Vec<SigningTurn>>,
@@ -127,15 +127,15 @@ impl WeakSigner {
         }
     }
 
-    /// A signer whose places to sign sets of tokens never come: it signs
-    /// tokens on the thread of the request, never on a place.
+    /// A signer whose places to sign sets of tokens, or to check published
+    /// keys, never come: it signs tokens on the thread of the request.
     #[must_use]
     pub fn busy() -> Self {
         Self::busy_for(u32::MAX)
     }
 
     /// A signer that refuses the first `turns` turns it is asked to sign in,
-    /// as [`WeakSigner::busy`] does, then signs.
+    /// or checks of published keys, as [`WeakSigner::busy`] does, then works.
     #[must_use]
     pub fn busy_for(turns: u32) -> Self {
         Self {
@@ -150,6 +150,13 @@ impl WeakSigner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn refuse_as_busy(&self) -> bool {
+        let refusing = |left: u32| left.checked_sub(1);
+        self.busy_for
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, refusing)
+            .is_ok()
     }
 
     fn admit(&self, algorithm: SignatureAlgorithm) -> Result<(), CryptoFailure> {
@@ -228,12 +235,7 @@ impl Signer for WeakSigner {
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
         turns.push(turn);
         drop(turns);
-        let refusing = |left: u32| left.checked_sub(1);
-        if self
-            .busy_for
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, refusing)
-            .is_ok()
-        {
+        if self.refuse_as_busy() {
             return Err(KeyMakingFailure::Busy);
         }
         let signed = sets.iter().map(|set| {
@@ -249,9 +251,12 @@ impl Signer for WeakSigner {
     async fn check_client_keys(
         &self,
         keys: Vec<(SignatureAlgorithm, Value)>,
-        _lane: KeyCheckLane,
+        lane: KeyCheckLane,
         _guard: KeyMakingGuard,
     ) -> Result<bool, KeyMakingFailure> {
+        if lane == KeyCheckLane::Published && self.refuse_as_busy() {
+            return Err(KeyMakingFailure::Busy);
+        }
         Ok(keys
             .iter()
             .all(|(algorithm, key)| self.signs_in(*algorithm) && key["x"].is_string()))

@@ -237,6 +237,9 @@ pub enum KeyCheckLane {
     /// On a lane of its own, which takes no key maker: for a client that
     /// registers itself, which nobody proved.
     Registration,
+    /// On another lane of its own: for the keys a client publishes, read
+    /// again as they change, which hold up neither of the others.
+    Published,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

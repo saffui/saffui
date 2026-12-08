@@ -83,6 +83,8 @@ async fn an_application_with_a_capability_a_service_without_a_secret_and_a_flow_
         post_logout_redirect_uris: vec!["https://app.example.org/goodbye".to_owned()],
         frontchannel_logout_uri: None,
         backchannel_logout_uri: None,
+        jwks_uri: None,
+        request_uris: Vec::new(),
         requires_consent: true,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),
@@ -184,6 +186,8 @@ async fn a_service_is_given_no_address_to_be_loaded_or_posted_at_whatever_writes
         post_logout_redirect_uris: Vec::new(),
         frontchannel_logout_uri: None,
         backchannel_logout_uri: None,
+        jwks_uri: None,
+        request_uris: Vec::new(),
         requires_consent: false,
         scopes: vec!["invoices:read".to_owned()],
         capabilities: Vec::new(),
@@ -248,6 +252,8 @@ async fn a_client_is_handed_back_six_known_types_at_most_whatever_writes_it() {
         post_logout_redirect_uris: Vec::new(),
         frontchannel_logout_uri: None,
         backchannel_logout_uri: None,
+        jwks_uri: None,
+        request_uris: Vec::new(),
         requires_consent: false,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),
@@ -369,6 +375,8 @@ async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_
         post_logout_redirect_uris: Vec::new(),
         frontchannel_logout_uri: None,
         backchannel_logout_uri: None,
+        jwks_uri: None,
+        request_uris: Vec::new(),
         requires_consent: false,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),
@@ -454,4 +462,187 @@ async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_
         Some(&SqlState::INSUFFICIENT_PRIVILEGE),
         "the serving role changes no setting of a verifier: {changed}"
     );
+}
+
+/// Writes a copy of the row `id`, `changes` set on it, as the owner of the
+/// schema under `scope`, and rolls it back. Returns the rule that refused
+/// it, or nothing when the table took it.
+async fn insert_copy_as_owner(
+    database: &TestDatabase,
+    scope: RealmScope,
+    id: Uuid,
+    changes: &str,
+) -> Option<String> {
+    let mut owner = database
+        .plan("saffui_owner")
+        .connect_directly()
+        .await
+        .expect("a connection");
+    let writing = owner.transaction().await.expect("a transaction");
+    writing
+        .batch_execute(&format!(
+            "SELECT set_config('saffui.tenant', '{}', true), set_config('saffui.realm', '{}', true);
+             CREATE TEMPORARY TABLE copied ON COMMIT DROP AS
+                 SELECT * FROM clients WHERE client_row_id = '{id}';
+             UPDATE copied SET client_row_id = gen_random_uuid(), client_id = 'copied', {changes}",
+            scope.tenant().as_uuid(),
+            scope.realm().as_uuid()
+        ))
+        .await
+        .expect("a copy");
+    let inserted = writing
+        .execute("INSERT INTO clients SELECT * FROM copied", &[])
+        .await;
+    writing.rollback().await.expect("a rollback");
+    match inserted {
+        Ok(rows) => {
+            assert_eq!(rows, 1, "{changes}");
+            None
+        }
+        Err(refused) => {
+            assert_eq!(
+                refused.code(),
+                Some(&SqlState::CHECK_VIOLATION),
+                "{changes}: {refused}"
+            );
+            refused
+                .as_db_error()
+                .and_then(|refused| refused.constraint())
+                .map(str::to_owned)
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one table, read from top to bottom")]
+async fn a_client_reads_its_keys_one_way_and_its_requests_at_ten_bounded_addresses_whatever_writes_it()
+ {
+    use saffui_core::clients::AssertionAlgorithm;
+    use saffui_core::testkit::fixtures::{Application, register_application};
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scope = create_realm(&app, "acme").await;
+    let portal = Application {
+        client_id: "portal",
+        redirect_uri: "https://app.example.org/callback",
+        post_logout_redirect_uri: None,
+        public: true,
+        requires_consent: false,
+    };
+    register_application(&app, scope, portal).await;
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let made = work
+        .read_client("portal")
+        .await
+        .expect("a read")
+        .expect("portal");
+    let signed = AssertionAlgorithm::parse("ES256");
+    let application = Client {
+        id: mint_id(&app).expect("an identifier"),
+        client_id: "keyed".to_owned(),
+        auth_method: ClientAuthMethod::PrivateKeyJwt,
+        auth_signing_alg: signed,
+        request_object_signing_alg: signed,
+        ..made.clone()
+    };
+    let service = Client {
+        id: mint_id(&app).expect("an identifier"),
+        client_id: "service".to_owned(),
+        allows_client_credentials: true,
+        allows_authorization_code: false,
+        redirect_uris: Vec::new(),
+        request_object_signing_alg: None,
+        ..application.clone()
+    };
+    let basic = Client {
+        id: mint_id(&app).expect("an identifier"),
+        client_id: "basic".to_owned(),
+        auth_method: ClientAuthMethod::ClientSecretBasic,
+        auth_signing_alg: None,
+        ..service.clone()
+    };
+    let keys = serde_json::json!({ "keys": [
+        { "kty": "EC", "crv": "P-256", "x": "x", "y": "y", "alg": "ES256" },
+    ] });
+    let proof = |digest: Option<Vec<u8>>, jwks: Option<serde_json::Value>| KeptProof {
+        secret_digest: digest,
+        sealed_secret: None,
+        jwks,
+    };
+    for (client, kept) in [
+        (&application, proof(None, Some(keys.clone()))),
+        (&service, proof(None, Some(keys.clone()))),
+        (&basic, proof(Some(vec![7; 32]), None)),
+    ] {
+        work.insert_client(client, &kept).await.expect("a client");
+    }
+    work.commit().await.expect("a commit");
+
+    // What the contract of the clients holds already is not asked again.
+    let published = "jwks = NULL, jwks_uri = 'https://keys.example.org/jwks'";
+    let sealed = "secret_digest = NULL, sealed_secret = '\\x00'";
+    let unsigned = "auth_signing_alg = NULL, request_object_signing_alg = NULL";
+    let uris = |written: &str| format!("request_uris = {written}");
+    for (id, changes, refused_by) in [
+        (application.id, published.to_owned(), None),
+        (service.id, published.to_owned(), None),
+        (
+            basic.id,
+            "jwks_uri = 'https://keys.example.org/jwks'".to_owned(),
+            Some("clients_proof_fits_method"),
+        ),
+        (
+            basic.id,
+            format!("{published}, auth_method = 'client_secret_jwt', {sealed}"),
+            Some("clients_proof_fits_method"),
+        ),
+        (
+            application.id,
+            format!("{published}, auth_method = 'none', {unsigned}"),
+            Some("clients_proof_fits_method"),
+        ),
+        (
+            application.id,
+            format!("{published}, self_registered = true, request_object_signing_alg = NULL"),
+            Some("clients_jwks_uri_bounded"),
+        ),
+        (
+            application.id,
+            uris("array_fill('https://app.example.org/r'::text, ARRAY[10])"),
+            None,
+        ),
+        (
+            application.id,
+            uris("ARRAY['https://app.example.org/' || repeat('r', 488)]"),
+            None,
+        ),
+        (
+            application.id,
+            uris("'{https://app.example.org/a,NULL}'"),
+            Some("clients_request_uris_bounded"),
+        ),
+        (
+            application.id,
+            uris("'{\"https://app.example.org/a b\"}'"),
+            Some("clients_request_uris_bounded"),
+        ),
+        (
+            application.id,
+            uris("'{{https://app.example.org/a},{https://app.example.org/b}}'"),
+            Some("clients_request_uris_bounded"),
+        ),
+        (
+            service.id,
+            uris("'{https://app.example.org/r}', request_object_signing_alg = 'ES256'"),
+            Some("clients_request_uris_signed"),
+        ),
+    ] {
+        assert_eq!(
+            insert_copy_as_owner(&database, scope, id, &changes)
+                .await
+                .as_deref(),
+            refused_by,
+            "{changes}"
+        );
+    }
 }

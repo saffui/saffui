@@ -7,6 +7,7 @@ use super::assertion::{
     ASSERTION_TYPE, CLOCK_SKEW, check_assertion_claims, choose_client_key,
     fits_registered_algorithm, read_assertion,
 };
+use super::published::prove_with_published_key;
 use super::{AssertionAlgorithm, Client, ClientAuthMethod, KeptProof, check_client_identifier};
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
@@ -207,13 +208,17 @@ pub(crate) async fn verify_client_signature(
 /// names itself. For a secret or nothing, that unit is the one the client
 /// was read in. An assertion is spent in that unit, which commits before
 /// the client is returned with a fresh one: whatever the request does next,
-/// the same assertion never serves again. A request never holds two units.
+/// the same assertion never serves again. A request never holds two units,
+/// and none while the keys its client publishes are read: the client is then
+/// read again, once, in a new one.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorCode::ClientAuthenticationFailed`] for a client that does
 /// not exist, that is disabled, whose proof is wrong or of another method,
-/// or whose assertion was seen before: all answer alike. Returns
+/// whose published keys hold none that signed, or whose assertion was seen
+/// before: all answer alike. Returns [`ErrorCode::ClientDocumentsBusy`]
+/// while another request reads its published keys, or the node is too busy to,
 /// [`ErrorCode::CryptoUnavailable`] when its sealed secret cannot be opened,
 /// or the storage failure.
 pub async fn identify_client(
@@ -269,6 +274,14 @@ pub async fn identify_client(
             if !fits_registered_algorithm(client.auth_signing_alg, &read) {
                 return Err(failed());
             }
+            let signing_key = (read.algorithm, read.key_id.as_deref());
+            let Some((client, kept, mut work)) =
+                prove_with_published_key(app, scope, work, (client, kept), signing_key)
+                    .await?
+                    .filter(|(again, _, _)| again.enabled)
+            else {
+                return Err(failed());
+            };
             let signed = ClientSignature {
                 algorithm: read.algorithm,
                 key_id: read.key_id.as_deref(),
@@ -329,7 +342,9 @@ mod tests {
     use crate::oidc::scenario::Scenario;
     use crate::oidc::token::{TokenRequest, grant_token};
     use crate::ports::crypto::{GeneratedSigningKey, SignatureAlgorithm};
+    use crate::ports::documents::DocumentFailure;
     use crate::secret::Secret;
+    use crate::testkit::documents::PublishingClients;
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::check_and_register_client;
 
@@ -369,6 +384,7 @@ mod tests {
             auth_method: Some(method),
             jwks: (!keys.is_empty()).then_some(&jwks),
             jwks_uri: None,
+            request_uris: &[],
             auth_signing_alg: signing,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -1022,5 +1038,146 @@ mod tests {
             Err(OAuthError::InvalidClient)
         );
         assert!(present(&scenario, &signed_by(&new, "n-1")).is_ok());
+    }
+
+    const KEYS: &str = "https://keys.saffui.github.io/jwks";
+
+    /// The realm of [`Scenario`], whose clients publish at addresses its
+    /// double serves, and `published`, a service whose ES256 keys are at
+    /// [`KEYS`].
+    fn start_publishing() -> (Scenario, std::sync::Arc<PublishingClients>) {
+        use std::sync::Arc;
+
+        use crate::testkit::fixtures::create_service_client;
+
+        let mut scenario = Scenario::start();
+        let published = Arc::new(PublishingClients::watching(Arc::clone(&scenario.storage)));
+        scenario.app.documents = published.clone();
+        let made = create_service_client(&scenario.app, scenario.scope, "published", &[]);
+        complete(made);
+        scenario.storage.rewrite_client("published", |client| {
+            client.auth_method = ClientAuthMethod::PrivateKeyJwt;
+            client.jwks_uri = Some(KEYS.to_owned());
+            client.auth_signing_alg = AssertionAlgorithm::parse("ES256");
+        });
+        (scenario, published)
+    }
+
+    fn publish_keys(published: &PublishingClients, keys: &[&GeneratedSigningKey]) {
+        let set =
+            json!({ "keys": keys.iter().map(|key| key.public_jwk.clone()).collect::<Vec<_>>() });
+        published.publish(KEYS, Ok(set.to_string().into_bytes()));
+    }
+
+    #[test]
+    fn published_keys_are_read_once_then_again_at_most_every_thirty_seconds_and_serve_five_minutes()
+    {
+        use std::time::Duration;
+
+        let (scenario, published) = start_publishing();
+        let first = make_key(&scenario, SignatureAlgorithm::Es256);
+        let second = make_key(&scenario, SignatureAlgorithm::Es256);
+        publish_keys(&published, &[&first]);
+        let mut serial = 0;
+        let mut prove = |key: &GeneratedSigningKey| {
+            serial += 1;
+            let jti = format!("p-{serial}");
+            let claims = claims(&scenario, "published", &jti, &json!(ISSUER), 60);
+            present(&scenario, &sign_with_key(&scenario, key, &claims)).map(|_| ())
+        };
+        let reads = || published.list_read().len();
+        let refused = Err(OAuthError::InvalidClient);
+
+        assert_eq!((prove(&first), prove(&first)), (Ok(()), Ok(())));
+        assert_eq!(reads(), 1, "read once for both");
+        assert!(
+            published.list_read().iter().all(|(_, live)| *live == 0),
+            "no unit of work is open while keys are read"
+        );
+        publish_keys(&published, &[&first, &second]);
+        assert_eq!(prove(&second), refused, "looked for 30 s after the read");
+        assert_eq!(reads(), 1);
+        scenario.clock.advance(Duration::from_secs(30));
+        assert_eq!(prove(&second), Ok(()), "read again for a key it lacked");
+        assert_eq!(reads(), 2);
+
+        publish_keys(&published, &[&second]);
+        scenario.clock.advance(Duration::from_secs(299));
+        assert_eq!(prove(&first), Ok(()), "a set read serves five minutes");
+        assert_eq!(reads(), 3, "and is read again in its last thirty seconds");
+        scenario.clock.advance(Duration::from_secs(1));
+        assert_eq!(prove(&first), refused, "a key taken away is refused");
+        assert_eq!(reads(), 3);
+
+        published.publish(KEYS, Err(DocumentFailure::Status(500)));
+        scenario.clock.advance(Duration::from_mins(5));
+        assert_eq!(prove(&second), refused, "unreachable");
+        assert_eq!(prove(&second), refused);
+        assert_eq!(reads(), 4, "a failed read is not tried again for 30 s");
+    }
+
+    #[test]
+    fn a_client_disabled_while_its_keys_are_read_proves_nothing_with_them() {
+        let (scenario, published) = start_publishing();
+        let key = make_key(&scenario, SignatureAlgorithm::Es256);
+        publish_keys(&published, &[&key]);
+        let storage = std::sync::Arc::clone(&scenario.storage);
+        published.act_before_next_read(move || storage.disable_client("published"));
+        let claims = claims(&scenario, "published", "d-1", &json!(ISSUER), 60);
+
+        let proved = present(&scenario, &sign_with_key(&scenario, &key, &claims));
+
+        assert_eq!(proved, Err(OAuthError::InvalidClient), "read again after");
+    }
+
+    #[test]
+    fn a_node_too_busy_to_read_or_check_keys_reads_them_next_or_checks_what_it_read() {
+        use std::time::Duration;
+
+        use crate::testkit::crypto::WeakSigner;
+
+        let (mut scenario, published) = start_publishing();
+        let [first, second, third] =
+            [(); 3].map(|()| make_key(&scenario, SignatureAlgorithm::Es256));
+        // Both places of the lane that checks published keys are taken, once.
+        scenario.app.signer = std::sync::Arc::new(WeakSigner::busy_for(1));
+        let prove = |key: &GeneratedSigningKey, jti: &str| {
+            let claims = claims(&scenario, "published", jti, &json!(ISSUER), 60);
+            present(&scenario, &sign_with_key(&scenario, key, &claims)).map(|_| ())
+        };
+        let busy = Err(OAuthError::TemporarilyUnavailable);
+        let refused = Err(OAuthError::InvalidClient);
+        let reads = || published.list_read().len();
+        published.publish(KEYS, Err(DocumentFailure::Busy));
+        assert_eq!(prove(&first, "s-1"), busy, "no place to read");
+        publish_keys(&published, &[&first]);
+        assert_eq!(
+            prove(&first, "s-1"),
+            busy,
+            "read at once, no place to check"
+        );
+        assert_eq!(prove(&first, "s-1"), Ok(()), "checked as it was read");
+        assert_eq!(prove(&second, "s-2"), refused, "a key it does not publish");
+        assert_eq!(reads(), 2, "read once in thirty seconds");
+        let held = scenario
+            .app
+            .published_key_shares
+            .take(scenario.scope.tenant());
+
+        scenario.clock.advance(Duration::from_mins(5));
+        assert_eq!(prove(&first, "s-2"), Ok(()), "the same set, checked before");
+        publish_keys(&published, &[&second]);
+        scenario.clock.advance(Duration::from_mins(5));
+        assert_eq!(prove(&second, "s-3"), busy, "its tenant checks another set");
+        drop(held);
+        scenario.clock.advance(Duration::from_secs(30));
+        publish_keys(&published, &[&third]);
+        assert_eq!(prove(&third, "s-4"), Ok(()));
+        assert_eq!(
+            prove(&second, "s-3"),
+            refused,
+            "a set never checked serves nothing"
+        );
+        assert_eq!(reads(), 5);
     }
 }

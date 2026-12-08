@@ -413,7 +413,8 @@ async fn a_request_from_an_unknown_client_or_to_an_unregistered_address_is_shown
 }
 
 #[actix_web::test]
-async fn a_request_object_and_an_address_of_one_are_read_from_the_query_and_never_fetched() {
+async fn a_request_object_is_read_from_the_query_and_an_address_its_client_did_not_register_is_refused()
+ {
     let product = start().await;
     let base = "/realms/acme/oauth2/authorize?client_id=portal";
     let answerable =
@@ -422,7 +423,7 @@ async fn a_request_object_and_an_address_of_one_are_read_from_the_query_and_neve
     for (query, error) in [
         (
             format!("{answerable}&request_uri=https%3A%2F%2Fapp.example.test%2Frequest"),
-            "request_uri_not_supported",
+            "invalid_request_uri",
         ),
         (
             format!("{answerable}&request=e30.e30.c2ln"),
@@ -477,6 +478,7 @@ async fn a_request_without_an_object_from_a_client_that_requires_one_and_no_addr
         auth_method: Some(ClientAuthMethod::ClientSecretJwt),
         jwks: None,
         jwks_uri: None,
+        request_uris: &[],
         auth_signing_alg: None,
         request_object_signing_alg: Some(AssertionAlgorithm::Hs256),
         require_signed_request_object: true,

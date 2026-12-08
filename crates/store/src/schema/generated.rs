@@ -391,6 +391,10 @@ pub(crate) mod clients {
     pub(crate) const BACKCHANNEL_LOGOUT_URI: Column = Column("backchannel_logout_uri");
     /// timestamp with time zone, nullable
     pub(crate) const BACKCHANNEL_HOST_CHANGED_AT: Column = Column("backchannel_host_changed_at");
+    /// text, nullable
+    pub(crate) const JWKS_URI: Column = Column("jwks_uri");
+    /// ARRAY
+    pub(crate) const REQUEST_URIS: Column = Column("request_uris");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -420,6 +424,8 @@ pub(crate) mod clients {
         REQUIRE_PKCE,
         BACKCHANNEL_LOGOUT_URI,
         BACKCHANNEL_HOST_CHANGED_AT,
+        JWKS_URI,
+        REQUEST_URIS,
     ];
 }
 

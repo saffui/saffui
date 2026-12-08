@@ -29,6 +29,10 @@ const MAX_KEY_SET_BYTES: usize = 16 * 1024;
 /// The members of a JWK that carry private key material.
 const PRIVATE_MEMBERS: [&str; 8] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
 
+/// The longest member a verification reads in a key, base64url written: an
+/// RSA modulus of 4096 bits is 683 characters.
+const MAX_KEY_MEMBER_CHARS: usize = 1_024;
+
 /// The one type a request object may name (RFC 9101, section 10.8).
 const REQUEST_OBJECT_TYPE: &str = "oauth-authz-req+jwt";
 
@@ -243,6 +247,105 @@ pub fn read_key_set(
         .collect()
 }
 
+/// A published key reduced to what a verification reads of its type: `kid`
+/// as a string, the others base64url within [`MAX_KEY_MEMBER_CHARS`]. None
+/// for a type no verification reads, or a member of another shape.
+fn reduce_published_key(key: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let read: &[&str] = match key.get("kty")?.as_str()? {
+        "RSA" => &["kty", "n", "e"],
+        "EC" => &["kty", "crv", "x", "y"],
+        "OKP" => &["kty", "crv", "x"],
+        _ => return None,
+    };
+    let is_base64url = |text: &&str| {
+        text.len() <= MAX_KEY_MEMBER_CHARS
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    let mut reduced = Map::new();
+    if let Some(kid) = key.get("kid") {
+        reduced.insert("kid".to_owned(), Value::from(kid.as_str()?));
+    }
+    for name in read {
+        if let Some(member) = key.get(*name) {
+            let text = member.as_str().filter(is_base64url)?;
+            reduced.insert((*name).to_owned(), Value::from(text));
+        }
+    }
+    Some(reduced)
+}
+
+/// Reads the key set a client publishes, for the algorithms it registered,
+/// those of its assertions first: a JSON object whose `keys` hold no private
+/// nor symmetric key, any of them. A key for encryption, one whose
+/// operations leave out `verify`, and one of an algorithm the client did not
+/// register are passed over. An RSA key that names no algorithm takes the
+/// first RSA one registered, or RS256. What is kept is one to ten keys, each
+/// named once when there are several, reduced to what a verification reads
+/// and measured as a set given inline is: a key kept that cannot be reduced
+/// refuses the set.
+#[must_use]
+pub fn read_published_key_set(
+    body: &[u8],
+    registered: &[AssertionAlgorithm],
+) -> Option<Vec<(SignatureAlgorithm, Value)>> {
+    let set: Value = serde_json::from_slice(body).ok()?;
+    let keys: Vec<&Map<String, Value>> = set
+        .as_object()?
+        .get("keys")?
+        .as_array()?
+        .iter()
+        .map(Value::as_object)
+        .collect::<Option<_>>()?;
+    let holds_a_secret = |key: &&Map<String, Value>| {
+        PRIVATE_MEMBERS.iter().any(|name| key.contains_key(*name))
+            || key.get("kty").and_then(Value::as_str) == Some("oct")
+    };
+    if keys.iter().any(holds_a_secret) {
+        return None;
+    }
+    let rsa = registered.iter().copied().find(|algorithm| {
+        matches!(
+            algorithm,
+            AssertionAlgorithm::Signed(SignatureAlgorithm::Rs256 | SignatureAlgorithm::Ps256)
+        )
+    });
+    let mut kept = Vec::new();
+    for key in keys {
+        let signs = key
+            .get("use")
+            .is_none_or(|named| named.as_str() == Some("sig"));
+        let verifies = key.get("key_ops").is_none_or(|operations| {
+            operations
+                .as_array()
+                .is_some_and(|operations| operations.iter().any(|one| one == "verify"))
+        });
+        let algorithm = name_key_algorithm(key, rsa)
+            .filter(|algorithm| registered.contains(&AssertionAlgorithm::Signed(*algorithm)));
+        let (Some(algorithm), true, true) = (algorithm, signs, verifies) else {
+            continue;
+        };
+        if kept.len() == MAX_CLIENT_KEYS {
+            return None;
+        }
+        let mut members = reduce_published_key(key)?;
+        members.insert("alg".to_owned(), Value::from(algorithm.name()));
+        kept.push((algorithm, Value::Object(members)));
+    }
+    let mut named: Vec<&str> = kept
+        .iter()
+        .filter_map(|(_, key)| key.get("kid").and_then(Value::as_str))
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    let written = Value::from(kept.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>());
+    let fits = !kept.is_empty()
+        && (kept.len() == 1 || named.len() == kept.len())
+        && written.to_string().len() + r#"{"keys":}"#.len() <= MAX_KEY_SET_BYTES;
+    fits.then_some(kept)
+}
+
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
@@ -253,6 +356,7 @@ mod tests {
     use super::{
         MAX_ASSERTION_BYTES, ReadAssertion, check_assertion_claims, choose_client_key,
         fits_registered_algorithm, is_issuer_audience, read_assertion, read_key_set,
+        read_published_key_set,
     };
     use crate::clients::AssertionAlgorithm;
     use crate::ports::crypto::SignatureAlgorithm;
@@ -517,5 +621,111 @@ mod tests {
         ] {
             assert!(read_key_set(&wrong, None).is_none(), "{why}");
         }
+    }
+
+    #[test]
+    fn a_published_set_keeps_the_keys_a_verification_reads_for_the_algorithms_registered() {
+        let es256 =
+            json!({ "kty": "EC", "crv": "P-256", "x": "x", "y": "y", "kid": "a", "x5c": ["c"] });
+        let rsa = json!({ "kty": "RSA", "n": "n", "e": "AQAB", "kid": "b" });
+        let read = |keys: &[Value], registered: &[&str]| {
+            let set = json!({ "keys": keys }).to_string();
+            let registered: Vec<AssertionAlgorithm> = registered
+                .iter()
+                .map(|name| AssertionAlgorithm::parse(name).expect("an algorithm"))
+                .collect();
+            read_published_key_set(set.as_bytes(), &registered)
+        };
+        let es256_kept =
+            json!({ "kty": "EC", "crv": "P-256", "x": "x", "y": "y", "kid": "a", "alg": "ES256" });
+        for (key, why) in [
+            (json!({ "use": "enc", "kid": "e" }), "a key for encryption"),
+            (
+                json!({ "key_ops": ["encrypt"], "kid": "e" }),
+                "a key that does not verify",
+            ),
+            (
+                json!({ "alg": "RSA-OAEP", "kid": "e" }),
+                "an algorithm of encryption",
+            ),
+            (
+                json!({ "alg": "ES384", "kid": "e" }),
+                "an algorithm not registered",
+            ),
+        ] {
+            let mut passed = rsa.clone();
+            for (name, value) in key.as_object().expect("members") {
+                passed[name] = value.clone();
+            }
+            assert_eq!(
+                read(&[es256.clone(), passed], &["ES256", "RS256"]),
+                Some(vec![(SignatureAlgorithm::Es256, es256_kept.clone())]),
+                "{why} is passed over, and nothing but what a verification reads is kept"
+            );
+        }
+        assert_eq!(
+            read(&[es256.clone(), rsa.clone()], &["ES256", "RS256"]).map(|kept| kept.len()),
+            Some(2),
+            "the same key, unchanged, is kept"
+        );
+        // An RSA key that names none takes the RSA algorithm of the assertions first.
+        let named = |registered: &[&str]| {
+            read(std::slice::from_ref(&rsa), registered).map(|kept| kept[0].0)
+        };
+        assert_eq!(named(&["PS256", "RS256"]), Some(SignatureAlgorithm::Ps256));
+        assert_eq!(named(&["ES256", "RS256"]), Some(SignatureAlgorithm::Rs256));
+        assert_eq!(named(&["ES256"]), None);
+
+        let private = json!({ "kty": "EC", "use": "enc", "d": "secret", "kid": "p" });
+        let symmetric = json!({ "kty": "oct", "kid": "s", "alg": "ES256" });
+        let twin = json!({ "kty": "EC", "crv": "P-256", "x": "z", "y": "z", "kid": "a" });
+        let eleven: Vec<Value> = (0..11)
+            .map(|at| json!({ "kty": "EC", "crv": "P-256", "x": "x", "y": "y", "kid": at.to_string() }))
+            .collect();
+        for (keys, why) in [
+            (
+                vec![es256.clone(), private],
+                "a private key, even one passed over",
+            ),
+            (vec![es256.clone(), symmetric], "a symmetric key"),
+            (vec![es256.clone(), twin], "two keys of one name"),
+            (eleven, "eleven keys"),
+            (Vec::new(), "no key"),
+        ] {
+            assert_eq!(read(&keys, &["ES256"]), None, "{why}");
+        }
+        for body in [&b"not json"[..], b"[]", br#"{"keys":{}}"#] {
+            assert_eq!(read_published_key_set(body, &[]), None);
+        }
+        let padded = json!({ "kty": "EC", "crv": "P-256", "x": "x", "y": "y", "kid": "a", "x5c": ["c".repeat(20_000)] });
+        assert!(
+            read(&[padded], &["ES256"]).is_some(),
+            "measured once reduced"
+        );
+        let inflated = json!({ "kty": "EC", "crv": "P-256", "x": "x", "y": "y", "kid": "a", "n": vec![0; 8_000] });
+        assert_eq!(
+            read(&[inflated], &["ES256"]),
+            Some(vec![(SignatureAlgorithm::Es256, es256_kept)]),
+            "what its type does not read is left, whatever it holds"
+        );
+        for (x, why) in [
+            (json!([0]), "of another shape"),
+            (json!("x+/"), "not base64url"),
+            (json!("x".repeat(1_025)), "longer than a key holds"),
+        ] {
+            let key = json!({ "kty": "EC", "crv": "P-256", "x": x, "y": "y", "kid": "b" });
+            let set = [es256.clone(), key];
+            assert_eq!(read(&set, &["ES256"]), None, "a member {why}, set refused");
+        }
+        let unnamed = json!({ "kty": "EC", "crv": "P-256", "x": "x", "y": "y", "kid": [0] });
+        assert_eq!(
+            read(&[unnamed], &["ES256"]),
+            None,
+            "a name that is no string"
+        );
+        let wide: Vec<Value> = (0..9)
+            .map(|at| json!({ "kty": "EC", "crv": "P-256", "x": "x".repeat(1_000), "y": "y".repeat(1_000), "kid": at.to_string() }))
+            .collect();
+        assert_eq!(read(&wide, &["ES256"]), None, "past 16 KiB");
     }
 }

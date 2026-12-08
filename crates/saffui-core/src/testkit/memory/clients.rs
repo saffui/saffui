@@ -44,7 +44,10 @@ impl HeldProof {
 /// As the rules of the table: the form of the secret, the keys and the
 /// algorithms of a client follow its method, a public client never acts as
 /// itself, one that registered itself signs no request object, and neither
-/// is let off binding its codes to a verifier.
+/// is let off binding its codes to a verifier. Keys are given or published,
+/// published for no client of capabilities nor one that registered itself,
+/// and requests are published by an application that signs them, at one to
+/// ten addresses of 512 bytes at most.
 fn fits_method(client: &Client, proof: &HeldProof) -> bool {
     let (digest, sealed) = (proof.secret_digest.is_some(), proof.sealed_secret.is_some());
     let keys = proof.jwks.as_ref();
@@ -53,7 +56,9 @@ fn fits_method(client: &Client, proof: &HeldProof) -> bool {
             digest && !sealed && keys.is_none()
         }
         ClientAuthMethod::ClientSecretJwt => !digest && sealed && keys.is_none(),
-        ClientAuthMethod::PrivateKeyJwt => !digest && !sealed && keys.is_some(),
+        ClientAuthMethod::PrivateKeyJwt => {
+            !digest && !sealed && (keys.is_some() != client.jwks_uri.is_some())
+        }
         ClientAuthMethod::None => {
             !digest && !sealed && keys.is_none() && !client.allows_client_credentials
         }
@@ -79,9 +84,22 @@ fn fits_method(client: &Client, proof: &HeldProof) -> bool {
         _ => false,
     };
     let bounded = keys.is_none_or(|keys| keys.is_object() && keys.to_string().len() <= 32 * 1024);
+    let published = client.jwks_uri.as_ref().is_none_or(|uri| {
+        client.auth_method == ClientAuthMethod::PrivateKeyJwt
+            && uri.len() <= 2_000
+            && client.capabilities.is_empty()
+            && !client.self_registered
+    });
+    let requests = client.request_uris.is_empty()
+        || (client.request_uris.len() <= 10
+            && client.request_uris.iter().all(|uri| {
+                (1..=512).contains(&uri.len()) && uri.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+            && client.request_object_signing_alg.is_some()
+            && client.allows_authorization_code);
     let verifier = client.require_pkce
         || (client.auth_method != ClientAuthMethod::None && !client.self_registered);
-    fits && algorithm && request_objects && bounded && verifier
+    fits && algorithm && request_objects && bounded && verifier && published && requests
 }
 
 /// As the trigger of the table: a method changes between the two ways of
@@ -135,8 +153,10 @@ impl MemoryUnitOfWork {
         let Some(client) = self.find_client(client_id) else {
             return Ok(false);
         };
-        // As the schema does: an application holds no capability.
-        if client.allows_authorization_code && !capabilities.is_empty() {
+        // As the schema does: an application holds no capability, nor a
+        // client that publishes its keys.
+        let published = client.jwks_uri.is_some();
+        if (client.allows_authorization_code || published) && !capabilities.is_empty() {
             return Err(StorageError::Failed);
         }
         client.capabilities = capabilities.to_vec();

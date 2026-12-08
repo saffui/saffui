@@ -112,6 +112,8 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(88, "0088_deferred_notices_checked"),
     embed!(89, "0089_session_email_challenges"),
     embed!(90, "0090_email_challenges_retired"),
+    embed!(91, "0091_published_documents"),
+    embed!(92, "0092_published_documents_checked"),
 ];
 
 /// One numbered step of the schema, as SQL text.

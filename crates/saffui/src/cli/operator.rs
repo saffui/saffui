@@ -24,7 +24,7 @@ use crate::config::database::{
 use crate::config::hashing::PASSWORD_HASHERS;
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
 use crate::telemetry;
-use crate::wiring::{Sealing, StartupRefusal, Wired, WiringError, wire_product};
+use crate::wiring::{Reading, Sealing, StartupRefusal, Wired, WiringError, wire_product};
 
 #[derive(Args)]
 pub(crate) struct OperatorCommand {
@@ -176,6 +176,7 @@ fn wire_deployment(
         &database,
         one_connection,
         sealing,
+        Reading::Refused,
         PASSWORD_HASHERS.default,
     )?)
 }

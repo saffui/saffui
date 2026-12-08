@@ -44,6 +44,11 @@ const KEY_MAKERS: usize = 2;
 /// is open, and none takes a maker the realms need.
 const REGISTRATION_CHECKERS: usize = 1;
 
+/// How many sets of keys clients publish are checked at once, apart from
+/// both: they are read again as they change, and hold up no key the realms
+/// make nor any client that registers.
+const PUBLISHED_CHECKERS: usize = 2;
+
 /// The lengths of an RSA modulus read, in bits, the zeros in front aside. The
 /// JOSE layer counts its floor in bytes, and 2041 bits fill 256 of them.
 const RSA_MODULUS_BITS: RangeInclusive<usize> = 2048..=4096;
@@ -55,6 +60,7 @@ pub struct JoseSigner {
     provider: SharedProvider,
     makers: Arc<Semaphore>,
     registration_checkers: Arc<Semaphore>,
+    published_checkers: Arc<Semaphore>,
     /// The places of the sets of tokens signed at once, away from the threads
     /// that serve requests: an RSA signature keeps a core a millisecond or
     /// more. And those of each tenant it signed for, as many as its share.
@@ -88,6 +94,7 @@ impl JoseSigner {
             provider,
             makers: Arc::new(Semaphore::new(KEY_MAKERS)),
             registration_checkers: Arc::new(Semaphore::new(REGISTRATION_CHECKERS)),
+            published_checkers: Arc::new(Semaphore::new(PUBLISHED_CHECKERS)),
             signers: Arc::new(Semaphore::new(places.node)),
             tenants: Mutex::default(),
             share: places.tenant,
@@ -566,6 +573,7 @@ impl Signer for JoseSigner {
         let place = match lane {
             KeyCheckLane::KeyMakers => self.take_maker()?,
             KeyCheckLane::Registration => take_place(&self.registration_checkers)?,
+            KeyCheckLane::Published => take_place(&self.published_checkers)?,
         };
         spawn_blocking(move || {
             let _held = (guard, place);
@@ -613,7 +621,7 @@ mod tests {
 
     use tokio::sync::Semaphore;
 
-    use super::{JoseSigner, KEY_MAKERS, REGISTRATION_CHECKERS};
+    use super::{JoseSigner, KEY_MAKERS, PUBLISHED_CHECKERS, REGISTRATION_CHECKERS};
     use crate::adapters::{SharedProvider, open_provider};
     use crate::provider::{
         AeadProvider, CbcProvider, CryptoProvider, DigestProvider, HashAlg, HmacProvider,
@@ -1520,6 +1528,41 @@ mod tests {
             REGISTRATION_CHECKERS,
             "its place is given back once the check is done"
         );
+    }
+
+    #[tokio::test]
+    async fn published_keys_are_checked_two_sets_at_a_time_on_a_lane_that_holds_up_no_other() {
+        let signer = open_signer();
+        let key = signer
+            .generate_key(ES256, Box::new(()))
+            .await
+            .expect("a key");
+        let check = |lane| {
+            signer.check_client_keys(vec![(ES256, key.public_jwk.clone())], lane, Box::new(()))
+        };
+        let count = |checkers: usize| u32::try_from(checkers).expect("a count");
+        let others = (
+            Arc::clone(&signer.makers)
+                .try_acquire_many_owned(count(KEY_MAKERS))
+                .expect("every maker"),
+            Arc::clone(&signer.registration_checkers)
+                .try_acquire_many_owned(count(REGISTRATION_CHECKERS))
+                .expect("every registration"),
+        );
+        assert_eq!(check(KeyCheckLane::Published).await, Ok(true));
+        let at_work = Arc::clone(&signer.published_checkers)
+            .try_acquire_many_owned(count(PUBLISHED_CHECKERS))
+            .expect("every place of the lane");
+        drop(others);
+        assert_eq!(
+            check(KeyCheckLane::Published).await,
+            Err(KeyMakingFailure::Busy)
+        );
+        for lane in [KeyCheckLane::KeyMakers, KeyCheckLane::Registration] {
+            assert_eq!(check(lane).await, Ok(true), "{lane:?}");
+        }
+        drop(at_work);
+        assert_eq!(check(KeyCheckLane::Published).await, Ok(true));
     }
 
     #[tokio::test]

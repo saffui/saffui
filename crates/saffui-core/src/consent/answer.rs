@@ -141,9 +141,9 @@ fn find_posted_elsewhere(client: &Client) -> Option<String> {
 }
 
 /// Digests what an answer covers of a client: the hosts it sends people
-/// back to, the keys it proves itself with, the claims allowing grants one
-/// by one, and the host it is told at elsewhere. The order of its addresses
-/// changes nothing of it.
+/// back to, the keys it proves itself with or the address it publishes them
+/// at, the claims allowing grants one by one, and the host it is told at
+/// elsewhere. The order of its addresses changes nothing of it.
 async fn digest_covered(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -158,6 +158,10 @@ async fn digest_covered(
     written.push(0);
     if let Some(keys) = read_client_keys(work, client).await? {
         written.extend_from_slice(keys.to_string().as_bytes());
+    }
+    // Never with keys kept: a JSON object never starts as an address does.
+    if let Some(published) = &client.jwks_uri {
+        written.extend_from_slice(published.as_bytes());
     }
     written.push(0);
     written.extend_from_slice(claims.join("\n").as_bytes());
@@ -433,6 +437,7 @@ mod tests {
                 auth_method: None,
                 jwks: None,
                 jwks_uri: None,
+                request_uris: &[],
                 auth_signing_alg: None,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -946,6 +951,8 @@ mod tests {
             post_logout_redirect_uris: Vec::new(),
             frontchannel_logout_uri: None,
             backchannel_logout_uri: None,
+            jwks_uri: None,
+            request_uris: Vec::new(),
             requires_consent: true,
             scopes: vec!["openid".to_owned()],
             capabilities: Vec::new(),
@@ -1926,6 +1933,40 @@ mod tests {
             Err(ErrorCode::ConsentPageOutdated),
             "the page did not show what the answer would allow"
         );
+    }
+
+    #[test]
+    fn what_a_page_shows_covers_the_address_a_client_publishes_its_keys_at() {
+        use crate::clients::{Client, ClientAuthMethod};
+
+        let scenario = Scenario::start();
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let webapp = complete(work.read_client("webapp"))
+            .expect("a read")
+            .expect("webapp");
+        let at = |address: &str| Client {
+            auth_method: ClientAuthMethod::PrivateKeyJwt,
+            jwks_uri: Some(address.to_owned()),
+            ..webapp.clone()
+        };
+        let mut shown = |client: &Client| {
+            complete(super::digest_covered(
+                &scenario.app,
+                work.as_mut(),
+                client,
+                &[],
+            ))
+            .expect("a digest")
+        };
+
+        let first = shown(&at("https://keys.example.org/a"));
+        assert_eq!(first, shown(&at("https://keys.example.org/a")));
+        assert_ne!(
+            first,
+            shown(&at("https://keys.example.org/b")),
+            "another address"
+        );
+        assert_ne!(first, shown(&webapp), "keys kept nowhere");
     }
 
     #[test]

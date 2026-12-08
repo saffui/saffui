@@ -22,7 +22,8 @@ and the realm as its only audience, in the `Authorization` header
 `client:read`, but for three that require two: to create, enable or replay
 a webhook takes `audit:read` beside `egress:write`. The description writes
 them as the roles of the route's security requirement. An administrator who
-creates a client with a [back-channel logout address](#back-channel-logout)
+creates a client with a [back-channel logout address](#back-channel-logout),
+or with [addresses of keys or requests](#keys-and-requests-a-client-publishes),
 takes `egress:write` beside `client:write`, which the route requires. A test reads each
 verb macro it finds in the server, fails while one of the plane declares no
 capability, and refuses the other ways of mounting a route that it knows.
@@ -375,6 +376,43 @@ others are not.
 A node refuses its origin by its name and its port alone, and itself only at
 a public address of its own interface, which a node behind a load balancer
 or an address translation does not have.
+
+## Keys and requests a client publishes
+
+A client that proves itself with a key (`private_key_jwt`) may be given
+`jwks_uri` in place of `jwks`: the address it publishes its public keys at.
+It names the algorithm of its assertions (`token_endpoint_auth_signing_alg`),
+and holds no capability, now or later: whoever serves at the address would
+hold them. An application that signs its requests
+(`request_object_signing_alg`) may be given `request_uris`: one to ten
+addresses of 512 bytes at most, without a fragment, where it publishes
+request objects. Each is an `https` URL that leads [where a webhook may
+lead](#where-a-webhook-may-lead), and never to the public origin. Only an
+administrator names them, who takes `egress:write`: a client that registers
+itself is refused both. Nothing is read when the client is created.
+
+A node reads keys when an assertion or a request object needs them, with no
+transaction open: one GET answered 200, `application/json` or
+`application/jwk-set+json`, 32 KiB at most, in five seconds, no redirection
+followed and nothing decompressed. A set serves five minutes, and is read
+again in its last thirty seconds while it serves on; a key it does not hold
+has the set read again, once in thirty seconds at most. A private or
+symmetric key anywhere refuses the whole set; a key for encryption, or of
+another algorithm, is passed over; a key is kept with what its type is
+verified by alone, its numbers base64url strings, or the set is refused. An
+RSA key that names no algorithm is taken in the first RSA one the client
+registered, that of its assertions before that of its requests: a client that
+signs them in two RSA algorithms names `alg` on each key. A request names one
+of its `request_uris` as it is written, its fragment left out, never a
+prefix; the object is read once, `application/oauth-authz-req+jwt` or
+`application/jwt`, 16 KiB at most, and judged as one sent by value. Whoever
+names an address has its object read: an address serves an object made alike
+for every request, never one written for a single sign-in. What fails is told
+`invalid_request_uri`, `invalid_request_object` or `invalid_client`, never
+why; a node too busy to read or check a document answers 503 or
+`temporarily_unavailable`, and a set it read with no room to check is checked
+by a later request, never read again for that. The audit chain names the
+hosts alone (`jwks_uri_host`, `request_uri_hosts`).
 
 ## Back-channel logout
 

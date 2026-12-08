@@ -3,8 +3,8 @@
 //! own, which is left behind when nothing answers it, and as many are asked at
 //! once as they have places: a place is given back once its thread is answered.
 //! A question of a crowd counts for its crowd from the moment it is asked until
-//! it is answered, past its call or not: a crowd with [`MOST_IN_A_CROWD`] such
-//! questions asks no other, and holds that many places at most.
+//! it is answered, past its call or not: a crowd with as many such questions
+//! as it may have asks no other, and holds that many places at most.
 
 use std::collections::HashMap;
 use std::io;
@@ -18,9 +18,17 @@ use crate::link::Waits;
 
 type Lookup = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 
-/// How many questions of one crowd may be unanswered at once: past them, the
-/// crowd asks no other until one is answered.
+/// How many questions of a realm may be unanswered at once: past them, the
+/// realm asks no other until one is answered.
 pub(crate) const MOST_IN_A_CROWD: usize = 2;
+
+/// Those who ask names together, and how many of their questions may be
+/// unanswered at once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Crowd {
+    pub(crate) key: u128,
+    pub(crate) most: usize,
+}
 
 /// How many questions of each crowd are unanswered.
 type Crowds = Arc<Mutex<HashMap<u128, usize>>>;
@@ -95,16 +103,16 @@ impl Lookups {
 
     /// A turn of `crowd`, or none while as many of its questions are
     /// unanswered as may be.
-    pub(crate) fn join_crowd(&self, crowd: u128) -> Option<InCrowd> {
+    pub(crate) fn join_crowd(&self, crowd: Crowd) -> Option<InCrowd> {
         let mut crowds = self.crowds.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = crowds.entry(crowd).or_default();
-        if *count >= MOST_IN_A_CROWD {
+        let count = crowds.entry(crowd.key).or_default();
+        if *count >= crowd.most {
             return None;
         }
         *count += 1;
         Some(InCrowd {
             crowds: Arc::clone(&self.crowds),
-            crowd,
+            crowd: crowd.key,
         })
     }
 
@@ -117,14 +125,14 @@ impl Lookups {
     }
 
     /// The addresses of `name`, in the order they are answered. Fails at once,
-    /// with `ResourceBusy`, while every place is taken. The turn of a crowd is
+    /// with `ResourceBusy`, while every place is taken. The turns of crowds are
     /// held until the thread is answered, past the call or not.
     pub(crate) fn find(
         &self,
         name: String,
         port: u16,
         waits: &Waits,
-        crowd: Option<InCrowd>,
+        crowds: Vec<InCrowd>,
     ) -> io::Result<Vec<SocketAddr>> {
         let asking = self.take_place().ok_or(io::ErrorKind::ResourceBusy)?;
         let lookup = Arc::clone(&self.lookup);
@@ -135,7 +143,7 @@ impl Lookups {
                 let found = lookup(&name, port);
                 // Before it answers: whoever reads the answer may ask again.
                 drop(asking);
-                drop(crowd);
+                drop(crowds);
                 let _ = answer.send(found);
             })?;
         loop {
@@ -208,7 +216,7 @@ mod tests {
             3,
         );
         let find = |patience| {
-            let found = lookups.find("a.b.".to_owned(), 1, &wait_for(patience), None);
+            let found = lookups.find("a.b.".to_owned(), 1, &wait_for(patience), Vec::new());
             found.map_err(|error| error.kind())
         };
         for _ in 0..3 {
@@ -246,7 +254,7 @@ mod tests {
         );
         for _ in 0..50 {
             let name = "hooks.saffui.github.io.".to_owned();
-            let found = lookups.find(name, 8443, &wait_for(PATIENT), None);
+            let found = lookups.find(name, 8443, &wait_for(PATIENT), Vec::new());
             assert_eq!(found.expect("addresses"), answer);
         }
     }

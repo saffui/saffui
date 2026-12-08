@@ -253,12 +253,44 @@ fn read_scope_set(scope: &str) -> BTreeSet<&str> {
     scope.split(' ').filter(|token| !token.is_empty()).collect()
 }
 
+/// Reads the request object of `query` that `client` sent to the realm of
+/// `issuer`, as far as costs nothing: in the algorithm the client
+/// registered, bound to it and to the realm now, said again where the query
+/// repeats it. Nothing, when any of it fails.
+fn read_standing_request(
+    app: &App,
+    client: &Client,
+    issuer: &str,
+    query: &AuthorizationParameters<'_>,
+) -> Option<(ReadRequestObject, CarriedParameters)> {
+    let read = query.request.and_then(read_request_object)?;
+    // The header names the algorithm, and is never what chooses it.
+    if client.request_object_signing_alg != Some(read.algorithm)
+        || !check_request_object_claims(&read.claims, &client.client_id, issuer, app.now())
+    {
+        return None;
+    }
+    let carried =
+        read_carried_parameters(&read.claims).filter(|carried| carried.agrees_with(query))?;
+    Some((read, carried))
+}
+
+/// The algorithm and the key the request object of `query` names, once
+/// [`read_standing_request`] read it: what a key of the client is looked
+/// for by, and nothing sooner.
+pub(crate) fn name_request_signer(
+    app: &App,
+    client: &Client,
+    issuer: &str,
+    query: &AuthorizationParameters<'_>,
+) -> Option<(AssertionAlgorithm, Option<String>)> {
+    read_standing_request(app, client, issuer, query).map(|(read, _)| (read.algorithm, read.key_id))
+}
+
 /// Reads the request object of `query`, which `client`, kept with `proof`,
-/// sent to the realm of `issuer`: in the algorithm the client registered,
-/// bound to it and to the realm now, said again where the query repeats it,
-/// then signed by its secret or by the key it names. What costs nothing is
-/// judged before the signature. Nothing, when any of it fails: an object
-/// that does not stand is believed in nothing.
+/// sent to the realm of `issuer`: as [`read_standing_request`] reads it,
+/// then signed by its secret or by the key it names. Nothing, when any of
+/// it fails: an object that does not stand is believed in nothing.
 ///
 /// # Errors
 ///
@@ -272,18 +304,7 @@ pub(crate) async fn read_signed_request(
     issuer: &str,
     query: &AuthorizationParameters<'_>,
 ) -> Result<Option<CarriedParameters>, Failure> {
-    let Some(read) = query.request.and_then(read_request_object) else {
-        return Ok(None);
-    };
-    // The header names the algorithm, and is never what chooses it.
-    if client.request_object_signing_alg != Some(read.algorithm)
-        || !check_request_object_claims(&read.claims, &client.client_id, issuer, app.now())
-    {
-        return Ok(None);
-    }
-    let Some(carried) =
-        read_carried_parameters(&read.claims).filter(|carried| carried.agrees_with(query))
-    else {
+    let Some((read, carried)) = read_standing_request(app, client, issuer, query) else {
         return Ok(None);
     };
     let signed = ClientSignature {

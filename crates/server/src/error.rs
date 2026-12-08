@@ -41,15 +41,19 @@ fn choose_status(kind: ErrorKind) -> StatusCode {
 enum Journaled {
     /// The service failed.
     AsError,
-    /// A client met a bound its own setting reaches: the detail names it.
+    /// A client met a bound its own setting reaches, or the node one of its
+    /// reads: the detail names it.
     AsWarning,
     Not,
 }
 
 fn choose_journaling(code: ErrorCode) -> Journaled {
     match (code, code.kind()) {
+        (
+            ErrorCode::ClaimsTooLarge | ErrorCode::HeldTooMany | ErrorCode::ClientDocumentsBusy,
+            _,
+        ) => Journaled::AsWarning,
         (_, ErrorKind::Unavailable | ErrorKind::Internal) => Journaled::AsError,
-        (ErrorCode::ClaimsTooLarge | ErrorCode::HeldTooMany, _) => Journaled::AsWarning,
         _ => Journaled::Not,
     }
 }
@@ -281,7 +285,11 @@ mod tests {
             Journaled::AsError
         );
         assert_eq!(choose_journaling(ErrorCode::Internal), Journaled::AsError);
-        for bound in [ErrorCode::ClaimsTooLarge, ErrorCode::HeldTooMany] {
+        for bound in [
+            ErrorCode::ClaimsTooLarge,
+            ErrorCode::HeldTooMany,
+            ErrorCode::ClientDocumentsBusy,
+        ] {
             assert_eq!(choose_journaling(bound), Journaled::AsWarning, "{bound:?}");
         }
         for refusal in [ErrorCode::RequestInvalid, ErrorCode::TokenInvalid] {

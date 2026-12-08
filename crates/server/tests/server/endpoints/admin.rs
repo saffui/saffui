@@ -901,10 +901,6 @@ async fn a_client_of_a_key_gives_it_inline_and_names_its_method_and_algorithm_by
 
     for (changes, code) in [
         (
-            json!({ "jwks_uri": "https://keys.example.org/jwks" }),
-            "client.jwks_invalid",
-        ),
-        (
             json!({ "token_endpoint_auth_method": "tls_client_auth" }),
             "client.auth_method_invalid",
         ),
@@ -945,6 +941,96 @@ async fn a_client_of_a_key_gives_it_inline_and_names_its_method_and_algorithm_by
     assert_eq!(
         created.body["client"]["token_endpoint_auth_signing_alg"],
         "ES256"
+    );
+}
+
+#[actix_web::test]
+async fn an_administrator_who_may_send_out_names_where_an_application_publishes_its_keys_and_requests()
+ {
+    let path = "/admin/v1/realms/acme/clients";
+    let published = |changes: Value| {
+        let mut wanted = json!({
+            "client_id": "published",
+            "redirect_uris": ["https://app.example.org/callback"],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "token_endpoint_auth_signing_alg": "ES256",
+            "jwks_uri": "https://keys.saffui.github.io/jwks",
+            "request_object_signing_alg": "ES256",
+            "request_uris": ["https://app.saffui.github.io/requests/one"],
+        });
+        for (name, value) in changes.as_object().expect("an object") {
+            wanted[name] = value.clone();
+        }
+        wanted.to_string()
+    };
+    let post = async |product: &saffui_core::app::App, token: &str, changes: Value| {
+        call(
+            product,
+            Method::POST,
+            path,
+            Some(token),
+            Some(&published(changes)),
+        )
+        .await
+    };
+    // The node reads there for the client: whoever names it may send out.
+    let (product, token) = start(&[Capability::ClientRead, Capability::ClientWrite]).await;
+    let refused = post(&product, &token, json!({})).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["code"], "auth.capability_missing");
+
+    let (product, token) = start(&[
+        Capability::ClientRead,
+        Capability::ClientWrite,
+        Capability::EgressWrite,
+    ])
+    .await;
+    let too_many: Vec<String> = (0..11)
+        .map(|at| format!("https://app.saffui.github.io/requests/{at}"))
+        .collect();
+    for (changes, code) in [
+        (
+            json!({ "jwks": { "keys": [{ "kty": "EC" }] } }),
+            "client.jwks_invalid",
+        ),
+        (
+            json!({ "token_endpoint_auth_signing_alg": null }),
+            "client.jwks_invalid",
+        ),
+        (
+            json!({ "jwks_uri": "http://keys.saffui.github.io/jwks" }),
+            "client.metadata_invalid",
+        ),
+        (
+            json!({ "request_uris": ["https://app.saffui.github.io/requests/one#part"] }),
+            "client.metadata_invalid",
+        ),
+        (
+            json!({ "request_uris": too_many }),
+            "client.metadata_invalid",
+        ),
+        (
+            json!({ "request_object_signing_alg": null }),
+            "client.metadata_invalid",
+        ),
+        (
+            json!({ "redirect_uris": [], "capabilities": ["client:read"] }),
+            "client.jwks_invalid",
+        ),
+    ] {
+        let refused = post(&product, &token, changes.clone()).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{changes}");
+        assert_eq!(refused.body["code"], code, "{changes}");
+    }
+    let created = post(&product, &token, json!({})).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(
+        created.body["client"]["jwks_uri"],
+        "https://keys.saffui.github.io/jwks"
+    );
+    assert_eq!(
+        created.body["client"]["request_uris"],
+        json!(["https://app.saffui.github.io/requests/one"])
     );
 }
 

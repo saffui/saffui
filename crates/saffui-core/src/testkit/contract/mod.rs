@@ -668,6 +668,8 @@ pub async fn check_clients_contract(app: &App) {
         post_logout_redirect_uris: Vec::new(),
         frontchannel_logout_uri: None,
         backchannel_logout_uri: None,
+        jwks_uri: None,
+        request_uris: Vec::new(),
         requires_consent: false,
         scopes: vec!["invoices:read".to_owned(), "invoices:write".to_owned()],
         capabilities: vec![
@@ -962,6 +964,55 @@ pub async fn check_clients_contract(app: &App) {
             .is_none()
     );
 
+    // A client that publishes its keys and its requests is read back as
+    // written, with nothing kept that proves it; one that acts as itself is
+    // granted no capability.
+    let publishing = Client {
+        id: mint_id(app).expect("an identifier"),
+        client_id: "publishing".to_owned(),
+        allows_client_credentials: false,
+        allows_authorization_code: true,
+        redirect_uris: vec!["https://app.example.org/callback".to_owned()],
+        capabilities: Vec::new(),
+        jwks_uri: Some("https://keys.example.org/jwks".to_owned()),
+        request_uris: vec!["https://app.example.org/requests/one".to_owned()],
+        ..keyed.clone()
+    };
+    let published_service = Client {
+        id: mint_id(app).expect("an identifier"),
+        client_id: "published-service".to_owned(),
+        allows_client_credentials: true,
+        allows_authorization_code: false,
+        redirect_uris: Vec::new(),
+        request_uris: Vec::new(),
+        ..publishing.clone()
+    };
+    for published in [&publishing, &published_service] {
+        work.insert_client(published, &nothing())
+            .await
+            .expect("a client that publishes");
+        let client_id = published.client_id.as_str();
+        assert_eq!(
+            work.read_client(client_id).await,
+            Ok(Some(published.clone()))
+        );
+        assert_eq!(
+            work.read_client_for_update(client_id).await,
+            Ok(Some(published.clone()))
+        );
+        assert_eq!(read_proof(&mut work, client_id).await, (None, None, None));
+    }
+    work.commit().await.expect("a commit");
+    let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
+    assert!(
+        work.write_client_capabilities("published-service", &[Capability::ClientRead])
+            .await
+            .is_err(),
+        "whoever serves at its address would hold it"
+    );
+    drop(work);
+    let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
+
     // A secret is replaced in the one form its method keeps it in.
     assert_eq!(
         work.write_client_secret("billing", Some(&[8; 32]), None)
@@ -1163,6 +1214,52 @@ pub async fn check_clients_contract(app: &App) {
             keyed.clone(),
             proof(None, None, Some(large)),
             "keys past the bound of the table",
+        ),
+        (
+            publishing.clone(),
+            proof(None, None, Some(keys.clone())),
+            "keys given and published",
+        ),
+        (
+            Client {
+                capabilities: vec![Capability::ClientRead],
+                ..published_service.clone()
+            },
+            nothing(),
+            "keys published by a client of capabilities",
+        ),
+        (
+            Client {
+                jwks_uri: Some(format!("https://keys.example.org/{}", "k".repeat(2_000))),
+                ..publishing.clone()
+            },
+            nothing(),
+            "an address of keys past its bound",
+        ),
+        (
+            Client {
+                request_uris: vec!["https://app.example.org/r".to_owned(); 11],
+                ..publishing.clone()
+            },
+            nothing(),
+            "eleven addresses of requests",
+        ),
+        (
+            Client {
+                request_uris: vec![format!("https://app.example.org/{}", "r".repeat(489))],
+                ..publishing.clone()
+            },
+            nothing(),
+            "an address of requests past 512 bytes",
+        ),
+        (
+            Client {
+                request_object_signing_alg: None,
+                require_signed_request_object: false,
+                ..publishing.clone()
+            },
+            nothing(),
+            "addresses of requests read in no algorithm",
         ),
     ] {
         let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
@@ -2605,6 +2702,7 @@ pub async fn check_served_clients_contract(app: &App) {
             auth_method: None,
             jwks: None,
             jwks_uri: None,
+            request_uris: &[],
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,

@@ -135,7 +135,7 @@ pub(crate) struct State {
     /// The attributes of a person, by realm then person.
     pub(crate) attributes: HashMap<(Uuid, Uuid), serde_json::Map<String, serde_json::Value>>,
     /// The code sent to prove the address of a person, with the attempts
-    /// counted at it, by realm then person.
+    /// counted at it, by realm then the session that asked for it.
     pub(crate) email_challenges:
         HashMap<(Uuid, Uuid), (crate::directory::email::EmailChallenge, u32)>,
     /// What waits in the outbox, of every realm.

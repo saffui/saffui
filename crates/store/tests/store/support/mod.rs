@@ -219,7 +219,7 @@ pub fn write_relay_grants(role: &str) -> String {
 
 /// The tables retention reads and removes the rows of, whole.
 pub const PURGED_TABLES: &str = "authorization_requests, authorization_codes, refresh_tokens, session_clients, sessions, \
-     known_browsers, login_failures, key_enrollments, email_challenges, \
+     known_browsers, login_failures, key_enrollments, \
      client_assertions, client_registrations, clients";
 
 /// A relay under `role`, as patient as the one of a node.

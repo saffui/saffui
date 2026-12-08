@@ -74,11 +74,15 @@ pub const MAX_RECENT_REGISTRATIONS_PER_NETWORK: u32 = 30;
 /// wherever it asks.
 pub const MAX_DAILY_CHANGES_PER_CLIENT: u32 = 20;
 
-/// How many codes one person may be sent in a day to prove their address. A
-/// code is judged five times: ten of them leave a person who is signed in
-/// fifty guesses a day at a hundred million codes, and whoever holds the
-/// address ten messages.
+/// How many codes one person may be sent in a day to prove their address,
+/// whatever sessions ask. A code is judged five times: ten of them leave a
+/// person who is signed in fifty guesses a day at a hundred million codes,
+/// and whoever holds the address ten messages.
 pub const MAX_DAILY_EMAIL_CODES: u32 = 10;
+
+/// How many of those one session may ask for: two other sessions of the
+/// person leave it its three, and three others leave it one.
+pub const MAX_DAILY_EMAIL_CODES_PER_SESSION: u32 = 3;
 
 /// How many codes the people of one realm may be sent in a day together,
 /// unless the node sets another bound: a realm makes as many people as it
@@ -547,24 +551,55 @@ fn digest_email_code_counter(
     digest_counter(app, scope, 16, &[person.as_bytes()])
 }
 
-/// Counts one more code sent to prove the address of `person`, or refuses it
-/// once they were sent [`MAX_DAILY_EMAIL_CODES`] in their day. It is counted
-/// under the person alone: what it answers tells nothing of who else has the
-/// address. Refused, it adds nothing; and a code that is not sent in the end
-/// counts for nothing, its unit of work being dropped.
+/// The counter of the codes `session` asked for, of a kind of its own.
+fn digest_session_email_code_counter(
+    app: &App,
+    scope: RealmScope,
+    session: Uuid,
+) -> Result<Vec<u8>, Failure> {
+    digest_counter(app, scope, 18, &[session.as_bytes()])
+}
+
+/// Counts one more code sent to prove the address of `person` at the ask of
+/// `session`: against the session, then the person. It is refused once the
+/// session asked for [`MAX_DAILY_EMAIL_CODES_PER_SESSION`] in its day, or
+/// the person was sent [`MAX_DAILY_EMAIL_CODES`], and then the person is
+/// told first. What it answers tells nothing of who else has the address.
+/// Refused, it adds nothing; and a code that is not sent in the end counts
+/// for nothing, its unit of work being dropped.
+///
+/// The session is counted first: one at its bound writes and locks nothing,
+/// and the count of the person, read then without a lock, holds up no other
+/// session of hers. A session under its bound is counted before the person:
+/// refused for the person, that count goes with its unit of work, a write
+/// for nothing on a row no other session waits for.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorCode::EmailCodesSpent`],
-/// [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest, or the
-/// storage failure.
+/// [`ErrorCode::EmailSessionCodesSpent`], [`ErrorCode::CryptoUnavailable`]
+/// when the sealer cannot digest, or the storage failure.
 pub(crate) async fn admit_email_code(
     app: &App,
     work: &mut dyn UnitOfWork,
+    session: Uuid,
     person: Uuid,
 ) -> Result<(), Failure> {
-    let counter = digest_email_code_counter(app, work.scope(), person)?;
-    if count_one_more_in_day(work, &counter, app.now(), MAX_DAILY_EMAIL_CODES).await? {
+    let scope = work.scope();
+    let of_session = digest_session_email_code_counter(app, scope, session)?;
+    let of_person = digest_email_code_counter(app, scope, person)?;
+    let now = app.now();
+    if !count_one_more_in_day(work, &of_session, now, MAX_DAILY_EMAIL_CODES_PER_SESSION).await? {
+        let sent = work
+            .count_login_failures(&of_person, start_long_window(now))
+            .await?;
+        return Err(Failure::new(if sent >= MAX_DAILY_EMAIL_CODES {
+            ErrorCode::EmailCodesSpent
+        } else {
+            ErrorCode::EmailSessionCodesSpent
+        }));
+    }
+    if count_one_more_in_day(work, &of_person, now, MAX_DAILY_EMAIL_CODES).await? {
         Ok(())
     } else {
         Err(Failure::new(ErrorCode::EmailCodesSpent))
@@ -588,9 +623,9 @@ fn digest_realm_email_code_counter(app: &App, scope: RealmScope) -> Result<Vec<u
 
 /// Counts one more code sent to anybody of the realm, or refuses it once the
 /// realm was sent as many in its day as the node lets it. It is counted
-/// after the one of the person and before the challenge, by every unit of
-/// work that takes both: none waits for another that waits for it. Refused,
-/// it adds nothing.
+/// after those of the session and the person and before the challenge, by
+/// every unit of work that takes them: none waits for another that waits for
+/// it. Refused, it adds nothing.
 ///
 /// # Errors
 ///
@@ -625,8 +660,9 @@ mod tests {
 
     use super::{
         digest_client_change_counter, digest_counter, digest_email_code_counter,
-        digest_realm_email_code_counter, digest_registration_counters, is_locked, start_bucket,
-        start_window, write_address_bucket, write_network_bucket,
+        digest_realm_email_code_counter, digest_registration_counters,
+        digest_session_email_code_counter, is_locked, start_bucket, start_window,
+        write_address_bucket, write_network_bucket,
     };
     use crate::oidc::scenario::Scenario;
 
@@ -699,6 +735,21 @@ mod tests {
             let other = digest_counter(app, scope, kind, &[]).expect("a counter");
             assert_ne!(codes, other, "kind {kind}");
         }
+    }
+
+    #[test]
+    fn the_codes_a_session_asks_for_are_counted_apart_from_every_other_counter() {
+        let scenario = Scenario::start();
+        let (app, scope) = (&scenario.app, scenario.scope);
+        // Written as a person: the kind alone tells the two apart.
+        let session = Uuid::from_u128(7);
+        let codes = digest_session_email_code_counter(app, scope, session).expect("a counter");
+        for kind in 1..=17 {
+            let other = digest_counter(app, scope, kind, &[session.as_bytes()]);
+            assert_ne!(codes, other.expect("a counter"), "kind {kind}");
+        }
+        let another = digest_session_email_code_counter(app, scope, Uuid::from_u128(8));
+        assert_ne!(Ok(codes), another, "each session is counted alone");
     }
 
     fn at(seconds: i64) -> OffsetDateTime {

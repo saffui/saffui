@@ -1,8 +1,9 @@
 //! Proving an address: a code is sent to it, and the person signed in types
-//! it back. Proven, the address is said verified in what the realm issues.
+//! it back in the session that asked for it. Proven, the address is said
+//! verified in what the realm issues.
 
 use serde_json::json;
-use time::{Duration, OffsetDateTime};
+use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use super::Person;
@@ -20,9 +21,9 @@ use crate::settings::{MailService, PublicOrigin};
 use crate::tenancy::RealmScope;
 use crate::tenancy::resolve::resolve_realm;
 
-/// How long a code proves an address.
+/// How long a code proves an address, at most: never past its session.
 pub const EMAIL_CODE_LIFETIME: Duration = Duration::minutes(10);
-/// How long a person waits before another code is sent.
+/// How long a session waits before another code is sent at its ask.
 pub const EMAIL_CODE_WAIT: Duration = Duration::minutes(1);
 /// How many codes are judged against one that was sent.
 pub const MAX_EMAIL_CODE_ATTEMPTS: u32 = 5;
@@ -31,6 +32,8 @@ pub const MAX_EMAIL_CODE_ATTEMPTS: u32 = 5;
 /// under a key the database does not hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmailChallenge {
+    /// The session that asked for it, the only one it is confirmed in.
+    pub session: Uuid,
     pub person: Uuid,
     pub address_digest: Vec<u8>,
     pub code_digest: Vec<u8>,
@@ -72,19 +75,44 @@ enum Digested {
     Code = 2,
 }
 
-fn digest_for_person(
+/// Digests `written`, bound to each of `owners` in turn.
+fn digest_proof(
     app: &App,
     scope: RealmScope,
-    person: Uuid,
     digested: Digested,
+    owners: &[Uuid],
     written: &str,
 ) -> Result<Vec<u8>, Failure> {
     let mut message = vec![digested as u8];
-    message.extend_from_slice(person.as_bytes());
+    for owner in owners {
+        message.extend_from_slice(owner.as_bytes());
+    }
     message.extend_from_slice(written.as_bytes());
     app.sealer
         .digest_email_proof(scope.tenant().as_uuid(), scope.realm().as_uuid(), &message)
         .map_err(|_| Failure::with_detail(ErrorCode::CryptoUnavailable, "a code has no digest"))
+}
+
+/// The digest of the address of `person`.
+fn digest_address(
+    app: &App,
+    scope: RealmScope,
+    person: Uuid,
+    address: &str,
+) -> Result<Vec<u8>, Failure> {
+    digest_proof(app, scope, Digested::Address, &[person], address)
+}
+
+/// The digest of a code sent to `person` at the ask of `session`: the same
+/// code typed in another session has another.
+fn digest_code(
+    app: &App,
+    scope: RealmScope,
+    person: Uuid,
+    session: Uuid,
+    code: &str,
+) -> Result<Vec<u8>, Failure> {
+    digest_proof(app, scope, Digested::Code, &[person, session], code)
 }
 
 /// Eight digits, each code as likely as the others.
@@ -110,6 +138,7 @@ struct SignedIn {
     scope: RealmScope,
     work: Box<dyn UnitOfWork>,
     session: Uuid,
+    session_expires_at: OffsetDateTime,
     person: Person,
 }
 
@@ -145,6 +174,7 @@ async fn require_signed_in_person(
         scope,
         work,
         session: session.id,
+        session_expires_at: session.expires_at,
         person,
     })
 }
@@ -196,11 +226,19 @@ pub async fn describe_email(
     )
 }
 
-/// Sends a code to the address of the person signed in: it is kept by its
-/// digest and written in the outbox in one unit of work, and leaves after. It
-/// replaces the code sent before, which proves nothing any more. It counts
-/// against what the person, then the realm, may be sent in a day, unless it
-/// is refused.
+/// Sends a code to the address of the person signed in, at the ask of their
+/// session: it is kept by its digest in that session and written in the
+/// outbox in one unit of work, and leaves after. It replaces the code the
+/// session asked for before, which proves nothing any more, and no code of
+/// another session. It counts against what the session, the person, then the
+/// realm may be sent in a day, unless it is refused.
+///
+/// Locks are taken in this order: the counters of the session, the person
+/// and the realm, the challenge of the session, the session by the key that
+/// leads to it as the challenge is first written, then the outbox. A
+/// confirmation takes the challenge, then the person as it proves her
+/// address, then the head of the chain: no unit takes a counter after a
+/// challenge.
 ///
 /// # Errors
 ///
@@ -209,10 +247,11 @@ pub async fn describe_email(
 /// [`ErrorCode::EmailAlreadyVerified`] when there is nothing to prove,
 /// [`ErrorCode::MailUnavailable`] when the deployment sends no mail,
 /// [`ErrorCode::EmailUnsupported`] when it sends none to such an address,
-/// [`ErrorCode::EmailCodeTooSoon`] within a minute of the last one,
-/// [`ErrorCode::EmailCodesSpent`] for a person who was sent as many in a day
-/// as they may, [`ErrorCode::EmailRealmCodesSpent`] for a realm that was, or
-/// the storage failure.
+/// [`ErrorCode::EmailCodeTooSoon`] within a minute of the last one of the
+/// session, [`ErrorCode::EmailCodesSpent`] for a person who was sent as many
+/// in a day as they may, [`ErrorCode::EmailSessionCodesSpent`] for a session
+/// that asked for as many, [`ErrorCode::EmailRealmCodesSpent`] for a realm
+/// that was sent as many, or the storage failure.
 pub async fn send_email_code(
     app: &App,
     realm: &str,
@@ -221,8 +260,9 @@ pub async fn send_email_code(
     let SignedIn {
         scope,
         mut work,
+        session,
+        session_expires_at,
         person,
-        ..
     } = require_signed_in_person(app, realm, ticket).await?;
     let address = require_unproven_address(&person)?;
     find_mailbox(app, address)?;
@@ -230,19 +270,20 @@ pub async fn send_email_code(
     let sent_until = now - EMAIL_CODE_WAIT;
     // Read before anything is counted, so that who hammers locks nothing and
     // writes nothing. What judges it is the statement that keeps the challenge.
-    if (work.read_email_code_instant(person.id).await?).is_some_and(|sent| sent > sent_until) {
+    if (work.read_email_code_instant(session).await?).is_some_and(|sent| sent > sent_until) {
         return Err(Failure::new(ErrorCode::EmailCodeTooSoon));
     }
-    admit_email_code(app, work.as_mut(), person.id).await?;
+    admit_email_code(app, work.as_mut(), session, person.id).await?;
     let codes_of_realm = admit_realm_email_code(app, work.as_mut()).await?;
     let code = draw_code(app)?;
-    let digest = |digested, written| digest_for_person(app, scope, person.id, digested, written);
+    let expires_at = session_expires_at.min(now + EMAIL_CODE_LIFETIME);
     let challenge = EmailChallenge {
+        session,
         person: person.id,
-        address_digest: digest(Digested::Address, address)?,
-        code_digest: digest(Digested::Code, &code)?,
+        address_digest: digest_address(app, scope, person.id, address)?,
+        code_digest: digest_code(app, scope, person.id, session, &code)?,
         sent_at: now,
-        expires_at: now + EMAIL_CODE_LIFETIME,
+        expires_at,
     };
     if !work.replace_email_challenge(&challenge, sent_until).await? {
         return Err(Failure::new(ErrorCode::EmailCodeTooSoon));
@@ -250,9 +291,9 @@ pub async fn send_email_code(
     let content = MailContent {
         to: address.to_owned(),
         subject: "Your verification code".to_owned(),
-        text: write_message(&app.settings.public_origin, &code),
+        text: write_message(&app.settings.public_origin, &code, now),
     };
-    enqueue_mail(app, work.as_mut(), &content, EMAIL_CODE_LIFETIME).await?;
+    enqueue_mail(app, work.as_mut(), &content, expires_at - now).await?;
     work.commit().await?;
     if codes_of_realm == RealmEmailCodes::LastSpent {
         tracing::warn!(
@@ -264,26 +305,33 @@ pub async fn send_email_code(
     Ok(())
 }
 
-/// What the message says: where the code serves, for what, and that nobody
-/// is to be read it. Neither the realm nor the person is named: a tenant
-/// chooses both names, and would write its own text with them.
-fn write_message(origin: &PublicOrigin, code: &str) -> String {
+/// What the message says: when the code was asked for, so that a person who
+/// asked in two places tells the codes apart; where it serves, for what, and
+/// that nobody is to be read it. Neither the realm nor the person is named:
+/// a tenant chooses both names, and would write its own text with them.
+fn write_message(origin: &PublicOrigin, code: &str, asked_at: OffsetDateTime) -> String {
+    let asked_at = asked_at.to_offset(UtcOffset::UTC);
+    let (day, time) = (asked_at.date(), asked_at.time());
+    let (year, month, date) = (day.year(), u8::from(day.month()), day.day());
+    let (hour, minute, second) = (time.hour(), time.minute(), time.second());
     format!(
-        "Your code is {code}. It expires in ten minutes, and only the last code you asked for \
-         works.\n\n\
+        "Your code is {code}. It was asked for on {year:04}-{month:02}-{date:02} at \
+         {hour:02}:{minute:02}:{second:02} UTC, and expires ten minutes later at the latest.\n\n\
          It proves that this address belongs to an account at {origin}. Type it on the page where \
-         you asked for it, and never read it to anyone: nobody needs it but you.\n\n\
+         you asked for it, which takes the last code asked for there and no other, and never read \
+         it to anyone: nobody needs it but you.\n\n\
          If you did not ask for a code, you can ignore this message.\n"
     )
 }
 
-/// Takes the code a person typed. Its attempt is counted and committed
-/// before anything is compared, and the last one is said to the chain with
-/// it: nothing that was judged waits for a commit, so that whoever cuts a
-/// request short is told nothing of a code that was not counted. Right, it
-/// proves the address it was sent to, while it is still theirs, and is spent,
-/// in a unit of work of its own: the session is asked again, and the
-/// challenge is spent if it still is the one that was judged.
+/// Takes the code a person typed, judged against the one their session asked
+/// for. Its attempt is counted and committed before anything is compared,
+/// and the last one is said to the chain with it: nothing that was judged
+/// waits for a commit, so that whoever cuts a request short is told nothing
+/// of a code that was not counted. Right, it proves the address it was sent
+/// to, while it is still theirs, and is spent, in a unit of work of its own:
+/// the session is asked again, and the challenge is spent if it still is the
+/// one that was judged, alive, and its session still active.
 ///
 /// # Errors
 ///
@@ -291,8 +339,8 @@ fn write_message(origin: &PublicOrigin, code: &str) -> String {
 /// answers for its person, [`ErrorCode::EmailMissing`] or
 /// [`ErrorCode::EmailAlreadyVerified`] when there is nothing to prove,
 /// [`ErrorCode::EmailCodeRejected`] for a code that is wrong, expired, spent,
-/// tried too often, never sent or sent to another address, all alike, or
-/// the storage failure.
+/// tried too often, never sent, sent to another address or asked for in
+/// another session, all alike, or the storage failure.
 pub async fn confirm_email_code(
     app: &App,
     realm: &str,
@@ -305,12 +353,13 @@ pub async fn confirm_email_code(
     let SignedIn {
         scope,
         mut work,
+        session,
         person,
         ..
     } = signed_in;
     let address = require_unproven_address(&person)?;
     let proof = work
-        .count_email_attempt(person.id, app.now(), MAX_EMAIL_CODE_ATTEMPTS)
+        .count_email_attempt(session, person.id, app.now(), MAX_EMAIL_CODE_ATTEMPTS)
         .await?
         .ok_or_else(rejected)?;
     if proof.attempts >= MAX_EMAIL_CODE_ATTEMPTS {
@@ -319,13 +368,14 @@ pub async fn confirm_email_code(
     }
     work.commit().await?;
 
-    let digest = |digested, written| digest_for_person(app, scope, person.id, digested, written);
+    let typed = digest_code(app, scope, person.id, session, code.trim())?;
     let right_code = app
         .digester
-        .equal_in_constant_time(&digest(Digested::Code, code.trim())?, &proof.code_digest);
+        .equal_in_constant_time(&typed, &proof.code_digest);
+    let held = digest_address(app, scope, person.id, address)?;
     let same_address = app
         .digester
-        .equal_in_constant_time(&digest(Digested::Address, address)?, &proof.address_digest);
+        .equal_in_constant_time(&held, &proof.address_digest);
     if !right_code {
         return Err(rejected());
     }
@@ -333,10 +383,8 @@ pub async fn confirm_email_code(
     let signed_in = require_signed_in_person(app, realm, ticket).await?;
     let author = signed_in.describe_author();
     let mut work = signed_in.work;
-    if !work
-        .spend_email_challenge(person.id, &proof.code_digest)
-        .await?
-    {
+    let spent = work.spend_email_challenge(session, person.id, &proof.code_digest, app.now());
+    if !spent.await? {
         return Err(rejected());
     }
     // Asked of the row: the address may have changed since it was read.
@@ -358,8 +406,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        Digested, EmailState, RealmEmailCodes, admit_realm_email_code, confirm_email_code,
-        describe_email, digest_for_person, draw_code, send_email_code,
+        EmailState, RealmEmailCodes, admit_realm_email_code, confirm_email_code, describe_email,
+        digest_address, digest_code, draw_code, send_email_code,
     };
     use crate::audit::EventKind;
     use crate::error::{ErrorCode, Failure};
@@ -402,14 +450,26 @@ mod tests {
         }
 
         fn send(&self) -> Result<(), ErrorCode> {
-            let sent = send_email_code(&self.scenario.app, "acme", Some(&self.ticket));
+            self.send_as(&self.ticket)
+        }
+
+        fn send_as(&self, ticket: &SessionTicket) -> Result<(), ErrorCode> {
+            let sent = send_email_code(&self.scenario.app, "acme", Some(ticket));
             complete(sent).map_err(|failure| failure.code)
         }
 
         fn confirm(&self, code: &str) -> Result<(), ErrorCode> {
-            let confirmed =
-                confirm_email_code(&self.scenario.app, "acme", Some(&self.ticket), code);
+            self.confirm_as(&self.ticket, code)
+        }
+
+        fn confirm_as(&self, ticket: &SessionTicket, code: &str) -> Result<(), ErrorCode> {
+            let confirmed = confirm_email_code(&self.scenario.app, "acme", Some(ticket), code);
             complete(confirmed).map_err(|failure| failure.code)
+        }
+
+        /// Another session of `ada`, beside the one of the scene.
+        fn sign_in_again(&self) -> SessionTicket {
+            self.scenario.sign_in("openid email").ticket
         }
 
         fn advance(&self, seconds: u64) {
@@ -430,7 +490,15 @@ mod tests {
 
         /// Asks for a code, and reads it where it was sent.
         fn receive_code(&self) -> String {
-            self.receive_code_among(1)
+            self.receive_code_as(&self.ticket)
+        }
+
+        /// As [`Self::receive_code`], in the session of `ticket`.
+        fn receive_code_as(&self, ticket: &SessionTicket) -> String {
+            assert_eq!(self.send_as(ticket), Ok(()));
+            let mails = self.relay();
+            assert_eq!(mails.len(), 1, "one code, one message");
+            read_code(&mails[0])
         }
 
         /// As [`Self::receive_code`], the last of as many that wait.
@@ -490,11 +558,11 @@ mod tests {
         assert_eq!(
             mail.text,
             format!(
-                "Your code is {code}. It expires in ten minutes, and only the last code you asked \
-                 for works.\n\n\
+                "Your code is {code}. It was asked for on 2026-01-01 at 12:00:00 UTC, and \
+                 expires ten minutes later at the latest.\n\n\
                  It proves that this address belongs to an account at https://id.example.test. \
-                 Type it on the page where you asked for it, and never read it to anyone: nobody \
-                 needs it but you.\n\n\
+                 Type it on the page where you asked for it, which takes the last code asked for \
+                 there and no other, and never read it to anyone: nobody needs it but you.\n\n\
                  If you did not ask for a code, you can ignore this message.\n"
             )
         );
@@ -520,7 +588,7 @@ mod tests {
             .pop()
             .expect("an event");
         assert_eq!(event["kind"], "person.email_verified");
-        assert_author(&scene, &event);
+        assert_author(&event, &scene.ticket);
         assert!(!event.to_string().contains(ADDRESS), "{event}");
 
         let token = scene.scenario.sign_in("openid email").tokens.id_token;
@@ -533,11 +601,11 @@ mod tests {
     }
 
     /// An event says who it is of, and by which session: nothing more.
-    fn assert_author(scene: &Scene, event: &serde_json::Value) {
+    fn assert_author(event: &serde_json::Value, ticket: &SessionTicket) {
         let payload = event["payload"].as_object().expect("a payload");
         assert_eq!(payload.len(), 2, "{event}");
         assert!(payload["person_id"].is_string(), "{event}");
-        let session = scene.ticket.session.to_string();
+        let session = ticket.session.to_string();
         assert_eq!(payload["session_id"], session.as_str(), "{event}");
     }
 
@@ -574,7 +642,7 @@ mod tests {
         let events = scene.scenario.storage.read_audit_envelopes(realm);
         let event = events.last().expect("an event");
         assert_eq!(event["kind"], "person.email_code_exhausted");
-        assert_author(&scene, event);
+        assert_author(event, &scene.ticket);
 
         // Four wrong, then the right one; and another code starts again.
         scene.advance(60);
@@ -646,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_ended_since_its_code_was_judged_proves_nothing() {
+    fn a_session_that_ended_since_its_code_was_judged_proves_nothing_nor_does_any_other() {
         let scene = Scene::start();
         let code = scene.receive_code();
         let storage = Arc::clone(&scene.scenario.storage);
@@ -654,14 +722,50 @@ mod tests {
         let refused = confirm_with(&scene, &code, move || storage.end_every_session());
 
         assert_eq!(refused, Err(ErrorCode::SessionRequired));
+        let elsewhere = scene.sign_in_again();
+        assert_eq!(
+            scene.confirm_as(&elsewhere, &code),
+            Err(ErrorCode::EmailCodeRejected),
+            "a code is confirmed in the session that asked for it"
+        );
         assert_eq!(scene.count_events(EventKind::PersonEmailVerified), 0);
-        // Nothing was spent: another session of the person proves it.
-        let scene = Scene {
-            ticket: scene.scenario.sign_in("openid email").ticket,
-            ..scene
-        };
+        assert_eq!(
+            scene.receive_code_as(&elsewhere).len(),
+            8,
+            "its own is sent"
+        );
+    }
+
+    #[test]
+    fn a_code_proves_nothing_once_its_session_ended_nor_in_another() {
+        let scene = Scene::start();
+        let code = scene.receive_code();
+        let elsewhere = scene.sign_in_again();
+
+        scene.scenario.end_session(&scene.ticket);
+
+        assert_eq!(scene.confirm(&code), Err(ErrorCode::SessionRequired));
+        assert_eq!(
+            scene.confirm_as(&elsewhere, &code),
+            Err(ErrorCode::EmailCodeRejected)
+        );
+        assert_eq!(scene.count_events(EventKind::PersonEmailVerified), 0);
+    }
+
+    #[test]
+    fn a_code_that_expired_since_it_was_judged_proves_nothing() {
+        let scene = Scene::start();
+        let code = scene.receive_code();
+        scene.advance(599);
+        let clock = Arc::clone(&scene.scenario.clock);
+
+        let refused = confirm_with(&scene, &code, move || {
+            clock.advance(Duration::from_secs(1));
+        });
+
+        assert_eq!(refused, Err(ErrorCode::EmailCodeRejected));
         assert!(!scene.is_verified());
-        assert_eq!(scene.confirm(&code), Ok(()));
+        assert_eq!(scene.count_events(EventKind::PersonEmailVerified), 0);
     }
 
     #[test]
@@ -821,10 +925,116 @@ mod tests {
     }
 
     #[test]
-    fn a_person_is_sent_ten_codes_a_day_and_a_refusal_takes_none_of_them() {
+    fn another_session_asks_for_a_code_within_the_minute_of_this_one() {
         let scene = Scene::start();
+        let elsewhere = scene.sign_in_again();
+        assert_eq!(scene.send(), Ok(()));
+
+        assert_eq!(scene.send_as(&elsewhere), Ok(()), "its minute is its own");
+        assert_eq!(scene.send(), Err(ErrorCode::EmailCodeTooSoon));
+        assert_eq!(scene.send_as(&elsewhere), Err(ErrorCode::EmailCodeTooSoon));
+        assert_eq!(scene.relay().len(), 2);
+    }
+
+    #[test]
+    fn a_code_asked_for_in_another_session_leaves_the_one_of_this_session_good() {
+        let scene = Scene::start();
+        let code = scene.receive_code();
+        let elsewhere = scene.sign_in_again();
+        scene.advance(60);
+
+        let other = scene.receive_code_as(&elsewhere);
+
+        assert_eq!(scene.confirm(&code), Ok(()));
+        assert_eq!(
+            scene.confirm_as(&elsewhere, &other),
+            Err(ErrorCode::EmailAlreadyVerified)
+        );
+    }
+
+    /// Typed in another session, a code is judged against the one of that
+    /// session, if it has one: nothing is counted against this one, nothing
+    /// is said of it, and its five attempts are left whole.
+    #[test]
+    fn codes_typed_in_another_session_take_no_attempt_of_this_one() {
+        let scene = Scene::start();
+        let code = scene.receive_code();
+        let elsewhere = scene.sign_in_again();
+        let exhausted = || scene.count_events(EventKind::PersonEmailCodeExhausted);
+        let wrong = mistype(&code);
+        let type_elsewhere = || {
+            for typed in [code.as_str(), &wrong, &code, "00000000", &code] {
+                let refused = scene.confirm_as(&elsewhere, typed);
+                assert_eq!(refused, Err(ErrorCode::EmailCodeRejected), "{typed}");
+            }
+        };
+
+        type_elsewhere();
+        assert_eq!(
+            exhausted(),
+            0,
+            "that session has no code: nothing is judged"
+        );
+        let own = scene.receive_code_as(&elsewhere);
+        assert!(![code.as_str(), &wrong, "00000000"].contains(&own.as_str()));
+        type_elsewhere();
+        assert_eq!(exhausted(), 1, "its own code has no try left");
+        let realm = scene.scenario.scope.realm();
+        let events = scene.scenario.storage.read_audit_envelopes(realm);
+        assert_author(events.last().expect("an event"), &elsewhere);
+
+        for _ in 0..3 {
+            assert_eq!(scene.confirm(&wrong), Err(ErrorCode::EmailCodeRejected));
+        }
+        assert_eq!(scene.confirm(&code), Ok(()), "at the fourth of its five");
+        assert_eq!(exhausted(), 1);
+        assert_eq!(scene.count_events(EventKind::PersonEmailVerified), 1);
+    }
+
+    /// A message asked for late in a session leaves no later than the session
+    /// expires.
+    #[test]
+    fn a_code_asked_for_late_in_a_session_leaves_no_later_than_it_expires() {
+        let scene = Scene::start();
+        scene.advance(12 * 3_600 - 300);
+        assert_eq!(scene.send(), Ok(()));
+
+        scene.advance(300);
+
+        assert!(scene.relay().is_empty(), "it expired with its session");
+    }
+
+    /// Sends a code in each of these sessions in turn, a minute apart, and
+    /// answers what each was told.
+    fn send_in_turn(scene: &Scene, tickets: &[&SessionTicket]) -> Vec<Result<(), ErrorCode>> {
+        let told = tickets.iter().map(|ticket| scene.send_as(ticket));
+        let told = told.inspect(|_| scene.advance(60)).collect();
+        scene.relay();
+        told
+    }
+
+    /// Ten codes in four sessions of the person: three, three, three and one.
+    fn send_ten_codes(scene: &Scene) {
+        let sessions: Vec<_> = (0..4).map(|_| scene.sign_in_again()).collect();
+        let [b, c, d, e] = [&sessions[0], &sessions[1], &sessions[2], &sessions[3]];
+        let told = send_in_turn(scene, &[b, b, b, c, c, c, d, d, d, e]);
+        assert_eq!(told, [Ok(()); 10]);
+    }
+
+    #[test]
+    fn a_session_is_sent_three_codes_a_day_its_person_ten_and_a_refusal_takes_none() {
+        let scene = Scene::start();
+        let others: Vec<_> = (0..3).map(|_| scene.sign_in_again()).collect();
+        let [b, c, d] = [&others[0], &others[1], &others[2]];
+        // Two other sessions take three each, and are refused the fourth.
+        let spent = Err(ErrorCode::EmailSessionCodesSpent);
+        let told = send_in_turn(&scene, &[b, b, b, b, c, c, c, c]);
+        assert_eq!(
+            told,
+            [Ok(()), Ok(()), Ok(()), spent, Ok(()), Ok(()), Ok(()), spent]
+        );
         let mut last = String::new();
-        for sent in 1..=10 {
+        for sent in 1..=3 {
             last = scene.receive_code();
             for _ in 0..3 {
                 assert_eq!(
@@ -835,10 +1045,17 @@ mod tests {
             }
             scene.advance(60);
         }
+        assert_eq!(send_in_turn(&scene, &[&scene.ticket]), [spent]);
 
-        for _ in 0..3 {
-            assert_eq!(scene.send(), Err(ErrorCode::EmailCodesSpent));
-        }
+        // The person has the tenth, then no other, whichever session asks.
+        let told = send_in_turn(&scene, &[d, d, &scene.ticket, b]);
+        let person = Err(ErrorCode::EmailCodesSpent);
+        assert_eq!(
+            told,
+            [Ok(()), person, person, person],
+            "the person is told first"
+        );
+
         assert!(scene.relay().is_empty(), "no message for a refused code");
         assert_eq!(
             scene.confirm(&mistype(&last)),
@@ -848,13 +1065,49 @@ mod tests {
         assert_eq!(scene.confirm(&last), Ok(()));
     }
 
+    /// One, two or three other sessions of the person ask for codes and type
+    /// wrong ones as often as they may, before and while she types hers: she
+    /// is sent what the bounds leave her, and proves her address.
+    #[test]
+    fn other_sessions_that_ask_and_type_in_a_loop_leave_a_person_her_codes_and_her_proof() {
+        for (others, left) in [(1, 3), (2, 3), (3, 1)] {
+            let scene = Scene::start();
+            let tickets: Vec<_> = (0..others).map(|_| scene.sign_in_again()).collect();
+            let hammer = || {
+                for ticket in &tickets {
+                    let _ = scene.send_as(ticket);
+                    for _ in 0..6 {
+                        let refused = scene.confirm_as(ticket, "00000000");
+                        assert_eq!(refused, Err(ErrorCode::EmailCodeRejected));
+                    }
+                }
+            };
+            for _ in 0..4 {
+                hammer();
+                scene.advance(60);
+            }
+            scene.relay();
+
+            let mut codes = Vec::new();
+            for _ in 0..left {
+                codes.push(scene.receive_code());
+                hammer();
+                scene.advance(60);
+            }
+            assert!(
+                scene.send().is_err(),
+                "{others}: {left} codes are left to her"
+            );
+            hammer();
+            let code = codes.pop().expect("a code");
+            assert_eq!(scene.confirm(&code), Ok(()), "{others} other sessions");
+        }
+    }
+
     #[test]
     fn the_codes_of_a_day_come_back_a_day_later_and_are_each_persons_own() {
         let scene = Scene::start();
-        for _ in 0..10 {
-            assert_eq!(scene.send(), Ok(()));
-            scene.advance(60);
-        }
+        send_ten_codes(&scene);
         assert_eq!(scene.send(), Err(ErrorCode::EmailCodesSpent));
 
         // `bob` has the codes of his own day.
@@ -939,9 +1192,10 @@ mod tests {
         assert!(complete(elsewhere).is_ok());
     }
 
-    /// Refused for the realm, a code counts for nothing of the person's ten.
+    /// Refused for the realm, a code counts for nothing of the three of its
+    /// session nor of the ten of its person.
     #[test]
-    fn a_code_refused_for_its_realm_is_not_counted_against_the_person() {
+    fn a_code_refused_for_its_realm_is_not_counted_against_its_session_or_person() {
         let mut scene = Scene::start();
         scene.scenario.app.settings.email_codes_per_realm = 1;
         assert_eq!(scene.send(), Ok(()));
@@ -951,16 +1205,28 @@ mod tests {
         }
 
         scene.scenario.app.settings.email_codes_per_realm = 100;
-        for _ in 0..9 {
-            scene.advance(60);
-            assert_eq!(scene.send(), Ok(()));
-        }
-        scene.advance(60);
-        assert_eq!(scene.send(), Err(ErrorCode::EmailCodesSpent));
+        let more = send_in_turn(&scene, &[&scene.ticket, &scene.ticket]);
+        assert_eq!(more, [Ok(()); 2], "the second and the third of the session");
+        let others: Vec<_> = (0..3).map(|_| scene.sign_in_again()).collect();
+        let [b, c, d] = [&others[0], &others[1], &others[2]];
+        let told = send_in_turn(&scene, &[b, b, b, c, c, c, d, d]);
+        let person = Err(ErrorCode::EmailCodesSpent);
+        assert_eq!(told[..7], [Ok(()); 7], "the tenth of the person");
+        assert_eq!(told[7], person);
 
         // Both are spent: the person's own is told, as the first that is asked.
         scene.scenario.app.settings.email_codes_per_realm = 1;
-        assert_eq!(scene.send(), Err(ErrorCode::EmailCodesSpent));
+        assert_eq!(scene.send_as(d), person);
+        // The session and the realm are: the session is told first.
+        let mut scene = Scene::start();
+        scene.scenario.app.settings.email_codes_per_realm = 3;
+        let spent = send_in_turn(&scene, &[&scene.ticket; 4]);
+        assert_eq!(spent[3], Err(ErrorCode::EmailSessionCodesSpent));
+        let elsewhere = scene.sign_in_again();
+        assert_eq!(
+            scene.send_as(&elsewhere),
+            Err(ErrorCode::EmailRealmCodesSpent)
+        );
     }
 
     #[test]
@@ -1112,26 +1378,32 @@ mod tests {
     }
 
     /// One key digests both: a digest of an address must be no digest of a
-    /// code, whatever the two are written as.
+    /// code, whatever the two are written as. A code is bound to its person
+    /// and to its session, an address to its person.
     #[test]
     fn a_code_and_an_address_written_alike_have_no_digest_in_common() {
         let scene = Scene::start();
         let (app, scope) = (&scene.scenario.app, scene.scenario.scope);
         let (ada, bob) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let digest = |person, digested, written| {
-            digest_for_person(app, scope, person, digested, written).expect("a digest")
+        let (here, elsewhere) = (Uuid::from_u128(3), Uuid::from_u128(4));
+        let code = |person, session, written| {
+            digest_code(app, scope, person, session, written).expect("a digest")
         };
+        let address =
+            |person, written| digest_address(app, scope, person, written).expect("a digest");
 
         for written in ["12345678", ADDRESS, ""] {
-            let code = digest(ada, Digested::Code, written);
-            assert_ne!(code, digest(ada, Digested::Address, written), "{written}");
-            assert_ne!(code, digest(bob, Digested::Code, written), "{written}");
-            assert_eq!(code, digest(ada, Digested::Code, written), "{written}");
+            let typed = code(ada, here, written);
+            assert_ne!(typed, address(ada, written), "{written}");
+            assert_ne!(typed, code(bob, here, written), "{written}");
+            assert_ne!(
+                typed,
+                code(ada, elsewhere, written),
+                "{written}: another session"
+            );
+            assert_eq!(typed, code(ada, here, written), "{written}");
         }
-        assert_ne!(
-            digest(ada, Digested::Address, ADDRESS),
-            digest(bob, Digested::Address, ADDRESS)
-        );
+        assert_ne!(address(ada, ADDRESS), address(bob, ADDRESS));
     }
 
     /// Draws what it was given, in order, then nothing.

@@ -75,6 +75,7 @@ pub enum ErrorCode {
     EmailUnsupported = 215,
     EmailCodesSpent = 216,
     EmailRealmCodesSpent = 217,
+    EmailSessionCodesSpent = 218,
     ClientAuthenticationFailed = 300,
     ClientIdentifierInvalid = 301,
     ClientIdentifierTaken = 302,
@@ -154,7 +155,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 118] = [
+    pub const ALL: [Self; 119] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -273,6 +274,7 @@ impl ErrorCode {
         Self::WebhookNotFound,
         Self::SecondFactorNowRequired,
         Self::WebhookReplayInvalid,
+        Self::EmailSessionCodesSpent,
     ];
 
     #[must_use]
@@ -303,6 +305,7 @@ impl ErrorCode {
             | Self::EmailUnsupported
             | Self::EmailCodesSpent
             | Self::EmailRealmCodesSpent
+            | Self::EmailSessionCodesSpent
             | Self::AuthenticatorAlreadyEnrolled
             | Self::RoleNameTaken
             | Self::GroupNameTaken
@@ -508,6 +511,7 @@ impl ErrorCode {
             Self::EmailUnsupported => "user.email_unsupported",
             Self::EmailCodesSpent => "user.email_codes_spent",
             Self::EmailRealmCodesSpent => "user.email_realm_codes_spent",
+            Self::EmailSessionCodesSpent => "user.email_session_codes_spent",
             Self::TenantNameInvalid => "tenant.name_invalid",
             Self::RoleNameInvalid => "authz.role_name_invalid",
             Self::RoleNameTaken => "authz.role_name_taken",
@@ -728,7 +732,7 @@ impl ErrorCode {
                 "A code was sent less than a minute ago. Wait before you ask for another."
             }
             Self::EmailCodeRejected => {
-                "The code is wrong, expired, or was tried too often. Ask for another."
+                "The code is wrong, expired, tried too often, or was asked for in another sign-in. Ask for another."
             }
             Self::EmailAlreadyVerified => "This email address is already verified.",
             Self::MailUnavailable => "No message can be sent from here. Ask an administrator.",
@@ -740,6 +744,9 @@ impl ErrorCode {
             }
             Self::EmailRealmCodesSpent => {
                 "As many codes as may be in a day were asked for here. Try again later, or ask an administrator."
+            }
+            Self::EmailSessionCodesSpent => {
+                "This sign-in asked for as many codes as it may in a day. Sign in again to ask for another."
             }
             Self::WebhookInvalid => {
                 "A webhook is at least one kind of event, each known and named once, and an https URL of at most 2000 characters: a name of letters, digits and hyphens or an address, IPv4 as four decimal numbers and IPv6 between brackets, a port if need be, a path that starts with a slash and holds no segment of one or two dots, a query, both in the characters of RFC 3986, no user and no fragment."
@@ -983,6 +990,7 @@ mod tests {
         WebhookNotFound => 115,
         SecondFactorNowRequired => 116,
         WebhookReplayInvalid => 117,
+        EmailSessionCodesSpent => 118,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

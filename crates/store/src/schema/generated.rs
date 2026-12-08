@@ -1055,6 +1055,40 @@ pub(crate) mod session_clients {
     pub(crate) const ALL: &[Column] = &[SESSION_ID, CLIENT_ID, FIRST_SERVED_AT, EXPIRES_AT];
 }
 
+pub(crate) mod session_email_challenges {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "session_email_challenges",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const SESSION_ID: Column = Column("session_id");
+    /// uuid
+    pub(crate) const PERSON_ID: Column = Column("person_id");
+    /// bytea
+    pub(crate) const ADDRESS_DIGEST: Column = Column("address_digest");
+    /// bytea
+    pub(crate) const CODE_DIGEST: Column = Column("code_digest");
+    /// integer
+    pub(crate) const ATTEMPTS: Column = Column("attempts");
+    /// timestamp with time zone
+    pub(crate) const SENT_AT: Column = Column("sent_at");
+    /// timestamp with time zone
+    pub(crate) const EXPIRES_AT: Column = Column("expires_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[
+        SESSION_ID,
+        PERSON_ID,
+        ADDRESS_DIGEST,
+        CODE_DIGEST,
+        ATTEMPTS,
+        SENT_AT,
+        EXPIRES_AT,
+    ];
+}
+
 pub(crate) mod sessions {
     use super::{Column, ScopeKeys, Table};
 
@@ -1308,6 +1342,10 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (roles::TABLE, roles::ALL),
     (security_keys::TABLE, security_keys::ALL),
     (session_clients::TABLE, session_clients::ALL),
+    (
+        session_email_challenges::TABLE,
+        session_email_challenges::ALL,
+    ),
     (sessions::TABLE, sessions::ALL),
     (signing_keys::TABLE, signing_keys::ALL),
     (tenants::TABLE, tenants::ALL),

@@ -87,8 +87,8 @@ impl MemoryUnitOfWork {
             .is_some_and(|keys| keys.iter().any(|key| key.person == person))
     }
 
-    /// As the foreign key does: a secret shown waits in a session of the
-    /// realm.
+    /// As the foreign key does: a secret shown, or a code sent, waits in a
+    /// session of the realm.
     fn refuse_stray_session(&self, session: Uuid) -> Result<(), StorageError> {
         self.refuse_in_snapshot()?;
         let known = self.working.sessions.get(&self.scope.realm().as_uuid());
@@ -98,14 +98,18 @@ impl MemoryUnitOfWork {
             .ok_or(StorageError::Failed)
     }
 
-    /// As the foreign key does: a challenge is of a person of the realm.
-    fn refuse_stray_challenge(&self, challenge: &EmailChallenge) -> Result<(), StorageError> {
-        self.refuse_in_snapshot()?;
-        self.persons_of_the_realm()
-            .iter()
-            .any(|known| known.id == challenge.person)
-            .then_some(())
-            .ok_or(StorageError::Failed)
+    /// As the `EXISTS` of the statements of a challenge: `session` is active
+    /// and unexpired at `now`, and of `person`.
+    fn is_session_active(&self, session: Uuid, person: Uuid, now: OffsetDateTime) -> bool {
+        let known = self.working.sessions.get(&self.scope.realm().as_uuid());
+        known.is_some_and(|sessions| {
+            sessions.iter().any(|known| {
+                known.id == session
+                    && known.person == person
+                    && known.state == SessionState::Active
+                    && known.expires_at > now
+            })
+        })
     }
 
     fn keep_password(&mut self, person: Uuid, phc: &str) -> Result<(), StorageError> {
@@ -196,11 +200,13 @@ impl PersonStore for MemoryUnitOfWork {
         challenge: &EmailChallenge,
         sent_until: OffsetDateTime,
     ) -> Result<bool, StorageError> {
-        let outcome = self.refuse_stray_challenge(challenge);
+        let outcome = self.refuse_stray_session(challenge.session);
         self.record_refusal(outcome)?;
-        let place = (self.scope.realm().as_uuid(), challenge.person);
+        let place = (self.scope.realm().as_uuid(), challenge.session);
         let held = self.working.email_challenges.get(&place);
-        if held.is_some_and(|(known, _)| known.sent_at > sent_until) {
+        if held.is_some_and(|(known, _)| {
+            known.sent_at > sent_until || known.person != challenge.person
+        }) {
             return Ok(false);
         }
         self.working
@@ -211,18 +217,22 @@ impl PersonStore for MemoryUnitOfWork {
 
     async fn count_email_attempt(
         &mut self,
+        session: Uuid,
         person: Uuid,
         now: OffsetDateTime,
         most: u32,
     ) -> Result<Option<EmailProof>, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
-        let place = (self.scope.realm().as_uuid(), person);
+        let active = self.is_session_active(session, person, now);
+        let place = (self.scope.realm().as_uuid(), session);
         let alive = self
             .working
             .email_challenges
             .get_mut(&place)
-            .filter(|(known, attempts)| known.expires_at > now && *attempts < most);
+            .filter(|(known, attempts)| {
+                active && known.person == person && known.expires_at > now && *attempts < most
+            });
         Ok(alive.map(|(known, attempts)| {
             *attempts += 1;
             EmailProof {
@@ -235,25 +245,31 @@ impl PersonStore for MemoryUnitOfWork {
 
     async fn read_email_code_instant(
         &mut self,
-        person: Uuid,
+        session: Uuid,
     ) -> Result<Option<OffsetDateTime>, StorageError> {
-        let place = (self.scope.realm().as_uuid(), person);
+        let place = (self.scope.realm().as_uuid(), session);
         let held = self.working.email_challenges.get(&place);
         Ok(held.map(|(known, _)| known.sent_at))
     }
 
     async fn spend_email_challenge(
         &mut self,
+        session: Uuid,
         person: Uuid,
         code_digest: &[u8],
+        now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
-        let place = (self.scope.realm().as_uuid(), person);
+        let active = self.is_session_active(session, person, now);
+        let place = (self.scope.realm().as_uuid(), session);
         let challenges = &mut self.working.email_challenges;
-        let judged = challenges
-            .get(&place)
-            .is_some_and(|(known, _)| known.code_digest == code_digest);
+        let judged = challenges.get(&place).is_some_and(|(known, _)| {
+            active
+                && known.person == person
+                && known.code_digest == code_digest
+                && known.expires_at > now
+        });
         if judged {
             challenges.remove(&place);
         }

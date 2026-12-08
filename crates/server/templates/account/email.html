@@ -24,7 +24,7 @@
         {%- call code_form(realm) %}{% endcall -%}
     {%- when Shown::Code with { realm, message } -%}
         {%- if message.is_empty() -%}
-            <p>A code is on its way to your address. It expires in ten minutes.</p>
+            <p>A code is on its way to your address. It expires in ten minutes at the latest.</p>
         {%- else -%}
             <p class="error">{{ message }}</p>
         {%- endif -%}

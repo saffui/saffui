@@ -3,6 +3,7 @@ use saffui_core::clients::store::ListWindow;
 use saffui_core::directory::Person;
 use saffui_core::directory::email::{EmailChallenge, EmailProof};
 use saffui_core::directory::store::{PersonOrder, PersonStore};
+use saffui_core::login::session::SessionState;
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
@@ -30,6 +31,58 @@ const PERSON: &[Column] = &[
     persons::CREATED_AT,
 ];
 const PASSWORD: &[Column] = &[password_credentials::PHC];
+
+/// Constant SQL: keeps the challenge of the session `$3` of the person `$4`,
+/// or replaces the one the session has, judged on its row as it is locked:
+/// unless it was sent after `$9` or is of another person. Of two at once,
+/// the second waits for the first, then finds a challenge just sent and
+/// writes nothing.
+const KEEP_EMAIL_CHALLENGE: &str = "
+    INSERT INTO session_email_challenges
+        (tenant_id, realm_id, session_id, person_id, address_digest, code_digest, sent_at,
+         expires_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    ON CONFLICT (tenant_id, realm_id, session_id) DO UPDATE
+        SET address_digest = EXCLUDED.address_digest,
+            code_digest = EXCLUDED.code_digest,
+            attempts = 0,
+            sent_at = EXCLUDED.sent_at,
+            expires_at = EXCLUDED.expires_at
+        WHERE session_email_challenges.sent_at <= $9
+          AND session_email_challenges.person_id = EXCLUDED.person_id";
+
+/// Constant SQL: counts an attempt at the challenge of the session `$3` of
+/// the person `$4`, alive at `$5` with fewer than `$6` counted, while the
+/// session, hers, is `$7` and unexpired, and answers what it is judged
+/// against. The row stays locked until the unit of work ends: a second
+/// attempt waits for the first, then counts from what it left.
+const COUNT_EMAIL_ATTEMPT: &str = "
+    UPDATE session_email_challenges SET attempts = attempts + 1
+    WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND person_id = $4
+      AND expires_at > $5 AND attempts < $6
+      AND EXISTS (SELECT 1 FROM sessions AS session
+                  WHERE session.tenant_id = $1 AND session.realm_id = $2
+                    AND session.session_id = $3 AND session.person_id = $4
+                    AND session.state = $7 AND session.expires_at > $5)
+    RETURNING address_digest, code_digest, attempts";
+
+/// Constant SQL: when the code of the session `$3` was sent.
+const READ_EMAIL_CODE_INSTANT: &str = "
+    SELECT sent_at FROM session_email_challenges
+    WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3";
+
+/// Constant SQL: removes the challenge of the session `$3` of the person
+/// `$4` while its code has the digest `$5` and it is alive at `$6`, and the
+/// session, hers, is `$7` and unexpired then. Of two that judged one code,
+/// the second waits for the first, then finds nothing.
+const SPEND_EMAIL_CHALLENGE: &str = "
+    DELETE FROM session_email_challenges
+    WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND person_id = $4
+      AND code_digest = $5 AND expires_at > $6
+      AND EXISTS (SELECT 1 FROM sessions AS session
+                  WHERE session.tenant_id = $1 AND session.realm_id = $2
+                    AND session.session_id = $3 AND session.person_id = $4
+                    AND session.state = $7 AND session.expires_at > $6)";
 
 fn read_person_row(row: &Row) -> Person {
     Person {
@@ -140,24 +193,13 @@ impl PersonStore for PgUnitOfWork {
         sent_until: OffsetDateTime,
     ) -> Result<bool, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        // One statement writes the challenge or replaces the one there, judged
-        // on its row as it is locked: of two at once, the second waits for the
-        // first, then finds a challenge just sent and writes nothing.
         let written = self
             .execute_raw(
-                "INSERT INTO email_challenges (tenant_id, realm_id, person_id, address_digest,
-                                               code_digest, sent_at, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (tenant_id, realm_id, person_id) DO UPDATE
-                     SET address_digest = EXCLUDED.address_digest,
-                         code_digest = EXCLUDED.code_digest,
-                         attempts = 0,
-                         sent_at = EXCLUDED.sent_at,
-                         expires_at = EXCLUDED.expires_at
-                     WHERE email_challenges.sent_at <= $8",
+                KEEP_EMAIL_CHALLENGE,
                 &[
                     &tenant,
                     &realm,
+                    &challenge.session,
                     &challenge.person,
                     &challenge.address_digest,
                     &challenge.code_digest,
@@ -172,22 +214,18 @@ impl PersonStore for PgUnitOfWork {
 
     async fn count_email_attempt(
         &mut self,
+        session: Uuid,
         person: Uuid,
         now: OffsetDateTime,
         most: u32,
     ) -> Result<Option<EmailProof>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let most = i32::try_from(most).map_err(|_| StorageError::Failed)?;
-        // One statement counts and answers, and answers nothing past the bound.
-        // The row stays locked until the unit of work ends: a second attempt
-        // waits for the first, then counts from what it left.
+        let active = SessionState::Active.name();
         let counted = self
             .read_raw(
-                "UPDATE email_challenges SET attempts = attempts + 1
-                 WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-                   AND expires_at > $4 AND attempts < $5
-                 RETURNING address_digest, code_digest, attempts",
-                &[&tenant, &realm, &person, &now, &most],
+                COUNT_EMAIL_ATTEMPT,
+                &[&tenant, &realm, &session, &person, &now, &most, &active],
             )
             .await?;
         counted
@@ -205,33 +243,36 @@ impl PersonStore for PgUnitOfWork {
 
     async fn read_email_code_instant(
         &mut self,
-        person: Uuid,
+        session: Uuid,
     ) -> Result<Option<OffsetDateTime>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let read = self
-            .read_raw(
-                "SELECT sent_at FROM email_challenges
-                 WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3",
-                &[&tenant, &realm, &person],
-            )
+            .read_raw(READ_EMAIL_CODE_INSTANT, &[&tenant, &realm, &session])
             .await?;
         Ok(read.first().map(|row| row.get(0)))
     }
 
     async fn spend_email_challenge(
         &mut self,
+        session: Uuid,
         person: Uuid,
         code_digest: &[u8],
+        now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        // One statement asks and spends: of two that judged one code, the
-        // second waits for the first, then finds nothing.
+        let active = SessionState::Active.name();
         let spent = self
             .execute_raw(
-                "DELETE FROM email_challenges
-                 WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-                   AND code_digest = $4",
-                &[&tenant, &realm, &person, &code_digest],
+                SPEND_EMAIL_CHALLENGE,
+                &[
+                    &tenant,
+                    &realm,
+                    &session,
+                    &person,
+                    &code_digest,
+                    &now,
+                    &active,
+                ],
             )
             .await?;
         Ok(spent == 1)

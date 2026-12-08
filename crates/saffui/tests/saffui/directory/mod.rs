@@ -88,7 +88,7 @@ fn let_a_minute_pass(database: &TestDatabase) {
                      SELECT set_config('saffui.tenant', tenant_id::text, true),
                             set_config('saffui.realm', realm_id::text, true)
                      FROM realm_directory WHERE name = 'acme';
-                     UPDATE email_challenges SET sent_at = sent_at - interval '1 minute';
+                     UPDATE session_email_challenges SET sent_at = sent_at - interval '1 minute';
                      COMMIT",
                 )
                 .await
@@ -202,6 +202,7 @@ fn prove_an_address(
     assert_eq!(mail.read_header("Subject"), Some("Your verification code"));
     let code = read_code(&mail);
     assert!(mail.text.contains(node::PUBLIC_ORIGIN), "{}", mail.text);
+    assert!(mail.text.contains("It was asked for on "), "{}", mail.text);
     assert!(
         !asked.body.contains(&code),
         "the code is in the message alone"
@@ -270,6 +271,48 @@ fn prove_an_address(
         "4 999 are left"
     );
     (node, mail)
+}
+
+/// Two sign-ins of `ada`: each is sent a code of its own, and the code of the
+/// first is refused in the second and proves her address in the first.
+#[test]
+fn a_code_is_taken_in_the_sign_in_that_asked_for_it_alone() {
+    let database = database::create_database(EMBEDDED);
+    let (relay, mails) = start_mail_relay(Recipients::Taken);
+    let command = write_relaying_command(&database, relay);
+    let (node, operator) = prepare_realm_with_operator(&database, command);
+    let (first, _) = sign_in_and_read_identity(&node);
+    let (second, _) = sign_in_and_read_identity(&node);
+    let mut codes = Vec::new();
+    for session in [&first, &second] {
+        let asked = post(&node, SEND, session, "");
+        assert_eq!(asked.status, 200, "{}", asked.body);
+        let mail = mails
+            .recv_timeout(Duration::from_secs(10))
+            .expect("its message, in time");
+        codes.push(read_code(&mail));
+    }
+
+    let taken = post(&node, CONFIRM, &second, &format!("code={}", codes[0]));
+    assert_eq!(taken.status, 401, "{}", taken.body);
+    let proven = post(&node, CONFIRM, &first, &format!("code={}", codes[0]));
+    assert_eq!(proven.status, 200, "{}", proven.body);
+
+    let (_, identity) = sign_in_and_read_identity(&node);
+    assert_eq!(identity["email_verified"], true);
+    let kinds = list_event_kinds(&database);
+    let proofs = kinds.iter().filter(|kind| *kind == "person.email_verified");
+    assert_eq!(proofs.count(), 1, "{kinds:?}");
+    let bearer = ask_operator_token(&node, &operator);
+    let verdict = http::send_request(
+        node.data,
+        "GET",
+        "/admin/v1/realms/acme/audit/verification",
+        &[("Authorization", &bearer)],
+        "",
+    )
+    .expect("an answer");
+    assert_eq!(read_json(&verdict.body)["intact"], true, "{}", verdict.body);
 }
 
 /// Nothing is drawn, kept nor sent for a message that would never leave; and

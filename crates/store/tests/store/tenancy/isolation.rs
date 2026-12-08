@@ -573,11 +573,14 @@ async fn a_statement_under_one_scope_removes_no_consent_of_another_realm() {
     assert_eq!(left, [scopes[1].realm().as_uuid()]);
 }
 
-/// The code sent to a person of one realm is read, counted at, replaced and
-/// removed in that realm alone, whatever the statement asks.
+/// The code sent at the ask of a session of one realm is read, counted at,
+/// replaced and removed in that realm alone, whatever the statement asks;
+/// and the table of the version before is closed to the role that serves.
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "two realms, then each statement")]
 async fn a_statement_under_one_scope_reaches_no_challenge_of_another_realm() {
     use saffui_core::directory::email::EmailChallenge;
+    use saffui_core::login::session::{AuthenticationMethod, open_session};
     use saffui_core::tenancy::RealmScope;
     use saffui_core::testkit::fixtures::{create_person, create_realm};
 
@@ -587,18 +590,25 @@ async fn a_statement_under_one_scope_reaches_no_challenge_of_another_realm() {
     for realm_name in ["acme", "globex"] {
         let scope = create_realm(&app, realm_name).await;
         let person = create_person(&app, scope, "ada", "correct horse battery").await;
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let methods = [AuthenticationMethod::Password];
+            let opened = open_session(&app, work.as_mut(), person.id, &methods).await;
+            sessions.push(opened.expect("a session").0.id);
+        }
         let challenge = EmailChallenge {
+            session: sessions[0],
             person: person.id,
             address_digest: vec![1; 32],
             code_digest: vec![2; 32],
             sent_at: now,
             expires_at: now + time::Duration::minutes(10),
         };
-        let mut work = app.storage.begin(scope).await.expect("a unit of work");
         let kept = work.replace_email_challenge(&challenge, now).await;
         assert_eq!(kept, Ok(true));
         work.commit().await.expect("a commit");
-        scopes.push((scope, person.id));
+        scopes.push((scope, person.id, sessions[1]));
     }
     let session = connect(&database, APP_ROLE).await;
     let run = async |scope: RealmScope, statement: &str| {
@@ -613,41 +623,78 @@ async fn a_statement_under_one_scope_reaches_no_challenge_of_another_realm() {
             .expect("a scoped transaction");
         let outcome = session.execute(statement, &[]).await;
         session.batch_execute("ROLLBACK").await.expect("a rollback");
-        outcome.map_err(|error| error.code().cloned())
+        outcome.map_err(|error| {
+            let message = error.as_db_error().map(DbError::message);
+            (
+                error.code().cloned(),
+                message.unwrap_or_default().to_owned(),
+            )
+        })
     };
-    let (acme, _) = scopes[0];
-    let (globex, stranger) = scopes[1];
+    let (acme, ..) = scopes[0];
+    let (globex, stranger, free) = scopes[1];
 
     for statement in [
-        "SELECT * FROM email_challenges",
-        "UPDATE email_challenges SET attempts = 0, code_digest = '\\x00'",
-        "DELETE FROM email_challenges",
+        "SELECT * FROM session_email_challenges",
+        "UPDATE session_email_challenges SET attempts = 0, code_digest = '\\x00'",
+        "DELETE FROM session_email_challenges",
     ] {
         assert_eq!(run(acme, statement).await, Ok(1), "{statement}");
     }
     let (tenant, realm) = (globex.tenant().as_uuid(), globex.realm().as_uuid());
+    let stray = format!(
+        "INSERT INTO session_email_challenges (tenant_id, realm_id, session_id, person_id,
+                                               address_digest, code_digest, sent_at, expires_at)
+         VALUES ('{tenant}', '{realm}', '{free}', '{stranger}', '', '', now(), now())"
+    );
+    assert_eq!(run(globex, &stray).await, Ok(1), "in its own realm");
+    let refused = run(acme, &stray).await.expect_err("a row of another realm");
+    assert_eq!(refused.0, Some(SqlState::INSUFFICIENT_PRIVILEGE));
+    assert!(refused.1.contains("row-level security"), "{}", refused.1);
     for (statement, code) in [
         (
+            format!("UPDATE session_email_challenges SET realm_id = '{realm}'"),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            format!("UPDATE session_email_challenges SET person_id = '{stranger}'"),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            format!("UPDATE session_email_challenges SET session_id = '{free}'"),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            "UPDATE session_email_challenges SET attempts = 6".to_owned(),
+            SqlState::CHECK_VIOLATION,
+        ),
+        (
+            "SELECT * FROM email_challenges".to_owned(),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            "SELECT person_id FROM email_challenges".to_owned(),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            "UPDATE email_challenges SET attempts = 0".to_owned(),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            "DELETE FROM email_challenges".to_owned(),
+            SqlState::INSUFFICIENT_PRIVILEGE,
+        ),
+        (
             format!(
-                "INSERT INTO email_challenges VALUES ('{tenant}', '{realm}', '{stranger}', '', '',
-                                                      0, now(), now())"
+                "INSERT INTO email_challenges (tenant_id, realm_id, person_id, address_digest,
+                                               code_digest, sent_at, expires_at)
+                 VALUES ('{tenant}', '{realm}', '{stranger}', '', '', now(), now())"
             ),
             SqlState::INSUFFICIENT_PRIVILEGE,
         ),
-        (
-            format!("UPDATE email_challenges SET realm_id = '{realm}'"),
-            SqlState::INSUFFICIENT_PRIVILEGE,
-        ),
-        (
-            format!("UPDATE email_challenges SET person_id = '{stranger}'"),
-            SqlState::INSUFFICIENT_PRIVILEGE,
-        ),
-        (
-            "UPDATE email_challenges SET attempts = 6".to_owned(),
-            SqlState::CHECK_VIOLATION,
-        ),
     ] {
-        assert_eq!(run(acme, &statement).await, Err(Some(code)), "{statement}");
+        let outcome = run(acme, &statement).await.map_err(|(code, _)| code);
+        assert_eq!(outcome, Err(Some(code)), "{statement}");
     }
 }
 

@@ -29,7 +29,7 @@ use crate::support::locks::{ON_A_TABLE, wait_for_waiter};
 const TIME_ENOUGH: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// Writes, in one realm, a row past its keeping and a row still of use in
-/// each of the twelve tables retention reads.
+/// each of the eleven tables retention reads.
 #[expect(clippy::too_many_lines, reason = "one realm, filled table by table")]
 async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: OffsetDateTime) {
     let identify = || mint_id(app).expect("an identifier");
@@ -42,16 +42,8 @@ async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: 
         enabled: true,
         created_at: now,
     };
-    // A code sent to an address is kept per person: the second one is of
-    // another person.
-    let other = Person {
-        id: identify(),
-        username: "bob".to_owned(),
-        ..person.clone()
-    };
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     work.insert_person(&person).await.expect("a person");
-    work.insert_person(&other).await.expect("a person");
     // Expired a minute ago, or still of use for five minutes. A code is kept
     // the length of a session past its expiry.
     let lifetimes = [
@@ -76,16 +68,17 @@ async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: 
             .record_served_client(session.id, "portal", now - Duration::hours(1))
             .await;
         assert_eq!(served, Ok(ServedRecord::Written));
-        let enrolling = if digest == 1 { person.id } else { other.id };
         work.write_key_enrollment(session.id, person.id, &[digest; 8], expires_at)
             .await
             .expect("an enrollment");
+        // It goes with its session, whatever its own expiry: no pass reads it.
         let challenge = EmailChallenge {
-            person: enrolling,
+            session: session.id,
+            person: person.id,
             address_digest: vec![digest; 32],
             code_digest: vec![digest; 32],
-            sent_at: expires_at - Duration::minutes(10),
-            expires_at,
+            sent_at: now - Duration::minutes(11),
+            expires_at: now - Duration::minutes(1),
         };
         let kept = work.replace_email_challenge(&challenge, now).await;
         assert_eq!(kept, Ok(true), "a code sent to an address");
@@ -244,7 +237,7 @@ async fn plant_message(database: &TestDatabase, scope: RealmScope, expires_at: O
     planting.commit().await.expect("a commit");
 }
 
-const TABLES: [&str; 12] = [
+const TABLES: [&str; 11] = [
     "authorization_requests",
     "authorization_codes",
     "refresh_tokens",
@@ -253,7 +246,6 @@ const TABLES: [&str; 12] = [
     "known_browsers",
     "login_failures",
     "key_enrollments",
-    "email_challenges",
     "outbox_messages",
     "client_assertions",
     "clients",
@@ -263,7 +255,7 @@ const TABLES: [&str; 12] = [
 /// of `TABLES`.
 fn summarize(
     report: Result<Option<PurgeReport>, StorageError>,
-) -> Result<Option<[(u64, PurgeOutcome); 12]>, StorageError> {
+) -> Result<Option<[(u64, PurgeOutcome); 11]>, StorageError> {
     report.map(|report| {
         report.map(|report| {
             report
@@ -277,13 +269,13 @@ const DONE: PurgeOutcome = PurgeOutcome::Done;
 
 /// Counted under the role that purges: it reads each table, and no other
 /// role that reads across tenants does.
-async fn count_rows(database: &TestDatabase) -> [i64; 12] {
+async fn count_rows(database: &TestDatabase) -> [i64; 11] {
     let client = database
         .plan(RETENTION_ROLE)
         .connect_directly()
         .await
         .expect("a connection");
-    let mut counted = [0; 12];
+    let mut counted = [0; 11];
     for (slot, table) in TABLES.into_iter().enumerate() {
         counted[slot] = client
             .query_one(&format!("SELECT count(*) FROM {table}"), &[])
@@ -302,19 +294,19 @@ async fn a_pass_removes_what_expired_in_every_realm_and_leaves_what_is_still_of_
         let scope = create_realm(&app, realm).await;
         fill_realm(&app, &database, scope, now).await;
     }
-    assert_eq!(count_rows(&database).await, [4; 12]);
+    assert_eq!(count_rows(&database).await, [4; 11]);
     let retention = PgRetention::new(database.plan(RETENTION_ROLE));
 
     let first = run_retention_pass(&retention, now, TIME_ENOUGH).await;
 
     assert_eq!(
         summarize(first),
-        Ok(Some([(2, DONE); 12])),
+        Ok(Some([(2, DONE); 11])),
         "two of each, one in each realm"
     );
     assert_eq!(
         count_rows(&database).await,
-        [2; 12],
+        [2; 11],
         "what is still of use stays, in both realms"
     );
     assert_eq!(
@@ -335,7 +327,7 @@ async fn a_pass_under_the_role_that_serves_is_refused_and_removes_nothing() {
     let refused = run_retention_pass(&under_the_serving_role, now, TIME_ENOUGH).await;
 
     assert_eq!(refused, Err(StorageError::Failed));
-    assert_eq!(count_rows(&database).await, [2; 12]);
+    assert_eq!(count_rows(&database).await, [2; 11]);
 }
 
 #[tokio::test]
@@ -355,7 +347,7 @@ async fn a_pass_under_a_role_that_may_do_more_than_purge_is_refused_and_removes_
         under_maintenance.verify_role().await,
         Err(StorageError::Failed)
     );
-    assert_eq!(count_rows(&database).await, [2; 12]);
+    assert_eq!(count_rows(&database).await, [2; 11]);
     let under_retention = PgRetention::new(database.plan(RETENTION_ROLE));
     assert_eq!(under_retention.verify_role().await, Ok(()));
 }
@@ -417,6 +409,14 @@ async fn a_retention_role_with_any_right_beyond_purging_is_refused() {
         (
             "GRANT SELECT ON persons TO saffui_retention",
             "REVOKE SELECT ON persons FROM saffui_retention",
+        ),
+        (
+            "GRANT SELECT, DELETE ON email_challenges TO saffui_retention",
+            "REVOKE SELECT, DELETE ON email_challenges FROM saffui_retention",
+        ),
+        (
+            "GRANT DELETE ON session_email_challenges TO saffui_retention",
+            "REVOKE DELETE ON session_email_challenges FROM saffui_retention",
         ),
         (
             "GRANT SELECT (username) ON persons TO saffui_retention",
@@ -554,13 +554,13 @@ async fn a_message_is_purged_an_hour_after_it_expired_by_the_clock_of_the_databa
     let retention = PgRetention::new(database.plan(RETENTION_ROLE));
     let removed_at = async |now| {
         let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
-        summarize(report).map(|report| report.map(|tables| tables[9]))
+        summarize(report).map(|report| report.map(|tables| tables[8]))
     };
 
     assert_eq!(removed_at(now).await, Ok(Some((1, DONE))));
     let ahead = now + Duration::days(2);
     assert_eq!(removed_at(ahead).await, Ok(Some((1, DONE))));
-    assert_eq!(count_rows(&database).await[9], 1, "one is still of use");
+    assert_eq!(count_rows(&database).await[8], 1, "one is still of use");
 
     let role = database
         .plan(RETENTION_ROLE)
@@ -610,7 +610,7 @@ async fn a_function_a_role_finds_before_the_catalog_is_run_by_no_purge() {
     let report = run_retention_pass(&PgRetention::new(plan), now, TIME_ENOUGH).await;
 
     assert_eq!(
-        summarize(report).map(|report| report.map(|tables| tables[9])),
+        summarize(report).map(|report| report.map(|tables| tables[8])),
         Ok(Some((1, DONE)))
     );
 }
@@ -889,7 +889,7 @@ async fn a_table_that_fails_is_reported_and_the_pass_goes_on_with_the_others() {
 
     let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
 
-    let mut all_but_codes = [(1, DONE); 12];
+    let mut all_but_codes = [(1, DONE); 11];
     all_but_codes[1] = (0, PurgeOutcome::Failed);
     assert_eq!(
         summarize(report),
@@ -898,7 +898,7 @@ async fn a_table_that_fails_is_reported_and_the_pass_goes_on_with_the_others() {
     );
     assert_eq!(
         count_rows(&database).await,
-        [1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1],
         "both codes stay"
     );
 }
@@ -1405,7 +1405,7 @@ async fn a_pass_whose_link_closes_is_a_failure_and_stops_there() {
     );
     assert_eq!(
         count_rows(&database).await,
-        [2; 12],
+        [2; 11],
         "nothing was removed after the link closed"
     );
 }
@@ -1779,7 +1779,7 @@ async fn retention_removes_a_client_whose_registration_ended_and_no_other() {
     let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
 
     assert_eq!(
-        summarize(report).map(|tables| tables.map(|tables| tables[11])),
+        summarize(report).map(|tables| tables.map(|tables| tables[10])),
         Ok(Some((1, DONE))),
         "the client whose registration ended, and its batch done"
     );
@@ -1819,11 +1819,13 @@ async fn retention_removes_a_client_whose_registration_ended_and_no_other() {
     }
 }
 
-/// The secret shown for an application goes with its session once the
-/// session expired, under the role that purges, which is granted no right on
-/// it. A challenge of a key goes once it expires, whatever its session.
+/// The secret shown for an application and the code sent to prove an
+/// address go with their session once the session expired, under the role
+/// that purges, which is granted no right on either, whatever their own
+/// expiry. A challenge of a key goes once it expires, whatever its session.
 #[tokio::test]
-async fn a_secret_shown_goes_with_its_session_and_a_challenge_when_it_expires() {
+async fn a_secret_shown_and_a_code_sent_go_with_their_session_and_a_key_challenge_when_it_expires()
+{
     use saffui_core::login::store::PendingTotp;
 
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
@@ -1869,6 +1871,15 @@ async fn a_secret_shown_goes_with_its_session_and_a_challenge_when_it_expires() 
         work.write_key_enrollment(session.id, person.id, &[4; 8], challenge_expires_at)
             .await
             .expect("a challenge");
+        let sent = EmailChallenge {
+            session: session.id,
+            person: person.id,
+            address_digest: vec![5; 32],
+            code_digest: vec![6; 32],
+            sent_at: challenge_expires_at - Duration::minutes(10),
+            expires_at: challenge_expires_at,
+        };
+        assert_eq!(work.replace_email_challenge(&sent, now).await, Ok(true));
     }
     work.commit().await.expect("a commit");
     let retention = PgRetention::new(database.plan(RETENTION_ROLE));
@@ -1895,6 +1906,11 @@ async fn a_secret_shown_goes_with_its_session_and_a_challenge_when_it_expires() 
         rows.iter().map(|row| row.get(0)).collect()
     };
     assert_eq!(left("totp_enrollments").await, [live.id]);
+    assert_eq!(
+        left("session_email_challenges").await,
+        [live.id],
+        "a code expired, of a session still live"
+    );
     assert_eq!(
         left("key_enrollments").await,
         [expired.id],

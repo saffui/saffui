@@ -85,7 +85,6 @@ fn start_retention_every(retention: Arc<dyn Retention>, clock: Arc<dyn Clock>, p
                         known_browsers = report.known_browsers.removed,
                         failure_counters = report.failure_counters.removed,
                         key_enrollments = report.key_enrollments.removed,
-                        email_challenges = report.email_challenges.removed,
                         outbox_messages = report.outbox_messages.removed,
                         client_assertions = report.client_assertions.removed,
                         registered_clients = report.registered_clients.removed,

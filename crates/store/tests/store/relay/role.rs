@@ -44,6 +44,7 @@ const BEYOND_RELAYING: &[(&str, &str)] = &[
     ("SELECT", "audit_events"),
     ("SELECT", "signing_keys"),
     ("SELECT", "email_challenges"),
+    ("SELECT", "session_email_challenges"),
     ("SELECT (email)", "persons"),
     ("UPDATE (email_verified)", "persons"),
     ("INSERT", "outbox_messages"),

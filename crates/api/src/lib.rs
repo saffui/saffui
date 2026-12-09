@@ -276,6 +276,11 @@ pub struct ClientView {
     pub require_signed_request_object: bool,
     /// Whether each of its codes is bound to a verifier.
     pub require_pkce: bool,
+    /// How its tokens name a person: `public` or `pairwise`.
+    pub subject_type: String,
+    /// The document its sector was read from when it was made.
+    #[cfg_attr(feature = "openapi", schema(required))]
+    pub sector_identifier_uri: Option<String>,
     pub enabled: bool,
     #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
@@ -372,6 +377,19 @@ pub struct NewClient {
     #[serde(default = "require_pkce_unless_told")]
     #[cfg_attr(feature = "openapi", schema(default = require_pkce_unless_told))]
     pub require_pkce: bool,
+    /// How its tokens name a person, chosen once: `public`, the same
+    /// identifier for every client, or `pairwise`, a subject of its sector
+    /// alone, for an application that signs people in. Its sector is the
+    /// one host of its redirect URIs, or the host of its
+    /// `sector_identifier_uri`. Pairwise is refused unless the deployment
+    /// opened it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_type: Option<String>,
+    /// Where a pairwise client whose redirect URIs are on several hosts
+    /// publishes the list of them: an `https` URL read once, when it is made.
+    /// An administrator who names it takes `egress:write`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sector_identifier_uri: Option<String>,
 }
 
 /// Left out, a client binds its codes to a verifier.
@@ -1092,6 +1110,8 @@ mod tests {
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
                 require_pkce: true,
+                subject_type: "public".to_owned(),
+                sector_identifier_uri: None,
                 enabled: true,
                 created_at: "2026-10-31T00:00:00Z".to_owned(),
             },

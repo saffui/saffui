@@ -32,6 +32,7 @@ use crate::config::mail::{MailSettingsError, SMTP_URL, describe_service, resolve
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
 use crate::config::proxy::resolve_trusted_proxies;
 use crate::config::ranges::RangesError;
+use crate::config::subjects::{PairwiseSettingError, resolve_pairwise_subjects};
 use crate::config::throttle::{
     BoundError, list_changed_bounds, resolve_address_bounds, resolve_email_codes_per_realm,
 };
@@ -122,6 +123,7 @@ enum ServeError {
     Database(DatabaseSettingsError),
     Retention(RetentionSettingError),
     Relay(RelaySettingError),
+    Pairwise(PairwiseSettingError),
     Mail(MailSettingsError),
     TrustRoots(TrustRootsError),
     RootKey(RootKeyError),
@@ -143,6 +145,7 @@ impl ServeError {
             | Self::Database(_)
             | Self::Retention(_)
             | Self::Relay(_)
+            | Self::Pairwise(_)
             | Self::Mail(_)
             | Self::TrustRoots(_)
             | Self::RootKey(_) => ExitCode::from(2),
@@ -164,6 +167,7 @@ impl fmt::Display for ServeError {
             Self::Database(error) => error.fmt(formatter),
             Self::Retention(error) => error.fmt(formatter),
             Self::Relay(error) => error.fmt(formatter),
+            Self::Pairwise(error) => error.fmt(formatter),
             Self::Mail(error) => error.fmt(formatter),
             Self::TrustRoots(error) => error.fmt(formatter),
             Self::RootKey(error) => error.fmt(formatter),
@@ -216,6 +220,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     // The relay too needs a role of its own, and a node relays unless told off.
     let relay =
         resolve_relay(options.database_tls.as_deref(), read_variable).map_err(ServeError::Relay)?;
+    let pairwise = resolve_pairwise_subjects(read_variable).map_err(ServeError::Pairwise)?;
     telemetry::start_journal();
     let settings_of_the_product = Settings {
         public_origin,
@@ -224,6 +229,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         mail: mail_service,
         email_codes_per_realm,
         egress,
+        pairwise_subjects: pairwise,
     };
     let wired = wire_product(
         settings_of_the_product,

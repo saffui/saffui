@@ -3,7 +3,7 @@
 use serde_json::Map;
 use time::OffsetDateTime;
 
-use super::rules::{ClaimGrant, needs_attributes, needs_roles};
+use super::rules::{ClaimGrant, GrantedPerson, needs_attributes, needs_roles};
 use super::{ClaimInputs, ClaimTarget};
 use crate::authz::grants::{name_client_held_for, read_held_roles};
 use crate::error::Failure;
@@ -24,7 +24,7 @@ pub async fn gather_claim_inputs(
     now: OffsetDateTime,
 ) -> Result<ClaimInputs, Failure> {
     let mappers = work.list_mappers(grant.client_id).await?;
-    let Some(person) = grant.person else {
+    let Some(GrantedPerson { person, .. }) = grant.person else {
         return Ok(ClaimInputs {
             mappers,
             ..ClaimInputs::default()

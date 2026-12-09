@@ -13,6 +13,7 @@ use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
 use saffui_core::events::webhooks::StopReason;
+use saffui_core::ports::documents::RegistrationDocuments;
 use saffui_core::settings::{PublicOrigin, Settings};
 use saffui_core::testkit::clock::{FixedClock, MachineClock};
 use saffui_core::testkit::contract::deliveries::{DeliveryRow, Ledger};
@@ -46,6 +47,9 @@ pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
         one_time_codes: Arc::new(PredictableCodes::default()),
         security_keys: Arc::new(TrustingKeys::default()),
         documents: Arc::new(saffui_core::testkit::documents::PublishingClients::default()),
+        registration_documents: Arc::new(RegistrationDocuments::new(
+            saffui_core::testkit::documents::PublishingClients::default(),
+        )),
         published_keys: Arc::default(),
         hashing_shares: Arc::new(saffui_core::login::fairness::HashingShares::new(4)),
         decision_shares: Arc::default(),

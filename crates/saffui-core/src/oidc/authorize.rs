@@ -31,6 +31,7 @@ use crate::audit::append::record_event;
 use crate::claims::request::{ClaimsRequest, read_claims_parameter};
 use crate::claims::rules::list_claims_owing_consent;
 use crate::clients::published::{find_published_key, prove_with_published_key, with_key};
+use crate::clients::subject::{SubjectType, name_pairwise_subject};
 use crate::clients::{
     Client, KeptProof, check_scope_token, is_loopback_host, is_on_origin, read_named_client,
     read_named_client_with_proof, read_redirect_host,
@@ -38,7 +39,8 @@ use crate::clients::{
 use crate::consent::{Allowance, ConsentHold, ConsentTerms, is_consent_owed, list_covering_scopes};
 use crate::error::{ErrorCode, Failure};
 use crate::events::webhooks::target::Destination;
-use crate::ids::mint_id;
+use crate::ids::{draw_random_id, mint_id};
+use crate::keys::subjects::read_subject_secret;
 use crate::login::assurance::{Assurance, RequiredLevel};
 use crate::login::device::DeviceMark;
 use crate::login::flow::{
@@ -864,10 +866,24 @@ pub(crate) async fn issue_answer(
     grant: AnswerGrant<'_>,
 ) -> Result<IssuedAnswer, Failure> {
     let (session, client_id) = (grant.subject.session(), grant.subject.client_id());
-    match work
-        .record_served_client(session, client_id, app.now())
-        .await?
-    {
+    // A client named and not read may be pairwise: it is given an identifier
+    // drawn here, which the statement keeps only for a pairwise client the
+    // session never served, and leaves for another.
+    let gets_a_sid = match grant.subject {
+        AnswerSubject::Read { client, .. } => client.subject_type != SubjectType::Public,
+        AnswerSubject::Named { .. } => true,
+    };
+    let (recorded, given_sid) = if gets_a_sid {
+        let drawn = draw_random_id(app)?;
+        work.record_served_client_and_sid(session, client_id, drawn, app.now())
+            .await?
+    } else {
+        let recorded = work
+            .record_served_client(session, client_id, app.now())
+            .await?;
+        (recorded, None)
+    };
+    match recorded {
         ServedRecord::Written | ServedRecord::AlreadyWritten => {}
         ServedRecord::SessionEnded => return Err(Failure::new(ErrorCode::SessionRequired)),
     }
@@ -887,6 +903,7 @@ pub(crate) async fn issue_answer(
             AuthorizationSigning {
                 issuer: &issuer,
                 subject: grant.subject,
+                client_sid: given_sid,
                 scopes: grant.scopes,
                 nonce: grant.nonce,
                 response_type: grant.response_type,
@@ -921,10 +938,11 @@ pub(crate) async fn record_signed_answer(
     }
 }
 
-/// The person a hint names: the one the client expects, whom the session of
-/// someone else does not answer for. A hint that is not an identity token
-/// this realm gave this very client is refused, whatever session there is.
-async fn read_hinted_person(
+/// The subject a hint names: the person the client expects, as it knows
+/// them, whom the session of someone else does not answer for. A hint that
+/// is not an identity token this realm gave this very client is refused,
+/// whatever session there is.
+async fn read_hinted_subject(
     app: &App,
     work: &mut dyn UnitOfWork,
     trusted: &TrustedRequest,
@@ -936,6 +954,33 @@ async fn read_hinted_person(
         .filter(|named| named.client_id == trusted.client.client_id)
         .and_then(|named| Uuid::parse_str(&named.subject).ok())
         .ok_or_else(|| tell_client(trusted, issuer, OAuthError::InvalidRequest))
+}
+
+/// Whether a request names its person, by a hint or by the `sub` of its
+/// claims: then the subject the client knows them by is named to compare.
+fn names_a_subject(expected: Option<Uuid>, claims: Option<&ClaimsRequest>) -> bool {
+    expected.is_some() || claims.is_some_and(ClaimsRequest::names_subject)
+}
+
+/// The subject a client of `subject_type` knows `person` by: the person for
+/// a public client, the pairwise subject for another, named with the secret
+/// of the realm read here.
+async fn name_known_subject(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    subject_type: &SubjectType,
+    person: Uuid,
+) -> Result<Uuid, Failure> {
+    let SubjectType::Pairwise(sector) = subject_type else {
+        return Ok(person);
+    };
+    let secret = read_subject_secret(app, work).await?.ok_or_else(|| {
+        Failure::with_detail(
+            ErrorCode::CryptoUnavailable,
+            "the realm cannot name pairwise subjects",
+        )
+    })?;
+    name_pairwise_subject(app.digester.as_ref(), &secret, work.scope(), sector, person)
 }
 
 /// The claims a request names that its person must allow one by one: those
@@ -1022,7 +1067,7 @@ async fn keep_pending_authorization(
     app: &App,
     work: &mut dyn UnitOfWork,
     trusted: TrustedRequest,
-    expected_person: Option<Uuid>,
+    expected_subject: Option<Uuid>,
     consent_session: Option<Uuid>,
 ) -> Result<(Uuid, Vec<u8>), Failure> {
     let mut browser_secret = vec![0_u8; 32];
@@ -1041,7 +1086,7 @@ async fn keep_pending_authorization(
         response_mode: trusted.response_mode,
         code_challenge: trusted.code_challenge,
         expires_at: app.now() + PENDING_LIFETIME,
-        expected_person,
+        expected_subject,
         first_factor: None,
         key_proof: None,
         consent_prompted: trusted.proof.consent,
@@ -1063,7 +1108,7 @@ async fn leave_request_waiting(
     work_slot: &mut Option<Box<dyn UnitOfWork>>,
     parameters: &AuthorizationParameters<'_>,
     trusted: TrustedRequest,
-    expected_person: Option<Uuid>,
+    expected_subject: Option<Uuid>,
     consent_session: Option<Uuid>,
 ) -> Result<(Uuid, Secret), Failure> {
     let mut work = work_slot.take().ok_or(Failure::new(ErrorCode::Internal))?;
@@ -1080,7 +1125,7 @@ async fn leave_request_waiting(
         app,
         work.as_mut(),
         trusted,
-        expected_person,
+        expected_subject,
         consent_session,
     )
     .await?;
@@ -1145,14 +1190,21 @@ async fn answer_with_session(
 
 /// Whether a session answers what a request names of its person: the one
 /// its hint names, the level it requires, and the subject it names (OpenID
-/// Connect Core 1.0, section 3.1.2.2).
-fn is_answered_by(trusted: &TrustedRequest, expected: Option<Uuid>, session: &Session) -> bool {
-    expected.is_none_or(|expected| session.person == expected)
+/// Connect Core 1.0, section 3.1.2.2). `known` is the subject the client
+/// knows the person of the session by, named when the request names one.
+fn is_answered_by(
+    trusted: &TrustedRequest,
+    expected: Option<Uuid>,
+    known: Option<Uuid>,
+    session: &Session,
+) -> bool {
+    let named = known.map(|known| known.to_string()).unwrap_or_default();
+    expected.is_none_or(|expected| known == Some(expected))
         && RequiredLevel::read(trusted.claims.as_ref()).is_met_by(Assurance::reached_by(session))
         && trusted
             .claims
             .as_ref()
-            .is_none_or(|asked| asked.admits_subject(&session.person.to_string()))
+            .is_none_or(|asked| asked.admits_subject(&named))
 }
 
 /// Handles a request to the authorization endpoint.
@@ -1189,8 +1241,8 @@ pub async fn begin_authorization(
             .is_none_or(|max_age| (now - session.authenticated_at).whole_seconds() < max_age)
     });
     let issuer = name_issuer(&app.settings, &trusted.realm);
-    let expected_person = match trusted.id_token_hint.as_deref() {
-        Some(hint) => Some(read_hinted_person(app, work.as_mut(), &trusted, &issuer, hint).await?),
+    let expected_subject = match trusted.id_token_hint.as_deref() {
+        Some(hint) => Some(read_hinted_subject(app, work.as_mut(), &trusted, &issuer, hint).await?),
         None => None,
     };
     // What the person of the session allowed is judged first: without a
@@ -1207,7 +1259,15 @@ pub async fn begin_authorization(
     if trusted.proof.silent && matches!(standing, Some(ConsentStanding::Owed)) {
         return Err(tell_client(&trusted, &issuer, OAuthError::ConsentRequired));
     }
-    let session = session.filter(|session| is_answered_by(&trusted, expected_person, session));
+    let known = match &session {
+        Some(session) if names_a_subject(expected_subject, trusted.claims.as_ref()) => {
+            let subject_type = &trusted.client.subject_type;
+            Some(name_known_subject(app, work.as_mut(), subject_type, session.person).await?)
+        }
+        _ => None,
+    };
+    let session =
+        session.filter(|session| is_answered_by(&trusted, expected_subject, known, session));
     if session.is_none() && trusted.proof.silent {
         return Err(tell_client(&trusted, &issuer, OAuthError::LoginRequired));
     }
@@ -1221,7 +1281,7 @@ pub async fn begin_authorization(
                 &mut work_slot,
                 &parameters,
                 trusted,
-                expected_person,
+                expected_subject,
                 waiting_in,
             )
             .await?;
@@ -1240,7 +1300,7 @@ pub async fn begin_authorization(
         &mut work_slot,
         &parameters,
         trusted,
-        expected_person,
+        expected_subject,
         None,
     )
     .await?;
@@ -1475,19 +1535,24 @@ impl SignInRefusal {
 
 /// Whether a request answers the person who just signed in for it: the
 /// subject its claims name, the person its hint names, and the level it
-/// requires, in that order.
-fn judge_sign_in(pending: &PendingAuthorization, signed_in: &SignedIn) -> Option<SignInRefusal> {
-    let person = signed_in.person.id;
+/// requires, in that order. `known` is the subject the client knows them
+/// by, named when the request names one.
+fn judge_sign_in(
+    pending: &PendingAuthorization,
+    signed_in: &SignedIn,
+    known: Option<Uuid>,
+) -> Option<SignInRefusal> {
+    let named = known.map(|known| known.to_string()).unwrap_or_default();
     if pending
         .claims
         .as_ref()
-        .is_some_and(|asked| !asked.admits_subject(&person.to_string()))
+        .is_some_and(|asked| !asked.admits_subject(&named))
     {
         return Some(SignInRefusal::AnotherSubject);
     }
     if pending
-        .expected_person
-        .is_some_and(|expected| expected != person)
+        .expected_subject
+        .is_some_and(|expected| known != Some(expected))
     {
         return Some(SignInRefusal::AnotherPerson);
     }
@@ -1507,9 +1572,22 @@ async fn answer_signed_in(
     let request = pending.id;
     let expired = || Failure::new(ErrorCode::AuthorizationRequestExpired);
     let mut work = app.storage.begin(scope).await?;
+    // The client is read for how it knows the person, only when the request
+    // names them; a client gone since names nobody.
+    let known = if names_a_subject(pending.expected_subject, pending.claims.as_ref()) {
+        match work.read_client_standing(&pending.client_id).await? {
+            Some(standing) => {
+                let person = signed_in.person.id;
+                Some(name_known_subject(app, work.as_mut(), &standing.subject_type, person).await?)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     // Whoever the request does not answer is sent back below, and is asked
     // nothing.
-    let refusal = judge_sign_in(pending, &signed_in);
+    let refusal = judge_sign_in(pending, &signed_in, known);
     if refusal.is_none()
         && is_consent_owed_after_sign_in(work.as_mut(), pending, signed_in.person.id).await?
     {
@@ -1693,6 +1771,7 @@ mod tests {
         begin_authorization, finish_sign_in,
     };
     use crate::app::App;
+    use crate::clients::subject::{SubjectType, WantedSubject};
     use crate::error::ErrorCode;
     use crate::login::device::DeviceMark;
     use crate::login::session::SessionTicket;
@@ -2091,6 +2170,7 @@ mod tests {
                 require_signed_request_object: false,
                 require_pkce: false,
                 created_by: None,
+                subject: WantedSubject::Public,
             },
         ))
         .expect("a client let off");
@@ -3069,6 +3149,7 @@ mod tests {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: Some("operator"),
+            subject: WantedSubject::Public,
         };
         let mut work = complete(app.storage.begin(scenario.scope)).expect("a unit");
         complete(check_and_register_client(app, work.as_mut(), native))
@@ -3451,6 +3532,7 @@ mod tests {
                 require_signed_request_object: false,
                 require_pkce: true,
                 created_by: None,
+                subject: WantedSubject::Public,
             };
             let (_, secret) = complete(check_and_register_client(&app, work.as_mut(), wanted))
                 .expect("a client that signs its requests");
@@ -3611,6 +3693,7 @@ mod tests {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         };
         let (_, secret) = complete(check_and_register_client(&app, work.as_mut(), wanted))
             .expect("a client that publishes its requests");
@@ -4436,6 +4519,7 @@ mod tests {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: Some("operator"),
+            subject: WantedSubject::Public,
         };
         let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
         for (client_id, public) in [("native", true), ("native-secret", false)] {
@@ -4530,6 +4614,8 @@ mod tests {
             enabled: true,
             self_registered: false,
             created_at: scenario.app.now(),
+            sector_identifier_uri: None,
+            subject_type: SubjectType::Public,
         };
         let nothing = KeptProof {
             secret_digest: None,
@@ -4690,6 +4776,7 @@ mod tests {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: Some("operator"),
+            subject: WantedSubject::Public,
         };
         complete(check_and_register_client(
             &scenario.app,

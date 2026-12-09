@@ -12,7 +12,7 @@ use crate::error::Failure;
 use crate::keys::rotate::list_active_algorithms;
 use crate::login::assurance::Assurance;
 use crate::ports::crypto::SignatureAlgorithm;
-use crate::settings::Settings;
+use crate::settings::{PairwiseSubjects, Settings};
 use crate::tenancy::RealmName;
 use crate::tenancy::resolve::resolve_realm;
 use crate::tenancy::settings::{RegistrationPolicy, read_settings_closed};
@@ -158,7 +158,11 @@ pub fn describe_provider(
             "client_credentials",
             "refresh_token",
         ],
-        subject_types_supported: vec!["public"],
+        // Pairwise is said only where a client may be made so.
+        subject_types_supported: match settings.pairwise_subjects {
+            PairwiseSubjects::Closed => vec!["public"],
+            PairwiseSubjects::Open => vec!["public", "pairwise"],
+        },
         id_token_signing_alg_values_supported: signing
             .iter()
             .map(|algorithm| algorithm.name())

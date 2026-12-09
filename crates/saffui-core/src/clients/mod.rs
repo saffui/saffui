@@ -9,11 +9,14 @@ pub mod published;
 pub mod register;
 pub mod registration;
 pub mod store;
+pub mod subject;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+use self::subject::SubjectType;
 
 use crate::authz::capability::Capability;
 use crate::egress::{EgressRanges, admits_host};
@@ -142,6 +145,10 @@ pub struct Client {
     /// Where it publishes request objects, each read only when a request
     /// names it exactly. Named by an administrator alone.
     pub request_uris: Vec<String>,
+    /// How it is told who a person is. Written when it is made, never after.
+    pub subject_type: SubjectType,
+    /// Where the document of its sector was read when it was made.
+    pub sector_identifier_uri: Option<String>,
     /// Each person is asked before the client gets a code in their name, and
     /// asked again for a scope they did not allow it.
     pub requires_consent: bool,
@@ -182,11 +189,13 @@ impl Client {
 }
 
 /// What a token of a client is worth now, read alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientStanding {
     pub enabled: bool,
     /// Registered by itself: nobody of the realm vetted it.
     pub self_registered: bool,
+    /// How its tokens name a person and a session.
+    pub subject_type: SubjectType,
 }
 
 /// What the realm keeps to check that a client is who it says, in the form
@@ -682,19 +691,19 @@ pub async fn read_named_client_standing(
     work.read_client_standing(client_id).await
 }
 
-/// Whether a client may still use what it was issued: it exists and is
-/// enabled. A token outlives neither.
+/// What the realm says now of a client a token names, when it may still use
+/// what it was issued: it exists and is enabled. A token outlives neither.
 ///
 /// # Errors
 ///
 /// Returns the storage failure.
-pub async fn is_client_enabled(
+pub async fn read_enabled_client_standing(
     work: &mut dyn UnitOfWork,
     client_id: &str,
-) -> Result<bool, StorageError> {
+) -> Result<Option<ClientStanding>, StorageError> {
     Ok(read_named_client_standing(work, client_id)
         .await?
-        .is_some_and(|standing| standing.enabled))
+        .filter(|standing| standing.enabled))
 }
 
 /// The keys a client of a key proves itself with. Such a client keeps no
@@ -723,6 +732,7 @@ mod tests {
         check_frontchannel_logout_uri, check_redirect_uri, check_scope_token, is_deployment_page,
         is_loopback_host, is_on_origin, is_unshowable, neutralize_unshowable, read_redirect_host,
     };
+    use crate::clients::subject::SubjectType;
     use crate::error::{ErrorCode, Failure};
     use crate::oidc::response::ResponseType;
     use crate::settings::{AddressRange, PublicOrigin, Settings};
@@ -887,6 +897,8 @@ mod tests {
             enabled: true,
             self_registered: false,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
+            sector_identifier_uri: None,
+            subject_type: SubjectType::Public,
         };
 
         assert!(

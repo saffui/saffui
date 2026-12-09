@@ -7,11 +7,12 @@ use super::discovery::name_issuer;
 use crate::app::App;
 use crate::claims::ClaimTarget;
 use crate::claims::gather::gather_claim_inputs;
-use crate::claims::rules::{ClaimGrant, NamedClaims, write_claims};
-use crate::clients::{is_client_enabled, read_named_client};
+use crate::claims::rules::{ClaimGrant, GrantedPerson, NamedClaims, write_claims};
+use crate::clients::subject::SubjectType;
+use crate::clients::{read_enabled_client_standing, read_named_client};
 use crate::consent::read_allowance;
 use crate::error::{ErrorCode, Failure};
-use crate::login::session::read_live_subject;
+use crate::login::session::read_token_subject;
 use crate::tenancy::resolve::resolve_realm;
 use crate::tokens::verify::verify_access_token;
 
@@ -45,22 +46,31 @@ pub async fn read_user_info(app: &App, realm: &str, token: &str) -> Result<Value
     }
     // A token of a grant that named claims is told them within the scopes
     // of its client, read whole; any other only asks that it be enabled.
-    let client = match claims.family {
-        Some(_) => Some(
-            read_named_client(work.as_mut(), &claims.client_id)
-                .await?
-                .filter(|client| client.enabled)
-                .ok_or_else(invalid)?,
-        ),
-        None if is_client_enabled(work.as_mut(), &claims.client_id).await? => None,
-        None => return Err(invalid()),
+    let (client, subject_type) = if claims.family.is_some() {
+        let client = read_named_client(work.as_mut(), &claims.client_id)
+            .await?
+            .filter(|client| client.enabled)
+            .ok_or_else(invalid)?;
+        let subject_type = client.subject_type.clone();
+        (Some(client), subject_type)
+    } else {
+        let standing = read_enabled_client_standing(work.as_mut(), &claims.client_id)
+            .await?
+            .ok_or_else(invalid)?;
+        (None, standing.subject_type)
     };
 
-    let session = claims.session.ok_or_else(invalid)?;
-    let (_, person) = read_live_subject(app, work.as_mut(), session)
-        .await?
-        .filter(|(_, person)| person.id.to_string() == claims.subject)
-        .ok_or_else(invalid)?;
+    // A public client is told the person: its token names them. A pairwise
+    // one is bound by the session that gave it the identifier its token
+    // carries, which only it was given.
+    let sid = claims.session.ok_or_else(invalid)?;
+    let (session, person) =
+        read_token_subject(app, work.as_mut(), &claims.client_id, &subject_type, sid)
+            .await?
+            .filter(|(_, person)| {
+                subject_type != SubjectType::Public || person.id.to_string() == claims.subject
+            })
+            .ok_or_else(invalid)?;
     if !claims.scopes.iter().any(|granted| granted == "openid") {
         return Err(Failure::new(ErrorCode::TokenScopeInsufficient));
     }
@@ -72,7 +82,7 @@ pub async fn read_user_info(app: &App, realm: &str, token: &str) -> Result<Value
     // endpoint, is told what its scopes say and nothing by name.
     let asked = match (claims.family, &client) {
         (Some(family), Some(client)) => {
-            work.read_family_claims(family, session, &client.client_id)
+            work.read_family_claims(family, session.id, &client.client_id)
                 .await?
         }
         _ => None,
@@ -92,7 +102,10 @@ pub async fn read_user_info(app: &App, realm: &str, token: &str) -> Result<Value
 
     // Read now, as for a token made now: the three never disagree.
     let grant = ClaimGrant {
-        person: Some(&person),
+        person: Some(GrantedPerson {
+            person: &person,
+            subject: &claims.subject,
+        }),
         client_id: &claims.client_id,
         scopes: &claims.scopes,
         named,

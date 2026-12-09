@@ -204,6 +204,16 @@ pub enum MailService {
     Off,
 }
 
+/// Whether a client may be made pairwise on this node. Closed until each
+/// node of the deployment names each pairwise client as such: a node of a
+/// version before would tell such a client the person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PairwiseSubjects {
+    #[default]
+    Closed,
+    Open,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub public_origin: PublicOrigin,
@@ -217,6 +227,9 @@ pub struct Settings {
     /// What the operator opens and closes to the calls the administrators of
     /// every realm ask for.
     pub egress: EgressRanges,
+    /// Whether a client may be made pairwise. One made stays served as such
+    /// once it is closed again.
+    pub pairwise_subjects: PairwiseSubjects,
 }
 
 impl Settings {
@@ -231,6 +244,7 @@ impl Settings {
             mail: MailService::Off,
             email_codes_per_realm: MAX_DAILY_EMAIL_CODES_PER_REALM,
             egress: EgressRanges::default(),
+            pairwise_subjects: PairwiseSubjects::Closed,
         }
     }
 }

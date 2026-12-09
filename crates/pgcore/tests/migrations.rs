@@ -714,6 +714,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0072_webhook_deliveries",
         "0073_backchannel_logout",
         "0089_session_email_challenges",
+        "0093_pairwise_subjects",
     ];
     let first = EMBEDDED
         .iter()
@@ -905,6 +906,13 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
             "0087_deferred_notices",
             &["outbox_messages_deferred_notices"],
         ),
+        (
+            "0093_pairwise_subjects",
+            &[
+                "clients_subject_sector_named",
+                "clients_sector_identifier_uri_bounded",
+            ],
+        ),
     ] {
         let set_at = EMBEDDED
             .iter()
@@ -933,11 +941,19 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
                 "{rule} set without checking the rows there"
             );
         }
-        apply_pending(&owner, &EMBEDDED[..=set_at + 1])
+        // The first migration after it that checks rules: most often the next.
+        let checked_at = EMBEDDED[set_at + 1..]
+            .iter()
+            .position(|migration| migration.sql.contains("VALIDATE CONSTRAINT"))
+            .map_or(set_at + 1, |after| set_at + 1 + after);
+        apply_pending(&owner, &EMBEDDED[..=checked_at])
             .await
-            .expect("the migration after it");
+            .expect("the migration that checks them");
         for rule in rules {
-            assert!(read_validated(rule).await, "{rule} checked by the next one");
+            assert!(
+                read_validated(rule).await,
+                "{rule} checked by the next check"
+            );
         }
     }
 }

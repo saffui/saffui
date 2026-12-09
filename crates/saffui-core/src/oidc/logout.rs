@@ -14,6 +14,7 @@ use super::authorize::write_query_value;
 use super::discovery::name_issuer;
 use super::response::write_frame_source;
 use crate::app::App;
+use crate::clients::subject::name_sid_seen_by;
 use crate::clients::{Client, neutralize_unshowable};
 use crate::error::Failure;
 use crate::login::session::{SessionTicket, close_session, find_live_session};
@@ -152,7 +153,17 @@ pub async fn begin_logout(
     let mut ended = None;
     let mut closed_named_session = false;
     if let Some(session) = &session {
-        if hint.as_ref().is_none_or(|hint| hint.session != session.id) {
+        // A hint of a pairwise client names the session by the identifier
+        // the session gave that client, drawn at random: read for it alone.
+        let proven = match &hint {
+            Some(hint) if hint.session.get_version_num() == 4 => work
+                .read_client_sid(session.id, &hint.client_id)
+                .await?
+                .is_some_and(|given| given == hint.session),
+            Some(hint) => hint.session == session.id,
+            None => false,
+        };
+        if !proven {
             let cause = match presented {
                 None => ConfirmationCause::NoHint,
                 Some(_) => ConfirmationCause::HintNotOfSession,
@@ -262,14 +273,14 @@ fn write_return_location(registered: &str, state: Option<&str>, spelling: StateS
 /// Logout 1.0, section 2), [`MOST_FRAMES`] at most, and the first that would
 /// take their origins past [`MOST_FRAME_SOURCE_BYTES`] ends them.
 fn write_frames(issuer: &str, session: Uuid, served: &ServedClients) -> Vec<FrontChannelLogout> {
-    let session = session.to_string();
     let mut frames: Vec<FrontChannelLogout> = Vec::new();
     let mut source_bytes = 0;
-    let addresses = served
-        .first
-        .iter()
-        .filter_map(|client| client.frontchannel_logout_uri.as_deref());
-    for address in addresses {
+    // A pairwise client the session kept no identifier for is not told.
+    let addresses = served.first.iter().filter_map(|client| {
+        let sid = name_sid_seen_by(&client.subject_type, session, client.client_sid)?;
+        Some((client.frontchannel_logout_uri.as_deref()?, sid.to_string()))
+    });
+    for (address, session) in addresses {
         if frames.len() == MOST_FRAMES {
             break;
         }
@@ -350,6 +361,7 @@ pub async fn confirm_logout(
 
 #[cfg(test)]
 mod tests {
+    use crate::clients::subject::SubjectType;
     use crate::events::backchannel::deferred::write_deferred_notices;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1557,6 +1569,8 @@ mod tests {
                 backchannel_logout_uri: None,
                 id_token_signed_response_alg: None,
                 self_registered: false,
+                client_sid: None,
+                subject_type: SubjectType::Public,
             })
             .collect();
         let count = u64::try_from(first.len()).expect("a count");

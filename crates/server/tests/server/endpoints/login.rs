@@ -3,6 +3,7 @@ use actix_web::http::{Method, StatusCode};
 use actix_web::{App, test, web};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use saffui_core::clients::subject::WantedSubject;
 use saffui_core::testkit::fixtures::{
     Application, create_person, create_realm, register_application,
 };
@@ -484,6 +485,7 @@ async fn a_request_without_an_object_from_a_client_that_requires_one_and_no_addr
         require_signed_request_object: true,
         require_pkce: true,
         created_by: None,
+        subject: WantedSubject::Public,
     };
     let mut work = product.storage.begin(scope).await.expect("a unit of work");
     check_and_register_client(&product, work.as_mut(), strict)

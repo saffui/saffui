@@ -60,6 +60,12 @@ impl ClaimsRequest {
         }
     }
 
+    /// Whether the request names a `sub`, for either target.
+    #[must_use]
+    pub fn names_subject(&self) -> bool {
+        self.id_token.contains_key("sub") || self.userinfo.contains_key("sub")
+    }
+
     /// Whether the person `subject` answers the request: a `sub` named with
     /// values, for either target, names them (sections 3.1.2.2 and 5.5.1).
     #[must_use]

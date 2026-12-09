@@ -4,6 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use saffui_core::authz::capability::Capability;
 use saffui_core::clients::register::NewClient;
+use saffui_core::clients::subject::{SubjectType, WantedSubject};
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::fixtures::{
     check_and_register_client, create_administrator, create_person, create_realm,
@@ -55,6 +56,7 @@ async fn start(name: &str) -> (saffui_core::app::App, RealmScope) {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         },
     )
     .await
@@ -371,6 +373,8 @@ async fn a_name_that_changes_direction_is_shown_with_the_change_replaced() {
         enabled: true,
         self_registered: false,
         created_at: product.now(),
+        sector_identifier_uri: None,
+        subject_type: SubjectType::Public,
     };
     let mut work = product.storage.begin(scope).await.expect("a unit of work");
     let nothing = saffui_core::clients::KeptProof {

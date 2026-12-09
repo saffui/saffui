@@ -12,6 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use saffui_core::app::App;
 use saffui_core::audit::EventKind;
 use saffui_core::clients::register::NewClient;
+use saffui_core::clients::subject::WantedSubject;
 use saffui_core::testkit::fixtures::{
     Application, check_and_register_client, create_person, create_realm, register_application,
 };
@@ -129,6 +130,7 @@ async fn start() -> (App, Arc<MemoryStorage>) {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         },
     )
     .await

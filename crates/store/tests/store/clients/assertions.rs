@@ -6,6 +6,7 @@ use saffui_core::app::App;
 use saffui_core::clients::ClientAuthMethod;
 use saffui_core::clients::assertion::ASSERTION_TYPE;
 use saffui_core::clients::register::NewClient;
+use saffui_core::clients::subject::WantedSubject;
 use saffui_core::oidc::errors::OAuthError;
 use saffui_core::oidc::token::{TokenRequest, grant_token};
 use saffui_core::secret::Secret;
@@ -46,6 +47,7 @@ async fn register_signer(app: &App) -> Secret {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         },
     )
     .await

@@ -240,12 +240,15 @@ mod tests {
 
     #[test]
     fn a_token_issued_for_a_person_opens_nothing_whatever_its_client_may_do() {
+        use crate::clients::subject::SeenBy;
         use crate::ids::mint_id;
         use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
         use crate::oidc::discovery::name_issuer;
         use crate::tenancy::RealmName;
         use crate::tokens::DEFAULT_ALGORITHM;
-        use crate::tokens::mint::{AccessTokenSubject, mint_access_token, open_minting_key};
+        use crate::tokens::mint::{
+            AccessTokenSubject, TokenSubject, mint_access_token, open_minting_key,
+        };
 
         let (app, _storage) = MemoryStorage::wire();
         let scope = complete(create_realm(&app, "acme"));
@@ -268,12 +271,13 @@ mod tests {
         let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
         let key = complete(open_minting_key(&app, work.as_mut(), DEFAULT_ALGORITHM))
             .expect("the key of the realm");
+        let seen = SeenBy::named(session.person, session.id);
         let lent = mint_access_token(
             &app,
             &key,
             AccessTokenSubject {
                 issuer: &issuer,
-                subject: &person,
+                subject: TokenSubject::Person(&seen),
                 client_id: "operator",
                 scopes: &scopes,
                 session: Some(&session),

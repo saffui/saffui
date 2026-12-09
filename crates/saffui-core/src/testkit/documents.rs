@@ -16,6 +16,7 @@ type Act = Box<dyn FnOnce() + Send>;
 pub struct PublishingClients {
     published: Mutex<HashMap<String, Result<Vec<u8>, DocumentFailure>>>,
     read: Mutex<Vec<(String, usize)>>,
+    public_only: Mutex<Vec<bool>>,
     watched: Option<Arc<MemoryStorage>>,
     before_read: Mutex<Option<Act>>,
 }
@@ -45,6 +46,12 @@ impl PublishingClients {
     pub fn list_read(&self) -> Vec<(String, usize)> {
         lock(&self.read).clone()
     }
+
+    /// Whether each read was held to the public network, in order.
+    #[must_use]
+    pub fn list_public_only(&self) -> Vec<bool> {
+        lock(&self.public_only).clone()
+    }
 }
 
 fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -60,6 +67,7 @@ impl ClientDocuments for PublishingClients {
             .as_ref()
             .map_or(0, |storage| storage.count_live_units_of_work());
         lock(&self.read).push((url.clone(), live));
+        lock(&self.public_only).push(request.is_public_only());
         if let Some(act) = lock(&self.before_read).take() {
             act();
         }
@@ -77,5 +85,18 @@ impl ClientDocuments for PublishingClients {
     /// In line, unlike the port: a caller that gives up stops the work.
     async fn run_apart(&self, work: ApartWork) {
         work.await;
+    }
+}
+
+/// Held by a test too, which reads what it was asked: a reader of
+/// registrations takes its own by value.
+#[async_trait]
+impl ClientDocuments for Arc<PublishingClients> {
+    async fn read_document(&self, request: DocumentRequest) -> Result<Vec<u8>, DocumentFailure> {
+        self.as_ref().read_document(request).await
+    }
+
+    async fn run_apart(&self, work: ApartWork) {
+        self.as_ref().run_apart(work).await;
     }
 }

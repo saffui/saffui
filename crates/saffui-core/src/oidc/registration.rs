@@ -23,10 +23,11 @@ use crate::clients::authenticate::is_current_secret;
 use crate::clients::metadata::{WantedMetadata, judge_wanted_metadata, read_client_metadata};
 use crate::clients::register::{
     CheckedClient, ClientChecker, NewClient, check_new_client, describe_backchannel_host,
-    insert_checked_client, rewrite_client,
+    insert_checked_client, is_on_a_return_host, read_sector_document, rewrite_client,
 };
 use crate::clients::registration::{draw_bearer_token, draw_client_identifier};
 use crate::clients::store::RegistrationCounts;
+use crate::clients::subject::{SubjectType, WantedSubject};
 use crate::clients::{
     Client, ClientAuthMethod, check_client_identifier, read_client_keys, read_redirect_host,
 };
@@ -194,12 +195,12 @@ fn check_registration_room(
 /// a request must present is spent then, a use being a use whatever the
 /// metadata say; a realm without room spends none, and only says whether
 /// the token lives. The count of the caller is kept whatever is refused.
-/// Returns the policy that let it in, and the token it spent.
+/// Returns the settings that let it in, and the token it spent.
 async fn admit_registration_request(
     app: &App,
     scope: RealmScope,
     request: &RegistrationRequest<'_>,
-) -> Result<(RegistrationPolicy, Option<Uuid>), Failure> {
+) -> Result<(RealmSettings, Option<Uuid>), Failure> {
     let mut work = app.storage.begin(scope).await?;
     let settings = read_settings_closed(work.read_realm_settings().await?);
     let asks_initial_token = match settings.registration {
@@ -232,7 +233,7 @@ async fn admit_registration_request(
     };
     work.commit().await?;
     room?;
-    Ok((settings.registration, initial_token))
+    Ok((settings, initial_token))
 }
 
 /// A first look at the algorithm of the identity tokens of a client whose
@@ -271,6 +272,7 @@ async fn check_registered_metadata<'a>(
     scope: RealmScope,
     client_id: &'a str,
     wanted: &'a WantedMetadata,
+    subject: WantedSubject<'a>,
 ) -> Result<CheckedClient<'a>, Failure> {
     let wanted = NewClient {
         client_id,
@@ -293,6 +295,7 @@ async fn check_registered_metadata<'a>(
         request_object_signing_alg: None,
         require_signed_request_object: false,
         require_pkce: true,
+        subject,
         created_by: None,
     };
     check_new_client(app, ClientChecker::Registration(scope.realm()), wanted).await
@@ -313,12 +316,17 @@ pub async fn register_dynamic_client(
     request: RegistrationRequest<'_>,
 ) -> Result<RegistrationAnswer, RegistrationFailure> {
     let (realm_name, scope) = resolve_realm(app, realm).await?;
-    let (policy, initial_token) = admit_registration_request(app, scope, &request).await?;
+    let (admitted, initial_token) = admit_registration_request(app, scope, &request).await?;
 
     let wanted = read_client_metadata(&read_document(request.body)?)?;
     look_at_id_token_algorithm(app, scope, &wanted).await?;
     let client_id = draw_client_identifier(app)?;
-    let checked = check_registered_metadata(app, scope, &client_id, &wanted).await?;
+    let checked =
+        check_registered_metadata(app, scope, &client_id, &wanted, wanted.subject()).await?;
+    // What the realm refuses is refused before a document is counted and read.
+    judge_wanted_metadata(&wanted, &admitted)?;
+    let daily_reads = Some(admitted.max_daily_registrations);
+    let checked = read_sector_document(app, scope, checked, daily_reads).await?;
     let keys = checked.kept_keys().cloned();
     let (token, token_digest) = draw_bearer_token(app)?;
 
@@ -327,7 +335,7 @@ pub async fn register_dynamic_client(
     // count one after the other, and a change of the settings waits.
     let held = read_settings_closed(work.read_realm_settings_for_update().await?);
     // Changed since the request was let in: it was let in under another rule.
-    if held.registration != policy {
+    if held.registration != admitted.registration {
         return Err(ErrorCode::RegistrationClosed.into());
     }
     let now = app.now();
@@ -546,7 +554,10 @@ pub async fn update_registered_client(
     admit_registration_change(app, counting.as_mut(), settings.max_daily_registrations).await?;
     counting.commit().await?;
     look_at_id_token_algorithm(app, scope, &wanted).await?;
-    let checked = check_registered_metadata(app, scope, client_id, &wanted).await?;
+    // What its subjects are stays as it was made: checked against what is
+    // kept, below.
+    let checked =
+        check_registered_metadata(app, scope, client_id, &wanted, WantedSubject::Public).await?;
     let (next, next_digest) = draw_bearer_token(app)?;
 
     let mut work = app.storage.begin(scope).await?;
@@ -570,6 +581,7 @@ pub async fn update_registered_client(
         .await?
         .filter(|client| client.enabled)
         .ok_or(ErrorCode::RegistrationTokenInvalid)?;
+    check_kept_subjects(&kept, &wanted)?;
     if let Some(secret) = &wanted.client_secret {
         let proof = work
             .read_client_with_proof(client_id)
@@ -616,6 +628,43 @@ pub async fn update_registered_client(
         keys.as_ref(),
         &next,
     ))
+}
+
+/// Checks a change against the subjects a client was made with, which no
+/// change touches (RFC 7592, section 2.2): a type or a document left out is
+/// kept, and one named otherwise is refused. A pairwise client keeps its
+/// redirect URIs, which its sector was read from, in any order, and is
+/// posted on the address it holds, proved when it was set, or on a host it
+/// sends people to.
+fn check_kept_subjects(kept: &Client, wanted: &WantedMetadata) -> Result<(), Failure> {
+    let refused = |member| Failure::with_detail(ErrorCode::ClientMetadataInvalid, member);
+    let pairwise = kept.subject_type != SubjectType::Public;
+    if wanted.pairwise.is_some_and(|asked| asked != pairwise) {
+        return Err(refused("subject_type"));
+    }
+    if wanted
+        .sector_identifier_uri
+        .as_ref()
+        .is_some_and(|asked| Some(asked) != kept.sector_identifier_uri.as_ref())
+    {
+        return Err(refused("sector_identifier_uri"));
+    }
+    if !pairwise {
+        return Ok(());
+    }
+    // The same addresses, in any order: a change sends them all again.
+    let within = |one: &[String], other: &[String]| one.iter().all(|uri| other.contains(uri));
+    let (asked, held) = (&wanted.redirect_uris, &kept.redirect_uris);
+    if !(within(asked, held) && within(held, asked)) {
+        return Err(refused("redirect_uris"));
+    }
+    let posted = wanted.backchannel_logout_uri.as_deref();
+    if posted != kept.backchannel_logout_uri.as_deref()
+        && posted.is_some_and(|uri| !is_on_a_return_host(uri, &kept.redirect_uris))
+    {
+        return Err(refused("backchannel_logout_uri"));
+    }
+    Ok(())
 }
 
 /// What the end of a registration leaves of its client, once the
@@ -756,6 +805,10 @@ fn describe_registered_client(
     if let Some(algorithm) = client.id_token_signed_response_alg {
         described["id_token_signed_response_alg"] = json!(algorithm.name());
     }
+    described["subject_type"] = json!(client.subject_type.name());
+    if let Some(uri) = &client.sector_identifier_uri {
+        described["sector_identifier_uri"] = json!(uri);
+    }
     // The frame always carries `iss` and `sid`, whatever the client asked:
     // what is registered is said (RFC 7591, section 3.2.1).
     if let Some(uri) = &client.frontchannel_logout_uri {
@@ -798,6 +851,7 @@ mod tests {
     use crate::authz::capability::Capability;
     use crate::clients::authenticate::{PresentedProof, PresentedSecret};
     use crate::clients::registration::create_initial_access_token;
+    use crate::clients::subject::WantedSubject;
     use crate::error::ErrorCode;
     use crate::login::throttle::MAX_RECENT_REGISTRATIONS_PER_ADDRESS;
     use crate::oidc::authorize::{
@@ -1588,6 +1642,197 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one registration, read from top to bottom"
+    )]
+    fn a_pairwise_client_registers_itself_with_the_document_of_its_sector() {
+        use crate::error::Failure;
+        use crate::oidc::pairwise::{Made, MadeSubject, POSTED, Pairwise, SECTOR_DOCUMENT};
+        use crate::ports::documents::DocumentFailure;
+        use crate::settings::PairwiseSubjects;
+
+        let mut pairwise = Pairwise::open();
+        let (scenario, documents) = (&pairwise.scenario, &pairwise.documents);
+        let second = "https://rp.saffui.github.io/second";
+        let asked = |members: Value| {
+            let mut metadata = json!({ "redirect_uris": [CALLBACK], "subject_type": "pairwise" });
+            for (name, value) in members.as_object().expect("members") {
+                metadata[name] = value.clone();
+            }
+            let body = metadata.to_string();
+            let request = RegistrationRequest {
+                caller: None,
+                token: None,
+                body: body.as_bytes(),
+            };
+            complete(register_dynamic_client(&scenario.app, "acme", request))
+                .map(super::RegistrationAnswer::into_document)
+                .map_err(|failure| failure.cause)
+        };
+        let documented = json!({ "sector_identifier_uri": SECTOR_DOCUMENT });
+        let closed = asked(documented.clone()).map_err(|cause| cause.code);
+        assert_eq!(closed, Err(ErrorCode::RegistrationClosed));
+        assert!(
+            documents.list_read().is_empty(),
+            "nothing read before the door opens"
+        );
+        let capabilities = [Capability::RealmWrite, Capability::UserRead];
+        let opener = name_administrator(scenario, "opener", &capabilities);
+        let settings = RealmSettings {
+            registration: RegistrationPolicy::Open,
+            max_daily_registrations: 5,
+            ..RealmSettings::default()
+        };
+        complete(change_realm_settings(
+            &scenario.app,
+            &opener,
+            want(settings),
+        ))
+        .expect("open");
+        let other = "https://sector.saffui.github.io/other.json";
+        let elsewhere = json!(["https://elsewhere.saffui.github.io/cb"]).to_string();
+        documents.publish(other, Ok(elsewhere.into_bytes()));
+        let native = "https://sector.saffui.github.io/native.json";
+        let (loopback, address) = ("http://127.0.0.1:8400/cb", "https://192.0.2.7/cb");
+        let listed = json!([CALLBACK, loopback, address]).to_string();
+        documents.publish(native, Ok(listed.into_bytes()));
+        let refused = |member: &str| {
+            Err(Failure::with_detail(
+                ErrorCode::ClientMetadataInvalid,
+                member,
+            ))
+        };
+
+        // Without a document, with a member that costs nothing to check
+        // wrong, a scope the realm refuses, or a redirect URI to this machine
+        // or to an address: refused before anything is counted or read.
+        assert_eq!(asked(json!({})), refused("sector_identifier_uri"));
+        let wrong =
+            json!({ "sector_identifier_uri": SECTOR_DOCUMENT, "response_types": ["token"] });
+        assert!(asked(wrong).is_err());
+        let scope = json!({ "sector_identifier_uri": SECTOR_DOCUMENT, "scope": "openid admin" });
+        let scope = asked(scope).map_err(|cause| cause.code);
+        assert_eq!(scope, Err(ErrorCode::ScopeNotAllowed));
+        for uri in [loopback, address] {
+            let metadata = json!({
+                "redirect_uris": [CALLBACK, uri],
+                "sector_identifier_uri": native,
+            });
+            assert_eq!(asked(metadata), refused("redirect_uris"), "{uri}");
+        }
+        assert!(documents.list_read().is_empty(), "nothing read");
+
+        // A document that does not list the client, or that cannot be read.
+        let unlisted = asked(json!({ "sector_identifier_uri": other }));
+        assert_eq!(unlisted, refused("sector_identifier_uri"));
+        documents.publish(SECTOR_DOCUMENT, Err(DocumentFailure::Status(404)));
+        assert_eq!(asked(documented.clone()), refused("sector_identifier_uri"));
+        documents.publish(SECTOR_DOCUMENT, Err(DocumentFailure::Busy));
+        let busy = asked(documented).map_err(|cause| cause.code);
+        assert_eq!(busy, Err(ErrorCode::ClientDocumentsBusy));
+        let bc = "https://bc.saffui.github.io/bc";
+        let listed = json!([CALLBACK, second, bc]).to_string().into_bytes();
+        documents.publish(SECTOR_DOCUMENT, Ok(listed));
+        // A back-channel address on another host, listed nowhere.
+        let elsewhere = json!({
+            "redirect_uris": [CALLBACK, second],
+            "sector_identifier_uri": SECTOR_DOCUMENT,
+            "backchannel_logout_uri": "https://other.saffui.github.io/bc",
+        });
+        assert_eq!(asked(elsewhere), refused("backchannel_logout_uri"));
+
+        // On another host, listed by the document.
+        let made = asked(json!({
+            "redirect_uris": [CALLBACK, second],
+            "sector_identifier_uri": SECTOR_DOCUMENT,
+            "backchannel_logout_uri": bc,
+        }))
+        .expect("a pairwise client");
+        assert_eq!(made["subject_type"], "pairwise");
+        assert_eq!(made["sector_identifier_uri"], SECTOR_DOCUMENT);
+        assert_eq!(documents.list_read().len(), 5, "each read counted once");
+        assert!(documents.list_public_only().iter().all(|public| *public));
+        // Past the five reads the realm takes in a day: refused before it goes out.
+        let spent = asked(json!({ "sector_identifier_uri": SECTOR_DOCUMENT }));
+        let spent = spent.map_err(|cause| cause.code);
+        assert_eq!(spent, Err(ErrorCode::RegistrationBudgetSpent));
+        // What an administrator makes read is not counted, and an application
+        // sent back to this machine is theirs to make pairwise.
+        let listed = json!([CALLBACK, loopback, second]).to_string().into_bytes();
+        documents.publish(SECTOR_DOCUMENT, Ok(listed));
+        let administered = Made {
+            subject: MadeSubject::OfTheDocument,
+            redirect: Some(loopback),
+            ..Made::default()
+        };
+        pairwise.register("north", administered);
+        // On a host people are sent to, the document need not list it.
+        let posted = Made {
+            redirect: Some(second),
+            backchannel: Some(POSTED),
+            ..administered
+        };
+        pairwise.register("south", posted);
+
+        // A change keeps what it leaves out, and changes neither the type,
+        // the document, the redirect URIs, in any order, nor a back-channel
+        // to another address off them.
+        let (client_id, token) = (
+            text(&made, "client_id"),
+            text(&made, "registration_access_token"),
+        );
+        let change = |members: Value| {
+            let mut metadata =
+                json!({ "client_id": client_id, "redirect_uris": [second, CALLBACK] });
+            for (name, value) in members.as_object().expect("members") {
+                metadata[name] = value.clone();
+            }
+            update_as(scenario, &client_id, &token, &metadata)
+        };
+        for refused in [
+            json!({ "subject_type": "public" }),
+            json!({
+                "subject_type": "pairwise",
+                "sector_identifier_uri": "https://sector.saffui.github.io/new.json",
+            }),
+            json!({ "redirect_uris": [CALLBACK, CALLBACK] }),
+            json!({ "redirect_uris": [CALLBACK, second, "https://app.example.org/third"] }),
+            json!({ "backchannel_logout_uri": "https://other.saffui.github.io/bc" }),
+        ] {
+            assert_eq!(
+                change(refused.clone()),
+                Err(RegistrationError::InvalidClientMetadata),
+                "{refused}"
+            );
+        }
+        // Past the five changes the realm takes in a day.
+        scenario.clock.advance(std::time::Duration::from_hours(25));
+        let kept = change(json!({ "client_name": "North", "backchannel_logout_uri": bc }))
+            .expect("a change that sends back the address it holds");
+        assert_eq!(kept["backchannel_logout_uri"], bc);
+        assert_eq!(kept["subject_type"], "pairwise");
+        assert_eq!(kept["sector_identifier_uri"], SECTOR_DOCUMENT);
+        assert_eq!(documents.list_read().len(), 7, "a change reads nothing");
+
+        // Closed, a pairwise client is refused before its document is read.
+        pairwise.scenario.app.settings.pairwise_subjects = PairwiseSubjects::Closed;
+        let wanted = json!({
+            "redirect_uris": [CALLBACK],
+            "subject_type": "pairwise",
+            "sector_identifier_uri": SECTOR_DOCUMENT,
+        });
+        let body = wanted.to_string();
+        let refused = register_with_cause(&pairwise.scenario, None, None, body.as_bytes());
+        let metadata_invalid = (
+            RegistrationError::InvalidClientMetadata,
+            ErrorCode::ClientMetadataInvalid,
+        );
+        assert_eq!(refused, Err(metadata_invalid));
+        assert_eq!(pairwise.documents.list_read().len(), 7);
+    }
+
+    #[test]
     fn a_registration_is_managed_with_a_token_that_serves_once() {
         let scenario = Scenario::start();
         open(&scenario, RegistrationPolicy::Open);
@@ -2173,6 +2418,7 @@ mod tests {
                 require_signed_request_object: false,
                 require_pkce: true,
                 created_by: None,
+                subject: WantedSubject::Public,
             },
         ));
         assert!(made.is_ok(), "an administrator checks keys: {made:?}");
@@ -3449,6 +3695,7 @@ mod tests {
                 require_signed_request_object: false,
                 require_pkce: true,
                 created_by: Some("operator"),
+                subject: WantedSubject::Public,
             },
         ))
         .expect("a client the realm made");

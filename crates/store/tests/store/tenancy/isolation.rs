@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use pgcore::pool::PoolSettings;
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE};
 use saffui_core::app::App;
+use saffui_core::clients::subject::{SubjectType, WantedSubject};
 use saffui_core::error::ErrorCode;
 use saffui_core::ports::storage::{StorageError, StorageUnavailable};
 use saffui_core::tenancy::RealmName;
@@ -953,6 +954,7 @@ async fn an_operator_the_serving_role_plants_does_not_unbind_a_change_of_method(
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         },
     )
     .await
@@ -1459,6 +1461,8 @@ async fn a_client_turned_off_stays_off_and_only_a_live_registration_is_rewritten
         "backchannel_host_changed_at",
         "jwks_uri",
         "request_uris",
+        "subject_sector",
+        "sector_identifier_uri",
     ];
     let owner = connect(&database, OWNER).await;
     for column in guarded {
@@ -1553,6 +1557,8 @@ async fn plant_registered_client(
         enabled: true,
         self_registered: true,
         created_at: app.now(),
+        sector_identifier_uri: None,
+        subject_type: SubjectType::Public,
     };
     let nothing = KeptProof {
         secret_digest: None,

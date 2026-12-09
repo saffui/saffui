@@ -9,6 +9,7 @@ use crate::app::App;
 use crate::authz::admin::{AdminCaller, authorize_admin_call};
 use crate::authz::capability::Capability;
 use crate::clients::authenticate::{PresentedProof, PresentedSecret};
+use crate::clients::subject::WantedSubject;
 use crate::login::enroll::{
     begin_key_enrollment, begin_totp_enrollment, confirm_totp_enrollment, finish_key_enrollment,
 };
@@ -524,6 +525,7 @@ impl Scenario {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         };
         complete(check_and_register_client(&self.app, work.as_mut(), wanted))
             .expect("an application");
@@ -561,6 +563,7 @@ impl Scenario {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         };
         complete(check_and_register_client(&self.app, work.as_mut(), wanted))
             .expect("an application");
@@ -618,6 +621,7 @@ impl Scenario {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         };
         complete(check_and_register_client(&self.app, work.as_mut(), wanted))
             .expect("an application");

@@ -7,6 +7,7 @@
 
 use serde_json::{Map, Value};
 
+use super::subject::{WantedSubject, read_wanted_subject};
 use super::{AssertionAlgorithm, ClientAuthMethod, check_scope_token};
 use crate::error::{ErrorCode, Failure};
 use crate::ports::crypto::SignatureAlgorithm;
@@ -15,10 +16,9 @@ use crate::tenancy::settings::RealmSettings;
 
 /// Known, and not honored. Each asks for a safeguard or a path this realm
 /// does not hold, or holds for an administrator alone.
-pub const UNHONORED_MEMBERS: [&str; 28] = [
+pub const UNHONORED_MEMBERS: [&str; 27] = [
     // Addresses of the client: those a node reads, an administrator alone names.
     "jwks_uri",
-    "sector_identifier_uri",
     "request_uris",
     // Sign-ins a client bounds by default.
     "default_max_age",
@@ -78,6 +78,24 @@ pub struct WantedMetadata {
     /// section 2.2). Passed over at a registration.
     pub client_id: Option<String>,
     pub client_secret: Option<Secret>,
+    /// Whether it asks for subjects of its sector alone, when it says.
+    pub pairwise: Option<bool>,
+    /// The document of its sector, named by a pairwise client alone.
+    pub sector_identifier_uri: Option<String>,
+}
+
+impl WantedMetadata {
+    /// The subjects it asks for.
+    #[must_use]
+    pub fn subject(&self) -> WantedSubject<'_> {
+        if self.pairwise == Some(true) {
+            WantedSubject::Pairwise {
+                sector_identifier_uri: self.sector_identifier_uri.as_deref(),
+            }
+        } else {
+            WantedSubject::Public
+        }
+    }
 }
 
 fn refuse(member: &str) -> Failure {
@@ -206,9 +224,11 @@ pub fn read_client_metadata(document: &Value) -> Result<WantedMetadata, Failure>
     {
         return Err(refuse(member));
     }
-    if read_text(members, "subject_type")?.is_some_and(|kind| kind != "public") {
-        return Err(refuse("subject_type"));
-    }
+    let subject_type = read_text(members, "subject_type")?;
+    let sector_identifier_uri = read_text(members, "sector_identifier_uri")?;
+    let wanted = read_wanted_subject(subject_type, sector_identifier_uri)?;
+    let pairwise = subject_type.map(|_| matches!(wanted, WantedSubject::Pairwise { .. }));
+    let sector_identifier_uri = sector_identifier_uri.map(str::to_owned);
     let redirect_uris = read_texts(members, "redirect_uris")?.unwrap_or_default();
     if redirect_uris.is_empty() {
         return Err(Failure::with_detail(
@@ -271,6 +291,8 @@ pub fn read_client_metadata(document: &Value) -> Result<WantedMetadata, Failure>
         client_id: read_text(members, "client_id")?.map(str::to_owned),
         client_secret: read_text(members, "client_secret")?
             .map(|secret| Secret::new(secret.as_bytes().to_vec())),
+        pairwise,
+        sector_identifier_uri,
     })
 }
 
@@ -460,8 +482,12 @@ mod tests {
             (with("response_types", json!(["id_token"])), "no code"),
             (with("response_types", json!([])), "no answer at all"),
             (
-                with("subject_type", json!("pairwise")),
-                "a subject per client",
+                with("subject_type", json!("ephemeral")),
+                "a subject of an unknown type",
+            ),
+            (
+                with("sector_identifier_uri", json!("https://s.example/s.json")),
+                "a sector for public subjects",
             ),
             (
                 with("token_endpoint_auth_method", json!("tls_client_auth")),

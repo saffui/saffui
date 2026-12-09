@@ -16,9 +16,10 @@ use super::relations::{ObjectRef, is_object_id, read_compiled_schema};
 use super::roles::is_role_name;
 use crate::app::App;
 use crate::clients::authenticate::{ClientProof, PresentedSecret, authenticate_client};
+use crate::clients::subject::SubjectType;
 use crate::clients::{read_named_client, read_named_client_standing};
 use crate::error::{ErrorCode, Failure};
-use crate::login::session::read_live_subject;
+use crate::login::session::read_token_subject;
 use crate::oidc::discovery::name_issuer;
 use crate::oidc::errors::OAuthFailure;
 use crate::ports::storage::UnitOfWork;
@@ -117,18 +118,28 @@ async fn read_subject(
             person: None,
         }));
     };
-    let Some((_, person)) = read_live_subject(app, work, session).await? else {
+    // The client first: how its tokens name the person says how the token
+    // is bound to its session.
+    let Some(holder) = read_named_client_standing(work, &claims.client_id)
+        .await?
+        .filter(|holder| holder.enabled && !holder.self_registered)
+    else {
         return Ok(None);
     };
-    let holder = read_named_client_standing(work, &claims.client_id).await?;
-    if person.id.to_string() != claims.subject
-        || !holder.is_some_and(|holder| holder.enabled && !holder.self_registered)
-    {
+    let subject_type = &holder.subject_type;
+    let Some((_, person)) =
+        read_token_subject(app, work, &claims.client_id, subject_type, session).await?
+    else {
+        return Ok(None);
+    };
+    if *subject_type == SubjectType::Public && person.id.to_string() != claims.subject {
         return Ok(None);
     }
     Ok(Some(Subject {
         facts: SubjectFacts {
-            id: person.id.to_string(),
+            // As the token names the person: a policy of a pairwise client
+            // reads the subject the client knows.
+            id: claims.subject,
             username: Some(person.username),
             email: person.email,
             email_verified: Some(person.email_verified),

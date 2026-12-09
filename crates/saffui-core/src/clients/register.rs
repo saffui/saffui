@@ -6,6 +6,9 @@ use uuid::Uuid;
 
 use super::assertion::read_key_set;
 use super::authenticate::CLIENT_SECRET_PURPOSE;
+use super::subject::{
+    Sector, SubjectType, WantedSubject, check_sector_redirects, choose_subject_type,
+};
 use super::{
     AssertionAlgorithm, Client, ClientAuthMethod, KeptProof, check_backchannel_logout_uri,
     check_called_address, check_client_identifier, check_frontchannel_logout_uri,
@@ -20,13 +23,18 @@ use crate::error::{ErrorCode, Failure};
 use crate::events::webhooks::target::Destination;
 use crate::ids::mint_id;
 use crate::keys::rotate::list_active_algorithms;
+use crate::keys::subjects::keep_subject_secret;
+use crate::login::throttle::admit_sector_read;
 use crate::oidc::response::ResponseType;
 use crate::ports::crypto::{
     KeyCheckLane, KeyMakingFailure, KeyMakingGuard, SealPlace, SignatureAlgorithm,
 };
+use crate::ports::documents::{DocumentKind, DocumentRequest};
 use crate::ports::storage::{StorageError, UnitOfWork};
+use crate::ports::transport::ServerName;
 use crate::secret::Secret;
-use crate::tenancy::{RealmId, TenantId};
+use crate::settings::PairwiseSubjects;
+use crate::tenancy::{RealmId, RealmScope, TenantId};
 
 /// Who asks for a client to be checked, and so on whose share its keys are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +95,8 @@ pub struct NewClient<'a> {
     /// Each of its codes is to be bound to a verifier. Off, the client keeps
     /// a secret and sends people back elsewhere than this machine.
     pub require_pkce: bool,
+    /// How it is to be told who a person is.
+    pub subject: WantedSubject<'a>,
     /// The client of the administration plane that asks, when one does.
     pub created_by: Option<&'a str>,
 }
@@ -367,13 +377,18 @@ pub(crate) async fn keep_client_secret(
 }
 
 /// A client to register that passed every check needing no unit of work,
-/// its keys among them. Only [`check_new_client`] makes one.
+/// its keys among them. Only [`check_new_client`] makes one, and a pairwise
+/// one that names the document of its sector is written only once
+/// [`read_sector_document`] read it.
 pub struct CheckedClient<'a> {
     wanted: NewClient<'a>,
     name: &'a str,
     method: ClientAuthMethod,
     jwks: Option<Value>,
     checker: ClientChecker,
+    subject_type: SubjectType,
+    /// The document of its sector, while it is still to be read.
+    unread_sector: Option<&'a str>,
 }
 
 impl<'a> CheckedClient<'a> {
@@ -405,6 +420,8 @@ impl<'a> CheckedClient<'a> {
             method: self.method,
             jwks: self.jwks,
             checker: self.checker,
+            subject_type: self.subject_type,
+            unread_sector: self.unread_sector,
         })
     }
 }
@@ -489,6 +506,7 @@ pub async fn check_new_client<'a>(
         let public_only = matches!(checker, ClientChecker::Registration(_));
         check_backchannel_logout_uri(uri, &app.settings, public_only)?;
     }
+    let (subject_type, unread_sector) = check_wanted_subject(app, &wanted, checker)?;
     check_assertion_algorithm(app, method, wanted.auth_signing_alg)?;
     // Keys published are read, and checked, as they serve.
     let jwks = match wanted.jwks_uri {
@@ -504,6 +522,137 @@ pub async fn check_new_client<'a>(
         method,
         jwks,
         checker,
+        subject_type,
+        unread_sector,
+    })
+}
+
+/// Checks how a client is to be told who a person is, and returns the
+/// document of its sector still to read. A pairwise client is made only
+/// where the node lets one be, with a sector it may hold: one that registers
+/// itself names the document of its sector, read on the public network
+/// alone, since a host it merely sends people to may be another's, and
+/// sends people to names alone, never to this machine nor to an address. Its
+/// back-channel address is on a host it sends people to, or listed in that
+/// document, so that it is never posted the subjects of another sector.
+fn check_wanted_subject<'a>(
+    app: &App,
+    wanted: &NewClient<'a>,
+    checker: ClientChecker,
+) -> Result<(SubjectType, Option<&'a str>), Failure> {
+    let WantedSubject::Pairwise {
+        sector_identifier_uri,
+    } = wanted.subject
+    else {
+        return Ok((SubjectType::Public, None));
+    };
+    let refused = |member| Failure::with_detail(ErrorCode::ClientMetadataInvalid, member);
+    if app.settings.pairwise_subjects == PairwiseSubjects::Closed {
+        return Err(refused("subject_type"));
+    }
+    let registration = matches!(checker, ClientChecker::Registration(_));
+    if registration && sector_identifier_uri.is_none() {
+        return Err(refused("sector_identifier_uri"));
+    }
+    // An address of this machine is every application's that listens there:
+    // listed by another, it would hand its sector to whoever registers it.
+    if registration
+        && wanted
+            .redirect_uris
+            .iter()
+            .any(|uri| Sector::read_host(read_redirect_host(uri)).is_none())
+    {
+        return Err(refused("redirect_uris"));
+    }
+    let origin = &app.settings.public_origin;
+    let subject_type = choose_subject_type(wanted.subject, wanted.redirect_uris, origin)?;
+    if let Some(uri) = sector_identifier_uri {
+        check_called_address(uri, &app.settings, registration, "sector_identifier_uri")?;
+    }
+    let posted_on_a_return_host = wanted
+        .backchannel_logout_uri
+        .is_none_or(|uri| is_on_a_return_host(uri, wanted.redirect_uris));
+    if !posted_on_a_return_host && sector_identifier_uri.is_none() {
+        return Err(refused("backchannel_logout_uri"));
+    }
+    Ok((subject_type, sector_identifier_uri))
+}
+
+/// Whether an address this server posts to is on the host of one of
+/// `redirect_uris`, in any case and with or without a final dot.
+pub(crate) fn is_on_a_return_host(uri: &str, redirect_uris: &[String]) -> bool {
+    let Some(ServerName::Name(posted)) = Destination::parse(uri).map(|posted| posted.host) else {
+        return false;
+    };
+    let posted = Sector::read_host(posted.as_str());
+    posted.is_some()
+        && redirect_uris
+            .iter()
+            .any(|redirect| Sector::read_host(read_redirect_host(redirect)) == posted)
+}
+
+/// Reads the document of the sector a pairwise client names, as the last
+/// check before it is written, and returns the client ready to write. A read
+/// an unknown caller asks is counted against `daily_reads` of the realm, and
+/// committed before it goes out, whether it answers or not, in a unit of its
+/// own that holds nothing while it goes out; one an administrator asks is
+/// not counted. Either is read by the reader of registrations alone. The
+/// document lists each redirect URI of the client, and its back-channel
+/// address when that is on another host.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::RegistrationBudgetSpent`] past the reads the realm
+/// makes in a day, [`ErrorCode::ClientDocumentsBusy`] while the reader holds
+/// as many as it may, [`ErrorCode::ClientMetadataInvalid`] naming
+/// `sector_identifier_uri` for a document that does not answer or does not
+/// list the redirect URIs, or naming `backchannel_logout_uri` for one that
+/// does not list that address, or the storage failure.
+pub async fn read_sector_document<'a>(
+    app: &App,
+    scope: RealmScope,
+    checked: CheckedClient<'a>,
+    daily_reads: Option<u32>,
+) -> Result<CheckedClient<'a>, Failure> {
+    let Some(uri) = checked.unread_sector else {
+        return Ok(checked);
+    };
+    if let Some(most) = daily_reads {
+        let mut counting = app.storage.begin(scope).await?;
+        admit_sector_read(app, counting.as_mut(), most).await?;
+        counting.commit().await?;
+    }
+    let request =
+        DocumentRequest::for_new_client(checked.checker, scope, uri, DocumentKind::SectorRedirects);
+    let refused = |member| Failure::with_detail(ErrorCode::ClientMetadataInvalid, member);
+    let document = match app.registration_documents.read_document(request).await {
+        Ok(document) => document,
+        Err(failure) if failure.is_busy() => {
+            return Err(Failure::new(ErrorCode::ClientDocumentsBusy));
+        }
+        Err(failure) => {
+            tracing::info!(
+                host = Destination::parse(uri).map(|read| read.describe()).as_deref(),
+                %failure,
+                "the document of a sector was not read"
+            );
+            return Err(refused("sector_identifier_uri"));
+        }
+    };
+    let wanted = &checked.wanted;
+    if !check_sector_redirects(&document, wanted.redirect_uris) {
+        return Err(refused("sector_identifier_uri"));
+    }
+    if let Some(posted) = wanted
+        .backchannel_logout_uri
+        .filter(|posted| !is_on_a_return_host(posted, wanted.redirect_uris))
+        && !check_sector_redirects(&document, &[posted.to_owned()])
+    {
+        return Err(refused("backchannel_logout_uri"));
+    }
+    Ok(CheckedClient {
+        unread_sector: None,
+        ..checked
     })
 }
 
@@ -599,7 +748,13 @@ pub(crate) async fn insert_checked_client(
         method,
         jwks,
         checker,
+        subject_type,
+        unread_sector,
     } = checked;
+    // Never written on what was not read.
+    if unread_sector.is_some() {
+        return Err(Failure::new(ErrorCode::Internal));
+    }
     check_id_token_algorithm(app, work, wanted.id_token_signed_response_alg).await?;
 
     let id = mint_id(app)?;
@@ -635,6 +790,8 @@ pub(crate) async fn insert_checked_client(
         backchannel_logout_uri: wanted.backchannel_logout_uri.map(str::to_owned),
         jwks_uri: wanted.jwks_uri.map(str::to_owned),
         request_uris: wanted.request_uris.to_vec(),
+        sector_identifier_uri: wanted.subject.read_document().map(str::to_owned),
+        subject_type,
         requires_consent: wanted.requires_consent,
         scopes: wanted.scopes.to_vec(),
         capabilities: wanted.capabilities.to_vec(),
@@ -646,14 +803,7 @@ pub(crate) async fn insert_checked_client(
         self_registered: matches!(checker, ClientChecker::Registration(_)),
         created_at: app.now(),
     };
-    work.insert_client(&client, &proof)
-        .await
-        .map_err(|error| match error {
-            StorageError::Taken("client identifier") => {
-                Failure::new(ErrorCode::ClientIdentifierTaken)
-            }
-            other => other.into(),
-        })?;
+    insert_new_client(work, &client, &proof).await?;
     let capabilities: Vec<&str> = client
         .capabilities
         .iter()
@@ -670,6 +820,7 @@ pub(crate) async fn insert_checked_client(
     if let Some(actor) = wanted.created_by {
         created["actor"] = json!({ "client_id": actor });
     }
+    keep_pairwise_subject(app, work, &client, &mut created).await?;
     if let Some(algorithm) = client.id_token_signed_response_alg {
         created["id_token_signed_response_alg"] = json!(algorithm.name());
     }
@@ -694,6 +845,39 @@ pub(crate) async fn insert_checked_client(
     Ok((client, secret, created))
 }
 
+/// Writes a client, refused when its realm has its identifier already.
+async fn insert_new_client(
+    work: &mut dyn UnitOfWork,
+    client: &Client,
+    proof: &KeptProof,
+) -> Result<(), Failure> {
+    work.insert_client(client, proof)
+        .await
+        .map_err(|error| match error {
+            StorageError::Taken("client identifier") => {
+                Failure::new(ErrorCode::ClientIdentifierTaken)
+            }
+            other => other.into(),
+        })
+}
+
+/// Keeps the secret of the realm for a pairwise client, under its row: the
+/// first two of a realm at once keep one. Its event names its sector.
+async fn keep_pairwise_subject(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    client: &Client,
+    created: &mut Value,
+) -> Result<(), Failure> {
+    let SubjectType::Pairwise(sector) = &client.subject_type else {
+        return Ok(());
+    };
+    keep_subject_secret(app, work).await?;
+    created["subject_type"] = json!("pairwise");
+    created["sector"] = json!(sector.as_str());
+    Ok(())
+}
+
 /// Says where this server calls a client, by host alone, as the chain keeps
 /// every destination: where it posts, and where it reads.
 fn describe_called_hosts(client: &Client, created: &mut Value) {
@@ -703,6 +887,9 @@ fn describe_called_hosts(client: &Client, created: &mut Value) {
     let describe = |uri: &str| Destination::parse(uri).map(|destination| destination.describe());
     if let Some(host) = client.jwks_uri.as_deref().and_then(describe) {
         created["jwks_uri_host"] = json!(host);
+    }
+    if let Some(host) = client.sector_identifier_uri.as_deref().and_then(describe) {
+        created["sector_identifier_host"] = json!(host);
     }
     if !client.request_uris.is_empty() {
         let hosts: Vec<String> = client
@@ -810,6 +997,7 @@ pub async fn register_service_client(
             request_object_signing_alg: None,
             require_signed_request_object: false,
             require_pkce: true,
+            subject: WantedSubject::Public,
             created_by: None,
         },
     )
@@ -823,6 +1011,7 @@ pub async fn register_service_client(
 #[cfg(test)]
 mod tests {
     use super::{NewServiceClient, register_service_client};
+    use crate::clients::subject::WantedSubject;
     use crate::clients::{AssertionAlgorithm, Client, ClientAuthMethod};
     use crate::error::ErrorCode;
     use crate::ports::crypto::{Digester, SignatureAlgorithm, Signer};
@@ -948,6 +1137,7 @@ mod tests {
                 require_signed_request_object: false,
                 require_pkce: true,
                 created_by: Some("operator"),
+                subject: WantedSubject::Public,
             },
         ))
         .expect("an application");
@@ -999,6 +1189,7 @@ mod tests {
                     require_signed_request_object: false,
                     require_pkce,
                     created_by: None,
+                    subject: WantedSubject::Public,
                 },
             ))
             .map(|(client, _)| client.require_pkce)
@@ -1105,6 +1296,7 @@ mod tests {
                     require_signed_request_object: false,
                     require_pkce: true,
                     created_by: None,
+                    subject: WantedSubject::Public,
                 },
             ))
             .map(|_| ())
@@ -1157,6 +1349,7 @@ mod tests {
                 require_signed_request_object: false,
                 require_pkce: true,
                 created_by: None,
+                subject: WantedSubject::Public,
             };
             let checked = complete(check_new_client(&app, checker, wanted))
                 .map_err(|failure| failure.code)?;
@@ -1252,6 +1445,7 @@ mod tests {
                     require_signed_request_object: false,
                     require_pkce: true,
                     created_by: None,
+                    subject: WantedSubject::Public,
                 },
             ))
             .map(|(client, _)| client.post_logout_redirect_uris)
@@ -1311,6 +1505,7 @@ mod tests {
                     require_signed_request_object: false,
                     require_pkce: true,
                     created_by: None,
+                    subject: WantedSubject::Public,
                 },
             ))
             .map(|(client, _)| client.response_types)
@@ -1385,6 +1580,7 @@ mod tests {
                     require_signed_request_object: false,
                     require_pkce: true,
                     created_by: None,
+                    subject: WantedSubject::Public,
                 },
             ))
             .map(|_| ())
@@ -1450,6 +1646,7 @@ mod tests {
                     require_signed_request_object: false,
                     require_pkce: true,
                     created_by: None,
+                    subject: WantedSubject::Public,
                 },
             ))
             .map(|(client, _)| client.requires_consent)
@@ -1516,6 +1713,7 @@ mod tests {
                 require_signed_request_object: false,
                 require_pkce: true,
                 created_by: None,
+                subject: WantedSubject::Public,
             },
         ))
         .map_err(|failure| failure.code)?;
@@ -1847,6 +2045,7 @@ mod tests {
                     require_signed_request_object: false,
                     require_pkce: true,
                     created_by: None,
+                    subject: WantedSubject::Public,
                 },
             ))
             .map(|(client, _)| client.auth_method)
@@ -1910,6 +2109,7 @@ mod tests {
                 require_signed_request_object: wanted.required,
                 require_pkce: true,
                 created_by: None,
+                subject: WantedSubject::Public,
             },
         ))
         .map_err(|failure| failure.code)?;

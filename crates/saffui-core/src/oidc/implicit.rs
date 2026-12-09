@@ -16,6 +16,7 @@ use super::token::{HeldConsent, PersonTokens, Signed, hold_consent_for, sign_for
 use crate::app::App;
 use crate::claims::request::ClaimsRequest;
 use crate::claims::rules::NamedClaims;
+use crate::clients::subject::SubjectType;
 use crate::clients::{Client, read_named_client};
 use crate::consent::Allowance;
 use crate::error::{ErrorCode, Failure};
@@ -71,6 +72,9 @@ impl AnswerSubject<'_> {
 pub(crate) struct AuthorizationSigning<'a> {
     pub(crate) issuer: &'a str,
     pub(crate) subject: AnswerSubject<'a>,
+    /// The identifier the session gave a pairwise client, as recording
+    /// the service returned it.
+    pub(crate) client_sid: Option<Uuid>,
     pub(crate) scopes: &'a [String],
     pub(crate) nonce: Option<&'a str>,
     pub(crate) response_type: ResponseType,
@@ -149,6 +153,11 @@ pub(crate) async fn sign_at_authorization(
             (&named.0, &named.1, person, held.as_ref())
         }
     };
+    // Written meanwhile by a unit the statement did not see: read again.
+    let mut client_sid = signing.client_sid;
+    if client_sid.is_none() && client.subject_type != SubjectType::Public {
+        client_sid = work.read_client_sid(session.id, &client.client_id).await?;
+    }
     let named_claims = signing.claims.map(|request| NamedClaims {
         request,
         entitled: &client.scopes,
@@ -160,7 +169,9 @@ pub(crate) async fn sign_at_authorization(
         PersonTokens {
             issuer: signing.issuer,
             client_id: &client.client_id,
+            subject_type: &client.subject_type,
             session,
+            client_sid,
             person: &person,
             scopes: &scopes,
             nonce: signing.nonce,
@@ -210,6 +221,7 @@ mod tests {
     use crate::claims::manage::create_mapper;
     use crate::claims::{MapperKind, NewMapper};
     use crate::clients::register::NewClient;
+    use crate::clients::subject::WantedSubject;
     use crate::consent::answer::{ConsentDecision, answer_consent, describe_consent};
     use crate::error::ErrorCode;
     use crate::keys::rotate::rotate_signing_key_as_operator;
@@ -267,6 +279,7 @@ mod tests {
                 require_signed_request_object: false,
                 require_pkce: true,
                 created_by: None,
+                subject: WantedSubject::Public,
             },
         ))
         .expect("an application");
@@ -1676,6 +1689,7 @@ mod tests {
                     response_type: ResponseType::IdToken,
                     code: None,
                     claims: None,
+                    client_sid: None,
                 },
             ))
             .map(|signed| signed.parameters.len())

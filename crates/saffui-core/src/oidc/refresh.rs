@@ -14,7 +14,7 @@ use crate::clients::Client;
 use crate::consent::read_allowance;
 use crate::error::{ErrorCode, Failure};
 use crate::instant::write_instant;
-use crate::login::session::read_live_subject;
+use crate::login::session::read_live_subject_for;
 use crate::ports::storage::UnitOfWork;
 use crate::tokens::DEFAULT_ALGORITHM;
 use crate::tokens::mint::RefreshGrant;
@@ -126,10 +126,11 @@ pub(super) async fn rotate_refresh_token(
         return Err(invalid());
     };
 
-    let (session, person) = read_live_subject(app, work.as_mut(), spent.session)
-        .await?
-        .filter(|(_, person)| person.id == spent.person)
-        .ok_or_else(invalid)?;
+    let (session, person, client_sid) =
+        read_live_subject_for(app, work.as_mut(), spent.session, &client.client_id)
+            .await?
+            .filter(|(_, person, _)| person.id == spent.person)
+            .ok_or_else(invalid)?;
     let scopes = narrow_scopes(request.scope, &spent.scopes)?;
     // Read again at each renewal: a claim the person no longer allows is
     // said no more.
@@ -141,7 +142,9 @@ pub(super) async fn rotate_refresh_token(
     let granted = Granted {
         issuer,
         client_id: &client.client_id,
+        subject_type: &client.subject_type,
         session: &session,
+        client_sid,
         person: &person,
         scopes: &scopes,
         // A nonce answers one authorization request: it is not said again.

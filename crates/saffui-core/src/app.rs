@@ -11,7 +11,7 @@ use crate::keys::shares::KeyMakingShares;
 use crate::login::fairness::HashingShares;
 use crate::ports::clock::Clock;
 use crate::ports::crypto::{Digester, OneTimeCodes, PasswordHasher, Sealer, SecurityKeys, Signer};
-use crate::ports::documents::ClientDocuments;
+use crate::ports::documents::{ClientDocuments, RegistrationDocuments};
 use crate::ports::random::Random;
 use crate::ports::storage::Storage;
 use crate::secret::Secret;
@@ -33,6 +33,9 @@ pub struct App {
     pub security_keys: Arc<dyn SecurityKeys>,
     /// Who reads what a client publishes at an address it registered.
     pub documents: Arc<dyn ClientDocuments>,
+    /// What reads the documents a registration names, apart from what
+    /// reads those of tokens: a registration never holds their places.
+    pub registration_documents: Arc<RegistrationDocuments>,
     /// The keys clients publish, as this node read them.
     pub published_keys: Arc<PublishedKeys>,
     /// What each realm may take of the hashers at once.

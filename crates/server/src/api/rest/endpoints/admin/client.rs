@@ -5,6 +5,7 @@ use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::clients::manage;
 use saffui_core::clients::register::NewClient as WantedClient;
+use saffui_core::clients::subject::read_wanted_subject;
 use saffui_core::clients::{AssertionAlgorithm, ClientAuthMethod};
 use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::oidc::registration::end_registration_as_administrator;
@@ -92,6 +93,10 @@ pub async fn create_client(
             .as_deref()
             .map(read_algorithm)
             .transpose()?;
+        let subject = read_wanted_subject(
+            wanted.subject_type.as_deref(),
+            wanted.sector_identifier_uri.as_deref(),
+        )?;
         let client = WantedClient {
             client_id: &wanted.client_id,
             name: wanted.name.as_deref().unwrap_or(&wanted.client_id),
@@ -113,6 +118,7 @@ pub async fn create_client(
             request_object_signing_alg,
             require_signed_request_object: wanted.require_signed_request_object,
             require_pkce: wanted.require_pkce,
+            subject,
             created_by: None,
         };
         manage::create_client(&product, &caller, client).await

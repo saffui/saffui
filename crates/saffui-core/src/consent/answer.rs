@@ -392,6 +392,7 @@ mod tests {
     use crate::authz::capability::Capability;
     use crate::clients::register::NewClient;
     use crate::clients::store::ListWindow;
+    use crate::clients::subject::{SubjectType, WantedSubject};
     use crate::consent::Consent;
     use crate::consent::manage::{
         list_my_consents, list_person_consents, withdraw_my_consent, withdraw_person_consent,
@@ -443,6 +444,7 @@ mod tests {
                 require_signed_request_object: false,
                 require_pkce: true,
                 created_by: None,
+                subject: WantedSubject::Public,
             },
         ))
         .expect("a client");
@@ -963,6 +965,8 @@ mod tests {
             enabled: true,
             self_registered: false,
             created_at: scenario.app.now(),
+            sector_identifier_uri: None,
+            subject_type: SubjectType::Public,
         };
         let mut work =
             complete(scenario.app.storage.begin(scenario.scope)).expect("a unit of work");

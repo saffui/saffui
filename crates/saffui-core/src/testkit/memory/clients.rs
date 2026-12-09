@@ -11,6 +11,7 @@ use crate::clients::registration::InitialAccessToken;
 use crate::clients::store::{
     ClientOrder, ClientStore, InitialTokenOrder, ListWindow, RegistrationCounts, RegistrationStore,
 };
+use crate::clients::subject::SubjectType;
 use crate::clients::{AssertionAlgorithm, Client, ClientAuthMethod, ClientStanding, KeptProof};
 use crate::ports::storage::StorageError;
 
@@ -99,7 +100,20 @@ fn fits_method(client: &Client, proof: &HeldProof) -> bool {
             && client.allows_authorization_code);
     let verifier = client.require_pkce
         || (client.auth_method != ClientAuthMethod::None && !client.self_registered);
-    fits && algorithm && request_objects && bounded && verifier && published && requests
+    // A sector is read as the schema reads it: for a client that signs
+    // people in and holds no capability, and a document beside it alone.
+    let sector = match &client.subject_type {
+        SubjectType::Public => client.sector_identifier_uri.is_none(),
+        SubjectType::Pairwise(_) => {
+            client.allows_authorization_code
+                && client.capabilities.is_empty()
+                && client
+                    .sector_identifier_uri
+                    .as_ref()
+                    .is_none_or(|uri| uri.len() <= 2_000)
+        }
+    };
+    fits && algorithm && request_objects && bounded && verifier && published && requests && sector
 }
 
 /// As the trigger of the table: a method changes between the two ways of
@@ -334,6 +348,7 @@ impl ClientStore for MemoryUnitOfWork {
         &mut self,
         client_id: &str,
     ) -> Result<Option<ClientStanding>, StorageError> {
+        self.reads.client_standings.fetch_add(1, Ordering::Relaxed);
         Ok(self
             .working
             .clients
@@ -342,6 +357,7 @@ impl ClientStore for MemoryUnitOfWork {
             .map(|client| ClientStanding {
                 enabled: client.enabled,
                 self_registered: client.self_registered,
+                subject_type: client.subject_type.clone(),
             }))
     }
 

@@ -15,11 +15,11 @@ use crate::app::App;
 use crate::authz::admin::ADMIN_SCOPE;
 use crate::claims::request::ClaimsRequest;
 use crate::claims::rules::WrittenClaims;
-use crate::directory::Person;
+use crate::clients::subject::SeenBy;
 use crate::error::{ErrorCode, Failure};
-use crate::ids::mint_id;
+use crate::ids::{draw_random_id, mint_id};
 use crate::keys::SigningKey;
-use crate::keys::jwks::{open_signing_keys, open_signing_keys_apart};
+use crate::keys::jwks::{DataKeyRead, open_signing_keys_and_secret, open_signing_keys_apart};
 use crate::login::assurance::{Assurance, RequiredLevel};
 use crate::login::session::{AuthenticationMethod, Session};
 use crate::ports::crypto::{
@@ -32,10 +32,18 @@ use crate::secret::Secret;
 /// How long an identity token is good for: long enough to be read once.
 const IDENTITY_TOKEN_LIFETIME_SECONDS: u64 = 300;
 
+/// Whom an access token is for: a person, as its client is told of them,
+/// or a client that acts as itself.
+#[derive(Clone, Copy)]
+pub enum TokenSubject<'a> {
+    Person(&'a SeenBy),
+    Service(&'a str),
+}
+
 #[derive(Clone, Copy)]
 pub struct AccessTokenSubject<'a> {
     pub issuer: &'a str,
-    pub subject: &'a str,
+    pub subject: TokenSubject<'a>,
     pub client_id: &'a str,
     pub scopes: &'a [String],
     /// The session behind the token, when a person is.
@@ -51,7 +59,8 @@ pub struct AccessTokenSubject<'a> {
 #[derive(Clone, Copy)]
 pub struct IdentityTokenSubject<'a> {
     pub issuer: &'a str,
-    pub person: &'a Person,
+    /// The person and the session, as the client is told of them.
+    pub seen: &'a SeenBy,
     pub client_id: &'a str,
     /// What the evaluator wrote for this token.
     pub claims: &'a WrittenClaims,
@@ -101,19 +110,37 @@ pub async fn open_minting_keys(
     access: SignatureAlgorithm,
     identity: SignatureAlgorithm,
 ) -> Result<(MintingKey, Option<MintingKey>), Failure> {
+    let (access, identity, _) =
+        open_minting_keys_and_secret(app, work, access, identity, DataKeyRead::Alone).await?;
+    Ok((access, identity))
+}
+
+/// As [`open_minting_keys`], and the secret of the pairwise subjects of the
+/// realm when `read` asks for it, read with the data key: the same two reads.
+///
+/// # Errors
+///
+/// As [`open_minting_key`].
+pub(crate) async fn open_minting_keys_and_secret(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    access: SignatureAlgorithm,
+    identity: SignatureAlgorithm,
+    read: DataKeyRead,
+) -> Result<(MintingKey, Option<MintingKey>, Option<Secret>), Failure> {
     let algorithms: &[SignatureAlgorithm] = if identity == access {
         &[access]
     } else {
         &[access, identity]
     };
-    let mut opened = open_signing_keys(app, work, algorithms)
-        .await?
+    let (opened, secret) = open_signing_keys_and_secret(app, work, algorithms, read).await?;
+    let mut opened = opened
         .into_iter()
         .map(|(key, private_key)| MintingKey { key, private_key });
     let access_key = opened
         .next()
         .ok_or_else(|| Failure::new(ErrorCode::Internal))?;
-    Ok((access_key, opened.next()))
+    Ok((access_key, opened.next(), secret))
 }
 
 fn sign_claims(
@@ -182,9 +209,13 @@ pub fn mint_access_token(
         [issuer] => json!(issuer),
         all => json!(all),
     };
+    let (sub, sid) = match subject.subject {
+        TokenSubject::Person(seen) => (seen.subject(), Some(seen.sid())),
+        TokenSubject::Service(client_id) => (client_id, None),
+    };
     let mut claims = json!({
         "iss": subject.issuer,
-        "sub": subject.subject,
+        "sub": sub,
         "aud": audience,
         "client_id": subject.client_id,
         "scope": scope,
@@ -192,8 +223,10 @@ pub fn mint_access_token(
         "exp": expires_at,
         "jti": mint_id(app)?.to_string(),
     });
+    if let Some(sid) = sid {
+        claims["sid"] = Value::String(sid.to_string());
+    }
     if let Some(session) = subject.session {
-        claims["sid"] = Value::String(session.id.to_string());
         // What a resource server weighs before an action that asks for more
         // (RFC 9068, section 2.2.1).
         claims["auth_time"] = json!(session.authenticated_at.unix_timestamp());
@@ -231,16 +264,15 @@ pub fn mint_identity_token(
     subject: IdentityTokenSubject<'_>,
 ) -> Result<String, Failure> {
     let issued_at = app.now().unix_timestamp();
-    let person = subject.person;
     let mut claims = json!({
         "iss": subject.issuer,
-        "sub": person.id.to_string(),
+        "sub": subject.seen.subject(),
         "aud": subject.client_id,
         "iat": issued_at,
         "exp": settle_expiry(issued_at, IDENTITY_TOKEN_LIFETIME_SECONDS, subject.claims.until),
         // When the person proved who they are, not when this token was made.
         "auth_time": subject.session.authenticated_at.unix_timestamp(),
-        "sid": subject.session.id.to_string(),
+        "sid": subject.seen.sid().to_string(),
     });
     if let Some(nonce) = subject.nonce {
         claims["nonce"] = Value::String(nonce.to_owned());
@@ -269,10 +301,9 @@ pub fn mint_identity_token(
 pub struct LogoutTokenSubject<'a> {
     pub issuer: &'a str,
     pub client_id: &'a str,
-    /// The person of the session: the `sub` of its identity tokens.
-    pub person: Uuid,
-    /// The session that ended: the `sid` of its identity tokens.
-    pub session: Uuid,
+    /// The person and the session that ended, as the client was told of
+    /// them in its identity tokens.
+    pub seen: &'a SeenBy,
 }
 
 /// What a logout token says, in the order it says it.
@@ -361,9 +392,11 @@ pub async fn mint_logout_tokens(
                 aud: subject.client_id,
                 iat: issued_at,
                 exp: expires_at,
-                jti: mint_id(app)?.to_string(),
-                sub: subject.person.to_string(),
-                sid: subject.session.to_string(),
+                // Nothing of when it was made: tokens of several clients
+                // made at once would tie them together.
+                jti: draw_random_id(app)?.to_string(),
+                sub: subject.seen.subject().to_owned(),
+                sid: subject.seen.sid().to_string(),
                 events: LogoutEvents {
                     backchannel_logout: EmptyObject {},
                 },
@@ -438,6 +471,9 @@ pub async fn mint_logout_tokens(
 /// opened by.
 pub struct LogoutKeys {
     pub data_key: Option<WrappedDataKey>,
+    /// The secret of the pairwise subjects of the realm, when it was asked
+    /// for and opens.
+    pub subject_secret: Option<Secret>,
     /// One for each algorithm asked that the realm signs in now.
     pub keys: Vec<(SignatureAlgorithm, MintingKey)>,
     /// Those it cannot sign in now.
@@ -446,7 +482,8 @@ pub struct LogoutKeys {
 
 /// Opens the keys of `algorithms`, each apart, in one read of the keys and
 /// one of the data key: one the realm cannot sign in now costs its own
-/// algorithm alone.
+/// algorithm alone. The secret of the pairwise subjects is read with the
+/// data key when `read` asks for it.
 ///
 /// # Errors
 ///
@@ -455,10 +492,12 @@ pub async fn open_logout_keys(
     app: &App,
     work: &mut dyn UnitOfWork,
     algorithms: &[SignatureAlgorithm],
+    read: DataKeyRead,
 ) -> Result<LogoutKeys, Failure> {
-    let opened = open_signing_keys_apart(app, work, algorithms).await?;
+    let opened = open_signing_keys_apart(app, work, algorithms, read).await?;
     let mut keys = LogoutKeys {
         data_key: opened.data_key,
+        subject_secret: opened.subject_secret,
         keys: Vec::with_capacity(opened.keys.len()),
         unavailable: Vec::new(),
     };
@@ -574,10 +613,12 @@ mod tests {
 
     use super::{
         AccessTokenSubject, LogoutSet, LogoutTokenSubject, MintedLogoutToken, MintingKey,
-        PlacesTaken, SigningPath, mint_access_token, mint_logout_tokens, open_minting_key,
+        PlacesTaken, SigningPath, TokenSubject, mint_access_token, mint_logout_tokens,
+        open_minting_key,
     };
     use crate::app::App;
     use crate::claims::rules::WrittenClaims;
+    use crate::clients::subject::SeenBy;
     use crate::ports::crypto::SignatureAlgorithm;
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::create_realm;
@@ -648,11 +689,11 @@ mod tests {
             SignatureAlgorithm::Rs256,
         ));
         let rs256 = rs256.expect("a key");
+        let seen = SeenBy::named(uuid::Uuid::from_u128(7), uuid::Uuid::from_u128(9));
         let subject = LogoutTokenSubject {
             issuer: ISSUER,
             client_id: "webapp",
-            person: uuid::Uuid::from_u128(7),
-            session: uuid::Uuid::from_u128(9),
+            seen: &seen,
         };
         let sets = [
             LogoutSet {
@@ -697,11 +738,11 @@ mod tests {
     }
 
     fn mint_logout(app: &App, key: &MintingKey) -> String {
+        let seen = SeenBy::named(uuid::Uuid::from_u128(7), uuid::Uuid::from_u128(9));
         let subject = LogoutTokenSubject {
             issuer: ISSUER,
             client_id: "webapp",
-            person: uuid::Uuid::from_u128(7),
-            session: uuid::Uuid::from_u128(9),
+            seen: &seen,
         };
         let minted = mint_on_the_request(app, key, vec![subject]);
         let [minted] = &minted[..] else {
@@ -720,7 +761,7 @@ mod tests {
             key,
             AccessTokenSubject {
                 issuer: ISSUER,
-                subject: "billing",
+                subject: TokenSubject::Service("billing"),
                 client_id: "billing",
                 scopes: &scopes,
                 session: None,
@@ -781,11 +822,11 @@ mod tests {
     #[test]
     fn a_logout_token_is_signed_in_the_algorithm_asked_and_each_is_another() {
         let (app, key) = open_key_in(SignatureAlgorithm::Rs256);
+        let seen = SeenBy::named(uuid::Uuid::from_u128(7), uuid::Uuid::from_u128(9));
         let subject = |client_id| LogoutTokenSubject {
             issuer: ISSUER,
             client_id,
-            person: uuid::Uuid::from_u128(7),
-            session: uuid::Uuid::from_u128(9),
+            seen: &seen,
         };
 
         let minted = mint_on_the_request(&app, &key, vec![subject("webapp"), subject("billing")]);
@@ -912,7 +953,7 @@ mod tests {
             &key,
             AccessTokenSubject {
                 issuer: ISSUER,
-                subject: "operator",
+                subject: TokenSubject::Service("operator"),
                 client_id: "operator",
                 scopes: &scopes,
                 session: None,

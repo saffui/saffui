@@ -152,6 +152,7 @@ mod tests {
 
     use super::{read_identity_hint, verify_access_token};
     use crate::app::App;
+    use crate::clients::subject::SeenBy;
     use crate::error::ErrorCode;
     use crate::keys::jwks::open_signing_key;
     use crate::ports::crypto::SignatureAlgorithm;
@@ -211,11 +212,11 @@ mod tests {
         let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
         let key = complete(open_minting_key(&app, work.as_mut(), DEFAULT_ALGORITHM))
             .expect("the key of the realm");
+        let seen = SeenBy::named(uuid::Uuid::from_u128(7), uuid::Uuid::from_u128(9));
         let subject = LogoutTokenSubject {
             issuer: ISSUER,
             client_id: "webapp",
-            person: uuid::Uuid::from_u128(7),
-            session: uuid::Uuid::from_u128(9),
+            seen: &seen,
         };
         let path = crate::tokens::mint::SigningPath::OnTheRequest;
         let sets = [LogoutSet {
@@ -234,8 +235,8 @@ mod tests {
         let (key, private_key) =
             complete(open_signing_key(&app, work.as_mut(), DEFAULT_ALGORITHM)).expect("a key");
         let claims = serde_json::json!({
-            "iss": ISSUER, "aud": "webapp", "sub": subject.person.to_string(),
-            "sid": subject.session.to_string(),
+            "iss": ISSUER, "aud": "webapp", "sub": subject.seen.subject(),
+            "sid": subject.seen.sid().to_string(),
         });
         let typed = sign_compact(
             app.signer.as_ref(),

@@ -87,6 +87,8 @@ pub(super) fn show_client(client: &Client) -> ClientView {
             .map(|algorithm| algorithm.name().to_owned()),
         require_signed_request_object: client.require_signed_request_object,
         require_pkce: client.require_pkce,
+        subject_type: client.subject_type.name().to_owned(),
+        sector_identifier_uri: client.sector_identifier_uri.clone(),
         enabled: client.enabled,
         created_at: write_instant(client.created_at),
     }

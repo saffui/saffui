@@ -507,6 +507,35 @@ pub(crate) async fn admit_registration_change(
     }
 }
 
+/// Counts one more read of the document of a sector in the realm, or
+/// refuses it once the realm read `most` in its day, `most` being the
+/// registrations it takes in a day. A read is counted before it goes out,
+/// whether it answers or not.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::RegistrationBudgetSpent`],
+/// [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest, or the
+/// storage failure.
+pub(crate) async fn admit_sector_read(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    most: u32,
+) -> Result<(), Failure> {
+    let counter = digest_sector_read_counter(app, work.scope())?;
+    if count_one_more_in_day(work, &counter, app.now(), most).await? {
+        Ok(())
+    } else {
+        Err(Failure::new(ErrorCode::RegistrationBudgetSpent))
+    }
+}
+
+/// The counter of the reads of the documents of sectors in the realm, of a
+/// kind no other counter has.
+fn digest_sector_read_counter(app: &App, scope: RealmScope) -> Result<Vec<u8>, Failure> {
+    digest_counter(app, scope, 19, &[])
+}
+
 /// The counter of the changes of the registration of `client_id`, of a kind
 /// of its own: no change of one client is counted as anything else.
 fn digest_client_change_counter(
@@ -660,7 +689,7 @@ mod tests {
 
     use super::{
         digest_client_change_counter, digest_counter, digest_email_code_counter,
-        digest_realm_email_code_counter, digest_registration_counters,
+        digest_realm_email_code_counter, digest_registration_counters, digest_sector_read_counter,
         digest_session_email_code_counter, is_locked, start_bucket, start_window,
         write_address_bucket, write_network_bucket,
     };
@@ -750,6 +779,17 @@ mod tests {
         }
         let another = digest_session_email_code_counter(app, scope, Uuid::from_u128(8));
         assert_ne!(Ok(codes), another, "each session is counted alone");
+    }
+
+    #[test]
+    fn the_sector_reads_of_a_realm_are_counted_apart_from_every_other_counter() {
+        let scenario = Scenario::start();
+        let (app, scope) = (&scenario.app, scenario.scope);
+        let reads = digest_sector_read_counter(app, scope).expect("a counter");
+        for kind in 1..=18 {
+            let other = digest_counter(app, scope, kind, &[]).expect("a counter");
+            assert_ne!(reads, other, "kind {kind}");
+        }
     }
 
     fn at(seconds: i64) -> OffsetDateTime {

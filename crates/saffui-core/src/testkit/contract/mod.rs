@@ -5,6 +5,7 @@ pub mod deliveries;
 pub mod email;
 pub mod notices;
 pub mod outbox;
+pub mod subjects;
 pub mod webhooks;
 
 use uuid::Uuid;
@@ -12,6 +13,7 @@ use uuid::Uuid;
 use crate::app::App;
 use crate::audit::canonical::canonicalize;
 use crate::audit::verify::{ChainVerdict, verify_chain};
+use crate::clients::subject::{SubjectType, WantedSubject};
 use crate::ids::mint_id;
 use crate::ports::storage::StorageError;
 use crate::tenancy::{Realm, RealmId, RealmName, RealmScope, Tenant, TenantId};
@@ -683,6 +685,8 @@ pub async fn check_clients_contract(app: &App) {
         enabled: true,
         self_registered: false,
         created_at: app.now(),
+        sector_identifier_uri: None,
+        subject_type: SubjectType::Public,
     };
 
     // A client is read back as it was written, by its identifier.
@@ -1597,7 +1601,7 @@ pub async fn check_codes_contract(app: &App) {
         response_mode: ResponseMode::Query,
         code_challenge: Some("challenge".to_owned()),
         expires_at: now + Duration::minutes(10),
-        expected_person: Some(ada.id),
+        expected_subject: Some(ada.id),
         first_factor: None,
         key_proof: None,
         consent_prompted: true,
@@ -2708,6 +2712,7 @@ pub async fn check_served_clients_contract(app: &App) {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         };
         let checked = check_new_client(app, checker, wanted).await;
         let registered = register_client(app, work.as_mut(), checked.expect("a client")).await;
@@ -2789,6 +2794,8 @@ pub async fn check_served_clients_contract(app: &App) {
         backchannel_logout_uri: Some(posted.to_owned()),
         id_token_signed_response_alg: Some(SignatureAlgorithm::Es256),
         self_registered: false,
+        client_sid: None,
+        subject_type: SubjectType::Public,
     };
     let unaddressed = |client_id: &str| ServedClient {
         client_id: client_id.to_owned(),
@@ -2796,6 +2803,8 @@ pub async fn check_served_clients_contract(app: &App) {
         backchannel_logout_uri: None,
         id_token_signed_response_alg: None,
         self_registered: false,
+        client_sid: None,
+        subject_type: SubjectType::Public,
     };
     let posted_to = |client_id: &str, self_registered| ServedClient {
         client_id: client_id.to_owned(),
@@ -5096,7 +5105,7 @@ async fn check_that_a_request_waits_for_one_consent(app: &App, scope: RealmScope
         response_mode: ResponseMode::FormPost,
         code_challenge: None,
         expires_at: now + Duration::minutes(10),
-        expected_person: None,
+        expected_subject: None,
         first_factor: None,
         key_proof: None,
         consent_prompted: false,
@@ -5762,6 +5771,7 @@ pub async fn check_registration_contract(app: &App) {
             Some(ClientStanding {
                 enabled: true,
                 self_registered: true,
+                subject_type: SubjectType::Public,
             }),
         ),
         (
@@ -5769,6 +5779,7 @@ pub async fn check_registration_contract(app: &App) {
             Some(ClientStanding {
                 enabled: true,
                 self_registered: false,
+                subject_type: SubjectType::Public,
             }),
         ),
         ("nobody", None),
@@ -5918,6 +5929,7 @@ pub async fn check_registration_contract(app: &App) {
         Ok(Some(ClientStanding {
             enabled: false,
             self_registered: true,
+            subject_type: SubjectType::Public,
         }))
     );
     work.commit().await.expect("a commit");

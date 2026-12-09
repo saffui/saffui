@@ -3,6 +3,7 @@ mod registrations;
 use async_trait::async_trait;
 use saffui_core::authz::capability::Capability;
 use saffui_core::clients::store::{ClientOrder, ClientStore, ListWindow};
+use saffui_core::clients::subject::{Sector, SubjectType};
 use saffui_core::clients::{
     AssertionAlgorithm, Client, ClientAuthMethod, ClientStanding, KeptProof,
 };
@@ -84,6 +85,8 @@ const CLIENT: &[Column] = &[
     clients::BACKCHANNEL_LOGOUT_URI,
     clients::JWKS_URI,
     clients::REQUEST_URIS,
+    clients::SUBJECT_SECTOR,
+    clients::SECTOR_IDENTIFIER_URI,
 ];
 
 /// Constant SQL: the columns of [`CLIENT`], in its order, and the row stays
@@ -94,7 +97,7 @@ const READ_CLIENT_FOR_UPDATE: &str = "
         post_logout_redirect_uris, requires_consent, id_token_signed_response_alg, auth_method,
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
-        backchannel_logout_uri, jwks_uri, request_uris
+        backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR NO KEY UPDATE";
@@ -108,13 +111,17 @@ const READ_CLIENT_FOR_SHARE: &str = "
         post_logout_redirect_uris, requires_consent, id_token_signed_response_alg, auth_method,
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
-        backchannel_logout_uri, jwks_uri, request_uris
+        backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR SHARE";
 
 /// What a token of a client is worth now, and nothing else of it.
-const STANDING: &[Column] = &[clients::ENABLED, clients::SELF_REGISTERED];
+const STANDING: &[Column] = &[
+    clients::ENABLED,
+    clients::SELF_REGISTERED,
+    clients::SUBJECT_SECTOR,
+];
 
 /// The same, then what proves the client: read to identify it alone.
 const CLIENT_WITH_PROOF: &[Column] = &[
@@ -142,6 +149,8 @@ const CLIENT_WITH_PROOF: &[Column] = &[
     clients::BACKCHANNEL_LOGOUT_URI,
     clients::JWKS_URI,
     clients::REQUEST_URIS,
+    clients::SUBJECT_SECTOR,
+    clients::SECTOR_IDENTIFIER_URI,
     clients::SECRET_DIGEST,
     clients::SEALED_SECRET,
     clients::JWKS,
@@ -176,6 +185,8 @@ fn read_client_row(row: &Row) -> Result<Client, StorageError> {
         backchannel_logout_uri: row.get(21),
         jwks_uri: row.get(22),
         request_uris: row.get(23),
+        subject_type: read_subject_type(row.get(24))?,
+        sector_identifier_uri: row.get(25),
         requires_consent: row.get(11),
         scopes: row.get(4),
         capabilities: capabilities
@@ -194,6 +205,12 @@ fn read_client_row(row: &Row) -> Result<Client, StorageError> {
         self_registered: row.get(15),
         created_at: row.get(7),
     })
+}
+
+/// The schema holds the same rule: a sector unknown here was not written by
+/// this binary.
+fn read_subject_type(sector: Option<&str>) -> Result<SubjectType, StorageError> {
+    SubjectType::read_kept(sector).ok_or(StorageError::Failed)
 }
 
 /// What proves a client, after the columns of [`CLIENT`].
@@ -247,6 +264,7 @@ impl ClientStore for PgUnitOfWork {
             .iter()
             .map(|kind| kind.name())
             .collect();
+        let subject_sector = client.subject_type.sector().map(Sector::as_str);
         let insert = Insert::into(
             clients::TABLE,
             vec![
@@ -282,6 +300,11 @@ impl ClientStore for PgUnitOfWork {
                 ),
                 col(clients::JWKS_URI, &client.jwks_uri),
                 col(clients::REQUEST_URIS, &client.request_uris),
+                col(clients::SUBJECT_SECTOR, &subject_sector),
+                col(
+                    clients::SECTOR_IDENTIFIER_URI,
+                    &client.sector_identifier_uri,
+                ),
                 col(clients::REQUIRES_CONSENT, &client.requires_consent),
                 col(clients::SELF_REGISTERED, &client.self_registered),
                 col(clients::SCOPES, &client.scopes),
@@ -346,10 +369,16 @@ impl ClientStore for PgUnitOfWork {
         let select = Select::from(clients::TABLE, STANDING)
             .filter(Criteria::new().where_equal(clients::CLIENT_ID, &client_id))
             .build();
-        Ok(self.read_one(&select).await?.map(|row| ClientStanding {
-            enabled: row.get(0),
-            self_registered: row.get(1),
-        }))
+        self.read_one(&select)
+            .await?
+            .map(|row| {
+                Ok(ClientStanding {
+                    enabled: row.get(0),
+                    self_registered: row.get(1),
+                    subject_type: read_subject_type(row.get(2))?,
+                })
+            })
+            .transpose()
     }
 
     async fn read_client_with_proof(

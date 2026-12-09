@@ -7,6 +7,7 @@ pub mod jwks;
 pub mod rotate;
 pub mod shares;
 pub mod store;
+pub mod subjects;
 
 use serde_json::Value;
 use time::OffsetDateTime;

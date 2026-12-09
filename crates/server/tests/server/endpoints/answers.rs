@@ -7,6 +7,7 @@ use actix_web::http::header::{COOKIE, ORIGIN};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use saffui_core::authz::capability::Capability;
+use saffui_core::clients::subject::SubjectType;
 use saffui_core::clients::{Client, ClientAuthMethod, KeptProof};
 use saffui_core::ids::mint_id;
 use saffui_core::oidc::response::ResponseType;
@@ -349,6 +350,8 @@ async fn plant_relay(product: &saffui_core::app::App, scope: RealmScope, redirec
         enabled: true,
         self_registered: false,
         created_at: product.now(),
+        sector_identifier_uri: None,
+        subject_type: SubjectType::Public,
     };
     let nothing = KeptProof {
         secret_digest: None,

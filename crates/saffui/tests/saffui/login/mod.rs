@@ -26,6 +26,7 @@ use crate::support::jws::decode_part;
 use crate::support::{self, database, http, node, read_json};
 
 mod backchannel;
+mod pairwise;
 
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
 const JSON: (&str, &str) = ("Content-Type", "application/json");

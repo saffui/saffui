@@ -8,5 +8,6 @@ pub(crate) mod origin;
 pub(crate) mod proxy;
 pub(crate) mod ranges;
 pub(crate) mod serving;
+pub(crate) mod subjects;
 pub(crate) mod throttle;
 pub(crate) mod trust;

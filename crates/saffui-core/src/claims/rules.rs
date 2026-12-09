@@ -427,11 +427,19 @@ pub fn merge_attributes(
 #[derive(Clone, Copy)]
 pub struct ClaimGrant<'a> {
     /// The person, or nobody when a client acts as itself.
-    pub person: Option<&'a Person>,
+    pub person: Option<GrantedPerson<'a>>,
     pub client_id: &'a str,
     pub scopes: &'a [String],
     /// The claims its request named one by one, when it named any.
     pub named: Option<NamedClaims<'a>>,
+}
+
+/// A person claims are written of, and the subject the token names them by,
+/// as its client is told of them: what the `Id` property writes.
+#[derive(Clone, Copy)]
+pub struct GrantedPerson<'a> {
+    pub person: &'a Person,
+    pub subject: &'a str,
 }
 
 /// The claims a request named, and what bounds what it is told by name: a
@@ -502,9 +510,10 @@ fn is_applicable(mapper: &Mapper, targets: &[ClaimTarget], grant: &ClaimGrant<'_
     }
 }
 
-fn read_property(person: &Person, property: PersonProperty) -> Option<Value> {
+fn read_property(granted: GrantedPerson<'_>, property: PersonProperty) -> Option<Value> {
+    let person = granted.person;
     match property {
-        PersonProperty::Id => Some(json!(person.id.to_string())),
+        PersonProperty::Id => Some(json!(granted.subject)),
         PersonProperty::Username => Some(json!(person.username)),
         PersonProperty::Email => person.email.as_ref().map(|email| json!(email)),
         PersonProperty::EmailVerified => Some(json!(person.email_verified)),
@@ -601,7 +610,7 @@ fn write_scope_claims(
             );
             written.limit_lifetime(roles.until);
         }
-        (ClaimTarget::IdToken | ClaimTarget::Userinfo, Some(person)) => {
+        (ClaimTarget::IdToken | ClaimTarget::Userinfo, Some(GrantedPerson { person, .. })) => {
             for claim in list_standard_claims().filter(|claim| !is_paired_follower(claim)) {
                 let said = read_standard_scope(claim)
                     .is_some_and(|scope| is_said(grant, target, claim, scope));
@@ -661,11 +670,13 @@ pub fn write_claims(
             // itself, and one kept before its claim was reserved says nothing.
             (_, None) => continue,
             (_, Some(_)) if !mapper.claim.as_deref().is_some_and(is_claim_name) => continue,
-            (MapperKind::Property { property }, Some(person)) => read_property(person, *property),
+            (MapperKind::Property { property }, Some(granted)) => read_property(granted, *property),
             (MapperKind::Attribute { attribute }, Some(_)) => {
                 inputs.attributes.get(attribute).cloned()
             }
-            (MapperKind::FullName, Some(person)) => compose_full_name(person, &inputs.attributes),
+            (MapperKind::FullName, Some(granted)) => {
+                compose_full_name(granted.person, &inputs.attributes)
+            }
             // Gathered from the roles said alone: a token lives as long as
             // they do, not as long as roles it does not say.
             (MapperKind::RealmRoles, Some(_)) => {
@@ -813,9 +824,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        AttributeReach, ClaimGrant, MAX_DOCUMENT_BYTES, check_attributes, check_mapper,
-        check_mapper_beside, check_mapper_capabilities, is_claim_name, is_policy_attribute,
-        merge_attributes, needs_attributes, needs_roles, write_claims,
+        AttributeReach, ClaimGrant, GrantedPerson, MAX_DOCUMENT_BYTES, check_attributes,
+        check_mapper, check_mapper_beside, check_mapper_capabilities, is_claim_name,
+        is_policy_attribute, merge_attributes, needs_attributes, needs_roles, write_claims,
     };
     use crate::authz::capability::Capability;
     use crate::authz::grants::HeldRole;
@@ -833,6 +844,14 @@ mod tests {
             display_name: Some("Ada L.".to_owned()),
             enabled: true,
             created_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    /// A person as the client of a grant knows them.
+    fn grant_person(person: &Person) -> GrantedPerson<'_> {
+        GrantedPerson {
+            person,
+            subject: "the-subject",
         }
     }
 
@@ -1266,7 +1285,7 @@ mod tests {
         let person = ada();
         let granted = scopes("openid profile email roles");
         let grant = ClaimGrant {
-            person: Some(&person),
+            person: Some(grant_person(&person)),
             client_id: "webapp",
             scopes: &granted,
             named: None,
@@ -1378,7 +1397,7 @@ mod tests {
         let without_billing = scopes("openid profile");
         let with_billing = scopes("openid profile billing");
         let grant = |scopes| ClaimGrant {
-            person: Some(&person),
+            person: Some(grant_person(&person)),
             client_id: "webapp",
             scopes,
             named: None,
@@ -1423,7 +1442,7 @@ mod tests {
         let person = ada();
         let granted = scopes("openid profile");
         let grant = ClaimGrant {
-            person: Some(&person),
+            person: Some(grant_person(&person)),
             client_id: "webapp",
             scopes: &granted,
             named: None,
@@ -1523,7 +1542,7 @@ mod tests {
         let with_email = scopes("openid profile email");
         let without_email = scopes("openid profile");
         let grant = |scopes| ClaimGrant {
-            person: Some(&person),
+            person: Some(grant_person(&person)),
             client_id: "webapp",
             scopes,
             named: None,
@@ -1575,7 +1594,7 @@ mod tests {
         };
         let granted = scopes("openid profile");
         let grant = ClaimGrant {
-            person: Some(&person),
+            person: Some(grant_person(&person)),
             client_id: "webapp",
             scopes: &granted,
             named: None,
@@ -1585,6 +1604,35 @@ mod tests {
 
         assert!(said.claims.get("who").is_none(), "{:?}", said.claims);
         assert!(said.claims.get("id").is_none(), "{:?}", said.claims);
+    }
+
+    #[test]
+    fn the_id_of_a_person_is_said_as_the_subject_its_client_knows() {
+        let person = ada();
+        let id = MapperKind::Property {
+            property: PersonProperty::Id,
+        };
+        let inputs = ClaimInputs {
+            mappers: vec![make_mapper(
+                "id",
+                id,
+                Some("id"),
+                &[ClaimTarget::IdToken],
+                Some("profile"),
+            )],
+            ..ClaimInputs::default()
+        };
+        let granted = scopes("openid profile");
+        let grant = ClaimGrant {
+            person: Some(grant_person(&person)),
+            client_id: "webapp",
+            scopes: &granted,
+            named: None,
+        };
+
+        let said = write_claims(ClaimTarget::IdToken, &grant, &inputs).expect("claims");
+
+        assert_eq!(said.claims["id"], "the-subject");
     }
 
     #[test]
@@ -1627,7 +1675,7 @@ mod tests {
         let person = ada();
         let granted = scopes("openid profile");
         let grant = ClaimGrant {
-            person: Some(&person),
+            person: Some(grant_person(&person)),
             client_id: "webapp",
             scopes: &granted,
             named: None,
@@ -1723,7 +1771,7 @@ mod tests {
         let person = ada();
         let granted = scopes("openid profile");
         let grant = ClaimGrant {
-            person: Some(&person),
+            person: Some(grant_person(&person)),
             client_id: "webapp",
             scopes: &granted,
             named: None,

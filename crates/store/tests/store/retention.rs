@@ -7,11 +7,13 @@ use pgcore::pool::PoolSettings;
 use pgcore::testkit::TestDatabase;
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE};
 use saffui_core::app::App;
+use saffui_core::clients::KeptProof;
+use saffui_core::clients::subject::SubjectType;
 use saffui_core::directory::Person;
 use saffui_core::directory::email::EmailChallenge;
 use saffui_core::ids::mint_id;
 use saffui_core::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
-use saffui_core::login::store::{KnownBrowser, ServedRecord};
+use saffui_core::login::store::{ClientAllowances, Keeping, KnownBrowser, ServedRecord};
 use saffui_core::oidc::code::{AuthorizationCode, PendingAuthorization};
 use saffui_core::ports::storage::{StorageError, StorageUnavailable};
 use saffui_core::retention::{PurgeOutcome, PurgeReport, run_retention_pass};
@@ -22,6 +24,7 @@ use store::retention::{PgRetention, RETENTION_LOCK};
 use time::{Duration, OffsetDateTime};
 use tokio_postgres::Client;
 
+use crate::clients::open_pairwise;
 use crate::support;
 use crate::support::locks::{ON_A_TABLE, wait_for_waiter};
 
@@ -117,7 +120,7 @@ async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: 
             response_mode: saffui_core::oidc::response::ResponseMode::Query,
             code_challenge: Some("c".repeat(43)),
             expires_at,
-            expected_person: None,
+            expected_subject: None,
             first_factor: None,
             key_proof: None,
             consent_prompted: false,
@@ -174,6 +177,8 @@ async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: 
             enabled: false,
             self_registered: true,
             created_at: now - Duration::days(40),
+            sector_identifier_uri: None,
+            subject_type: SubjectType::Public,
         };
         let proof = saffui_core::clients::KeptProof {
             secret_digest: None,
@@ -1151,6 +1156,113 @@ async fn the_clients_a_session_served_go_in_batches_before_it_and_a_live_one_kee
     assert_eq!(left, [(live.id, 1_000)], "the live session keeps its lines");
 }
 
+/// A session ended a little before its end keeps, past it, the pairs it is
+/// to tell and the identifier it gave each pairwise client: its lines go at
+/// its end while it waits for its refresh token, and the round still tells
+/// each client the session as it knew it. Then the identifiers go with it.
+#[tokio::test]
+async fn a_session_that_waits_for_its_token_keeps_the_sids_its_round_tells() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, north, held) = open_pairwise(&app).await;
+    let now = app.now();
+    let identify = || mint_id(&app).expect("an identifier");
+    let session = Session {
+        id: identify(),
+        secret_digest: vec![4; 32],
+        expires_at: now + Duration::minutes(5),
+        ..held
+    };
+    let refresh = RefreshToken {
+        token_digest: vec![9; 32],
+        family: identify(),
+        client_id: north.client_id.clone(),
+        person: session.person,
+        session: session.id,
+        scopes: north.scopes.clone(),
+        claims: None,
+        issued_at: now,
+        expires_at: now + Duration::hours(1),
+    };
+    let proof = KeptProof {
+        secret_digest: None,
+        sealed_secret: None,
+        jwks: None,
+    };
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.insert_session(&session).await.expect("a session");
+    work.insert_refresh_token(&refresh).await.expect("a token");
+    let mut given = Vec::new();
+    for at in 0..101 {
+        let client = saffui_core::clients::Client {
+            id: identify(),
+            client_id: format!("north-{at:03}"),
+            backchannel_logout_uri: Some("https://docs.example.org/logout".to_owned()),
+            ..north.clone()
+        };
+        work.insert_client(&client, &proof).await.expect("a client");
+        let served =
+            work.record_served_client_and_sid(session.id, &client.client_id, identify(), now);
+        let sid = served.await.expect("served").1.expect("a sid");
+        given.push((client.client_id, sid));
+    }
+    work.end_session(session.id).await.expect("ended");
+    let until = now + Duration::minutes(10);
+    let keeping = Keeping {
+        person: session.person,
+        ended: now,
+        until,
+    };
+    let ended = [session.id];
+    let ended = work.list_served_clients(&ended, 0, 0, Some(keeping)).await;
+    assert_eq!(ended.expect("kept").kept, 101);
+    work.commit().await.expect("a commit");
+
+    let retention = PgRetention::new(database.plan(RETENTION_ROLE));
+    let past_its_end = now + Duration::minutes(6);
+    let pass = run_retention_pass(&retention, past_its_end, TIME_ENOUGH).await;
+    assert!(matches!(pass, Ok(Some(_))), "{pass:?}");
+    let maintenance = database.plan(MAINTENANCE_ROLE).connect_directly().await;
+    let lines = "SELECT count(*) FROM session_clients WHERE session_id = $1";
+    let lines = maintenance
+        .expect("a connection")
+        .query_one(lines, &[&session.id])
+        .await;
+    assert_eq!(
+        lines.expect("a count").get::<_, i64>(0),
+        0,
+        "its lines went"
+    );
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let allowed = ClientAllowances {
+        admin_made: 200,
+        ..ClientAllowances::default()
+    };
+    let taken = work
+        .take_deferred_pairs(200, 0, &allowed, past_its_end)
+        .await;
+    let taken = taken.expect("the pairs").pairs;
+    work.commit().await.expect("a commit");
+    let mut told: Vec<(String, uuid::Uuid)> = taken
+        .into_iter()
+        .map(|pair| {
+            (
+                pair.client.client_id,
+                pair.client.client_sid.expect("its sid"),
+            )
+        })
+        .collect();
+    told.sort();
+    assert_eq!(told, given);
+
+    let pass = run_retention_pass(&retention, until + Duration::hours(1), TIME_ENOUGH).await;
+    assert!(matches!(pass, Ok(Some(_))), "{pass:?}");
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for (client_id, _) in &given {
+        let sid = work.read_client_sid(session.id, client_id).await;
+        assert_eq!(sid, Ok(None), "gone with the session");
+    }
+}
+
 /// Sessions go in the order they expired, a batch at a time, after their
 /// lines: a batch held back by sessions whose lines are still there ends the
 /// table for the pass, though a session that expired after them has none,
@@ -1648,6 +1760,8 @@ async fn retention_removes_a_client_whose_registration_ended_and_no_other() {
         enabled,
         self_registered: true,
         created_at: now - Duration::days(40),
+        sector_identifier_uri: None,
+        subject_type: SubjectType::Public,
     };
     let nothing = || KeptProof {
         secret_digest: None,

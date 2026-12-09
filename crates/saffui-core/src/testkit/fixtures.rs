@@ -7,6 +7,7 @@ use crate::clients::register::{
     ClientChecker, NewClient, NewServiceClient, check_new_client, register_client,
     register_service_client,
 };
+use crate::clients::subject::WantedSubject;
 use crate::error::Failure;
 use crate::oidc::response::ResponseType;
 use crate::ports::storage::UnitOfWork;
@@ -311,6 +312,7 @@ pub async fn register_answered_application(
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         },
     )
     .await

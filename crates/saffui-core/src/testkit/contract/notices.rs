@@ -4,6 +4,7 @@ use uuid::Uuid;
 use super::outbox::Passage;
 use crate::app::App;
 use crate::clients::register::ClientChecker;
+use crate::clients::subject::WantedSubject;
 use crate::events::backchannel::{
     CatchUpClient, CatchUpRoom, ClaimedNotice, DeferringRealm, NoticeChoice, NoticeClaim,
     NoticeClaimed, NoticeClient, NoticeRelay,
@@ -669,6 +670,7 @@ async fn register_posted(
         require_signed_request_object: false,
         require_pkce: true,
         created_by: None,
+        subject: WantedSubject::Public,
     };
     let allowed = check_new_client(app, checker, wanted)
         .await

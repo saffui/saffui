@@ -336,6 +336,7 @@ mod tests {
     use super::PresentedSecret;
     use crate::clients::assertion::ASSERTION_TYPE;
     use crate::clients::register::NewClient;
+    use crate::clients::subject::WantedSubject;
     use crate::clients::{AssertionAlgorithm, ClientAuthMethod};
     use crate::error::ErrorCode;
     use crate::oidc::errors::OAuthError;
@@ -390,6 +391,7 @@ mod tests {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         };
         let (_client, secret) = complete(check_and_register_client(
             &scenario.app,

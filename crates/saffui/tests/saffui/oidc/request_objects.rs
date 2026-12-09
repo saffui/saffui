@@ -14,6 +14,7 @@ use crypto::adapters::sign::JoseSigner;
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
 use saffui_core::clients::register::{ClientChecker, NewClient, check_new_client, register_client};
+use saffui_core::clients::subject::WantedSubject;
 use saffui_core::clients::{AssertionAlgorithm, ClientAuthMethod};
 use saffui_core::error::ErrorCode;
 use saffui_core::oidc::authorize::{
@@ -115,6 +116,7 @@ async fn register(
             require_signed_request_object,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         },
     )
     .await

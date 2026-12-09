@@ -1,10 +1,13 @@
-//! The documents a client publishes, read by HTTPS at the address an
-//! administrator registered for it: one GET over a link judged and secured
-//! as a webhook's, answered 200 with a body of the type and within the length
-//! its kind reads, in five seconds from the name to the last byte, nothing
-//! decompressed. A node reads 32 at once and a tenant 16 of them, a place
-//! taken at once or refused: a read waits behind no other. Names are asked
-//! two at a time by a realm and eight by a tenant, past their reads or not.
+//! The documents a client publishes, read by HTTPS at an address it
+//! registered: one GET over a link judged and secured as a webhook's,
+//! answered 200 with a body of the type and within the length its kind
+//! reads, in five seconds from the name to the last byte, nothing
+//! decompressed. A reader takes a place of the node and one of the tenant at
+//! once, or refuses the read: a read waits behind no other. The reader of
+//! what tokens need takes 32 and 16 of them; the reader of what a
+//! registration names, which an unknown caller may set off, has an egress of
+//! its own and takes 4 and 1. Names are asked two at a time by a realm and
+//! eight by a tenant, past their reads or not.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -29,6 +32,10 @@ pub const READ_PATIENCE: Duration = Duration::from_secs(5);
 const MOST_READS: usize = 32;
 const MOST_READS_OF_A_TENANT: usize = 16;
 
+/// The same, for the documents registrations name.
+const MOST_REGISTRATION_READS: usize = 4;
+const MOST_REGISTRATION_READS_OF_A_TENANT: usize = 1;
+
 /// The most names of one tenant unanswered at once.
 const MOST_LOOKUPS_OF_A_TENANT: usize = 8;
 
@@ -43,18 +50,39 @@ impl HttpsDocumentReader {
     /// A reader that goes out by `egress`, which it shares with nothing else.
     #[must_use]
     pub fn new(egress: Egress) -> Self {
+        Self::with_places(egress, MOST_READS, MOST_READS_OF_A_TENANT)
+    }
+
+    /// A reader of the documents registrations name, that goes out by
+    /// `egress`, which it shares with nothing else.
+    #[must_use]
+    pub fn for_registrations(egress: Egress) -> Self {
+        Self::with_places(
+            egress,
+            MOST_REGISTRATION_READS,
+            MOST_REGISTRATION_READS_OF_A_TENANT,
+        )
+    }
+
+    fn with_places(egress: Egress, most: usize, most_of_a_tenant: usize) -> Self {
         Self {
             egress: Arc::new(egress),
-            places: Arc::default(),
+            places: Arc::new(Places {
+                held: Mutex::default(),
+                most,
+                most_of_a_tenant,
+            }),
             patience: READ_PATIENCE,
         }
     }
 }
 
-/// The reads in flight, of the node and of each tenant.
-#[derive(Default)]
+/// The reads in flight, of the node and of each tenant, and how many each
+/// may hold.
 struct Places {
     held: Mutex<(usize, HashMap<TenantId, usize>)>,
+    most: usize,
+    most_of_a_tenant: usize,
 }
 
 /// A read in flight, given back when the thread that reads is done.
@@ -70,7 +98,7 @@ impl Places {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let (node, tenants) = &mut *held;
         let share = tenants.get(&tenant).copied().unwrap_or_default();
-        if *node >= MOST_READS || share >= MOST_READS_OF_A_TENANT {
+        if *node >= self.most || share >= self.most_of_a_tenant {
             return None;
         }
         tenants.insert(tenant, share + 1);
@@ -202,7 +230,10 @@ mod tests {
     use saffui_core::testkit::memory::MemoryStorage;
     use uuid::Uuid;
 
-    use super::{HttpsDocumentReader, MOST_READS, MOST_READS_OF_A_TENANT, Places};
+    use super::{
+        HttpsDocumentReader, MOST_READS, MOST_READS_OF_A_TENANT, MOST_REGISTRATION_READS,
+        MOST_REGISTRATION_READS_OF_A_TENANT, Places,
+    };
     use crate::egress::{Egress, EgressTransports};
     use crate::testing::{Veil, VeiledEnd, start_receiver};
 
@@ -412,9 +443,17 @@ mod tests {
         assert_eq!(connected.load(Ordering::SeqCst), 0);
     }
 
+    fn place_reads(most: usize, most_of_a_tenant: usize) -> Arc<Places> {
+        Arc::new(Places {
+            held: Mutex::default(),
+            most,
+            most_of_a_tenant,
+        })
+    }
+
     #[test]
     fn a_node_reads_thirty_two_documents_at_once_and_a_tenant_sixteen_of_them() {
-        let places = Arc::new(Places::default());
+        let places = place_reads(MOST_READS, MOST_READS_OF_A_TENANT);
         let tenant = |number| TenantId::from_uuid(Uuid::from_u128(number));
         let mut held: Vec<_> = (0..MOST_READS_OF_A_TENANT)
             .map(|_| places.take(tenant(1)).expect("a place"))
@@ -432,5 +471,20 @@ mod tests {
             places.take(tenant(3)).is_some(),
             "a place given back is free"
         );
+    }
+
+    #[test]
+    fn a_node_reads_four_documents_of_registrations_at_once_and_a_tenant_one() {
+        let reader = |most, of_a_tenant| place_reads(most, of_a_tenant);
+        let places = reader(MOST_REGISTRATION_READS, MOST_REGISTRATION_READS_OF_A_TENANT);
+        let tenant = |number| TenantId::from_uuid(Uuid::from_u128(number));
+        let held: Vec<_> = (1..=4)
+            .map(|number| places.take(tenant(number)).expect("a place"))
+            .collect();
+        assert!(places.take(tenant(5)).is_none(), "the node is full");
+        drop(held);
+        let first = places.take(tenant(1)).expect("a place");
+        assert!(places.take(tenant(1)).is_none(), "its share is full");
+        drop(first);
     }
 }

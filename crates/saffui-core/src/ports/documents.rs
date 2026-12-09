@@ -1,7 +1,10 @@
-//! The documents a client publishes at an address an administrator
-//! registered for it: a request object (RFC 9101, section 5.2) or its public
-//! keys (RFC 7591, `jwks_uri`). One adapter reads them, behind the guard of
-//! the egress, and never while a unit of work holds a connection.
+//! The documents a client publishes at an address it registered: a request
+//! object (RFC 9101, section 5.2) or its public keys (RFC 7591, `jwks_uri`),
+//! named by an administrator; and the list of its redirect URIs that makes
+//! its sector (OpenID Connect Core 1.0, section 8.1), named by whoever makes
+//! the client, read once when it is made. Adapters read them behind the
+//! guard of the egress, never while a unit of work holds a connection: one
+//! for what tokens need, another for what registrations name.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -10,6 +13,7 @@ use async_trait::async_trait;
 
 use super::delivery::CallFailure;
 use crate::clients::Client;
+use crate::clients::register::ClientChecker;
 use crate::secret::Secret;
 use crate::tenancy::{RealmId, RealmScope, TenantId};
 
@@ -18,6 +22,8 @@ use crate::tenancy::{RealmId, RealmScope, TenantId};
 pub enum DocumentKind {
     RequestObject,
     KeySet,
+    /// The redirect URIs of a sector, as a JSON array of strings.
+    SectorRedirects,
 }
 
 impl DocumentKind {
@@ -26,7 +32,7 @@ impl DocumentKind {
     pub fn most_bytes(self) -> u64 {
         match self {
             Self::RequestObject => 16 * 1024,
-            Self::KeySet => 32 * 1024,
+            Self::KeySet | Self::SectorRedirects => 32 * 1024,
         }
     }
 
@@ -38,6 +44,7 @@ impl DocumentKind {
         let admitted: &[&str] = match self {
             Self::RequestObject => &["application/oauth-authz-req+jwt", "application/jwt"],
             Self::KeySet => &["application/json", "application/jwk-set+json"],
+            Self::SectorRedirects => &["application/json"],
         };
         admitted
             .iter()
@@ -67,6 +74,25 @@ impl DocumentRequest {
             tenant: scope.tenant(),
             realm: scope.realm(),
             public_only: client.self_registered,
+        }
+    }
+
+    /// The document at `url` of a client `checker` makes, in the realm of
+    /// `scope`: read on the public network alone when the client registers
+    /// itself.
+    #[must_use]
+    pub fn for_new_client(
+        checker: ClientChecker,
+        scope: RealmScope,
+        url: &str,
+        kind: DocumentKind,
+    ) -> Self {
+        Self {
+            url: Secret::new(url.as_bytes().to_vec()),
+            kind,
+            tenant: scope.tenant(),
+            realm: scope.realm(),
+            public_only: matches!(checker, ClientChecker::Registration(_)),
         }
     }
 
@@ -149,4 +175,28 @@ pub trait ClientDocuments: Send + Sync {
     /// caller, and resolves once it ended: keys read for a request serve the
     /// next one, though the first gave up.
     async fn run_apart(&self, work: ApartWork);
+}
+
+/// The reader of the documents a registration names, which an unknown
+/// caller may set off: a reader moved in here, never one shared with what
+/// reads the documents tokens need, whose places and names it would take.
+pub struct RegistrationDocuments(Box<dyn ClientDocuments>);
+
+impl RegistrationDocuments {
+    #[must_use]
+    pub fn new(reader: impl ClientDocuments + 'static) -> Self {
+        Self(Box::new(reader))
+    }
+
+    /// As [`ClientDocuments::read_document`].
+    ///
+    /// # Errors
+    ///
+    /// Returns why it was not read.
+    pub async fn read_document(
+        &self,
+        request: DocumentRequest,
+    ) -> Result<Vec<u8>, DocumentFailure> {
+        self.0.read_document(request).await
+    }
 }

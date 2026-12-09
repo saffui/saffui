@@ -395,6 +395,10 @@ pub(crate) mod clients {
     pub(crate) const JWKS_URI: Column = Column("jwks_uri");
     /// ARRAY
     pub(crate) const REQUEST_URIS: Column = Column("request_uris");
+    /// text, nullable
+    pub(crate) const SUBJECT_SECTOR: Column = Column("subject_sector");
+    /// text, nullable
+    pub(crate) const SECTOR_IDENTIFIER_URI: Column = Column("sector_identifier_uri");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -426,6 +430,8 @@ pub(crate) mod clients {
         BACKCHANNEL_HOST_CHANGED_AT,
         JWKS_URI,
         REQUEST_URIS,
+        SUBJECT_SECTOR,
+        SECTOR_IDENTIFIER_URI,
     ];
 }
 
@@ -1041,6 +1047,24 @@ pub(crate) mod security_keys {
     pub(crate) const ALL: &[Column] = &[CREDENTIAL_ID, PERSON_ID, RECORD, CREATED_AT, LAST_USED_AT];
 }
 
+pub(crate) mod session_client_sids {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "session_client_sids",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const SESSION_ID: Column = Column("session_id");
+    /// text
+    pub(crate) const CLIENT_ID: Column = Column("client_id");
+    /// uuid
+    pub(crate) const CLIENT_SID: Column = Column("client_sid");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[SESSION_ID, CLIENT_ID, CLIENT_SID];
+}
+
 pub(crate) mod session_clients {
     use super::{Column, ScopeKeys, Table};
 
@@ -1164,6 +1188,22 @@ pub(crate) mod signing_keys {
         CREATED_AT,
         STATUS,
     ];
+}
+
+pub(crate) mod subject_secrets {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "subject_secrets",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// bytea
+    pub(crate) const SEALED_SECRET: Column = Column("sealed_secret");
+    /// timestamp with time zone
+    pub(crate) const CREATED_AT: Column = Column("created_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[SEALED_SECRET, CREATED_AT];
 }
 
 pub(crate) mod tenants {
@@ -1347,6 +1387,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (relation_tuples::TABLE, relation_tuples::ALL),
     (roles::TABLE, roles::ALL),
     (security_keys::TABLE, security_keys::ALL),
+    (session_client_sids::TABLE, session_client_sids::ALL),
     (session_clients::TABLE, session_clients::ALL),
     (
         session_email_challenges::TABLE,
@@ -1354,6 +1395,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     ),
     (sessions::TABLE, sessions::ALL),
     (signing_keys::TABLE, signing_keys::ALL),
+    (subject_secrets::TABLE, subject_secrets::ALL),
     (tenants::TABLE, tenants::ALL),
     (totp_authenticators::TABLE, totp_authenticators::ALL),
     (totp_enrollments::TABLE, totp_enrollments::ALL),

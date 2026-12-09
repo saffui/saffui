@@ -29,9 +29,9 @@ pub struct PendingAuthorization {
     /// sent none.
     pub code_challenge: Option<String>,
     pub expires_at: OffsetDateTime,
-    /// The person an identity token hint named: anyone else who signs in
-    /// for this request gets no code.
-    pub expected_person: Option<Uuid>,
+    /// The subject an identity token hint named, as its client knows the
+    /// person: anyone else who signs in for this request gets no code.
+    pub expected_subject: Option<Uuid>,
     /// The person who proved their password for this request and owes a
     /// second factor. Nobody yet, when the request is made.
     pub first_factor: Option<Uuid>,

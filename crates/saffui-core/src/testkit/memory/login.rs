@@ -8,6 +8,7 @@ use uuid::Uuid;
 use super::outbox::read_clock;
 use super::{KeptCode, KeptPair, MemoryUnitOfWork, ServedLine, lock, orient_ordering};
 use crate::clients::store::ListWindow;
+use crate::clients::subject::SubjectType;
 use crate::directory::Person;
 use crate::directory::email::{EmailChallenge, EmailProof};
 use crate::directory::store::{PersonOrder, PersonStore};
@@ -320,6 +321,51 @@ impl SessionStore for MemoryUnitOfWork {
         }))
     }
 
+    async fn read_session_seen_by(
+        &mut self,
+        id: Uuid,
+        client_id: &str,
+    ) -> Result<Option<(ReadSession, Option<Uuid>)>, StorageError> {
+        let realm = self.scope.realm().as_uuid();
+        let key = (realm, id, client_id.to_owned());
+        let given = self.working.client_sids.get(&key).copied();
+        Ok(self.read_session(id).await?.map(|read| (read, given)))
+    }
+
+    async fn find_session_of_client_sid(
+        &mut self,
+        client_id: &str,
+        sid: Uuid,
+    ) -> Result<Option<ReadSession>, StorageError> {
+        let realm = self.scope.realm().as_uuid();
+        let given = self
+            .working
+            .client_sids
+            .iter()
+            .find(|((of, _, client), kept)| *of == realm && client == client_id && **kept == sid)
+            .map(|((_, session, _), _)| *session);
+        let offline =
+            || {
+                let kept =
+                    self.working.sessions.get(&realm)?.iter().find(|session| {
+                        session.id == sid && session.kind == SessionKind::Offline
+                    })?;
+                self.working
+                    .refresh_tokens
+                    .get(&realm)?
+                    .iter()
+                    .any(|stored| {
+                        stored.token.session == kept.id && stored.token.client_id == client_id
+                    })
+                    .then_some(kept.id)
+            };
+        if let Some(session) = given.or_else(offline) {
+            return self.read_session(session).await;
+        }
+        self.reads.sessions.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    }
+
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
@@ -450,6 +496,60 @@ impl SessionStore for MemoryUnitOfWork {
             first_served_at: now,
         });
         Ok(ServedRecord::Written)
+    }
+
+    async fn record_served_client_and_sid(
+        &mut self,
+        session: Uuid,
+        client_id: &str,
+        drawn: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<(ServedRecord, Option<Uuid>), StorageError> {
+        let record = self.record_served_client(session, client_id, now).await?;
+        if record == ServedRecord::SessionEnded {
+            return Ok((record, None));
+        }
+        let realm = self.scope.realm().as_uuid();
+        let pairwise = self.working.clients.get(&realm).is_some_and(|clients| {
+            clients.iter().any(|client| {
+                client.client_id == client_id
+                    && matches!(client.subject_type, SubjectType::Pairwise(_))
+            })
+        });
+        if !pairwise {
+            return Ok((record, None));
+        }
+        // As the unique rule of the schema: one identifier for each client.
+        let taken = self
+            .working
+            .client_sids
+            .iter()
+            .any(|((of, _, client), sid)| *of == realm && client == client_id && *sid == drawn);
+        let key = (realm, session, client_id.to_owned());
+        let given = match self.working.client_sids.get(&key) {
+            Some(_) if self.working.client_sids_seen_late => None,
+            Some(kept) => Some(*kept),
+            None if taken => None,
+            None => {
+                self.working.client_sids.insert(key, drawn);
+                Some(drawn)
+            }
+        };
+        Ok((record, given))
+    }
+
+    async fn read_client_sid(
+        &mut self,
+        session: Uuid,
+        client_id: &str,
+    ) -> Result<Option<Uuid>, StorageError> {
+        self.reads.client_sids.fetch_add(1, Ordering::Relaxed);
+        let realm = self.scope.realm().as_uuid();
+        Ok(self
+            .working
+            .client_sids
+            .get(&(realm, session, client_id.to_owned()))
+            .copied())
     }
 
     async fn list_served_clients(
@@ -590,6 +690,8 @@ impl SessionStore for MemoryUnitOfWork {
         *kept = left;
         let cut_short = cut_short && !taken.is_empty();
         let mut pairs = Vec::new();
+        let sids = &self.working.client_sids;
+        let given = |session, client_id: &str| sids.get(&(realm, session, client_id.to_owned()));
         for pair in taken {
             let Some(client) = find_told(&pair) else {
                 dropped += 1;
@@ -599,11 +701,13 @@ impl SessionStore for MemoryUnitOfWork {
                 session: pair.session,
                 person: pair.person,
                 client: ServedClient {
+                    client_sid: given(pair.session, &client.client_id).copied(),
                     client_id: client.client_id,
                     frontchannel_logout_uri: client.frontchannel_logout_uri,
                     backchannel_logout_uri: client.backchannel_logout_uri,
                     id_token_signed_response_alg: client.id_token_signed_response_alg,
                     self_registered: client.self_registered,
+                    subject_type: client.subject_type,
                 },
             });
         }
@@ -673,6 +777,7 @@ impl MemoryUnitOfWork {
             let key = (realm, client_id.to_owned());
             self.working.backchannel_moves.get(&key).copied()
         };
+        let client_sids = &self.working.client_sids;
         let mut ranked = Ranked {
             sessions: Vec::new(),
             to_tell: Vec::new(),
@@ -700,6 +805,10 @@ impl MemoryUnitOfWork {
                                 backchannel_logout_uri: client.backchannel_logout_uri.clone(),
                                 id_token_signed_response_alg: client.id_token_signed_response_alg,
                                 self_registered: client.self_registered,
+                                subject_type: client.subject_type.clone(),
+                                client_sid: client_sids
+                                    .get(&(realm, *session, client.client_id.clone()))
+                                    .copied(),
                             };
                             let silenced = client.self_registered
                                 && moved(&client.client_id)

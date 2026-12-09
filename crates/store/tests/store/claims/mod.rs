@@ -404,7 +404,7 @@ async fn a_claims_request_written_by_hand_that_cannot_be_read_fails_each_read_of
         response_mode: ResponseMode::Query,
         code_challenge: Some("challenge".to_owned()),
         expires_at: now + Duration::minutes(10),
-        expected_person: None,
+        expected_subject: None,
         first_factor: None,
         key_proof: None,
         consent_prompted: false,

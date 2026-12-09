@@ -4,6 +4,7 @@ use actix_web::{App, test, web};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use saffui_core::clients::ClientAuthMethod;
+use saffui_core::clients::subject::WantedSubject;
 use saffui_core::ports::storage::StorageUnavailable;
 use saffui_core::secret::Secret;
 use saffui_core::testkit::fixtures::{create_realm, create_service_client};
@@ -128,6 +129,7 @@ async fn register_service(
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         },
     )
     .await

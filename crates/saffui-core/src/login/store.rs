@@ -3,6 +3,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::session::{AuthenticationMethod, ReadSession, Session, SessionKind};
+use crate::clients::subject::SubjectType;
 use crate::ports::crypto::SignatureAlgorithm;
 use crate::ports::storage::StorageError;
 
@@ -30,6 +31,10 @@ pub struct ServedClient {
     pub id_token_signed_response_alg: Option<SignatureAlgorithm>,
     /// It registered itself: its logout tokens go to the public network alone.
     pub self_registered: bool,
+    /// How it is told who the person is.
+    pub subject_type: SubjectType,
+    /// The session identifier the session gave it, for a pairwise client.
+    pub client_sid: Option<Uuid>,
 }
 
 /// The clients a session served, the first of them, and how many there are.
@@ -117,6 +122,25 @@ pub trait SessionStore {
     /// a second factor now.
     async fn read_session(&mut self, id: Uuid) -> Result<Option<ReadSession>, StorageError>;
 
+    /// As [`SessionStore::read_session`], and in the same operation the
+    /// identifier the session gave the pairwise client `client_id`, if any.
+    async fn read_session_seen_by(
+        &mut self,
+        id: Uuid,
+        client_id: &str,
+    ) -> Result<Option<(ReadSession, Option<Uuid>)>, StorageError>;
+
+    /// As [`SessionStore::read_session`], the session that gave `client_id`
+    /// the identifier `client_sid`; or the offline session of that
+    /// identifier when a refresh token of `client_id` lives in it. One
+    /// operation, bound to the client: the identifier given to another, or
+    /// that of a browser session itself, finds nothing.
+    async fn find_session_of_client_sid(
+        &mut self,
+        client_id: &str,
+        client_sid: Uuid,
+    ) -> Result<Option<ReadSession>, StorageError>;
+
     /// Ends a session that is still active, and tells whether it did: of two
     /// endings at once, one ends it, the other refused as busy rather than
     /// waiting for it, as is one while an answer to the session is written.
@@ -188,6 +212,27 @@ pub trait SessionStore {
         client_id: &str,
         now: OffsetDateTime,
     ) -> Result<ServedRecord, StorageError>;
+
+    /// As [`SessionStore::record_served_client`], and in the same operation,
+    /// for a client that is pairwise, the identifier `client_sid` the session
+    /// gives it, written once and never changed. Answers the identifier
+    /// written, or the one kept: none when another unit wrote it and
+    /// committed since this one began, which [`SessionStore::read_client_sid`]
+    /// reads again.
+    async fn record_served_client_and_sid(
+        &mut self,
+        session: Uuid,
+        client_id: &str,
+        client_sid: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<(ServedRecord, Option<Uuid>), StorageError>;
+
+    /// The identifier the session gave the pairwise client `client_id`.
+    async fn read_client_sid(
+        &mut self,
+        session: Uuid,
+        client_id: &str,
+    ) -> Result<Option<Uuid>, StorageError>;
 
     /// The clients each of `sessions` served that exist and are enabled: the
     /// first `named` of each, and how many there are, in the order of

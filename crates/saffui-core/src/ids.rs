@@ -21,3 +21,17 @@ pub fn mint_id(app: &App) -> Result<Uuid, Failure> {
     let milliseconds = u64::try_from(milliseconds).unwrap_or(0);
     Ok(Builder::from_unix_timestamp_millis(milliseconds, &random).into_uuid())
 }
+
+/// Draws an identifier from the random source alone: nothing in it says
+/// when it was drawn, nor what was drawn before it (RFC 9562, section 5.4).
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::RandomUnavailable`] when the random source fails.
+pub fn draw_random_id(app: &App) -> Result<Uuid, Failure> {
+    let mut random = [0_u8; 16];
+    app.random
+        .fill(&mut random)
+        .map_err(|_| Failure::new(ErrorCode::RandomUnavailable))?;
+    Ok(Builder::from_random_bytes(random).into_uuid())
+}

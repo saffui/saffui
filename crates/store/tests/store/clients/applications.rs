@@ -6,6 +6,7 @@ use pgcore::APP_ROLE;
 use pgcore::pool::PoolSettings;
 use pgcore::testkit::TestDatabase;
 use saffui_core::authz::capability::Capability;
+use saffui_core::clients::subject::SubjectType;
 use saffui_core::clients::{Client, ClientAuthMethod, KeptProof};
 use saffui_core::ids::mint_id;
 use saffui_core::oidc::code::PendingAuthorization;
@@ -95,6 +96,8 @@ async fn an_application_with_a_capability_a_service_without_a_secret_and_a_flow_
         enabled: true,
         self_registered: false,
         created_at: app.now(),
+        sector_identifier_uri: None,
+        subject_type: SubjectType::Public,
     };
     let insert = |client: Client| {
         let app = app.clone();
@@ -198,6 +201,8 @@ async fn a_service_is_given_no_address_to_be_loaded_or_posted_at_whatever_writes
         enabled: true,
         self_registered: false,
         created_at: app.now(),
+        sector_identifier_uri: None,
+        subject_type: SubjectType::Public,
     };
     let insert = |client: Client| {
         let app = app.clone();
@@ -264,6 +269,8 @@ async fn a_client_is_handed_back_six_known_types_at_most_whatever_writes_it() {
         enabled: true,
         self_registered: false,
         created_at: app.now(),
+        sector_identifier_uri: None,
+        subject_type: SubjectType::Public,
     };
     let nothing = KeptProof {
         secret_digest: None,
@@ -313,7 +320,7 @@ async fn a_waiting_request_asks_a_known_type_in_a_mode_it_may_travel_in_whatever
         response_mode: ResponseMode::Query,
         code_challenge: Some("c".repeat(43)),
         expires_at: app.now() + Duration::minutes(10),
-        expected_person: None,
+        expected_subject: None,
         first_factor: None,
         key_proof: None,
         consent_prompted: false,
@@ -359,6 +366,10 @@ async fn a_waiting_request_asks_a_known_type_in_a_mode_it_may_travel_in_whatever
 /// codes to a verifier, whatever writes it, and the role that serves never
 /// changes the setting once the client is made.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "three clients, read from top to bottom"
+)]
 async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_and_never_after() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;
@@ -387,6 +398,8 @@ async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_
         enabled: true,
         self_registered: false,
         created_at: app.now(),
+        sector_identifier_uri: None,
+        subject_type: SubjectType::Public,
     };
     let public = Client {
         id: mint_id(&app).expect("an identifier"),
@@ -467,7 +480,7 @@ async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_
 /// Writes a copy of the row `id`, `changes` set on it, as the owner of the
 /// schema under `scope`, and rolls it back. Returns the rule that refused
 /// it, or nothing when the table took it.
-async fn insert_copy_as_owner(
+pub(super) async fn insert_copy_as_owner(
     database: &TestDatabase,
     scope: RealmScope,
     id: Uuid,

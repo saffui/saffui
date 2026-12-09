@@ -200,6 +200,7 @@ mod tests {
     use crate::authz::admin::{AdminCaller, authorize_admin_call};
     use crate::authz::capability::Capability;
     use crate::clients::register::NewClient;
+    use crate::clients::subject::WantedSubject;
     use crate::error::ErrorCode;
     use crate::keys::jwks::publish_key_set;
     use crate::keys::{KeyStatus, MAX_SIGNING_KEYS, SigningKey};
@@ -355,6 +356,7 @@ mod tests {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         };
         complete(check_and_register_client(
             &scenario.app,

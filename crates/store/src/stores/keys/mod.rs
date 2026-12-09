@@ -4,6 +4,7 @@ use saffui_core::keys::store::KeyStore;
 use saffui_core::keys::{KeyStatus, MAX_SIGNING_KEYS, SealedSigningKey, SigningKey};
 use saffui_core::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
 use saffui_core::ports::storage::StorageError;
+use time::OffsetDateTime;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -17,6 +18,28 @@ use crate::schema::{realm_data_keys, signing_keys};
 use crate::work::PgUnitOfWork;
 
 const DATA_KEY: &[Column] = &[realm_data_keys::GENERATION, realm_data_keys::WRAPPED];
+
+/// Constant SQL: the newest data key of the realm and, by the key of its
+/// row, the sealed secret of its pairwise subjects: one statement where a
+/// token of a pairwise client is signed, as the data key alone is read for
+/// another.
+const READ_DATA_KEY_AND_SUBJECT_SECRET: &str = "
+    SELECT data_key.generation, data_key.wrapped, secret.sealed_secret
+    FROM (SELECT 1) AS one
+    LEFT JOIN LATERAL (
+        SELECT generation, wrapped FROM realm_data_keys
+        WHERE tenant_id = $1 AND realm_id = $2
+        ORDER BY generation DESC LIMIT 1) AS data_key ON true
+    LEFT JOIN subject_secrets AS secret
+      ON secret.tenant_id = $1 AND secret.realm_id = $2";
+
+/// Constant SQL: one statement writes the secret of the realm. Of two at
+/// once, the second waits for the first on the key, then writes nothing.
+/// Naming no target, the conflict reads no column.
+const INSERT_SUBJECT_SECRET: &str = "
+    INSERT INTO subject_secrets (tenant_id, realm_id, sealed_secret, created_at)
+    VALUES ($1, $2, $3, $4)
+    ON CONFLICT DO NOTHING";
 /// The public half of a key: what is verified, published and listed.
 const PUBLIC_KEY: &[Column] = &[
     signing_keys::SIGNING_KEY_ID,
@@ -113,6 +136,32 @@ impl KeyStore for PgUnitOfWork {
             .as_ref()
             .map(read_data_key_row)
             .transpose()
+    }
+
+    async fn read_data_key_and_subject_secret(
+        &mut self,
+    ) -> Result<(Option<WrappedDataKey>, Option<Vec<u8>>), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(READ_DATA_KEY_AND_SUBJECT_SECRET, &[&tenant, &realm])
+            .await?;
+        let row = rows.first().ok_or(StorageError::Failed)?;
+        let data_key = match row.get::<_, Option<i32>>(0) {
+            Some(_) => Some(read_data_key_row(row)?),
+            None => None,
+        };
+        Ok((data_key, row.get(2)))
+    }
+
+    async fn insert_sealed_subject_secret(
+        &mut self,
+        sealed: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<(), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        self.execute_raw(INSERT_SUBJECT_SECRET, &[&tenant, &realm, &sealed, &now])
+            .await
+            .map(drop)
     }
 
     async fn insert_signing_key(&mut self, sealed: &SealedSigningKey) -> Result<(), StorageError> {
@@ -223,7 +272,7 @@ mod tests {
     use tokio_postgres::types::ToSql;
     use uuid::Uuid;
 
-    use super::{READ_ACTIVE_KEYS, select_keys};
+    use super::{READ_ACTIVE_KEYS, READ_DATA_KEY_AND_SUBJECT_SECRET, select_keys};
 
     const TENANT: Uuid = Uuid::from_u128(1);
     const REALM: Uuid = Uuid::from_u128(2);
@@ -235,6 +284,14 @@ mod tests {
 
         assert!(select.sql.ends_with(" LIMIT $3"), "{}", select.sql);
         assert_eq!(select.count_values(), 1);
+    }
+
+    /// The secret is read by the whole key of its row: the policy of the
+    /// table would hide a read by the tenant alone, so it is told here.
+    #[test]
+    fn the_secret_is_read_by_its_tenant_and_its_realm() {
+        let joined = "ON secret.tenant_id = $1 AND secret.realm_id = $2";
+        assert!(READ_DATA_KEY_AND_SUBJECT_SECRET.ends_with(joined));
     }
 
     /// A realm whose keys were turned over by the thousand, past any bound

@@ -719,6 +719,69 @@ These are never told:
 An application with no server of its own, a native one, cannot be told: it
 has no address a node can reach.
 
+## Pairwise subjects
+
+An application that signs people in is made with `subject_type` `public`,
+the default, or `pairwise` (OpenID Connect Core 1.0, section 8), and keeps it:
+a change that names another is refused. A pairwise client is told of a
+person a `sub` of its sector alone, a UUID of version 8 that the clients of
+one sector share and no other sector can tie to it, and of each session a
+`sid` of its own, drawn at random the first time the session serves it. Its
+identity and access tokens, userinfo, introspection, the frames and the
+logout tokens of the end of a session all say the same two. The property
+`Id` of a mapper writes that `sub`, and so does `subject.id` at the point of
+decision; relations still name the person. Where a request or a token names
+the person again, a pairwise client costs one more read of the database: an
+authorization request with `id_token_hint` or `claims.sub`, whether its
+answer signs or not, the introspection of a refresh token, and a logout with
+a hint. A sign-in that completes a request naming the person reads the
+client, and for a pairwise client its secret too.
+
+Its sector is the one host of its redirect URIs, in any case, port or final
+dot; or the host of its `sector_identifier_uri`, an `https` document read once
+when it is made, that lists each of its redirect URIs as written, and its
+`backchannel_logout_uri` when that is on another host. Several hosts without a
+document, an address, a name of this machine and the host of the deployment
+are refused. A sector is a host: whoever publishes a document on it shares its
+subjects. An administrator who names a document takes `egress:write`; a client
+that registers itself must name one, read on the public network alone, and its
+redirect URIs are names: an address or a name of this machine is refused,
+naming `redirect_uris`, since whatever listens there would be told the
+subjects of the sector that lists it. Each read a registration asks is counted
+against the registrations the realm takes in a day, refused or not; one an
+administrator asks is not. A node reads one sector document of a tenant at a
+time, and four in all: one too busy answers 503 or `temporarily_unavailable`,
+for as long as five seconds while an unknown caller's read holds the place.
+The back-channel address of a pairwise client is on a host of its redirect
+URIs, or listed in its document. A change through the protocol keeps its type
+and its document when it names neither, and changes neither its redirect URIs
+nor a back-channel address off their hosts. The audit chain names
+`subject_type`, `sector` and `sector_identifier_host`, never the document
+itself, and never a pairwise `sub` or `sid`.
+
+No node lets a pairwise client be made until it is opened with
+`SAFFUI_PAIRWISE_SUBJECTS=open`, the same on each node; closed, the default,
+a creation is refused naming `subject_type`, and the discovery document says
+`subject_types_supported` `["public"]` alone. Open it only once no process of
+an earlier version runs, a rolling or blue-green deployment included: such a
+process tells a pairwise client the person. There is no going back once a
+pairwise client is made: closing again refuses new ones, and serves those
+made as they were made, never as public.
+
+Each subject is computed from a secret of the realm, drawn when its first
+pairwise client is made, sealed under the data key of the realm, and never
+replaced, since every subject would change with it: a rotation of that data
+key must seal it again. A copy of the database alone computes no subject, but
+it ties to its person each `sid` a client was told while the session lives,
+and each subject a request names, by a hint or by `claims`, while the request,
+its code or its refresh tokens live: with what a client was told, it names the
+people behind them. A secret opened by a node taken over cannot be replaced. A
+subject that cannot be computed refuses the token, and never falls back to the
+person. Pairwise hides the identifier alone: `email`, `profile` and the
+username still tie two clients that are granted them, and `auth_time`, the
+instant of logout tokens and frames loaded at one instant can tie two
+sessions.
+
 ## What breaks a client
 
 A change breaks a client when it:

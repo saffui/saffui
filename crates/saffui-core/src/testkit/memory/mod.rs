@@ -53,6 +53,7 @@ use crate::keys::SealedSigningKey;
 use crate::login::session::Session;
 use crate::oidc::code::{AuthorizationCode, PendingAuthorization};
 use crate::ports::crypto::WrappedDataKey;
+use crate::ports::documents::RegistrationDocuments;
 use crate::ports::storage::{RealmLocation, Storage, StorageError, StorageUnavailable, UnitOfWork};
 use crate::settings::{PublicOrigin, Settings};
 use crate::tenancy::{Realm, RealmId, RealmName, RealmScope, Tenant};
@@ -66,6 +67,14 @@ pub(crate) struct State {
     pub(crate) audit: HashMap<Uuid, Vec<ChainedEvent>>,
     /// The newest data key of each realm, by realm.
     pub(crate) data_keys: HashMap<Uuid, WrappedDataKey>,
+    /// The sealed secret of the pairwise subjects of each realm, by realm.
+    pub(crate) subject_secrets: HashMap<Uuid, Vec<u8>>,
+    /// The session identifier each pairwise client was given, by realm,
+    /// session and client.
+    pub(crate) client_sids: HashMap<(Uuid, Uuid, String), Uuid>,
+    /// Whether the record of a service misses an identifier given before,
+    /// as one written by a unit that began later and committed first.
+    pub(crate) client_sids_seen_late: bool,
     /// The signing keys of each realm, oldest first, by realm.
     pub(crate) signing_keys: HashMap<Uuid, Vec<SealedSigningKey>>,
     /// The clients of each realm, by realm.
@@ -198,14 +207,20 @@ pub(crate) struct CountedReads {
     pub(crate) pending_authorizations: AtomicUsize,
     /// A client alone, by its identifier.
     pub(crate) clients: AtomicUsize,
+    /// The standing of a client, by its identifier.
+    pub(crate) client_standings: AtomicUsize,
     /// A session, by its identifier.
     pub(crate) sessions: AtomicUsize,
     /// The attributes of a person, read without taking them.
     pub(crate) attributes: AtomicUsize,
     /// The roles a person holds at an instant.
     pub(crate) held_roles: AtomicUsize,
-    /// The data key of a realm.
+    /// The data key of a realm, alone or with the secret of its subjects.
     pub(crate) data_keys: AtomicUsize,
+    /// The secret of the subjects of a realm, written: the one write counted.
+    pub(crate) subject_secrets: AtomicUsize,
+    /// The identifier a session gave a client, read alone.
+    pub(crate) client_sids: AtomicUsize,
     /// The private halves of signing keys, one by one.
     pub(crate) private_keys: AtomicUsize,
     /// A page of any list.
@@ -306,6 +321,9 @@ impl MemoryStorage {
             one_time_codes: Arc::new(PredictableCodes::default()),
             security_keys: Arc::new(TrustingKeys::default()),
             documents: Arc::new(crate::testkit::documents::PublishingClients::default()),
+            registration_documents: Arc::new(RegistrationDocuments::new(
+                crate::testkit::documents::PublishingClients::default(),
+            )),
             published_keys: Arc::default(),
             hashing_shares: Arc::new(crate::login::fairness::HashingShares::new(4)),
             decision_shares: Arc::default(),
@@ -444,6 +462,38 @@ impl MemoryStorage {
     #[must_use]
     pub fn count_data_key_reads(&self) -> usize {
         self.reads.data_keys.load(Ordering::Relaxed)
+    }
+
+    /// How many statements wrote the secret of the subjects of a realm, or
+    /// found one there.
+    #[must_use]
+    pub fn count_subject_secret_inserts(&self) -> usize {
+        self.reads.subject_secrets.load(Ordering::Relaxed)
+    }
+
+    /// How many statements read the identifier a session gave a client alone.
+    #[must_use]
+    pub fn count_client_sid_reads(&self) -> usize {
+        self.reads.client_sids.load(Ordering::Relaxed)
+    }
+
+    /// How many statements read the standing of a client alone.
+    #[must_use]
+    pub fn count_client_standing_reads(&self) -> usize {
+        self.reads.client_standings.load(Ordering::Relaxed)
+    }
+
+    /// Loses the secret of the subjects of every realm, as a database
+    /// restored without that table would.
+    pub fn forget_subject_secrets(&self) {
+        lock(&self.state).subject_secrets.clear();
+    }
+
+    /// From now on, the record of the service of a pairwise client misses
+    /// the identifier its session gave it already, as a statement of the
+    /// database does when another unit wrote it and committed meanwhile.
+    pub fn see_client_sids_late(&self) {
+        lock(&self.state).client_sids_seen_late = true;
     }
 
     /// How many private halves of signing keys were read.
@@ -1016,6 +1066,14 @@ mod tests {
             .map(|pair| pair.client.client_id.as_str())
             .collect();
         assert_eq!(told, [kept.clients[0].as_str()]);
+    }
+
+    #[test]
+    fn the_double_passes_the_subjects_contract() {
+        let (app, _) = MemoryStorage::wire();
+        complete(crate::testkit::contract::subjects::check_subjects_contract(
+            &app,
+        ));
     }
 
     #[test]

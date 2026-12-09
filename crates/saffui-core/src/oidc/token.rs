@@ -14,25 +14,27 @@ use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::claims::gather::gather_claim_inputs;
-use crate::claims::rules::{ClaimGrant, NamedClaims, WrittenClaims, write_claims};
+use crate::claims::rules::{ClaimGrant, GrantedPerson, NamedClaims, WrittenClaims, write_claims};
 use crate::claims::{ClaimInputs, ClaimTarget};
 use crate::clients::authenticate::{
     PresentedProof, PresentedSecret, identify_client, read_client_proof,
 };
+use crate::clients::subject::{SubjectType, choose_client_sid, name_seen_by};
 use crate::clients::{Client, check_scope_token};
 use crate::consent::{Allowance, ConsentHold, ConsentTerms, grant_to_client, is_consent_owed};
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
+use crate::keys::jwks::DataKeyRead;
 use crate::login::assurance::RequiredLevel;
-use crate::login::session::{Session, open_offline_session, read_live_subject};
+use crate::login::session::{Session, open_offline_session, read_live_subject_for};
 use crate::ports::crypto::SignatureAlgorithm;
 use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
 use crate::tenancy::resolve::resolve_realm;
 use crate::tokens::mint::{
-    AccessTokenSubject, IdentityTokenSubject, RefreshGrant, issue_refresh_token, mint_access_token,
-    mint_identity_token, open_minting_key, open_minting_keys,
+    AccessTokenSubject, IdentityTokenSubject, RefreshGrant, TokenSubject, issue_refresh_token,
+    mint_access_token, mint_identity_token, open_minting_key, open_minting_keys_and_secret,
 };
 use crate::tokens::{DEFAULT_ALGORITHM, IssuedAccessToken};
 
@@ -197,7 +199,7 @@ async fn grant_to_service(
         &key,
         AccessTokenSubject {
             issuer,
-            subject: &client.client_id,
+            subject: TokenSubject::Service(&client.client_id),
             client_id: &client.client_id,
             scopes: &granted,
             session: None,
@@ -269,10 +271,11 @@ async fn exchange_code(
     }
 
     let mut work = app.storage.begin(scope).await.map_err(Failure::from)?;
-    let (session, person) = read_live_subject(app, work.as_mut(), code.session)
-        .await?
-        .filter(|(_, person)| person.id == code.person)
-        .ok_or_else(invalid)?;
+    let (session, person, client_sid) =
+        read_live_subject_for(app, work.as_mut(), code.session, &client.client_id)
+            .await?
+            .filter(|(_, person, _)| person.id == code.person)
+            .ok_or_else(invalid)?;
     // Whatever the code carries, a client that requires no consent is
     // granted nothing offline.
     let scopes = grant_to_client(client, &code.scopes);
@@ -299,7 +302,9 @@ async fn exchange_code(
     let granted = Granted {
         issuer,
         client_id: &client.client_id,
+        subject_type: &client.subject_type,
         session: held_in,
+        client_sid: choose_client_sid(held_in, client_sid),
         person: &person,
         scopes: &scopes,
         nonce: code.nonce.as_deref(),
@@ -446,7 +451,10 @@ async fn take_back_what_a_code_obtained(
 pub(super) struct Granted<'a> {
     pub(super) issuer: &'a str,
     pub(super) client_id: &'a str,
+    pub(super) subject_type: &'a SubjectType,
     pub(super) session: &'a Session,
+    /// The identifier the session gave the client, when it is pairwise.
+    pub(super) client_sid: Option<Uuid>,
     pub(super) person: &'a Person,
     /// What this answer carries. The refresh token keeps its own.
     pub(super) scopes: &'a [String],
@@ -473,7 +481,9 @@ pub(super) async fn answer_for_person(
         PersonTokens {
             issuer: granted.issuer,
             client_id: granted.client_id,
+            subject_type: granted.subject_type,
             session: granted.session,
+            client_sid: granted.client_sid,
             person: granted.person,
             scopes: granted.scopes,
             nonce: granted.nonce,
@@ -527,7 +537,10 @@ pub(super) enum Signed {
 pub(super) struct PersonTokens<'a> {
     pub(super) issuer: &'a str,
     pub(super) client_id: &'a str,
+    pub(super) subject_type: &'a SubjectType,
     pub(super) session: &'a Session,
+    /// The identifier the session gave the client, when it is pairwise.
+    pub(super) client_sid: Option<Uuid>,
     pub(super) person: &'a Person,
     pub(super) scopes: &'a [String],
     pub(super) nonce: Option<&'a str>,
@@ -575,11 +588,37 @@ pub(super) async fn sign_for_person(
     work: &mut dyn UnitOfWork,
     asked: PersonTokens<'_>,
 ) -> Result<SignedForPerson, Failure> {
-    let subject = asked.person.id.to_string();
+    // Signed in the algorithm the client registered, and in no other. An
+    // access token is always signed in the default one.
+    let (access_algorithm, identity_algorithm) = match asked.signed {
+        Signed::Access => (DEFAULT_ALGORITHM, DEFAULT_ALGORITHM),
+        Signed::Identity | Signed::BoundIdentity => {
+            (asked.id_token_algorithm, asked.id_token_algorithm)
+        }
+        Signed::AccessAndIdentity | Signed::AccessAndBoundIdentity => {
+            (DEFAULT_ALGORITHM, asked.id_token_algorithm)
+        }
+    };
+    let read = DataKeyRead::naming(std::iter::once(asked.subject_type));
+    let (key, identity_key, secret) =
+        open_minting_keys_and_secret(app, work, access_algorithm, identity_algorithm, read).await?;
+    // Named before anything is written: the claims say it too.
+    let seen = name_seen_by(
+        app.digester.as_ref(),
+        secret.as_ref(),
+        work.scope(),
+        asked.subject_type,
+        asked.person.id,
+        asked.session.id,
+        asked.client_sid,
+    )?;
     // Read each time a token is made, a refresh included: a role taken away
     // or an attribute changed is gone from the next token.
     let grant = ClaimGrant {
-        person: Some(asked.person),
+        person: Some(GrantedPerson {
+            person: asked.person,
+            subject: seen.subject(),
+        }),
         client_id: asked.client_id,
         scopes: asked.scopes,
         named: asked.named,
@@ -607,19 +646,6 @@ pub(super) async fn sign_for_person(
     } else {
         gather_claim_inputs(work, &grant, targets, app.now()).await?
     };
-    // Signed in the algorithm the client registered, and in no other. An
-    // access token is always signed in the default one.
-    let (access_algorithm, identity_algorithm) = match asked.signed {
-        Signed::Access => (DEFAULT_ALGORITHM, DEFAULT_ALGORITHM),
-        Signed::Identity | Signed::BoundIdentity => {
-            (asked.id_token_algorithm, asked.id_token_algorithm)
-        }
-        Signed::AccessAndIdentity | Signed::AccessAndBoundIdentity => {
-            (DEFAULT_ALGORITHM, asked.id_token_algorithm)
-        }
-    };
-    let (key, identity_key) =
-        open_minting_keys(app, work, access_algorithm, identity_algorithm).await?;
     let access = if targets.contains(&ClaimTarget::AccessToken) {
         let for_access = write_claims(ClaimTarget::AccessToken, &grant, &inputs)?;
         Some(mint_access_token(
@@ -627,7 +653,7 @@ pub(super) async fn sign_for_person(
             &key,
             AccessTokenSubject {
                 issuer: asked.issuer,
-                subject: &subject,
+                subject: TokenSubject::Person(&seen),
                 client_id: asked.client_id,
                 scopes: asked.scopes,
                 session: Some(asked.session),
@@ -657,7 +683,7 @@ pub(super) async fn sign_for_person(
             identity_key.as_ref().unwrap_or(&key),
             IdentityTokenSubject {
                 issuer: asked.issuer,
-                person: asked.person,
+                seen: &seen,
                 client_id: asked.client_id,
                 claims: &for_identity,
                 nonce: asked.nonce,

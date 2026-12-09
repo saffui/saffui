@@ -66,7 +66,7 @@ fn read_pending_row(id: Uuid, row: &Row) -> Result<PendingAuthorization, Storage
         response_mode: ResponseMode::parse(&response_mode).ok_or(StorageError::Failed)?,
         code_challenge: row.get(6),
         expires_at: row.get(7),
-        expected_person: row.get(8),
+        expected_subject: row.get(8),
         first_factor: row.get(9),
         key_proof: read_key_proof(row.get(10), row.get(11)),
         consent_prompted: row.get(12),
@@ -111,7 +111,7 @@ impl CodeStore for PgUnitOfWork {
                 col(authorization_requests::EXPIRES_AT, &pending.expires_at),
                 col(
                     authorization_requests::EXPECTED_PERSON,
-                    &pending.expected_person,
+                    &pending.expected_subject,
                 ),
                 col(
                     authorization_requests::FIRST_FACTOR_PERSON_ID,

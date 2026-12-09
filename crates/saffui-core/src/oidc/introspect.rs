@@ -3,15 +3,19 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::discovery::name_issuer;
 use super::errors::OAuthFailure;
 use crate::app::App;
 use crate::authz::grants::{ROLES_SCOPE, RoleClaims, name_client_held_for, read_role_claims};
 use crate::clients::authenticate::{PresentedProof, authenticate_client, read_client_proof};
-use crate::clients::is_client_enabled;
+use crate::clients::subject::{SeenBy, SubjectType, name_seen_by};
+use crate::clients::{Client, read_enabled_client_standing};
 use crate::error::{ErrorCode, Failure};
-use crate::login::session::read_live_subject;
+use crate::keys::subjects::read_subject_secret;
+use crate::login::session::{read_live_subject_for, read_token_subject};
+use crate::ports::storage::UnitOfWork;
 use crate::tenancy::resolve::resolve_realm;
 use crate::tokens::verify::verify_access_token;
 
@@ -81,18 +85,22 @@ pub async fn introspect_token(
             if client.self_registered && claims.client_id != client.client_id {
                 return Ok(Introspection::default());
             }
-            if !is_client_enabled(work.as_mut(), &claims.client_id)
+            let Some(standing) = read_enabled_client_standing(work.as_mut(), &claims.client_id)
                 .await
                 .map_err(Failure::from)?
-            {
+            else {
                 return Ok(Introspection::default());
-            }
+            };
             let person = match claims.session {
                 None => None,
-                Some(session) => match read_live_subject(app, work.as_mut(), session).await? {
-                    Some((_, person)) => Some(person.id),
-                    None => return Ok(Introspection::default()),
-                },
+                Some(sid) => {
+                    let (client_id, kind) = (&claims.client_id, &standing.subject_type);
+                    let read = read_token_subject(app, work.as_mut(), client_id, kind, sid);
+                    let Some((_, person)) = read.await? else {
+                        return Ok(Introspection::default());
+                    };
+                    Some(person.id)
+                }
             };
             // Read now: a role taken away since the token was made is not
             // said, so that a service that asks learns of it at once.
@@ -151,25 +159,53 @@ pub async fn introspect_token(
     let Some(stored) = stored else {
         return Ok(Introspection::default());
     };
-    if read_live_subject(app, work.as_mut(), stored.token.session)
-        .await?
-        .is_none()
-    {
+    let Some(seen) =
+        read_refresh_subject(app, work.as_mut(), &client, stored.token.session).await?
+    else {
         return Ok(Introspection::default());
-    }
+    };
     Ok(Introspection {
         active: true,
         scope: Some(stored.token.scopes.join(" ")),
         client_id: Some(stored.token.client_id),
-        sub: Some(stored.token.person.to_string()),
+        sub: Some(seen.subject().to_owned()),
         iss: Some(issuer),
         exp: Some(stored.token.expires_at.unix_timestamp()),
         iat: Some(stored.token.issued_at.unix_timestamp()),
         jti: None,
-        sid: Some(stored.token.session.to_string()),
+        sid: Some(seen.sid().to_string()),
         token_type: None,
         ..Introspection::default()
     })
+}
+
+/// Who the refresh tokens of `client` in `session` are of, as its other
+/// tokens say it; none once the session no longer stands.
+async fn read_refresh_subject(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    client: &Client,
+    session: Uuid,
+) -> Result<Option<SeenBy>, Failure> {
+    let read = read_live_subject_for(app, work, session, &client.client_id).await?;
+    let Some((_, person, given)) = read else {
+        return Ok(None);
+    };
+    let secret = match client.subject_type {
+        SubjectType::Public => None,
+        SubjectType::Pairwise(_) => read_subject_secret(app, work).await?,
+    };
+    let (digester, kind, scope) = (app.digester.as_ref(), &client.subject_type, work.scope());
+    let seen = name_seen_by(
+        digester,
+        secret.as_ref(),
+        scope,
+        kind,
+        person.id,
+        session,
+        given,
+    )?;
+    Ok(Some(seen))
 }
 
 #[cfg(test)]

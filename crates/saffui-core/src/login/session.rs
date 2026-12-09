@@ -13,12 +13,14 @@ use super::store::{Keeping, ServedClient, ServedClients};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
+use crate::clients::subject::{SeenBy, SubjectType, choose_client_sid, name_seen_by};
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::events::NoticeSource;
 use crate::events::backchannel::LogoutNotice;
 use crate::events::backchannel::enqueue::enqueue_logout_notices;
 use crate::ids::mint_id;
+use crate::keys::jwks::DataKeyRead;
 use crate::ports::crypto::{SignatureAlgorithm, SigningTurn};
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
@@ -381,11 +383,11 @@ pub async fn read_live_subject(
     session: Uuid,
 ) -> Result<Option<(Session, Person)>, Failure> {
     let now = app.now();
-    let Some(read) = work.read_session(session).await?.filter(|known| {
-        known.session.state == SessionState::Active
-            && known.session.expires_at > now
-            && answers_for_its_person(known)
-    }) else {
+    let Some(read) = work
+        .read_session(session)
+        .await?
+        .filter(|known| is_live(known, now))
+    else {
         return Ok(None);
     };
     let person = work
@@ -393,6 +395,76 @@ pub async fn read_live_subject(
         .await?
         .filter(|person| person.enabled);
     Ok(person.map(|person| (read.session, person)))
+}
+
+/// As [`read_live_subject`], with the identifier the session gave the
+/// pairwise client `client_id`, read in the same operation; an offline
+/// session keeps its own.
+///
+/// # Errors
+///
+/// Returns the storage failure.
+pub(crate) async fn read_live_subject_for(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    session: Uuid,
+    client_id: &str,
+) -> Result<Option<(Session, Person, Option<Uuid>)>, Failure> {
+    let now = app.now();
+    let Some((read, kept)) = work
+        .read_session_seen_by(session, client_id)
+        .await?
+        .filter(|(known, _)| is_live(known, now))
+    else {
+        return Ok(None);
+    };
+    let person = work
+        .read_person(read.session.person)
+        .await?
+        .filter(|person| person.enabled);
+    let given = choose_client_sid(&read.session, kept);
+    Ok(person.map(|person| (read.session, person, given)))
+}
+
+/// The session and the person a token of `client_id` names by `sid`, when
+/// both still stand: for a public client the session of that identifier;
+/// for a pairwise one the session that gave it that identifier, or its
+/// offline session, and never one it was not given.
+///
+/// # Errors
+///
+/// Returns the storage failure.
+pub(crate) async fn read_token_subject(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    client_id: &str,
+    subject_type: &SubjectType,
+    sid: Uuid,
+) -> Result<Option<(Session, Person)>, Failure> {
+    if *subject_type == SubjectType::Public {
+        return read_live_subject(app, work, sid).await;
+    }
+    let now = app.now();
+    let Some(read) = work
+        .find_session_of_client_sid(client_id, sid)
+        .await?
+        .filter(|known| is_live(known, now))
+    else {
+        return Ok(None);
+    };
+    let person = work
+        .read_person(read.session.person)
+        .await?
+        .filter(|person| person.enabled);
+    Ok(person.map(|person| (read.session, person)))
+}
+
+/// Whether a session read still stands: active, unexpired, and answering
+/// for its person.
+fn is_live(known: &ReadSession, now: OffsetDateTime) -> bool {
+    known.session.state == SessionState::Active
+        && known.session.expires_at > now
+        && answers_for_its_person(known)
 }
 
 /// Ends a browser session, and with it every refresh token it gave, tells
@@ -496,6 +568,9 @@ pub(crate) struct Telling {
     pub address: String,
     pub algorithm: SignatureAlgorithm,
     pub public_only: bool,
+    pub subject_type: SubjectType,
+    /// The identifier the session gave a pairwise client.
+    pub client_sid: Option<Uuid>,
 }
 
 /// Tells the clients each ended browser session served that it ended, in
@@ -632,20 +707,49 @@ pub(crate) async fn write_logout_notices(
         }
         NoticeSource::Ending | NoticeSource::Deferred => SigningPath::OnTheLane(turn),
     };
-    let keys = open_logout_keys(app, work, &algorithms).await?;
+    let read = DataKeyRead::naming(telling.iter().map(|client| &client.subject_type));
+    let keys = open_logout_keys(app, work, &algorithms, read).await?;
+    // A client that cannot be told what its identity tokens said is not
+    // told: never the person nor the session in their place.
+    let (digester, secret) = (app.digester.as_ref(), keys.subject_secret.as_ref());
+    let seen: Vec<Option<SeenBy>> = telling
+        .iter()
+        .map(|client| {
+            let (kind, sid) = (&client.subject_type, client.client_sid);
+            name_seen_by(
+                digester,
+                secret,
+                scope,
+                kind,
+                client.person,
+                client.session,
+                sid,
+            )
+            .inspect_err(|failure| {
+                tracing::warn!(
+                    realm = %scope.realm().as_uuid(),
+                    code = failure.code.slug(),
+                    "a pairwise client is not told a session it served ended"
+                );
+            })
+            .ok()
+        })
+        .collect();
     let mut of_sets: Vec<Vec<usize>> = Vec::with_capacity(keys.keys.len());
     let mut sets: Vec<LogoutSet> = Vec::with_capacity(keys.keys.len());
     for (algorithm, key) in &keys.keys {
         let mine = telling
             .iter()
+            .zip(&seen)
             .enumerate()
-            .filter(|(_, client)| client.algorithm == *algorithm);
+            .filter(|(_, (client, seen))| client.algorithm == *algorithm && seen.is_some());
         of_sets.push(mine.clone().map(|(at, _)| at).collect());
-        let subjects = mine.map(|(_, client)| LogoutTokenSubject {
-            issuer,
-            client_id: &client.client_id,
-            person: client.person,
-            session: client.session,
+        let subjects = mine.filter_map(|(_, (client, seen))| {
+            Some(LogoutTokenSubject {
+                issuer,
+                client_id: &client.client_id,
+                seen: seen.as_ref()?,
+            })
         });
         let subjects = subjects.collect();
         sets.push(LogoutSet { key, subjects });
@@ -713,6 +817,8 @@ pub(crate) fn describe_telling(
         address: client.backchannel_logout_uri.clone()?,
         algorithm: read_logout_algorithm(client),
         public_only: client.self_registered,
+        subject_type: client.subject_type.clone(),
+        client_sid: client.client_sid,
     })
 }
 
@@ -759,7 +865,8 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("a source");
-            let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+            // Cut at the tests of a file, or before a file of tests.
+            let code = text.split("cfg(test)]").next().unwrap_or_default();
             let mut function = String::new();
             for line in code.lines() {
                 if let Some((_, rest)) = line.split_once("fn ") {

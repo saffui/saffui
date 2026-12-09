@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::register::{
     ClientChecker, NewClient, check_new_client, keep_client_secret, make_client_secret,
-    register_client,
+    read_sector_document, register_client,
 };
 use super::store::{ClientOrder, ListWindow};
 use super::{Client, ClientAuthMethod};
@@ -82,7 +82,8 @@ pub async fn create_client(
     check_scope_capabilities(wanted.scopes, held)?;
     let calls_out = wanted.backchannel_logout_uri.is_some()
         || wanted.jwks_uri.is_some()
-        || !wanted.request_uris.is_empty();
+        || !wanted.request_uris.is_empty()
+        || wanted.subject.read_document().is_some();
     if calls_out {
         check_capabilities_held(held, &[Capability::EgressWrite])?;
     }
@@ -96,6 +97,8 @@ pub async fn create_client(
         wanted,
     )
     .await?;
+    // An administrator spends none of what unknown callers may read a day.
+    let checked = read_sector_document(app, caller.scope, checked, None).await?;
     let mut work = app.storage.begin(caller.scope).await?;
     let created = register_client(app, work.as_mut(), checked).await?;
     work.commit().await?;
@@ -302,6 +305,7 @@ mod tests {
     use crate::authz::capability::Capability;
     use crate::clients::ClientAuthMethod;
     use crate::clients::register::{NewClient, NewServiceClient, register_service_client};
+    use crate::clients::subject::WantedSubject;
     use crate::error::ErrorCode;
     use crate::oidc::scenario::Scenario;
     use crate::ports::crypto::{
@@ -401,6 +405,7 @@ mod tests {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         }
     }
 
@@ -539,6 +544,7 @@ mod tests {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         };
         complete(check_and_register_client(&app, work.as_mut(), wanted)).expect("a client");
         complete(work.commit()).expect("a commit");
@@ -862,6 +868,7 @@ mod tests {
                     require_signed_request_object: false,
                     require_pkce: true,
                     created_by: None,
+                    subject: WantedSubject::Public,
                 },
             ))
             .map(|_| ())
@@ -1007,6 +1014,7 @@ mod tests {
             require_signed_request_object: false,
             require_pkce: true,
             created_by: None,
+            subject: WantedSubject::Public,
         }
     }
 

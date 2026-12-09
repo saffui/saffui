@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
+use saffui_core::clients::subject::SubjectType;
 use saffui_core::login::session::{
     AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
 };
@@ -11,6 +12,7 @@ use saffui_core::login::store::{
 use saffui_core::ports::crypto::SignatureAlgorithm;
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::query::bind::col;
@@ -18,17 +20,18 @@ use crate::query::insert::Insert;
 use crate::schema::sessions;
 use crate::work::PgUnitOfWork;
 
-/// Constant SQL: one statement reads the session, and writes the line only
-/// while it is active and unexpired. Shared until the commit, it waits for
-/// an ending in flight, then reads the session again as it committed: of an
-/// answer and an ending, either the ending reads the line or the answer is
-/// refused. The line keeps the expiry of the session it read. A line of a
-/// client that moved its back-channel address since the session last served
-/// it takes the instant of this service, which the person allowed: its
-/// instant is the latest service that counts, and a line that stays as it
-/// was is not locked. It answers whether the session was live, and whether
-/// a line was written.
-const RECORD_SERVED_CLIENT: &str = "
+/// The service of a client by a session, written only while the session is
+/// active and unexpired. Shared until the commit, it waits for an ending in
+/// flight, then reads the session again as it committed: of an answer and an
+/// ending, either the ending reads the line or the answer is refused. The
+/// line keeps the expiry of the session it read. A line of a client that
+/// moved its back-channel address since the session last served it takes
+/// the instant of this service, which the person allowed: its instant is the
+/// latest service that counts, and a line that stays as it was is not
+/// locked.
+macro_rules! served_record {
+    () => {
+        "
     WITH live AS (
         SELECT session_id, expires_at FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3
@@ -48,9 +51,115 @@ const RECORD_SERVED_CLIENT: &str = "
           AND line.first_served_at < (
               SELECT client.backchannel_host_changed_at FROM clients AS client
               WHERE client.tenant_id = $1 AND client.realm_id = $2 AND client.client_id = $4)
-        RETURNING 1)
+        RETURNING 1)"
+    };
+}
+
+/// Constant SQL: one statement records the service, and answers whether
+/// the session was live, and whether a line was written.
+const RECORD_SERVED_CLIENT: &str = concat!(
+    served_record!(),
+    "
     SELECT EXISTS (SELECT 1 FROM live),
-           EXISTS (SELECT 1 FROM inserted) OR EXISTS (SELECT 1 FROM moved)";
+           EXISTS (SELECT 1 FROM inserted) OR EXISTS (SELECT 1 FROM moved)"
+);
+
+/// Constant SQL: as [`RECORD_SERVED_CLIENT`], and for a pairwise client the
+/// session identifier `$7` it is given, written once: the client is read in
+/// the same statement. It answers the identifier written, or the one that
+/// was there, as this statement sees it: one written by another unit that
+/// committed after it began is not seen, and is read again by
+/// [`READ_CLIENT_SID`]. Naming no target, the conflict reads no column.
+const RECORD_SERVED_CLIENT_AND_SID: &str = concat!(
+    served_record!(),
+    ",
+    given AS (
+        INSERT INTO session_client_sids (tenant_id, realm_id, session_id, client_id, client_sid)
+        SELECT $1, $2, live.session_id, $4, $7 FROM live
+        WHERE EXISTS (
+            SELECT 1 FROM clients AS client
+            WHERE client.tenant_id = $1 AND client.realm_id = $2 AND client.client_id = $4
+              AND client.subject_sector IS NOT NULL)
+        ON CONFLICT DO NOTHING
+        RETURNING client_sid)
+    SELECT EXISTS (SELECT 1 FROM live),
+           EXISTS (SELECT 1 FROM inserted) OR EXISTS (SELECT 1 FROM moved),
+           COALESCE(
+               (SELECT client_sid FROM given),
+               (SELECT kept.client_sid FROM session_client_sids AS kept
+                WHERE kept.tenant_id = $1 AND kept.realm_id = $2 AND kept.session_id = $3
+                  AND kept.client_id = $4))"
+);
+
+/// Constant SQL: the session identifier the session `$3` gave the client
+/// `$4`, by the key of its row.
+const READ_CLIENT_SID: &str = "
+    SELECT client_sid FROM session_client_sids
+    WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND client_id = $4";
+
+/// A session as [`read_session_row`] reads it and, in the same statement,
+/// whether its person holds a second factor now: it is asked at each use of
+/// a session, and costs no trip of its own.
+macro_rules! session_read {
+    ($rest:literal) => {
+        concat!(
+            "
+    SELECT s.person_id, s.secret_digest, s.state, s.authenticated_at, s.expires_at,
+           s.methods, s.kind,
+           EXISTS (SELECT 1 FROM totp_authenticators AS t
+                   WHERE t.tenant_id = $1 AND t.realm_id = $2
+                     AND t.person_id = s.person_id AND t.confirmed_at IS NOT NULL)
+           OR EXISTS (SELECT 1 FROM security_keys AS k
+                      WHERE k.tenant_id = $1 AND k.realm_id = $2
+                        AND k.person_id = s.person_id),
+           s.session_id",
+            $rest
+        )
+    };
+}
+
+/// Constant SQL: the session `$3`.
+const READ_SESSION: &str = session_read!(
+    "
+    FROM sessions AS s
+    WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.session_id = $3"
+);
+
+/// Constant SQL: the session `$3` and, by the key of its row, the
+/// identifier it gave the client `$4` when it gave one.
+const READ_SESSION_SEEN_BY: &str = session_read!(
+    ",
+           sid.client_sid
+    FROM sessions AS s
+    LEFT JOIN session_client_sids AS sid
+      ON sid.tenant_id = $1 AND sid.realm_id = $2 AND sid.session_id = s.session_id
+     AND sid.client_id = $4
+    WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.session_id = $3"
+);
+
+/// Constant SQL: the session a token of the client `$3` names by `$4`: the
+/// one that gave the client that identifier; or an offline session of that
+/// identifier, which keeps its own for its client, when a refresh token of
+/// this very client lives in it. Never a session the client was not given.
+const FIND_SESSION_OF_CLIENT_SID: &str = session_read!(
+    "
+    FROM sessions AS s
+    WHERE s.tenant_id = $1 AND s.realm_id = $2
+      AND s.session_id = (
+          SELECT found.session_id FROM (
+              (SELECT sid.session_id FROM session_client_sids AS sid
+               WHERE sid.tenant_id = $1 AND sid.realm_id = $2 AND sid.client_id = $3
+                 AND sid.client_sid = $4)
+              UNION ALL
+              (SELECT offline.session_id FROM sessions AS offline
+               WHERE offline.tenant_id = $1 AND offline.realm_id = $2
+                 AND offline.session_id = $4 AND offline.kind = $5
+                 AND EXISTS (
+                     SELECT 1 FROM refresh_tokens AS token
+                     WHERE token.tenant_id = $1 AND token.realm_id = $2
+                       AND token.session_id = $4 AND token.client_id = $3))) AS found
+          LIMIT 1)"
+);
 
 /// The lines of the sessions `$3`, found by the prefix of their key, each
 /// joined to its client: one gone or disabled is left out. Each ranked in its
@@ -68,11 +177,15 @@ macro_rules! served_ranked {
                client.backchannel_logout_uri IS NOT NULL
                    AND (client.self_registered
                         AND client.backchannel_host_changed_at > line.first_served_at)
-                       IS NOT TRUE AS to_tell
+                       IS NOT TRUE AS to_tell,
+               client.subject_sector, sid.client_sid
         FROM session_clients AS line
         JOIN clients AS client
           ON client.tenant_id = line.tenant_id AND client.realm_id = line.realm_id
          AND client.client_id = line.client_id
+        LEFT JOIN session_client_sids AS sid
+          ON sid.tenant_id = line.tenant_id AND sid.realm_id = line.realm_id
+         AND sid.session_id = line.session_id AND sid.client_id = line.client_id
         WHERE line.tenant_id = $1 AND line.realm_id = $2 AND line.session_id = ANY ($3)
           AND client.enabled),
     ranked AS (
@@ -111,7 +224,7 @@ const LIST_SERVED_CLIENTS: &str = concat!(
     SELECT session_id, counted, client_id, frontchannel_logout_uri, backchannel_logout_uri,
            id_token_signed_response_alg, self_registered, rank,
            CASE WHEN to_tell AND turn <= $5 THEN turn END AS turn, addressed, to_tell_count,
-           (SELECT count(*) FROM kept) AS kept
+           (SELECT count(*) FROM kept) AS kept, subject_sector, client_sid
     FROM ranked
     WHERE rank <= GREATEST($4::bigint, 1) OR to_tell AND turn <= $5
     ORDER BY session_id, rank"
@@ -202,10 +315,14 @@ const TAKE_DEFERRED_PAIRS: &str = "
            client.enabled AND client.backchannel_logout_uri IS NOT NULL
                AND (client.self_registered
                     AND client.backchannel_host_changed_at > taken.ended_at) IS NOT TRUE,
-           EXISTS (SELECT 1 FROM allowed WHERE allowed.rank > allowed.most)
+           EXISTS (SELECT 1 FROM allowed WHERE allowed.rank > allowed.most),
+           client.subject_sector, sid.client_sid
     FROM taken
     LEFT JOIN clients AS client
       ON client.tenant_id = $1 AND client.realm_id = $2 AND client.client_id = taken.client_id
+    LEFT JOIN session_client_sids AS sid
+      ON sid.tenant_id = $1 AND sid.realm_id = $2 AND sid.session_id = taken.session_id
+     AND sid.client_id = taken.client_id
     ORDER BY taken.self_registered, taken.ended_at, taken.session_id, taken.client_id";
 
 /// How many expired pairs one statement removes: the others wait for the
@@ -307,6 +424,45 @@ const END_BROWSER_SESSIONS_PAST: &str = "
           FOR NO KEY UPDATE SKIP LOCKED)
     RETURNING session_id";
 
+fn read_served_record(row: &Row) -> ServedRecord {
+    match (row.get(0), row.get(1)) {
+        (false, _) => ServedRecord::SessionEnded,
+        (true, true) => ServedRecord::Written,
+        (true, false) => ServedRecord::AlreadyWritten,
+    }
+}
+
+/// The schema holds the same rule: a sector unknown here was not written by
+/// this binary.
+fn read_subject_type(sector: Option<&str>) -> Result<SubjectType, StorageError> {
+    SubjectType::read_kept(sector).ok_or(StorageError::Failed)
+}
+
+/// A session as [`session_read`] reads it.
+fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
+    let state: String = row.get(2);
+    let methods: Vec<String> = row.get(5);
+    let kind: String = row.get(6);
+    let session = Session {
+        id: row.get(8),
+        person: row.get(0),
+        secret_digest: row.get(1),
+        // The schema holds the same list: a name unknown here was not written by this binary.
+        state: SessionState::parse(&state).ok_or(StorageError::Failed)?,
+        kind: SessionKind::parse(&kind).ok_or(StorageError::Failed)?,
+        methods: methods
+            .iter()
+            .map(|name| AuthenticationMethod::parse(name).ok_or(StorageError::Failed))
+            .collect::<Result<_, _>>()?,
+        authenticated_at: row.get(3),
+        expires_at: row.get(4),
+    };
+    Ok(ReadSession {
+        session,
+        person_holds_factor: row.get(7),
+    })
+}
+
 #[async_trait]
 impl SessionStore for PgUnitOfWork {
     async fn insert_session(&mut self, session: &Session) -> Result<(), StorageError> {
@@ -332,48 +488,38 @@ impl SessionStore for PgUnitOfWork {
 
     async fn read_session(&mut self, id: Uuid) -> Result<Option<ReadSession>, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        // One statement: whether the person holds a factor is asked at each
-        // use of a session, and costs no trip of its own.
+        let rows = self.read_raw(READ_SESSION, &[&tenant, &realm, &id]).await?;
+        rows.first().map(read_session_row).transpose()
+    }
+
+    async fn read_session_seen_by(
+        &mut self,
+        id: Uuid,
+        client_id: &str,
+    ) -> Result<Option<(ReadSession, Option<Uuid>)>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
         let rows = self
-            .read_raw(
-                "SELECT s.person_id, s.secret_digest, s.state, s.authenticated_at, s.expires_at,
-                        s.methods, s.kind,
-                        EXISTS (SELECT 1 FROM totp_authenticators AS t
-                                WHERE t.tenant_id = $1 AND t.realm_id = $2
-                                  AND t.person_id = s.person_id AND t.confirmed_at IS NOT NULL)
-                        OR EXISTS (SELECT 1 FROM security_keys AS k
-                                   WHERE k.tenant_id = $1 AND k.realm_id = $2
-                                     AND k.person_id = s.person_id)
-                 FROM sessions AS s
-                 WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.session_id = $3",
-                &[&tenant, &realm, &id],
-            )
+            .read_raw(READ_SESSION_SEEN_BY, &[&tenant, &realm, &id, &client_id])
             .await?;
         rows.first()
-            .map(|row| {
-                let state: String = row.get(2);
-                let methods: Vec<String> = row.get(5);
-                let kind: String = row.get(6);
-                let session = Session {
-                    id,
-                    person: row.get(0),
-                    secret_digest: row.get(1),
-                    // The schema holds the same list: a name unknown here was not written by this binary.
-                    state: SessionState::parse(&state).ok_or(StorageError::Failed)?,
-                    kind: SessionKind::parse(&kind).ok_or(StorageError::Failed)?,
-                    methods: methods
-                        .iter()
-                        .map(|name| AuthenticationMethod::parse(name).ok_or(StorageError::Failed))
-                        .collect::<Result<_, _>>()?,
-                    authenticated_at: row.get(3),
-                    expires_at: row.get(4),
-                };
-                Ok(ReadSession {
-                    session,
-                    person_holds_factor: row.get(7),
-                })
-            })
+            .map(|row| Ok((read_session_row(row)?, row.get(9))))
             .transpose()
+    }
+
+    async fn find_session_of_client_sid(
+        &mut self,
+        client_id: &str,
+        sid: Uuid,
+    ) -> Result<Option<ReadSession>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let offline = SessionKind::Offline.name();
+        let rows = self
+            .read_raw(
+                FIND_SESSION_OF_CLIENT_SID,
+                &[&tenant, &realm, &client_id, &sid, &offline],
+            )
+            .await?;
+        rows.first().map(read_session_row).transpose()
     }
 
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError> {
@@ -468,11 +614,39 @@ impl SessionStore for PgUnitOfWork {
             )
             .await?;
         let row = rows.first().ok_or(StorageError::Failed)?;
-        Ok(match (row.get(0), row.get(1)) {
-            (false, _) => ServedRecord::SessionEnded,
-            (true, true) => ServedRecord::Written,
-            (true, false) => ServedRecord::AlreadyWritten,
-        })
+        Ok(read_served_record(row))
+    }
+
+    async fn record_served_client_and_sid(
+        &mut self,
+        session: Uuid,
+        client_id: &str,
+        drawn: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<(ServedRecord, Option<Uuid>), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let active = SessionState::Active.name();
+        let rows = self
+            .read_raw(
+                RECORD_SERVED_CLIENT_AND_SID,
+                &[&tenant, &realm, &session, &client_id, &now, &active, &drawn],
+            )
+            .await?;
+        let row = rows.first().ok_or(StorageError::Failed)?;
+        Ok((read_served_record(row), row.get(2)))
+    }
+
+    async fn read_client_sid(
+        &mut self,
+        session: Uuid,
+        client_id: &str,
+    ) -> Result<Option<Uuid>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        Ok(self
+            .read_raw(READ_CLIENT_SID, &[&tenant, &realm, &session, &client_id])
+            .await?
+            .first()
+            .map(|row| row.get(0)))
     }
 
     async fn list_served_clients(
@@ -531,6 +705,8 @@ impl SessionStore for PgUnitOfWork {
                 backchannel_logout_uri: row.get(4),
                 id_token_signed_response_alg: read_algorithm(row.get(5))?,
                 self_registered: row.get(6),
+                subject_type: read_subject_type(row.get(12))?,
+                client_sid: row.get(13),
             };
             if let Some(turn) = turn {
                 turns.push((turn, at, client.clone()));
@@ -620,6 +796,8 @@ impl SessionStore for PgUnitOfWork {
                     backchannel_logout_uri: row.get(4),
                     id_token_signed_response_alg: read_algorithm(row.get(5))?,
                     self_registered: row.get(6),
+                    subject_type: read_subject_type(row.get(9))?,
+                    client_sid: row.get(10),
                 },
             });
         }

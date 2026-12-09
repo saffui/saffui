@@ -152,6 +152,13 @@ async fn postgres_passes_the_served_clients_contract() {
 }
 
 #[tokio::test]
+async fn postgres_passes_the_subjects_contract() {
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
+
+    saffui_core::testkit::contract::subjects::check_subjects_contract(&app).await;
+}
+
+#[tokio::test]
 async fn postgres_passes_the_sign_in_contract() {
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
 

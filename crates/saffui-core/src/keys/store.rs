@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{SealedSigningKey, SigningKey};
@@ -11,6 +12,20 @@ pub trait KeyStore {
 
     /// The data key of the realm, at its latest generation.
     async fn read_data_key(&mut self) -> Result<Option<WrappedDataKey>, StorageError>;
+
+    /// The data key of the realm, as [`KeyStore::read_data_key`] reads it,
+    /// and the sealed secret of its pairwise subjects, in one statement.
+    async fn read_data_key_and_subject_secret(
+        &mut self,
+    ) -> Result<(Option<WrappedDataKey>, Option<Vec<u8>>), StorageError>;
+
+    /// Writes the sealed secret of the realm unless it has one: one written
+    /// meanwhile is left as it is, and nothing tells it.
+    async fn insert_sealed_subject_secret(
+        &mut self,
+        sealed: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<(), StorageError>;
 
     /// Refused for a second active key of one algorithm.
     async fn insert_signing_key(&mut self, key: &SealedSigningKey) -> Result<(), StorageError>;

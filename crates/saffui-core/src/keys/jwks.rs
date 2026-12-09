@@ -3,11 +3,13 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use super::subjects::open_subject_secret;
 use super::{SIGNING_KEY_PURPOSE, SigningKey};
 use crate::app::App;
+use crate::clients::subject::SubjectType;
 use crate::error::{ErrorCode, Failure};
 use crate::ports::crypto::{SealPlace, SignatureAlgorithm, WrappedDataKey};
-use crate::ports::storage::UnitOfWork;
+use crate::ports::storage::{StorageError, UnitOfWork};
 use crate::secret::Secret;
 use crate::tenancy::RealmScope;
 
@@ -49,6 +51,53 @@ pub async fn open_signing_keys(
     work: &mut dyn UnitOfWork,
     algorithms: &[SignatureAlgorithm],
 ) -> Result<Vec<(SigningKey, Secret)>, Failure> {
+    let (keys, _) = open_signing_keys_and_secret(app, work, algorithms, DataKeyRead::Alone).await?;
+    Ok(keys)
+}
+
+/// What is read with the data key of a realm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataKeyRead {
+    Alone,
+    /// The secret of the pairwise subjects too, in the same statement.
+    WithSubjectSecret,
+}
+
+impl DataKeyRead {
+    /// The secret is read where a client of one of `subject_types` is
+    /// pairwise.
+    pub(crate) fn naming<'a>(mut subject_types: impl Iterator<Item = &'a SubjectType>) -> Self {
+        if subject_types.any(|kind| matches!(kind, SubjectType::Pairwise(_))) {
+            Self::WithSubjectSecret
+        } else {
+            Self::Alone
+        }
+    }
+}
+
+async fn read_data_key_as(
+    work: &mut dyn UnitOfWork,
+    read: DataKeyRead,
+) -> Result<(Option<WrappedDataKey>, Option<Vec<u8>>), StorageError> {
+    match read {
+        DataKeyRead::Alone => Ok((work.read_data_key().await?, None)),
+        DataKeyRead::WithSubjectSecret => work.read_data_key_and_subject_secret().await,
+    }
+}
+
+/// As [`open_signing_keys`], and the secret of the pairwise subjects of the
+/// realm when `read` asks for it, read with the data key that opens it: the
+/// same two reads. None when the realm has none, or it does not open.
+///
+/// # Errors
+///
+/// As [`open_signing_keys`].
+pub(crate) async fn open_signing_keys_and_secret(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    algorithms: &[SignatureAlgorithm],
+    read: DataKeyRead,
+) -> Result<(Vec<(SigningKey, Secret)>, Option<Secret>), Failure> {
     let scope = work.scope();
     let unavailable = |detail: &str| Failure::with_detail(ErrorCode::CryptoUnavailable, detail);
     if !algorithms
@@ -59,10 +108,8 @@ pub async fn open_signing_keys(
     }
 
     let mut active = work.read_active_keys(algorithms).await?;
-    let data_key = work
-        .read_data_key()
-        .await?
-        .ok_or_else(|| unavailable("the realm has no data key"))?;
+    let (data_key, sealed) = read_data_key_as(work, read).await?;
+    let data_key = data_key.ok_or_else(|| unavailable("the realm has no data key"))?;
     let mut opened = Vec::with_capacity(algorithms.len());
     for algorithm in algorithms {
         let at = active
@@ -82,13 +129,18 @@ pub async fn open_signing_keys(
             .map_err(|_| unavailable("a signing key does not open where it is stored"))?;
         opened.push((sealed.key, private_key));
     }
-    Ok(opened)
+    let secret =
+        sealed.and_then(|sealed| open_subject_secret(app, scope, Some(&data_key), Some(&sealed)));
+    Ok((opened, secret))
 }
 
 /// The keys of a realm opened one algorithm apart from another, and the data
 /// key they were opened by.
 pub struct OpenedKeys {
     pub data_key: Option<WrappedDataKey>,
+    /// The secret of the pairwise subjects of the realm, when it was asked
+    /// for and opens.
+    pub subject_secret: Option<Secret>,
     /// In the order asked: the key of each algorithm, or none when the realm
     /// cannot sign in it now.
     pub keys: Vec<(SignatureAlgorithm, Option<(SigningKey, Secret)>)>,
@@ -97,7 +149,8 @@ pub struct OpenedKeys {
 /// The keys that sign for the realm in each of `algorithms`, as
 /// [`open_signing_keys`] opens them, each apart: one the realm cannot sign in
 /// now is missing alone. One read of the keys, and one of the data key,
-/// whatever their number.
+/// whatever their number, and the secret of the pairwise subjects with the
+/// data key when `read` asks for it.
 ///
 /// # Errors
 ///
@@ -106,6 +159,7 @@ pub async fn open_signing_keys_apart(
     app: &App,
     work: &mut dyn UnitOfWork,
     algorithms: &[SignatureAlgorithm],
+    read: DataKeyRead,
 ) -> Result<OpenedKeys, Failure> {
     let scope = work.scope();
     let signed: Vec<SignatureAlgorithm> = algorithms
@@ -114,7 +168,7 @@ pub async fn open_signing_keys_apart(
         .filter(|algorithm| app.signer.signs_in(*algorithm))
         .collect();
     let active = work.read_active_keys(&signed).await?;
-    let data_key = work.read_data_key().await?;
+    let (data_key, sealed) = read_data_key_as(work, read).await?;
     let open = |algorithm: SignatureAlgorithm| {
         if !app.signer.signs_in(algorithm) {
             return None;
@@ -138,7 +192,13 @@ pub async fn open_signing_keys_apart(
         .iter()
         .map(|algorithm| (*algorithm, open(*algorithm)))
         .collect();
-    Ok(OpenedKeys { data_key, keys })
+    let subject_secret =
+        sealed.and_then(|sealed| open_subject_secret(app, scope, data_key.as_ref(), Some(&sealed)));
+    Ok(OpenedKeys {
+        data_key,
+        subject_secret,
+        keys,
+    })
 }
 
 /// The key that signs for the realm in `algorithm`, with its private half

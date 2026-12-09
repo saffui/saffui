@@ -19,6 +19,7 @@ use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
 use saffui_core::login::fairness::HashingShares;
+use saffui_core::ports::documents::RegistrationDocuments;
 use saffui_core::ports::storage::Storage;
 use saffui_core::secret::Secret;
 use saffui_core::settings::{PublicOrigin, Settings};
@@ -52,6 +53,9 @@ pub fn wire_app(database: &TestDatabase, root_key: &Secret) -> App {
         one_time_codes: Arc::new(ProviderOneTimeCodes::new(Arc::clone(&provider))),
         security_keys: Arc::new(WebauthnSecurityKeys::for_origin("https://id.example.test")),
         documents: Arc::new(saffui_core::testkit::documents::PublishingClients::default()),
+        registration_documents: Arc::new(RegistrationDocuments::new(
+            saffui_core::testkit::documents::PublishingClients::default(),
+        )),
         published_keys: Arc::default(),
         hashing_shares: Arc::new(hashing_shares),
         decision_shares: Arc::default(),

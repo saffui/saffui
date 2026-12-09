@@ -3521,6 +3521,8 @@
           "request_object_signing_alg",
           "require_signed_request_object",
           "require_pkce",
+          "subject_type",
+          "sector_identifier_uri",
           "enabled",
           "created_at"
         ],
@@ -3626,6 +3628,17 @@
             "items": {
               "type": "string"
             }
+          },
+          "sector_identifier_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The document its sector was read from when it was made."
+          },
+          "subject_type": {
+            "type": "string",
+            "description": "How its tokens name a person: `public` or `pairwise`."
           },
           "token_endpoint_auth_method": {
             "type": "string",
@@ -4189,6 +4202,20 @@
               "type": "string"
             },
             "default": []
+          },
+          "sector_identifier_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where a pairwise client whose redirect URIs are on several hosts\npublishes the list of them: an `https` URL read once, when it is made.\nAn administrator who names it takes `egress:write`."
+          },
+          "subject_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How its tokens name a person, chosen once: `public`, the same\nidentifier for every client, or `pairwise`, a subject of its sector\nalone, for an application that signs people in. Its sector is the\none host of its redirect URIs, or the host of its\n`sector_identifier_uri`. Pairwise is refused unless the deployment\nopened it."
           },
           "token_endpoint_auth_method": {
             "type": [

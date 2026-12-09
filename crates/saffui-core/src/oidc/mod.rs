@@ -7,6 +7,7 @@ pub mod errors;
 pub(crate) mod implicit;
 pub mod introspect;
 pub mod logout;
+mod pairwise;
 pub mod pkce;
 pub(crate) mod refresh;
 pub mod registration;

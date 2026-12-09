@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::MemoryUnitOfWork;
@@ -125,6 +126,36 @@ impl KeyStore for MemoryUnitOfWork {
             .data_keys
             .get(&self.scope.realm().as_uuid())
             .cloned())
+    }
+
+    async fn read_data_key_and_subject_secret(
+        &mut self,
+    ) -> Result<(Option<WrappedDataKey>, Option<Vec<u8>>), StorageError> {
+        self.reads.data_keys.fetch_add(1, Ordering::Relaxed);
+        let realm = self.scope.realm().as_uuid();
+        Ok((
+            self.working.data_keys.get(&realm).cloned(),
+            self.working.subject_secrets.get(&realm).cloned(),
+        ))
+    }
+
+    async fn insert_sealed_subject_secret(
+        &mut self,
+        sealed: &[u8],
+        _: OffsetDateTime,
+    ) -> Result<(), StorageError> {
+        self.reads.subject_secrets.fetch_add(1, Ordering::Relaxed);
+        self.refuse_in_snapshot()?;
+        // As the schema bounds it.
+        if sealed.len() > 256 {
+            return self.record_refusal(Err(StorageError::Failed));
+        }
+        let realm = self.scope.realm().as_uuid();
+        self.working
+            .subject_secrets
+            .entry(realm)
+            .or_insert_with(|| sealed.to_vec());
+        Ok(())
     }
 
     async fn insert_signing_key(&mut self, key: &SealedSigningKey) -> Result<(), StorageError> {

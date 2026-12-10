@@ -387,9 +387,11 @@ hold them. An application that signs its requests
 (`request_object_signing_alg`) may be given `request_uris`: one to ten
 addresses of 512 bytes at most, without a fragment, where it publishes
 request objects. Each is an `https` URL that leads [where a webhook may
-lead](#where-a-webhook-may-lead), and never to the public origin. Only an
-administrator names them, who takes `egress:write`: a client that registers
-itself is refused both. Nothing is read when the client is created.
+lead](#where-a-webhook-may-lead), and never to the public origin. An
+administrator who names them takes `egress:write`; a client that registers
+itself names them on a node that judges it by its realm (see [A client that
+registers itself](#a-client-that-registers-itself)), with no capability.
+Nothing is read when the client is created.
 
 A node reads keys when an assertion or a request object needs them, with no
 transaction open: one GET answered 200, `application/json` or
@@ -413,6 +415,27 @@ why; a node too busy to read or check a document answers 503 or
 `temporarily_unavailable`, and a set it read with no room to check is checked
 by a later request, never read again for that. The audit chain names the
 hosts alone (`jwks_uri_host`, `request_uri_hosts`).
+
+What a client that registered itself publishes is read on the public network
+alone, a range the operator opened included, by a reader of its own: eight
+reads at once on a node and four of a tenant, its names asked apart from those
+of every other client, two of a realm and eight of a tenant unanswered at
+once. A read past them answers 503 or `temporarily_unavailable` at once. Its
+sets are checked one at a time on the node and one of a realm at a time, apart
+from those of every other client: a set of ten RSA keys of 4096 bits keeps one
+core some 110 ms, and however many such clients there are, checking their
+keys never takes more than two cores of a node, one for the keys they publish
+and one for those they send as they register or change their registration.
+They take at most 64 places of the sets a node keeps for a realm, 256 for a
+tenant and 512 in all, and never put out the set of a client an administrator
+made: one of its own goes first, and a set of a client an administrator made
+puts out one of theirs before any other. None of it is counted against the
+registrations a realm takes in a day. A name nobody answers holds its place
+until the resolver of the system gives it up, which the node does not bound:
+meanwhile, a client that registered itself may be answered 503, in its realm
+once two such names are held there, in any realm of its tenant once eight are,
+and in any tenant of the node once sixteen are, never a client an
+administrator made.
 
 ## Back-channel logout
 
@@ -781,6 +804,62 @@ person. Pairwise hides the identifier alone: `email`, `profile` and the
 username still tie two clients that are granted them, and `auth_time`, the
 instant of logout tokens and frames loaded at one instant can tie two
 sessions.
+
+## A client that registers itself
+
+A realm open to registration lets a client register itself
+(`/realms/{realm}/oauth2/register`, RFC 7591) and manage itself with the
+token it is handed (RFC 7592). Two settings of the realm say how far it goes,
+next to its other settings of registration:
+
+- `registrable_response_types`: which of the six response types it may be
+  handed, `code` among them and each named once; `["code"]` by default. A
+  client handed more names its grants: `authorization_code` for a type with
+  `code`, `implicit` for a type with `id_token` or `token`, both for a hybrid,
+  `refresh_token` only beside a code, and none other. Each type with `token`
+  puts an access token in an address the browser holds (RFC 9700, section
+  2.1.2): a realm opens them for clients it cannot otherwise serve. A client
+  that sends people back to this machine (`localhost` or a loopback address)
+  is handed `code` alone. A name counts as this machine only under
+  `localhost`: what another name resolves to is never asked.
+- `registered_clients_pkce`: `always`, the default, binds each code of such a
+  client to a challenge; `public_clients` lets off a client that keeps a
+  secret and sends nobody back to this machine. A client that proves nothing
+  is bound whatever the realm says. The audit chain says each client let off
+  (`require_pkce`).
+
+A setting is read when a client is made or changed, and again in the unit of
+work that writes it: a realm that names fewer types, or binds every code
+again, changes no client already made. A client that proves itself with a key
+may also name `jwks_uri`, read as said in [Keys and requests a client
+publishes](#keys-and-requests-a-client-publishes), and is given `RS256` when
+it names no algorithm and the node signs it; `request_uris` are kept without
+their fragment, named twice they are refused, and dropped when no algorithm
+of its requests is named. Keys, `jwks` or `jwks_uri`, of a client that does
+not prove itself with a key are dropped before they are read.
+`initiate_login_uri` (OpenID Connect Core 1.0, section 4), for a client that
+signs people in, is an `https` URL of 2000 bytes at most without a fragment:
+kept and said back, never called. An administrator may name it too.
+
+A change through the protocol is judged on the row it writes, under its lock:
+the response types are kept when it names none and refused when it names
+another set, its grants are judged against the types kept, and what it may
+change and leaves out is taken off. The person's consent is asked again when
+`jwks_uri` changes, or keys move between `jwks` and `jwks_uri`; a rotation at
+the same address asks nothing.
+
+No node judges such a client by its realm until it is opened with
+`SAFFUI_REGISTRATION_PARITY=open`, the same on each node; closed, the
+default, a client that registers itself is handed `code` and bound to a
+challenge whatever its realm says, and `request_uris`,
+`request_object_signing_alg` and the `jwks_uri` of a client that proves
+itself with a key are refused by name. Open it only once no process of an
+earlier version runs, a rolling or blue-green deployment included: such a
+process lets a client handed more than a code, or let off its challenge, add
+an address of this machine, and reads what a client that registered itself
+publishes with the reader of every other client. Closing again serves the
+clients made as they were made, binds each one it changes to a challenge,
+and refuses a change that names what a closed node refuses.
 
 ## What breaks a client
 

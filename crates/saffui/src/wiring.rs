@@ -16,7 +16,7 @@ use crypto::adapters::sign::JoseSigner;
 use crypto::adapters::tls::OpensslTransport;
 use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
 use deadpool_postgres::Pool;
-use outbound::document::{HttpsDocumentReader, RefusingDocuments};
+use outbound::document::{DocumentReaders, RefusingDocuments, wire_document_readers};
 use outbound::egress::{Egress, EgressTransports};
 use outbound::logout::HttpsLogoutCaller;
 use outbound::mail::SmtpMailer;
@@ -36,7 +36,7 @@ use saffui_core::login::fairness::HashingShares;
 use saffui_core::ports::clock::Clock;
 use saffui_core::ports::crypto::{Sealer, cut_signing_places};
 use saffui_core::ports::delivery::{LogoutCaller, Mailer, WebhookCaller};
-use saffui_core::ports::documents::{ClientDocuments, RegistrationDocuments};
+use saffui_core::ports::documents::{RegistrationDocuments, SelfRegisteredDocuments};
 use saffui_core::ports::storage::StorageUnavailable;
 use saffui_core::ports::transport::SecureTransport;
 use saffui_core::secret::Secret;
@@ -157,25 +157,16 @@ pub(crate) fn wire_product(
     let storage = PgStorage::new(pool.clone(), SchemaWindow::of_exactly(EMBEDDED));
     let security_keys = WebauthnSecurityKeys::for_origin(settings.public_origin.as_str());
     let security_keys_refused = describe_unserved_keys(security_keys.describe_service());
-    // Two readers, each with its own egress and places: what registrations
-    // make the node read never holds a name nor a place a token needs.
-    let (documents, registration_documents): (Arc<dyn ClientDocuments>, RegistrationDocuments) =
-        match reading {
-            Reading::Egress(roots) => (
-                Arc::new(HttpsDocumentReader::new(wire_egress(
-                    &settings,
-                    wire_transport(&roots.0)?,
-                )?)),
-                RegistrationDocuments::new(HttpsDocumentReader::for_registrations(wire_egress(
-                    &settings,
-                    wire_transport(&roots.0)?,
-                )?)),
-            ),
-            Reading::Refused => (
-                Arc::new(RefusingDocuments),
-                RegistrationDocuments::new(RefusingDocuments),
-            ),
-        };
+    let readers = match reading {
+        Reading::Egress(roots) => {
+            wire_document_readers(|| wire_egress(&settings, wire_transport(&roots.0)?))?
+        }
+        Reading::Refused => DocumentReaders {
+            tokens: Arc::new(RefusingDocuments),
+            registrations: RegistrationDocuments::new(RefusingDocuments),
+            self_registered: SelfRegisteredDocuments::new(RefusingDocuments),
+        },
+    };
     Ok(Wired {
         security_keys_refused,
         app: App {
@@ -188,14 +179,16 @@ pub(crate) fn wire_product(
             hasher: Arc::new(hasher),
             one_time_codes: Arc::new(ProviderOneTimeCodes::new(Arc::clone(&provider))),
             security_keys: Arc::new(security_keys),
-            documents,
-            registration_documents: Arc::new(registration_documents),
+            documents: readers.tokens,
+            registration_documents: Arc::new(readers.registrations),
+            self_registered_documents: Arc::new(readers.self_registered),
             published_keys: Arc::default(),
             hashing_shares: Arc::new(hashing_shares),
             decision_shares: Arc::new(DecisionShares::for_pool(connections)),
             key_shares: Arc::default(),
             registration_key_shares: Arc::default(),
             published_key_shares: Arc::default(),
+            self_registered_key_shares: Arc::default(),
             decoy_hash: Arc::new(OnceLock::new()),
             signer: Arc::new(signer),
         },

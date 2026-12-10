@@ -41,6 +41,7 @@ pub(crate) async fn open_pairwise(app: &App) -> (RealmScope, Client, Session) {
         backchannel_logout_uri: None,
         jwks_uri: None,
         request_uris: Vec::new(),
+        initiate_login_uri: None,
         requires_consent: false,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),

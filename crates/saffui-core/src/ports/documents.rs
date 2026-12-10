@@ -4,7 +4,8 @@
 //! its sector (OpenID Connect Core 1.0, section 8.1), named by whoever makes
 //! the client, read once when it is made. Adapters read them behind the
 //! guard of the egress, never while a unit of work holds a connection: one
-//! for what tokens need, another for what registrations name.
+//! for what tokens need, another for what registrations name, and a third
+//! for what tokens of a client that registered itself need.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -198,5 +199,28 @@ impl RegistrationDocuments {
         request: DocumentRequest,
     ) -> Result<Vec<u8>, DocumentFailure> {
         self.0.read_document(request).await
+    }
+}
+
+/// The reader of the documents of clients that registered themselves, which
+/// an unknown caller names and sets off: a reader moved in here, with names
+/// and places of its own, never those a client an administrator made needs.
+pub struct SelfRegisteredDocuments(Box<dyn ClientDocuments>);
+
+impl SelfRegisteredDocuments {
+    #[must_use]
+    pub fn new(reader: impl ClientDocuments + 'static) -> Self {
+        Self(Box::new(reader))
+    }
+}
+
+#[async_trait]
+impl ClientDocuments for SelfRegisteredDocuments {
+    async fn read_document(&self, request: DocumentRequest) -> Result<Vec<u8>, DocumentFailure> {
+        self.0.read_document(request).await
+    }
+
+    async fn run_apart(&self, work: ApartWork) {
+        self.0.run_apart(work).await;
     }
 }

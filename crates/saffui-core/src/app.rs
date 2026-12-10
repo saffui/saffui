@@ -5,13 +5,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use time::OffsetDateTime;
 
 use crate::authz::shares::DecisionShares;
+use crate::clients::Client;
 use crate::clients::published::PublishedKeys;
 use crate::error::{ErrorCode, Failure};
 use crate::keys::shares::KeyMakingShares;
 use crate::login::fairness::HashingShares;
 use crate::ports::clock::Clock;
 use crate::ports::crypto::{Digester, OneTimeCodes, PasswordHasher, Sealer, SecurityKeys, Signer};
-use crate::ports::documents::{ClientDocuments, RegistrationDocuments};
+use crate::ports::documents::{ClientDocuments, RegistrationDocuments, SelfRegisteredDocuments};
 use crate::ports::random::Random;
 use crate::ports::storage::Storage;
 use crate::secret::Secret;
@@ -36,6 +37,9 @@ pub struct App {
     /// What reads the documents a registration names, apart from what
     /// reads those of tokens: a registration never holds their places.
     pub registration_documents: Arc<RegistrationDocuments>,
+    /// What reads the documents of clients that registered themselves,
+    /// apart from both: they never hold a name or a place of another.
+    pub self_registered_documents: Arc<SelfRegisteredDocuments>,
     /// The keys clients publish, as this node read them.
     pub published_keys: Arc<PublishedKeys>,
     /// What each realm may take of the hashers at once.
@@ -51,6 +55,9 @@ pub struct App {
     /// The keys each tenant checks that a client published: one set at a
     /// time, apart from the keys it makes.
     pub published_key_shares: Arc<KeyMakingShares>,
+    /// The keys each realm checks that a client that registered itself
+    /// published: one set at a time, never on the share of its tenant.
+    pub self_registered_key_shares: Arc<KeyMakingShares<RealmId>>,
     /// A hash nobody's password matches, made once per process. Start it empty.
     pub decoy_hash: Arc<OnceLock<String>>,
 }
@@ -63,6 +70,16 @@ impl App {
         let now = self.clock.now();
         now.replace_nanosecond(now.nanosecond() / 1_000 * 1_000)
             .unwrap_or(now)
+    }
+
+    /// The reader of what `client` publishes, chosen by who made it.
+    #[must_use]
+    pub fn choose_client_documents(&self, client: &Client) -> Arc<dyn ClientDocuments> {
+        if client.self_registered {
+            Arc::clone(&self.self_registered_documents) as Arc<dyn ClientDocuments>
+        } else {
+            Arc::clone(&self.documents)
+        }
     }
 
     /// The hash an unknown name is verified against, so that it costs what a

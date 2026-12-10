@@ -15,13 +15,19 @@ use crate::settings::PublicOrigin;
 /// What a client asks the authorization endpoint to hand back. A set, read
 /// in any order: `code id_token` and `id_token code` are one request. The
 /// access token alone is not one: nothing in it says who signed in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ResponseType {
+    #[serde(rename = "code")]
     Code,
+    #[serde(rename = "id_token")]
     IdToken,
+    #[serde(rename = "id_token token")]
     IdTokenToken,
+    #[serde(rename = "code id_token")]
     CodeIdToken,
+    #[serde(rename = "code token")]
     CodeToken,
+    #[serde(rename = "code id_token token")]
     CodeIdTokenToken,
 }
 

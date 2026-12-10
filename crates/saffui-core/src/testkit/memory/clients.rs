@@ -44,11 +44,10 @@ impl HeldProof {
 
 /// As the rules of the table: the form of the secret, the keys and the
 /// algorithms of a client follow its method, a public client never acts as
-/// itself, one that registered itself signs no request object, and neither
-/// is let off binding its codes to a verifier. Keys are given or published,
-/// published for no client of capabilities nor one that registered itself,
-/// and requests are published by an application that signs them, at one to
-/// ten addresses of 512 bytes at most.
+/// itself, nor is let off binding its codes to a verifier. Keys are given or
+/// published, published for no client of capabilities, and requests are
+/// published by an application that signs them, at one to ten addresses of
+/// 512 bytes at most. A sign-in starts at an `https` URL of an application.
 fn fits_method(client: &Client, proof: &HeldProof) -> bool {
     let (digest, sealed) = (proof.secret_digest.is_some(), proof.sealed_secret.is_some());
     let keys = proof.jwks.as_ref();
@@ -79,9 +78,7 @@ fn fits_method(client: &Client, proof: &HeldProof) -> bool {
     let request_objects = match (client.auth_method, client.request_object_signing_alg) {
         (_, None) => !client.require_signed_request_object,
         (ClientAuthMethod::ClientSecretJwt, Some(AssertionAlgorithm::Hs256))
-        | (ClientAuthMethod::PrivateKeyJwt, Some(AssertionAlgorithm::Signed(_))) => {
-            !client.self_registered
-        }
+        | (ClientAuthMethod::PrivateKeyJwt, Some(AssertionAlgorithm::Signed(_))) => true,
         _ => false,
     };
     let bounded = keys.is_none_or(|keys| keys.is_object() && keys.to_string().len() <= 32 * 1024);
@@ -89,7 +86,6 @@ fn fits_method(client: &Client, proof: &HeldProof) -> bool {
         client.auth_method == ClientAuthMethod::PrivateKeyJwt
             && uri.len() <= 2_000
             && client.capabilities.is_empty()
-            && !client.self_registered
     });
     let requests = client.request_uris.is_empty()
         || (client.request_uris.len() <= 10
@@ -98,8 +94,17 @@ fn fits_method(client: &Client, proof: &HeldProof) -> bool {
             })
             && client.request_object_signing_alg.is_some()
             && client.allows_authorization_code);
-    let verifier = client.require_pkce
-        || (client.auth_method != ClientAuthMethod::None && !client.self_registered);
+    let verifier = client.require_pkce || client.auth_method != ClientAuthMethod::None;
+    let starts_sign_in = client.initiate_login_uri.as_ref().is_none_or(|uri| {
+        uri.len() <= 2_000
+            && uri.strip_prefix("https://").is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .chars()
+                        .all(|c| !(c == '#' || c.is_ascii_whitespace() || c.is_ascii_control()))
+            })
+            && client.allows_authorization_code
+    });
     // A sector is read as the schema reads it: for a client that signs
     // people in and holds no capability, and a document beside it alone.
     let sector = match &client.subject_type {
@@ -113,7 +118,14 @@ fn fits_method(client: &Client, proof: &HeldProof) -> bool {
                     .is_none_or(|uri| uri.len() <= 2_000)
         }
     };
-    fits && algorithm && request_objects && bounded && verifier && published && requests && sector
+    fits && algorithm
+        && request_objects
+        && bounded
+        && verifier
+        && published
+        && requests
+        && sector
+        && starts_sign_in
 }
 
 /// As the trigger of the table: a method changes between the two ways of
@@ -253,6 +265,11 @@ impl MemoryUnitOfWork {
             backchannel_logout_uri: client.backchannel_logout_uri.clone(),
             id_token_signed_response_alg: client.id_token_signed_response_alg,
             auth_signing_alg: client.auth_signing_alg,
+            jwks_uri: client.jwks_uri.clone(),
+            request_uris: client.request_uris.clone(),
+            request_object_signing_alg: client.request_object_signing_alg,
+            initiate_login_uri: client.initiate_login_uri.clone(),
+            require_pkce: client.require_pkce,
             ..known
         };
         let proof = HeldProof {

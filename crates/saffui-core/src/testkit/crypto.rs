@@ -114,6 +114,8 @@ pub struct WeakSigner {
     busy_for: AtomicU32,
     /// Each turn it was asked to sign in, in the order asked.
     turns: Mutex<Vec<SigningTurn>>,
+    /// The lane of each set of keys of a client it was asked to check.
+    checks: Mutex<Vec<KeyCheckLane>>,
 }
 
 impl WeakSigner {
@@ -147,6 +149,15 @@ impl WeakSigner {
     /// Each turn it was asked to sign in, in the order asked.
     pub fn list_turns(&self) -> Vec<SigningTurn> {
         self.turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The lane of each set of keys of a client it was asked to check, in
+    /// the order asked.
+    pub fn list_checks(&self) -> Vec<KeyCheckLane> {
+        self.checks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -254,6 +265,10 @@ impl Signer for WeakSigner {
         lane: KeyCheckLane,
         _guard: KeyMakingGuard,
     ) -> Result<bool, KeyMakingFailure> {
+        self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(lane);
         if lane == KeyCheckLane::Published && self.refuse_as_busy() {
             return Err(KeyMakingFailure::Busy);
         }

@@ -585,7 +585,11 @@ async fn fetch_request_object(
         )
     };
     let request = DocumentRequest::for_client(&client, scope, address, DocumentKind::RequestObject);
-    let text = match app.documents.read_document(request).await {
+    let text = match app
+        .choose_client_documents(&client)
+        .read_document(request)
+        .await
+    {
         Ok(body) => String::from_utf8(body).map_err(|_| unread())?,
         Err(failure) if failure.is_busy() => return Err(busy()),
         Err(failure) => {
@@ -2165,6 +2169,7 @@ mod tests {
                 jwks: None,
                 jwks_uri: None,
                 request_uris: &[],
+                initiate_login_uri: None,
                 auth_signing_alg: None,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -3144,6 +3149,7 @@ mod tests {
             jwks: None,
             jwks_uri: None,
             request_uris: &[],
+            initiate_login_uri: None,
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -3527,6 +3533,7 @@ mod tests {
                 jwks: None,
                 jwks_uri: None,
                 request_uris: &[],
+                initiate_login_uri: None,
                 auth_signing_alg: None,
                 request_object_signing_alg: Some(AssertionAlgorithm::Hs256),
                 require_signed_request_object: false,
@@ -3688,6 +3695,7 @@ mod tests {
             jwks: None,
             jwks_uri: None,
             request_uris: &addresses,
+            initiate_login_uri: None,
             auth_signing_alg: None,
             request_object_signing_alg: Some(AssertionAlgorithm::Hs256),
             require_signed_request_object: false,
@@ -4514,6 +4522,7 @@ mod tests {
             jwks: None,
             jwks_uri: None,
             request_uris: &[],
+            initiate_login_uri: None,
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -4604,6 +4613,7 @@ mod tests {
             backchannel_logout_uri: None,
             jwks_uri: None,
             request_uris: Vec::new(),
+            initiate_login_uri: None,
             requires_consent: true,
             scopes: vec!["openid".to_owned()],
             capabilities: Vec::new(),
@@ -4771,6 +4781,7 @@ mod tests {
             jwks: None,
             jwks_uri: None,
             request_uris: &[],
+            initiate_login_uri: None,
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,

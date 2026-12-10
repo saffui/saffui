@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use super::assertion::read_key_set;
 use super::authenticate::CLIENT_SECRET_PURPOSE;
+use super::metadata::{WantedMetadata, check_grant_types, check_native_types};
 use super::subject::{
     Sector, SubjectType, WantedSubject, check_sector_redirects, choose_subject_type,
 };
@@ -33,7 +34,8 @@ use crate::ports::documents::{DocumentKind, DocumentRequest};
 use crate::ports::storage::{StorageError, UnitOfWork};
 use crate::ports::transport::ServerName;
 use crate::secret::Secret;
-use crate::settings::PairwiseSubjects;
+use crate::settings::{PairwiseSubjects, RegistrationParity};
+use crate::tenancy::settings::RegisteredClientsPkce;
 use crate::tenancy::{RealmId, RealmScope, TenantId};
 
 /// Who asks for a client to be checked, and so on whose share its keys are.
@@ -81,11 +83,14 @@ pub struct NewClient<'a> {
     /// The public keys of a client that proves itself with a key.
     pub jwks: Option<&'a Value>,
     /// Where it publishes the keys it signs with, in place of `jwks`: an
-    /// address this server reads, named by an administrator alone.
+    /// address this server reads.
     pub jwks_uri: Option<&'a str>,
     /// Where it publishes request objects: addresses this server reads,
     /// each only when a request names it exactly.
     pub request_uris: &'a [String],
+    /// Where another party starts a sign-in at it, for a client that signs
+    /// people in: kept and said back, never called.
+    pub initiate_login_uri: Option<&'a str>,
     /// The one algorithm its assertions may be signed in.
     pub auth_signing_alg: Option<AssertionAlgorithm>,
     /// The one algorithm its request objects are read in.
@@ -149,8 +154,9 @@ fn check_assertion_algorithm(
 /// Checks how a client signs its request objects (RFC 9101), for a client
 /// that sends people through the authorization endpoint: with its secret in
 /// HS256, or in a signature this build serves that one of its keys verifies
-/// in. A client that registered itself signs none, and one that requires
-/// them names the algorithm.
+/// in. A client that registers itself signs them only where the node judges
+/// what it names, and requires none; one that requires them names the
+/// algorithm.
 fn check_request_object_signing(
     app: &App,
     wanted: &NewClient<'_>,
@@ -160,7 +166,8 @@ fn check_request_object_signing(
 ) -> Result<(), Failure> {
     let algorithm = wanted.request_object_signing_alg;
     if matches!(checker, ClientChecker::Registration(_))
-        && (algorithm.is_some() || wanted.require_signed_request_object)
+        && ((algorithm.is_some() && app.settings.registration_parity == RegistrationParity::Closed)
+            || wanted.require_signed_request_object)
     {
         return Err(Failure::with_detail(
             ErrorCode::ClientMetadataInvalid,
@@ -201,22 +208,29 @@ fn check_request_object_signing(
     }
 }
 
-/// Checks where a client publishes what this server reads, for a client an
-/// administrator names: keys in place of `jwks`, for a client of a key that
-/// names the algorithm of its assertions and holds no capability, which
-/// whoever serves at the address would hold; request objects for a client
-/// that sends people through the authorization endpoint and names how it
-/// signs them. Each address leads where this deployment calls, as a
-/// back-channel address does, and nothing is read here.
+/// Checks where a client publishes what this server reads: keys in place of
+/// `jwks`, for a client of a key that names the algorithm of its assertions
+/// and holds no capability, which whoever serves at the address would hold;
+/// request objects for a client that sends people through the authorization
+/// endpoint and names how it signs them. Each address leads where this
+/// deployment calls, as a back-channel address does, on the public network
+/// alone for a client that registers itself, which names them only where
+/// the node judges it; and nothing is read here.
 fn check_published_documents(
     app: &App,
     wanted: &NewClient<'_>,
     method: ClientAuthMethod,
     checker: ClientChecker,
 ) -> Result<(), Failure> {
-    let administered = matches!(checker, ClientChecker::Administrator(_));
+    let (named, public_only) = match checker {
+        ClientChecker::Administrator(_) => (true, false),
+        ClientChecker::Registration(_) => (
+            app.settings.registration_parity == RegistrationParity::Open,
+            true,
+        ),
+    };
     if let Some(uri) = wanted.jwks_uri {
-        let fits = administered
+        let fits = named
             && method == ClientAuthMethod::PrivateKeyJwt
             && wanted.jwks.is_none()
             && wanted.capabilities.is_empty()
@@ -227,13 +241,13 @@ fn check_published_documents(
                 "jwks_uri",
             ));
         }
-        check_called_address(uri, &app.settings, false, "jwks_uri")?;
+        check_called_address(uri, &app.settings, public_only, "jwks_uri")?;
     }
     if wanted.request_uris.is_empty() {
         return Ok(());
     }
     let refused = || Failure::with_detail(ErrorCode::ClientMetadataInvalid, "request_uris");
-    let fits = administered
+    let fits = named
         && !wanted.redirect_uris.is_empty()
         && wanted.request_object_signing_alg.is_some()
         && wanted.request_uris.len() <= MOST_REQUEST_URIS;
@@ -244,9 +258,85 @@ fn check_published_documents(
         if uri.len() > LONGEST_REQUEST_URI {
             return Err(refused());
         }
-        check_called_address(uri, &app.settings, false, "request_uris")?;
+        check_called_address(uri, &app.settings, public_only, "request_uris")?;
     }
     Ok(())
+}
+
+/// Checks where another party starts a sign-in at a client (OpenID Connect
+/// Core 1.0, section 4): an `https` URL read as a destination is, for a
+/// client that signs people in. Nothing calls it.
+fn check_initiate_login_uri(wanted: &NewClient<'_>) -> Result<(), Failure> {
+    let Some(uri) = wanted.initiate_login_uri else {
+        return Ok(());
+    };
+    if wanted.redirect_uris.is_empty() || Destination::parse(uri).is_none() {
+        return Err(Failure::with_detail(
+            ErrorCode::ClientMetadataInvalid,
+            "initiate_login_uri",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether each code of a client that registers itself is bound to a
+/// verifier, on the row that is written: under `pkce` of its realm, always
+/// for one that proves nothing or that is sent back to this machine.
+#[must_use]
+pub fn choose_pkce_requirement(
+    method: ClientAuthMethod,
+    redirect_uris: &[String],
+    pkce: RegisteredClientsPkce,
+) -> bool {
+    let native = redirect_uris
+        .iter()
+        .any(|uri| is_loopback_host(read_redirect_host(uri)));
+    match pkce {
+        RegisteredClientsPkce::Always => true,
+        RegisteredClientsPkce::PublicClients => method == ClientAuthMethod::None || native,
+    }
+}
+
+/// The algorithm a client that publishes its keys and names none signs its
+/// assertions in: RS256 (OpenID Connect Dynamic Client Registration, section
+/// 2), when this node verifies it. Otherwise the one it names.
+#[must_use]
+pub fn provision_assertion_algorithm(
+    app: &App,
+    named: Option<AssertionAlgorithm>,
+    jwks_uri: Option<&str>,
+) -> Option<AssertionAlgorithm> {
+    let rs256 = SignatureAlgorithm::Rs256;
+    match named {
+        None if jwks_uri.is_some() && app.signer.signs_in(rs256) => {
+            Some(AssertionAlgorithm::Signed(rs256))
+        }
+        named => named,
+    }
+}
+
+/// Judges the row a change of a registration writes, where it is taken: the
+/// method and the types kept, the addresses and the rest wanted. Types named
+/// are the same set as kept; grants named are those the kept types use;
+/// nothing beyond a code is sent back to this machine.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::ClientMetadataInvalid`] naming the member.
+pub fn judge_merged_client(kept: &Client, wanted: &WantedMetadata) -> Result<(), Failure> {
+    let refused = |member| Failure::with_detail(ErrorCode::ClientMetadataInvalid, member);
+    if let Some(named) = &wanted.response_types {
+        let within = |one: &[ResponseType], other: &[ResponseType]| {
+            one.iter().all(|kind| other.contains(kind))
+        };
+        if !(within(named, &kept.response_types) && within(&kept.response_types, named)) {
+            return Err(refused("response_types"));
+        }
+    }
+    if let Some(grants) = &wanted.grant_types {
+        check_grant_types(&kept.response_types, grants)?;
+    }
+    check_native_types(&kept.response_types, &wanted.redirect_uris)
 }
 
 /// The key set a client is kept with: given inline, by a client that proves
@@ -398,6 +488,20 @@ impl<'a> CheckedClient<'a> {
         self.jwks.as_ref()
     }
 
+    /// The client as checked, its codes bound to a verifier as `pkce` of its
+    /// realm says on the row that is written.
+    #[must_use]
+    pub fn with_pkce(self, pkce: RegisteredClientsPkce) -> Self {
+        let require_pkce = choose_pkce_requirement(self.method, self.wanted.redirect_uris, pkce);
+        Self {
+            wanted: NewClient {
+                require_pkce,
+                ..self.wanted
+            },
+            ..self
+        }
+    }
+
     /// The client as checked, with the scopes its realm lets it have when it
     /// is written, each checked as a scope.
     ///
@@ -475,7 +579,8 @@ pub async fn check_new_client<'a>(
     if wanted.public && wanted.redirect_uris.is_empty() {
         return Err(Failure::new(ErrorCode::RequestInvalid));
     }
-    check_response_types(&wanted, checker)?;
+    check_response_types(&wanted)?;
+    check_initiate_login_uri(&wanted)?;
     // A capability is held by a client that acts as itself. An application
     // gets tokens in the name of people: granted one, it would lend it to
     // every person of the realm.
@@ -657,12 +762,12 @@ pub async fn read_sector_document<'a>(
 }
 
 /// Checks what a client may ask the authorization endpoint to hand back:
-/// each type once, for a client that sends people through it, and a code
-/// alone for one that registered itself. A type that puts an access token
-/// in an address is never a default: an administrator names it (RFC 9700,
-/// section 2.1.2). An application sent back to this machine declares no
-/// type without a code, nor one with an access token (RFC 8252, 8.2).
-fn check_response_types(wanted: &NewClient<'_>, checker: ClientChecker) -> Result<(), Failure> {
+/// each type once, for a client that sends people through it; for one that
+/// registers itself, its realm judges which. A type that puts an access
+/// token in an address is never a default: it is named (RFC 9700, section
+/// 2.1.2). An application sent back to this machine declares no type
+/// without a code, nor one with an access token (RFC 8252, 8.2).
+fn check_response_types(wanted: &NewClient<'_>) -> Result<(), Failure> {
     let invalid = || Failure::new(ErrorCode::ResponseTypesInvalid);
     let named_once = wanted
         .response_types
@@ -676,8 +781,7 @@ fn check_response_types(wanted: &NewClient<'_>, checker: ClientChecker) -> Resul
         .response_types
         .iter()
         .any(|kind| *kind != ResponseType::Code);
-    let self_registered = matches!(checker, ClientChecker::Registration(_));
-    if beyond_a_code && (wanted.redirect_uris.is_empty() || self_registered) {
+    if beyond_a_code && wanted.redirect_uris.is_empty() {
         return Err(invalid());
     }
     // Whatever listens on this machine reads what comes back there: a code
@@ -790,6 +894,7 @@ pub(crate) async fn insert_checked_client(
         backchannel_logout_uri: wanted.backchannel_logout_uri.map(str::to_owned),
         jwks_uri: wanted.jwks_uri.map(str::to_owned),
         request_uris: wanted.request_uris.to_vec(),
+        initiate_login_uri: wanted.initiate_login_uri.map(str::to_owned),
         sector_identifier_uri: wanted.subject.read_document().map(str::to_owned),
         subject_type,
         requires_consent: wanted.requires_consent,
@@ -880,16 +985,16 @@ async fn keep_pairwise_subject(
 
 /// Says where this server calls a client, by host alone, as the chain keeps
 /// every destination: where it posts, and where it reads.
-fn describe_called_hosts(client: &Client, created: &mut Value) {
+pub(crate) fn describe_called_hosts(client: &Client, told: &mut Value) {
     if let Some(host) = describe_backchannel_host(client) {
-        created["backchannel_logout_host"] = json!(host);
+        told["backchannel_logout_host"] = json!(host);
     }
     let describe = |uri: &str| Destination::parse(uri).map(|destination| destination.describe());
     if let Some(host) = client.jwks_uri.as_deref().and_then(describe) {
-        created["jwks_uri_host"] = json!(host);
+        told["jwks_uri_host"] = json!(host);
     }
     if let Some(host) = client.sector_identifier_uri.as_deref().and_then(describe) {
-        created["sector_identifier_host"] = json!(host);
+        told["sector_identifier_host"] = json!(host);
     }
     if !client.request_uris.is_empty() {
         let hosts: Vec<String> = client
@@ -897,7 +1002,7 @@ fn describe_called_hosts(client: &Client, created: &mut Value) {
             .iter()
             .filter_map(|uri| describe(uri))
             .collect();
-        created["request_uri_hosts"] = json!(hosts);
+        told["request_uri_hosts"] = json!(hosts);
     }
 }
 
@@ -912,9 +1017,10 @@ pub(crate) fn describe_backchannel_host(client: &Client) -> Option<String> {
 /// what [`check_new_client`] let through of its metadata, and the instant it
 /// moved its back-channel address to another host when it did; and returns
 /// it with the keys it is now kept with. Its identifier, its method, its
-/// secret, its grants and capabilities, whether it asks each person and
-/// whether it is enabled stay as they were kept: a client that would prove
-/// itself another way registers again.
+/// secret, its types, grants and capabilities, its subjects, whether it asks
+/// each person and whether it is enabled stay as they were kept: a client
+/// that would prove itself another way registers again. A member it may
+/// change and left out is taken away.
 ///
 /// # Errors
 ///
@@ -951,6 +1057,11 @@ pub async fn rewrite_client(
         backchannel_logout_uri: wanted.backchannel_logout_uri.map(str::to_owned),
         scopes: wanted.scopes.to_vec(),
         id_token_signed_response_alg: wanted.id_token_signed_response_alg,
+        jwks_uri: wanted.jwks_uri.map(str::to_owned),
+        request_uris: wanted.request_uris.to_vec(),
+        request_object_signing_alg: wanted.request_object_signing_alg,
+        initiate_login_uri: wanted.initiate_login_uri.map(str::to_owned),
+        require_pkce: wanted.require_pkce,
         ..kept
     };
     if !work
@@ -993,6 +1104,7 @@ pub async fn register_service_client(
             jwks: None,
             jwks_uri: None,
             request_uris: &[],
+            initiate_login_uri: None,
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -1132,6 +1244,7 @@ mod tests {
                 jwks: None,
                 jwks_uri: None,
                 request_uris: &[],
+                initiate_login_uri: None,
                 auth_signing_alg: None,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -1184,6 +1297,7 @@ mod tests {
                     jwks: None,
                     jwks_uri: None,
                     request_uris: &[],
+                    initiate_login_uri: None,
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1291,6 +1405,7 @@ mod tests {
                     jwks: None,
                     jwks_uri: None,
                     request_uris: &[],
+                    initiate_login_uri: None,
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1316,7 +1431,7 @@ mod tests {
     }
 
     #[test]
-    fn an_application_is_handed_back_what_it_declares_and_a_client_of_its_own_a_code_alone() {
+    fn an_application_is_handed_back_what_it_declares_each_type_once() {
         use super::{ClientChecker, NewClient, check_new_client, register_client};
         use crate::oidc::response::ResponseType;
 
@@ -1344,6 +1459,7 @@ mod tests {
                 jwks: None,
                 jwks_uri: None,
                 request_uris: &[],
+                initiate_login_uri: None,
                 auth_signing_alg: None,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -1380,7 +1496,7 @@ mod tests {
                 administrator,
             ),
             ("service", &[], &[ResponseType::IdToken], administrator),
-            ("itself", &callbacks, &[ResponseType::CodeIdToken], itself),
+            ("itself", &[], &[ResponseType::CodeIdToken], itself),
         ] {
             assert_eq!(
                 register(client_id, redirect_uris, response_types, checker),
@@ -1389,8 +1505,9 @@ mod tests {
             );
         }
         assert_eq!(
-            register("itself", &callbacks, &[ResponseType::Code], itself),
-            Ok(vec![ResponseType::Code])
+            register("itself", &callbacks, &[ResponseType::CodeIdToken], itself),
+            Ok(vec![ResponseType::CodeIdToken]),
+            "its realm judged which, before"
         );
         let created = |client_id: &str| {
             storage
@@ -1440,6 +1557,7 @@ mod tests {
                     jwks: None,
                     jwks_uri: None,
                     request_uris: &[],
+                    initiate_login_uri: None,
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1500,6 +1618,7 @@ mod tests {
                     jwks: None,
                     jwks_uri: None,
                     request_uris: &[],
+                    initiate_login_uri: None,
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1575,6 +1694,7 @@ mod tests {
                     jwks: None,
                     jwks_uri: None,
                     request_uris: &[],
+                    initiate_login_uri: None,
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1641,6 +1761,7 @@ mod tests {
                     jwks: None,
                     jwks_uri: None,
                     request_uris: &[],
+                    initiate_login_uri: None,
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -1708,6 +1829,7 @@ mod tests {
                 jwks: proof.jwks,
                 jwks_uri: proof.jwks_uri,
                 request_uris: &[],
+                initiate_login_uri: None,
                 auth_signing_alg: proof.signing,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -2040,6 +2162,7 @@ mod tests {
                     jwks: None,
                     jwks_uri: None,
                     request_uris: &[],
+                    initiate_login_uri: None,
                     auth_signing_alg: None,
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
@@ -2104,6 +2227,7 @@ mod tests {
                 jwks: wanted.jwks,
                 jwks_uri: None,
                 request_uris: &[],
+                initiate_login_uri: None,
                 auth_signing_alg: None,
                 request_object_signing_alg: wanted.algorithm,
                 require_signed_request_object: wanted.required,
@@ -2297,5 +2421,67 @@ mod tests {
             register_requesting(&app, administrator, "refused", &refused).map(|_| ()),
             Err(ErrorCode::AlgorithmUnknown)
         );
+    }
+
+    #[test]
+    fn a_closed_node_refuses_by_name_what_it_does_not_judge_however_a_client_reaches_it() {
+        use super::{NewClient, check_new_client};
+
+        let (app, _storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let callbacks = ["https://app.example.org/callback".to_owned()];
+        let requests = ["https://requests.example.org/r".to_owned()];
+        let by_secret = NewClient {
+            client_id: "itself",
+            name: "Web app",
+            scopes: &[],
+            capabilities: &[],
+            redirect_uris: &callbacks,
+            post_logout_redirect_uris: &[],
+            frontchannel_logout_uri: None,
+            backchannel_logout_uri: None,
+            response_types: &[],
+            public: false,
+            requires_consent: false,
+            id_token_signed_response_alg: None,
+            auth_method: Some(ClientAuthMethod::ClientSecretJwt),
+            jwks: None,
+            jwks_uri: None,
+            request_uris: &[],
+            initiate_login_uri: None,
+            auth_signing_alg: None,
+            request_object_signing_alg: Some(AssertionAlgorithm::Hs256),
+            require_signed_request_object: false,
+            require_pkce: true,
+            created_by: None,
+            subject: WantedSubject::Public,
+        };
+        let by_key = NewClient {
+            auth_method: Some(ClientAuthMethod::PrivateKeyJwt),
+            jwks_uri: Some("https://keys.example.org/jwks"),
+            auth_signing_alg: AssertionAlgorithm::parse("ES256"),
+            request_object_signing_alg: None,
+            ..by_secret
+        };
+        let requesting = NewClient {
+            request_uris: &requests,
+            ..by_secret
+        };
+        let registering = super::ClientChecker::Registration(scope.realm());
+
+        for (wanted, code, member) in [
+            (
+                by_secret,
+                ErrorCode::ClientMetadataInvalid,
+                "request_object_signing_alg",
+            ),
+            (by_key, ErrorCode::ClientJwksInvalid, "jwks_uri"),
+            (requesting, ErrorCode::ClientMetadataInvalid, "request_uris"),
+        ] {
+            let refused = complete(check_new_client(&app, registering, wanted))
+                .map(|_| ())
+                .map_err(|failure| (failure.code, failure.detail));
+            assert_eq!(refused, Err((code, Some(member.to_owned()))), "{member}");
+        }
     }
 }

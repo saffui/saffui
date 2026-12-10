@@ -53,7 +53,7 @@ use crate::keys::SealedSigningKey;
 use crate::login::session::Session;
 use crate::oidc::code::{AuthorizationCode, PendingAuthorization};
 use crate::ports::crypto::WrappedDataKey;
-use crate::ports::documents::RegistrationDocuments;
+use crate::ports::documents::{RegistrationDocuments, SelfRegisteredDocuments};
 use crate::ports::storage::{RealmLocation, Storage, StorageError, StorageUnavailable, UnitOfWork};
 use crate::settings::{PublicOrigin, Settings};
 use crate::tenancy::{Realm, RealmId, RealmName, RealmScope, Tenant};
@@ -324,12 +324,16 @@ impl MemoryStorage {
             registration_documents: Arc::new(RegistrationDocuments::new(
                 crate::testkit::documents::PublishingClients::default(),
             )),
+            self_registered_documents: Arc::new(SelfRegisteredDocuments::new(
+                crate::testkit::documents::PublishingClients::default(),
+            )),
             published_keys: Arc::default(),
             hashing_shares: Arc::new(crate::login::fairness::HashingShares::new(4)),
             decision_shares: Arc::default(),
             key_shares: Arc::default(),
             registration_key_shares: Arc::default(),
             published_key_shares: Arc::default(),
+            self_registered_key_shares: Arc::default(),
             decoy_hash: Arc::new(OnceLock::new()),
         };
         (app, storage, clock)

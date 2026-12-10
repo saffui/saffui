@@ -3,20 +3,24 @@
 //! it gets a code, changes what it says of itself and ends its
 //! registration, and is refused everything after. The operator of the
 //! deployment gives an administrator made before registration the right to
-//! open it.
+//! open it. Keys a client that registered itself names in a range the
+//! operator opened are never read.
 
+use std::collections::HashMap;
 use std::process::Output;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use crypto::adapters::digest::ProviderDigester;
 use crypto::adapters::open_provider;
+use crypto::adapters::sign::JoseSigner;
 use pgcore::APP_ROLE;
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
-use saffui_core::ports::crypto::Digester;
+use saffui_core::ports::crypto::{Digester, SignatureAlgorithm};
 use serde_json::{Value, json};
 
+use super::client_auth::{ISSUER, Publisher, make_key, present, sign_with_key, write_claims};
 use crate::support::http::{read_cookie, read_header, read_parameter, read_shown};
 use crate::support::{self, database, http, node, read_json};
 
@@ -338,6 +342,200 @@ fn a_client_registers_itself_asks_the_person_changes_ends_and_is_refused_after()
         send(&node, "GET", &managed_at, Some(&second), "").status,
         401
     );
+}
+
+/// Signs `ada` in where `path` sends a browser, and allows the client on its
+/// page: where she is sent back.
+fn sign_in_and_allow(node: &node::Node, path: &str) -> String {
+    let begun = http::get(node.data, path).expect("an answer");
+    assert_eq!(begun.status, 303, "{}", begun.body);
+    let flow = read_cookie(&begun, "saffui_flow_").expect("a flow cookie");
+    let login = read_header(&begun, "location").expect("a location");
+    let request = read_parameter(login, "request").expect("a request");
+    let origin = ("Origin", node::PUBLIC_ORIGIN);
+    let password = PASSWORD.replace(' ', "+");
+    let signed_in = http::send_request(
+        node.data,
+        "POST",
+        "/realms/acme/login",
+        &[FORM, ("Cookie", &flow), origin],
+        &format!("request={request}&username=ada&password={password}"),
+    )
+    .expect("an answer");
+    assert_eq!(signed_in.status, 303, "{}", signed_in.body);
+    let session = read_cookie(&signed_in, "saffui_session_acme=").expect("a session");
+    let both = format!("{flow}; {session}");
+    let consent_page = format!("/realms/acme/consent?request={request}");
+    let page = http::send_request(node.data, "GET", &consent_page, &[("Cookie", &both)], "")
+        .expect("an answer");
+    assert_eq!(page.status, 200, "{}", page.body);
+    let shown = read_shown(&page.body);
+    let allowed = http::send_request(
+        node.data,
+        "POST",
+        "/realms/acme/consent",
+        &[FORM, ("Cookie", &both), origin],
+        &format!("request={request}&decision=allow&shown={shown}"),
+    )
+    .expect("an answer");
+    assert_eq!(allowed.status, 303, "{}", allowed.body);
+    read_header(&allowed, "location")
+        .expect("where she is sent back")
+        .to_owned()
+}
+
+/// On a node that judges a client that registers itself by its realm, one is
+/// handed each type its realm lists and signs a person in by it. Where a
+/// sign-in starts at it is said back as written, and one over `http` is
+/// refused in the words of registration.
+#[test]
+fn a_client_that_registered_itself_signs_a_person_in_by_each_type_its_realm_lists() {
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_with_administrator(&database);
+    let mut command = support::saffui_command();
+    command.env("SAFFUI_REGISTRATION_PARITY", "open");
+    let node = node::Node::start(command, &database);
+    let operator = get_token(&node, &made.secret);
+    let person = json!({ "username": "ada", "email": "ada@example.org", "password": PASSWORD });
+    let users = "/admin/v1/realms/acme/users";
+    let created = send(&node, "POST", users, Some(&operator), &person.to_string());
+    assert_eq!(created.status, 201, "{}", created.body);
+    let settings = json!({
+        "registration": "open",
+        "registrable_response_types": ["code", "id_token token", "code id_token"],
+    });
+    let opened = send(
+        &node,
+        "PUT",
+        SETTINGS,
+        Some(&operator),
+        &settings.to_string(),
+    );
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    let start = "https://app.example.test/start?from=idp";
+    let plain =
+        json!({ "redirect_uris": [CALLBACK], "initiate_login_uri": "http://app.example.test/" });
+
+    let refused = send(&node, "POST", REGISTER, None, &plain.to_string());
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(read_json(&refused.body)["error"], "invalid_client_metadata");
+    let challenge = read_parameter(&write_authorize_path("x"), "code_challenge").expect("one");
+    for (kind, grants, given) in [
+        ("id_token token", json!(["implicit"]), "access_token="),
+        (
+            "code id_token",
+            json!(["authorization_code", "implicit"]),
+            "code=",
+        ),
+    ] {
+        let metadata = json!({
+            "redirect_uris": [CALLBACK],
+            "response_types": [kind],
+            "grant_types": grants,
+            "initiate_login_uri": start,
+        });
+        let registered = send(&node, "POST", REGISTER, None, &metadata.to_string());
+        assert_eq!(registered.status, 201, "{}", registered.body);
+        let registered = read_json(&registered.body);
+        assert_eq!(registered["initiate_login_uri"], start);
+        assert_eq!(registered["response_types"], json!([kind]));
+        let client_id = registered["client_id"].as_str().expect("an identifier");
+        let address = registered["registration_client_uri"].as_str();
+        let address = address.and_then(|uri| uri.strip_prefix(node::PUBLIC_ORIGIN));
+        let token = registered["registration_access_token"].as_str();
+        let read = send(&node, "GET", address.expect("its address"), token, "");
+        assert_eq!(read.status, 200, "{}", read.body);
+        assert_eq!(read_json(&read.body)["initiate_login_uri"], start);
+        let bound = if kind.starts_with("code") {
+            format!("&code_challenge={challenge}&code_challenge_method=S256")
+        } else {
+            String::new()
+        };
+        let path = format!(
+            "/realms/acme/oauth2/authorize?response_type={}&client_id={client_id}\
+             &redirect_uri=https%3A%2F%2Fapp.example.test%2Fcallback&scope=openid\
+             &state=xyz&nonce=n-1{bound}",
+            kind.replace(' ', "%20")
+        );
+
+        let back = sign_in_and_allow(&node, &path);
+
+        let (_, fragment) = back.split_once('#').expect("an answer after the hash");
+        assert!(
+            fragment.contains("id_token=") && fragment.contains(given),
+            "{kind}: {back}"
+        );
+    }
+}
+
+/// Keys at an address of a range the operator opened are read for a client
+/// an administrator made, and never for one that registered itself: its
+/// registration naming it is refused, and a row that names it, written by a
+/// hand in the database, has none of its assertions read there.
+#[test]
+fn keys_in_a_range_the_operator_opened_are_never_read_for_a_client_that_registered_itself() {
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_with_administrator(&database);
+    let signer = JoseSigner::new(open_provider().expect("a provider"));
+    let key = make_key(&signer, SignatureAlgorithm::Es256);
+    let keys = json!({ "keys": [key.public_jwk] }).to_string();
+    let publisher = Publisher::start(HashMap::from([("/jwks", ("application/json", keys))]));
+    let mut command = support::saffui_command();
+    command
+        .env("SAFFUI_REGISTRATION_PARITY", "open")
+        .env("SAFFUI_EGRESS_PERMIT", "127.0.0.1/32")
+        .env("SAFFUI_TRUST_ROOTS", publisher.roots.refer());
+    let node = node::Node::start(command, &database);
+    let operator = get_token(&node, &made.secret);
+    let settings = json!({ "registration": "open" }).to_string();
+    let opened = send(&node, "PUT", SETTINGS, Some(&operator), &settings);
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    let jwks_uri = publisher.write_url("/jwks");
+    let administered = json!({
+        "client_id": "administered",
+        "scopes": ["reports:read"],
+        "token_endpoint_auth_method": "private_key_jwt",
+        "token_endpoint_auth_signing_alg": "ES256",
+        "jwks_uri": jwks_uri,
+    });
+    let clients = "/admin/v1/realms/acme/clients";
+    let created = send(
+        &node,
+        "POST",
+        clients,
+        Some(&operator),
+        &administered.to_string(),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let assertion = sign_with_key(&signer, &key, &write_claims("administered", "a-1", ISSUER));
+    let answered = present(&node, &assertion);
+    assert_eq!(answered.status, 200, "{}", answered.body);
+    assert_eq!(publisher.take_asked(), ["GET /jwks HTTP/1.1"], "opened");
+
+    let mut publishing = json!({
+        "redirect_uris": [CALLBACK],
+        "token_endpoint_auth_method": "private_key_jwt",
+        "token_endpoint_auth_signing_alg": "ES256",
+        "jwks_uri": jwks_uri,
+    });
+    let refused = send(&node, "POST", REGISTER, None, &publishing.to_string());
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(read_json(&refused.body)["error"], "invalid_client_metadata");
+    publishing["jwks_uri"] = json!("https://keys.saffui.github.io/jwks");
+    let registered = send(&node, "POST", REGISTER, None, &publishing.to_string());
+    assert_eq!(registered.status, 201, "{}", registered.body);
+    let registered = read_json(&registered.body);
+    let client_id = registered["client_id"].as_str().expect("an identifier");
+    write_as_owner(
+        &database,
+        &made,
+        &format!("UPDATE clients SET jwks_uri = '{jwks_uri}' WHERE client_id = '{client_id}';"),
+    );
+    let assertion = sign_with_key(&signer, &key, &write_claims(client_id, "r-1", ISSUER));
+    let answered = present(&node, &assertion);
+
+    assert_eq!(answered.status, 401, "{}", answered.body);
+    assert_eq!(publisher.take_asked(), Vec::<String>::new(), "never read");
 }
 
 /// `saffui operator` with `arguments`, on `database`, without the root key:

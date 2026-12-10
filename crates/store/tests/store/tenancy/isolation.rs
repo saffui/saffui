@@ -949,6 +949,7 @@ async fn an_operator_the_serving_role_plants_does_not_unbind_a_change_of_method(
             jwks: None,
             jwks_uri: None,
             request_uris: &[],
+            initiate_login_uri: None,
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -1463,6 +1464,9 @@ async fn a_client_turned_off_stays_off_and_only_a_live_registration_is_rewritten
         "request_uris",
         "subject_sector",
         "sector_identifier_uri",
+        "request_object_signing_alg",
+        "initiate_login_uri",
+        "require_pkce",
     ];
     let owner = connect(&database, OWNER).await;
     for column in guarded {
@@ -1502,6 +1506,27 @@ async fn a_client_turned_off_stays_off_and_only_a_live_registration_is_rewritten
     let mut listed = listed;
     listed.sort_unstable();
     assert_eq!(listed, expected, "the trigger guards these and no other");
+    // The role that serves rewrites these of a client that registered
+    // itself, and its subjects never.
+    for (column, granted) in [
+        ("jwks_uri", true),
+        ("request_uris", true),
+        ("request_object_signing_alg", true),
+        ("initiate_login_uri", true),
+        ("require_pkce", true),
+        ("subject_sector", false),
+        ("sector_identifier_uri", false),
+    ] {
+        let held: bool = owner
+            .query_one(
+                "SELECT has_column_privilege($1, 'clients', $2, 'UPDATE')",
+                &[&APP_ROLE, &column],
+            )
+            .await
+            .expect("a privilege read")
+            .get(0);
+        assert_eq!(held, granted, "{column}");
+    }
     for function in [
         "saffui_keep_client_disabled()",
         "saffui_rewrite_registered_clients_only()",
@@ -1547,6 +1572,7 @@ async fn plant_registered_client(
         backchannel_logout_uri: None,
         jwks_uri: None,
         request_uris: Vec::new(),
+        initiate_login_uri: None,
         requires_consent: true,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),

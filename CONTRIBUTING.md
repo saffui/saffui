@@ -57,14 +57,14 @@ treats every warning as an error.
 ## The conformance bench
 
 `conformance/run.sh` runs the conformance suite of the OpenID Foundation
-against a node built from your tree: ten plans for an OpenID provider
-with static clients (Basic, Implicit, Hybrid, each also with Form Post,
-Config, RP-Initiated Logout, Front-Channel Logout and Back-Channel
-Logout). It tells, it never
-gates: no pull request requires it, and `.github/workflows/conformance.yml`
-runs it once a day and on demand. GitHub turns that schedule off after
-60 days without activity in the repository; turn it back on in the Actions
-tab.
+against a node built from your tree: fourteen plans for an OpenID
+provider, ten with static clients (Basic, Implicit, Hybrid, each also
+with Form Post, Config, RP-Initiated Logout, Front-Channel Logout and
+Back-Channel Logout), three with dynamic clients (Basic, Implicit,
+Hybrid), and 3rd Party Initiated Login. It tells, it never gates: no pull
+request requires it, and `.github/workflows/conformance.yml` runs it once
+a day and on demand. GitHub turns that schedule off after 60 days without
+activity in the repository; turn it back on in the Actions tab.
 
 ```sh
 conformance/run.sh
@@ -74,8 +74,9 @@ It needs Docker with Compose v2, run with root (a daemon without root
 cannot let the runner write its exports, and the script stops), `python3`
 3.11 or later with `pip`, `openssl`, and the PostgreSQL that
 `scripts/dev-postgres.sh` looks for. It builds the binary, starts a node on
-a database of its own, provisions a person and six clients, and runs the
-plans; every secret it draws, the root key included, is new for each run.
+a database of its own, provisions a person and six clients, opens its
+realm to the clients that register themselves, and runs the plans; every
+secret it draws, the root key included, is new for each run.
 `conformance/run.sh
 check-tree` refuses under `conformance/` any file but its scripts, lists
 and settings in printable ASCII, any it cannot read, and any that holds

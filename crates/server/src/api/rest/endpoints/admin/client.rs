@@ -114,6 +114,7 @@ pub async fn create_client(
             jwks: wanted.jwks.as_ref(),
             jwks_uri: wanted.jwks_uri.as_deref(),
             request_uris: &wanted.request_uris,
+            initiate_login_uri: wanted.initiate_login_uri.as_deref(),
             auth_signing_alg,
             request_object_signing_alg,
             require_signed_request_object: wanted.require_signed_request_object,

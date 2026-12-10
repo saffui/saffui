@@ -111,6 +111,7 @@ async fn register(
             jwks,
             jwks_uri: jwks_uri.as_deref(),
             request_uris,
+            initiate_login_uri: None,
             auth_signing_alg: request_object_signing_alg.filter(|_| publishes),
             request_object_signing_alg,
             require_signed_request_object,

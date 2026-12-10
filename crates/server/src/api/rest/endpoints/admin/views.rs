@@ -36,6 +36,12 @@ pub(super) fn show_realm_settings(settings: &RealmSettings) -> RealmSettingsView
         max_registered_clients: settings.max_registered_clients,
         max_redirect_uris: settings.max_redirect_uris,
         max_daily_registrations: settings.max_daily_registrations,
+        registrable_response_types: settings
+            .registrable_response_types
+            .iter()
+            .map(|kind| kind.name().to_owned())
+            .collect(),
+        registered_clients_pkce: settings.registered_clients_pkce.name().to_owned(),
     }
 }
 
@@ -63,6 +69,7 @@ pub(super) fn show_client(client: &Client) -> ClientView {
         backchannel_logout_uri: client.backchannel_logout_uri.clone(),
         jwks_uri: client.jwks_uri.clone(),
         request_uris: client.request_uris.clone(),
+        initiate_login_uri: client.initiate_login_uri.clone(),
         response_types: client
             .response_types
             .iter()

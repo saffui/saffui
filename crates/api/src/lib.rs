@@ -255,6 +255,9 @@ pub struct ClientView {
     pub jwks_uri: Option<String>,
     /// Where it publishes request objects, each read when a request names it.
     pub request_uris: Vec<String>,
+    /// Where another party starts a sign-in at it: said back, never called.
+    #[cfg_attr(feature = "openapi", schema(required))]
+    pub initiate_login_uri: Option<String>,
     /// What it may ask the authorization endpoint to hand back.
     pub response_types: Vec<String>,
     /// Whether each person is asked before it gets a code in their name.
@@ -361,6 +364,11 @@ pub struct NewClient {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(default = json!([])))]
     pub request_uris: Vec<String>,
+    /// Where another party starts a sign-in at an application (OpenID Connect
+    /// Core 1.0, section 4): an `https` URL of 2000 bytes at most, without a
+    /// fragment. Said back, never called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiate_login_uri: Option<String>,
     /// The one algorithm its assertions may be signed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_endpoint_auth_signing_alg: Option<String>,
@@ -762,6 +770,11 @@ pub struct RealmSettingsView {
     /// Of each kind: where a person is sent back, and after signing out.
     pub max_redirect_uris: u32,
     pub max_daily_registrations: u32,
+    /// What a registered client may ask to be handed back: `code` always.
+    pub registrable_response_types: Vec<String>,
+    /// `always`, or `public_clients`: a client that keeps a secret and is
+    /// sent back to no loopback address then binds its codes to nothing.
+    pub registered_clients_pkce: String,
 }
 
 /// The settings of registration, written whole: a bound left out is its default.
@@ -779,6 +792,13 @@ pub struct NewRealmSettings {
     pub max_redirect_uris: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_daily_registrations: Option<u32>,
+    /// Among the six types, `code` with them, each named once. Each type
+    /// with `token` puts an access token in an address the browser holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registrable_response_types: Option<Vec<String>>,
+    /// `always` when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_clients_pkce: Option<String>,
 }
 
 /// An initial access token as an administrator sees it: never the token.
@@ -1100,6 +1120,7 @@ mod tests {
                 backchannel_logout_uri: None,
                 jwks_uri: None,
                 request_uris: Vec::new(),
+                initiate_login_uri: None,
                 response_types: vec!["code".to_owned()],
                 consent: false,
                 scopes: Vec::new(),

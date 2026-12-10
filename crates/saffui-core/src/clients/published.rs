@@ -7,7 +7,10 @@
 //! again when read the same. A read that fails keeps nothing; one the node
 //! turns away for its load is told so, and holds back no read it never sent.
 //! A set read that finds no place to be checked waits out its thirty seconds
-//! for a request to check it, and is never read twice for that.
+//! for a request to check it, and is never read twice for that. The sets of
+//! clients that registered themselves are read, checked and kept apart:
+//! another reader, another lane under a share of their realm, and a part of
+//! the memory that never takes the place of a set of another client.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -22,7 +25,7 @@ use super::{AssertionAlgorithm, Client, KeptProof, read_named_client_with_proof}
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
 use crate::events::webhooks::target::Destination;
-use crate::ports::crypto::{KeyCheckLane, KeyMakingFailure};
+use crate::ports::crypto::{KeyCheckLane, KeyMakingFailure, KeyMakingGuard};
 use crate::ports::documents::{ApartWork, DocumentKind, DocumentRequest};
 use crate::ports::storage::UnitOfWork;
 use crate::tenancy::{RealmId, RealmScope, TenantId};
@@ -43,6 +46,19 @@ const MOST_SETS: usize = 2_048;
 const MOST_SETS_OF_A_TENANT: usize = MOST_SETS / 2;
 const MOST_SETS_OF_A_REALM: usize = 256;
 
+/// Of those, the most sets of clients that registered themselves: the rest
+/// stays to the clients an administrator made.
+const MOST_SELF_REGISTERED_SETS: usize = 512;
+const MOST_SELF_REGISTERED_SETS_OF_A_TENANT: usize = 256;
+const MOST_SELF_REGISTERED_SETS_OF_A_REALM: usize = 64;
+
+/// Who made the client whose set is kept.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SetOrigin {
+    Administered,
+    SelfRegistered,
+}
+
 /// Where a set is read and for whom: two clients, or two realms, that name
 /// one address are two sets. No `Debug`: the address may carry a token.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -51,6 +67,7 @@ struct Place {
     realm: RealmId,
     client: Uuid,
     url: String,
+    origin: SetOrigin,
 }
 
 #[derive(Default)]
@@ -199,16 +216,49 @@ fn find_fresh_key(
 
 /// Makes room for the set of `coming`: when its realm, its tenant or the node
 /// holds its most, the one read longest ago of them goes, unless it is being
-/// read or a read of it went out in thirty seconds. Whether there is room.
+/// read or a read of it went out in thirty seconds. A set of a client that
+/// registered itself has its own bounds too, and takes the place of its like
+/// alone; one of a client an administrator made takes the place of such a
+/// set first. Whether there is room.
 fn make_room(kept: &mut HashMap<Place, Kept>, coming: &Place, now: Duration) -> bool {
+    type Within<'a> = &'a dyn Fn(&Place) -> bool;
     let of_realm = |place: &Place| place.realm == coming.realm;
     let of_tenant = |place: &Place| place.tenant == coming.tenant;
+    let of_node = |_: &Place| true;
+    let bounds: [(Within, usize, usize); 3] = [
+        (
+            &of_realm,
+            MOST_SETS_OF_A_REALM,
+            MOST_SELF_REGISTERED_SETS_OF_A_REALM,
+        ),
+        (
+            &of_tenant,
+            MOST_SETS_OF_A_TENANT,
+            MOST_SELF_REGISTERED_SETS_OF_A_TENANT,
+        ),
+        (&of_node, MOST_SETS, MOST_SELF_REGISTERED_SETS),
+    ];
     let fits = |kept: &HashMap<Place, Kept>, within: &dyn Fn(&Place) -> bool, most| {
         kept.keys().filter(|place| within(place)).count() < most
     };
-    (fits(kept, &of_realm, MOST_SETS_OF_A_REALM) || evict_oldest(kept, of_realm, now))
-        && (fits(kept, &of_tenant, MOST_SETS_OF_A_TENANT) || evict_oldest(kept, of_tenant, now))
-        && (kept.len() < MOST_SETS || evict_oldest(kept, |_| true, now))
+    bounds
+        .into_iter()
+        .all(|(within, most, most_self_registered)| {
+            let self_registered =
+                |place: &Place| within(place) && place.origin == SetOrigin::SelfRegistered;
+            match coming.origin {
+                SetOrigin::SelfRegistered => {
+                    (fits(kept, &self_registered, most_self_registered)
+                        || evict_oldest(kept, self_registered, now))
+                        && (fits(kept, within, most) || evict_oldest(kept, self_registered, now))
+                }
+                SetOrigin::Administered => {
+                    fits(kept, within, most)
+                        || evict_oldest(kept, self_registered, now)
+                        || evict_oldest(kept, within, now)
+                }
+            }
+        })
 }
 
 /// Takes away the set read longest ago of those `within` names that may be
@@ -261,6 +311,11 @@ fn place_of(scope: RealmScope, client: &Client) -> Option<Place> {
         realm: scope.realm(),
         client: client.id,
         url: client.jwks_uri.clone()?,
+        origin: if client.self_registered {
+            SetOrigin::SelfRegistered
+        } else {
+            SetOrigin::Administered
+        },
     })
 }
 
@@ -286,6 +341,7 @@ fn read_published_keys(
             .collect();
     let (app, ended) = (app.clone(), Arc::new(OnceLock::new()));
     let told = Arc::clone(&ended);
+    let reader = app.choose_client_documents(client);
     let work = async move {
         let refused = |why: &str| {
             tracing::warn!(host, why, "published keys were not taken");
@@ -295,7 +351,7 @@ fn read_published_keys(
             let body = if let Some(written) = turn.unchecked.take() {
                 written.into_string().into_bytes()
             } else {
-                let read = app.documents.read_document(request).await;
+                let read = reader.read_document(request).await;
                 if read.as_ref().is_err_and(|failure| failure.is_busy()) {
                     return ReadEnd::Busy;
                 }
@@ -313,13 +369,23 @@ fn read_published_keys(
             let written = set.to_string();
             let digest = app.digester.sha256(written.as_bytes());
             if !turn.was_checked(&digest) {
-                let checked = match app.published_key_shares.take(scope.tenant()) {
-                    Some(share) => {
-                        let lane = KeyCheckLane::Published;
-                        app.signer
-                            .check_client_keys(keys, lane, Box::new(share))
-                            .await
-                    }
+                let share: Option<(KeyCheckLane, KeyMakingGuard)> = match turn.place.origin {
+                    SetOrigin::Administered => app
+                        .published_key_shares
+                        .take(scope.tenant())
+                        .map(|share| (KeyCheckLane::Published, Box::new(share) as KeyMakingGuard)),
+                    SetOrigin::SelfRegistered => app
+                        .self_registered_key_shares
+                        .take(scope.realm())
+                        .map(|share| {
+                            (
+                                KeyCheckLane::SelfRegistered,
+                                Box::new(share) as KeyMakingGuard,
+                            )
+                        }),
+                };
+                let checked = match share {
+                    Some((lane, share)) => app.signer.check_client_keys(keys, lane, share).await,
                     None => Err(KeyMakingFailure::TenantBusy),
                 };
                 match checked {
@@ -350,7 +416,8 @@ async fn read_ahead(app: &App, scope: RealmScope, client: &Client, turn: Option<
         return;
     };
     let (work, _) = read_published_keys(app, scope, client, turn);
-    let mut started = app.documents.run_apart(work);
+    let reader = app.choose_client_documents(client);
+    let mut started = reader.run_apart(work);
     // Polled once, the task has begun; left, it runs to its end.
     std::future::poll_fn(|context| {
         let _ = started.as_mut().poll(context);
@@ -425,7 +492,8 @@ pub(crate) async fn find_published_key(
     };
     drop(held.take());
     let (work, ended) = read_published_keys(app, scope, client, turn);
-    app.documents.run_apart(work).await;
+    let reader = app.choose_client_documents(client);
+    reader.run_apart(work).await;
     // A read whose task did not end, its runtime stopping, kept nothing.
     if ended.get() != Some(&ReadEnd::Done) {
         return Err(keys_busy());
@@ -463,10 +531,11 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        FRESH_FOR, MOST_SETS, MOST_SETS_OF_A_REALM, MOST_SETS_OF_A_TENANT, Place, PublishedKey,
-        PublishedKeys, READ_AGAIN_AFTER, READ_AHEAD_AFTER,
+        FRESH_FOR, MOST_SELF_REGISTERED_SETS_OF_A_REALM, MOST_SETS, MOST_SETS_OF_A_REALM,
+        MOST_SETS_OF_A_TENANT, Place, PublishedKey, PublishedKeys, READ_AGAIN_AFTER,
+        READ_AHEAD_AFTER, SetOrigin,
     };
-    use crate::clients::AssertionAlgorithm;
+    use crate::clients::{AssertionAlgorithm, Client};
     use crate::tenancy::{RealmId, TenantId};
 
     const SIGNED: (AssertionAlgorithm, Option<&str>) = (
@@ -475,12 +544,17 @@ mod tests {
     );
 
     fn place(tenant: usize, realm: usize, client: usize) -> Place {
+        place_of(SetOrigin::Administered, tenant, realm, client)
+    }
+
+    fn place_of(origin: SetOrigin, tenant: usize, realm: usize, client: usize) -> Place {
         let number = |at: usize| Uuid::from_u128(u128::try_from(at).expect("a number"));
         Place {
             tenant: TenantId::from_uuid(number(tenant)),
             realm: RealmId::from_uuid(number(realm)),
             client: number(client),
             url: "https://keys.example.org/jwks".to_owned(),
+            origin,
         }
     }
 
@@ -591,5 +665,143 @@ mod tests {
         read(&keys, &place(2, 200, 0), later + READ_AGAIN_AFTER);
         assert!(!held(&place(0, 0, 3)), "the oldest of the node went");
         assert_eq!(keys.lock().len(), MOST_SETS);
+    }
+
+    #[test]
+    fn sets_of_clients_that_registered_themselves_take_no_place_of_another_client() {
+        let keys = Arc::new(PublishedKeys::default());
+        let held = |place: &Place| keys.lock().contains_key(place);
+        let registered = |client| place_of(SetOrigin::SelfRegistered, 0, 0, client);
+        let now = Duration::from_secs(1_000);
+        let administered = place(0, 0, 1_000);
+        read(&keys, &administered, now);
+        let tick =
+            |count: usize| now + Duration::from_millis(u64::try_from(count + 1).expect("a count"));
+        for client in 0..MOST_SELF_REGISTERED_SETS_OF_A_REALM {
+            read(&keys, &registered(client), tick(client));
+        }
+        let coming = registered(MOST_SELF_REGISTERED_SETS_OF_A_REALM);
+        let at = tick(MOST_SELF_REGISTERED_SETS_OF_A_REALM);
+        let refused = matches!(keys.find_or_read(&coming, SIGNED, at), PublishedKey::Busy);
+        assert!(refused, "past its part, while each of its like is read");
+        let another = place(0, 0, 999);
+        read(&keys, &another, at);
+        assert!(
+            held(&another),
+            "a realm full of them takes in another client"
+        );
+
+        let later = now + READ_AGAIN_AFTER;
+        let filled = MOST_SETS_OF_A_REALM - MOST_SELF_REGISTERED_SETS_OF_A_REALM;
+        for client in 1_001..999 + filled {
+            read(&keys, &place(0, 0, client), later);
+        }
+        assert_eq!(keys.lock().len(), MOST_SETS_OF_A_REALM);
+        let past = later + READ_AGAIN_AFTER;
+        read(&keys, &coming, past);
+        assert!(
+            held(&coming) && !held(&registered(0)) && held(&administered),
+            "it takes the place of its like alone, older ones of another kind stay"
+        );
+        read(&keys, &place(0, 0, 5_000), past);
+        assert!(
+            !held(&registered(1)) && held(&administered),
+            "another client takes the place of one of them first"
+        );
+        assert_eq!(keys.lock().len(), MOST_SETS_OF_A_REALM);
+        let last = registered(MOST_SELF_REGISTERED_SETS_OF_A_REALM + 1);
+        read(&keys, &last, past + READ_AGAIN_AFTER);
+        assert!(
+            held(&last) && !held(&registered(2)) && held(&administered),
+            "below its part, in a full realm, it still takes the place of its like alone"
+        );
+    }
+
+    #[test]
+    fn keys_a_client_that_registered_itself_publishes_are_read_and_checked_apart_and_spend_nothing()
+    {
+        use crate::clients::ClientAuthMethod;
+        use crate::oidc::scenario::Scenario;
+        use crate::ports::crypto::{KeyCheckLane, SignatureAlgorithm, Signer};
+        use crate::ports::documents::SelfRegisteredDocuments;
+        use crate::testkit::crypto::WeakSigner;
+        use crate::testkit::documents::PublishingClients;
+        use crate::testkit::drive::complete;
+
+        const KEYS: &str = "https://keys.saffui.github.io/jwks";
+        let mut scenario = Scenario::start();
+        let signer = Arc::new(WeakSigner::default());
+        scenario.app.signer = signer.clone();
+        let (administered, registered) = (
+            Arc::new(PublishingClients::default()),
+            Arc::new(PublishingClients::default()),
+        );
+        scenario.app.documents = administered.clone();
+        let reader = SelfRegisteredDocuments::new(Arc::clone(&registered));
+        scenario.app.self_registered_documents = Arc::new(reader);
+        let key = complete(signer.generate_key(SignatureAlgorithm::Es256, Box::new(())));
+        let key = key.expect("a key");
+        let set = json!({ "keys": [key.public_jwk] }).to_string().into_bytes();
+        administered.publish(KEYS, Ok(set.clone()));
+        registered.publish(KEYS, Ok(set));
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let mut client = complete(work.read_client("billing"))
+            .ok()
+            .flatten()
+            .expect("billing");
+        drop(work);
+        client.auth_method = ClientAuthMethod::PrivateKeyJwt;
+        client.auth_signing_alg = Some(SIGNED.0);
+        client.jwks_uri = Some(KEYS.to_owned());
+        let mine = Client {
+            self_registered: true,
+            ..client.clone()
+        };
+        let named = (SIGNED.0, Some(key.key_id.as_str()));
+        let find = |client: &Client| {
+            complete(super::find_published_key(
+                &scenario.app,
+                scenario.scope,
+                client,
+                named,
+                &mut None,
+            ))
+        };
+
+        let tenant = scenario
+            .app
+            .published_key_shares
+            .take(scenario.scope.tenant());
+        let units = scenario.storage.count_units_of_work();
+        assert!(
+            matches!(find(&mine), Ok(Some(_))),
+            "its tenant checks another set"
+        );
+        assert_eq!(
+            scenario.storage.count_units_of_work(),
+            units,
+            "nothing counted"
+        );
+        assert_eq!(signer.list_checks(), [KeyCheckLane::SelfRegistered]);
+        assert_eq!(registered.list_public_only(), [true]);
+        assert!(administered.list_read().is_empty());
+        drop(tenant);
+        let realm = scenario
+            .app
+            .self_registered_key_shares
+            .take(scenario.scope.realm());
+        let other = Client {
+            id: Uuid::from_u128(7),
+            ..mine.clone()
+        };
+        assert!(find(&other).is_err(), "its realm checks another set");
+        assert!(
+            matches!(find(&client), Ok(Some(_))),
+            "another client is checked"
+        );
+        let lanes = [KeyCheckLane::SelfRegistered, KeyCheckLane::Published];
+        assert_eq!(signer.list_checks(), lanes);
+        assert_eq!(administered.list_public_only(), [false]);
+        drop(realm);
     }
 }

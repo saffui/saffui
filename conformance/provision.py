@@ -156,6 +156,25 @@ def create_client(node, realm, token, client):
     return {"client_id": client["client_id"], "client_secret": secret}
 
 
+def open_registration(node, realm, token):
+    # The plans of dynamic clients register theirs: each type, a client of a
+    # secret let off a verifier as the static ones are, and room for a run.
+    write_json(
+        node,
+        "PUT",
+        "/admin/v1/realms/{}/settings/registration".format(realm),
+        token,
+        {
+            "registration": "open",
+            "registrable_scopes": SCOPES,
+            "max_registered_clients": 1000,
+            "max_daily_registrations": 1000,
+            "registrable_response_types": RESPONSE_TYPES,
+            "registered_clients_pkce": "public_clients",
+        },
+    )
+
+
 def write_tasks(origin, realm, callback, person, first=()):
     """What the browser of the suite does from the authorization endpoint:
     signs in, allows when asked, and waits to be back on the suite."""
@@ -323,6 +342,7 @@ def main():
             token,
             {"client_id": "suite-backchannel", "backchannel_logout_uri": posted, **signing_out},
         )
+        open_registration(node, realm, token)
     except Refused as refused:
         sys.exit("provision.py: refused: {}".format(refused))
 
@@ -356,6 +376,22 @@ def main():
                 "override": sign_in_overrides,
             },
         )
+    dynamic = {
+        "basic-dynamic.json": "Basic, dynamic clients",
+        "implicit-dynamic.json": "Implicit, dynamic clients",
+        "hybrid-dynamic.json": "Hybrid, dynamic clients",
+        "init-login.json": "3rd Party Initiated Login",
+    }
+    for name, family in dynamic.items():
+        write_configuration(
+            os.path.join(configurations, name),
+            {
+                "description": "saffui, " + family,
+                **common,
+                "browser": [authorize],
+                "override": sign_in_overrides,
+            },
+        )
     for name, family, client in [
         ("rp-initiated-logout.json", "RP-Initiated Logout", rp_initiated),
         ("frontchannel-logout.json", "Front-Channel Logout", front_channel),
@@ -371,7 +407,11 @@ def main():
                 "override": logout_overrides,
             },
         )
-    print("provision.py: a person, 6 clients and {} configurations".format(len(families) + 3))
+    print(
+        "provision.py: a person, 6 clients, a realm open to registration and {} configurations".format(
+            len(families) + len(dynamic) + 3
+        )
+    )
 
 
 if __name__ == "__main__":

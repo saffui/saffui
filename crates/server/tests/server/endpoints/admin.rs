@@ -585,11 +585,13 @@ async fn reading_people_does_not_let_one_create_them_and_a_field_nobody_reads_is
 async fn an_administrator_registers_an_application_that_holds_no_secret_and_no_capability() {
     let (product, token) = start(&[Capability::ClientRead, Capability::ClientWrite]).await;
     let path = "/admin/v1/realms/acme/clients";
+    let start = "https://app.example.org/start";
     let wanted = json!({
         "client_id": "webapp",
         "scopes": ["openid"],
         "redirect_uris": ["https://app.example.org/callback"],
         "public": true,
+        "initiate_login_uri": start,
     })
     .to_string();
 
@@ -605,6 +607,23 @@ async fn an_administrator_registers_an_application_that_holds_no_secret_and_no_c
         "a public application is given no secret: {}",
         created.body
     );
+    let read = call(
+        &product,
+        Method::GET,
+        &format!("{path}/webapp"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(read.body["initiate_login_uri"], start, "{}", read.body);
+    let plain = json!({
+        "client_id": "plain",
+        "redirect_uris": ["https://app.example.org/callback"],
+        "initiate_login_uri": "http://app.example.org/start",
+    })
+    .to_string();
+    let refused = call(&product, Method::POST, path, Some(&token), Some(&plain)).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
 
     let lending = json!({
         "client_id": "portal",

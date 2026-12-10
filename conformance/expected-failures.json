@@ -77,7 +77,7 @@
     {
         "test-name": "oidcc-scope-profile",
         "variant": "*",
-        "configuration-filename": "*basic.json",
+        "configuration-filename": "*basic*.json",
         "current-block": "",
         "condition": "VerifyScopesReturnedInUserInfoClaims",
         "expected-result": "warning",
@@ -86,7 +86,7 @@
     {
         "test-name": "oidcc-scope-profile",
         "variant": "*",
-        "configuration-filename": "*hybrid.json",
+        "configuration-filename": "*hybrid*.json",
         "current-block": "",
         "condition": "VerifyScopesReturnedInUserInfoClaims",
         "expected-result": "warning",
@@ -97,7 +97,7 @@
         "variant": {
             "response_type": "id_token token"
         },
-        "configuration-filename": "*implicit.json",
+        "configuration-filename": "*implicit*.json",
         "current-block": "",
         "condition": "VerifyScopesReturnedInUserInfoClaims",
         "expected-result": "warning",
@@ -108,7 +108,7 @@
         "variant": {
             "response_type": "id_token"
         },
-        "configuration-filename": "*implicit.json",
+        "configuration-filename": "*implicit*.json",
         "current-block": "Verify authorization endpoint response",
         "condition": "VerifyScopesReturnedInAuthorizationEndpointIdToken",
         "expected-result": "warning",
@@ -119,7 +119,7 @@
         "variant": {
             "response_type": "id_token token"
         },
-        "configuration-filename": "*implicit.json",
+        "configuration-filename": "*implicit*.json",
         "current-block": "",
         "condition": "EnsureUserInfoContainsName",
         "expected-result": "warning",
@@ -128,7 +128,7 @@
     {
         "test-name": "oidcc-codereuse-30seconds",
         "variant": "*",
-        "configuration-filename": "*basic.json",
+        "configuration-filename": "*basic*.json",
         "current-block": "Testing if access token was revoked after authorization code reuse (the AS 'should' have revoked the access token)",
         "condition": "EnsureHttpStatusCodeIs4xx",
         "expected-result": "warning",
@@ -137,10 +137,19 @@
     {
         "test-name": "oidcc-codereuse-30seconds",
         "variant": "*",
-        "configuration-filename": "*hybrid.json",
+        "configuration-filename": "*hybrid*.json",
         "current-block": "Testing if access token was revoked after authorization code reuse (the AS 'should' have revoked the access token)",
         "condition": "EnsureHttpStatusCodeIs4xx",
         "expected-result": "warning",
         "comment": "RFC 6749, section 4.1.2: a code used twice MUST be refused, and the tokens it gave SHOULD be revoked when possible. saffui refuses it, ends the refresh tokens and the offline session of the first exchange, and declines the rest of that SHOULD: its access token lives out its few minutes."
+    },
+    {
+        "test-name": "oidcc-3rd_party-init-login",
+        "variant": "*",
+        "configuration-filename": "*init-login.json",
+        "current-block": "Unregister dynamically registered client",
+        "condition": "UnregisterDynamicallyRegisteredClient",
+        "expected-result": "warning",
+        "comment": "RFC 7592 lets the server hand back a new registration access token with its answer, the client then holding that one alone. saffui hands back a new one with each read and each change, so that a token seen once serves once; the module reads the client, then deletes it with the token the registration gave, which the read has replaced."
     }
 ]

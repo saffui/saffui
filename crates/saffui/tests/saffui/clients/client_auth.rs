@@ -35,7 +35,7 @@ const JSON: (&str, &str) = ("Content-Type", "application/json");
 const TOKEN: &str = "/realms/acme/oauth2/token";
 const CLIENTS: &str = "/admin/v1/realms/acme/clients";
 const ASSERTION_TYPE: &str = "urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer";
-const ISSUER: &str = "http://localhost:8080/realms/acme";
+pub(super) const ISSUER: &str = "http://localhost:8080/realms/acme";
 
 /// Creates the realm `acme` with an administrator `operator`, and returns its secret.
 fn bootstrap_with_administrator(database: &TestDatabase) -> String {
@@ -95,7 +95,7 @@ fn call(node: &node::Node, bearer: &str, path: &str, body: &str) -> http::Answer
     .expect("an answer")
 }
 
-fn write_claims(client_id: &str, jti: &str, audience: &str) -> Value {
+pub(super) fn write_claims(client_id: &str, jti: &str, audience: &str) -> Value {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("after 1970")
@@ -118,7 +118,11 @@ fn sign_with_secret(secret: &str, claims: &Value) -> String {
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(mac))
 }
 
-fn sign_with_key(signer: &JoseSigner, key: &GeneratedSigningKey, claims: &Value) -> String {
+pub(super) fn sign_with_key(
+    signer: &JoseSigner,
+    key: &GeneratedSigningKey,
+    claims: &Value,
+) -> String {
     let header = json!({ "alg": key.algorithm.name(), "kid": key.key_id });
     let input = write_input(&header, claims);
     let signature = signer
@@ -127,7 +131,7 @@ fn sign_with_key(signer: &JoseSigner, key: &GeneratedSigningKey, claims: &Value)
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
 }
 
-fn present(node: &node::Node, assertion: &str) -> http::Answer {
+pub(super) fn present(node: &node::Node, assertion: &str) -> http::Answer {
     let form = format!(
         "grant_type=client_credentials&client_assertion_type={ASSERTION_TYPE}\
          &client_assertion={assertion}"
@@ -135,7 +139,7 @@ fn present(node: &node::Node, assertion: &str) -> http::Answer {
     http::send_request(node.data, "POST", TOKEN, &[FORM], &form).expect("an answer")
 }
 
-fn make_key(signer: &JoseSigner, algorithm: SignatureAlgorithm) -> GeneratedSigningKey {
+pub(super) fn make_key(signer: &JoseSigner, algorithm: SignatureAlgorithm) -> GeneratedSigningKey {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime")
@@ -333,14 +337,14 @@ fn clients_prove_themselves_with_assertions_signed_by_their_secret_or_their_key_
 
 /// A client of the loopback that publishes documents by path, each with its
 /// type, behind an authority the node trusts, and tells each path asked.
-struct Publisher {
+pub(super) struct Publisher {
     address: SocketAddr,
     requests: mpsc::Receiver<TakenRequest>,
-    roots: PrivateFile,
+    pub(super) roots: PrivateFile,
 }
 
 impl Publisher {
-    fn start(published: HashMap<&'static str, (&'static str, String)>) -> Self {
+    pub(super) fn start(published: HashMap<&'static str, (&'static str, String)>) -> Self {
         let (server, authority) = certify_loopback();
         let (address, requests) = start_receiver(server, move |request, stream| {
             let path = request.line.split(' ').nth(1).unwrap_or_default();
@@ -357,13 +361,13 @@ impl Publisher {
         }
     }
 
-    fn write_url(&self, path: &str) -> String {
+    pub(super) fn write_url(&self, path: &str) -> String {
         format!("https://{}{path}", self.address)
     }
 
     /// The lines of the requests it was sent, in their order: each is kept
     /// before it is answered, so before the node answers its own caller.
-    fn take_asked(&self) -> Vec<String> {
+    pub(super) fn take_asked(&self) -> Vec<String> {
         self.requests
             .try_iter()
             .map(|request| request.line)

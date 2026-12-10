@@ -14,6 +14,7 @@ use crate::authz::roles::describe_actor;
 use crate::claims::rules::check_scope_capabilities;
 use crate::clients::check_scope_token;
 use crate::error::{ErrorCode, Failure};
+use crate::oidc::response::ResponseType;
 
 /// Who may register a client through the protocol (RFC 7591).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,36 @@ impl RegistrationPolicy {
     }
 }
 
+/// How a client that registers itself binds its codes to a verifier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegisteredClientsPkce {
+    /// Each of them, whatever proves it.
+    #[default]
+    Always,
+    /// Those without a secret, and those sent back to this device. One that
+    /// keeps a secret leans on the `nonce` of its identity token (RFC 9700).
+    PublicClients,
+}
+
+impl RegisteredClientsPkce {
+    pub const ALL: [Self; 2] = [Self::Always, Self::PublicClients];
+
+    /// The name the document and the administration plane give it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::PublicClients => "public_clients",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|pkce| pkce.name() == name)
+    }
+}
+
 /// The scopes a registered client may be allowed when the realm names
 /// none: what a person is told of on the consent page, nothing kept while
 /// they are away, and nothing that opens the administration.
@@ -74,6 +105,13 @@ pub struct RealmSettings {
     pub max_redirect_uris: u32,
     /// How many clients may register in the realm in a day, from wherever.
     pub max_daily_registrations: u32,
+    /// What a registered client may ask the authorization endpoint to hand
+    /// back. Unwritten at its default, so that a node before it reads the rest.
+    #[serde(skip_serializing_if = "is_default_response_types")]
+    pub registrable_response_types: Vec<ResponseType>,
+    /// Unwritten at its default, for the same reason.
+    #[serde(skip_serializing_if = "is_default_pkce")]
+    pub registered_clients_pkce: RegisteredClientsPkce,
 }
 
 impl Default for RealmSettings {
@@ -84,8 +122,22 @@ impl Default for RealmSettings {
             max_registered_clients: DEFAULT_MAX_REGISTERED_CLIENTS,
             max_redirect_uris: DEFAULT_MAX_REDIRECT_URIS,
             max_daily_registrations: DEFAULT_MAX_DAILY_REGISTRATIONS,
+            registrable_response_types: vec![ResponseType::Code],
+            registered_clients_pkce: RegisteredClientsPkce::Always,
         }
     }
+}
+
+fn is_default_response_types(types: &Vec<ResponseType>) -> bool {
+    *types == [ResponseType::Code]
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands over the field by reference"
+)]
+fn is_default_pkce(pkce: &RegisteredClientsPkce) -> bool {
+    *pkce == RegisteredClientsPkce::Always
 }
 
 /// The settings an administrator writes: what is left out takes its default.
@@ -96,6 +148,8 @@ pub struct WantedSettings {
     pub max_registered_clients: Option<u32>,
     pub max_redirect_uris: Option<u32>,
     pub max_daily_registrations: Option<u32>,
+    pub registrable_response_types: Option<Vec<ResponseType>>,
+    pub registered_clients_pkce: Option<RegisteredClientsPkce>,
 }
 
 impl WantedSettings {
@@ -115,12 +169,19 @@ impl WantedSettings {
             max_daily_registrations: self
                 .max_daily_registrations
                 .unwrap_or(defaults.max_daily_registrations),
+            registrable_response_types: self
+                .registrable_response_types
+                .unwrap_or(defaults.registrable_response_types),
+            registered_clients_pkce: self
+                .registered_clients_pkce
+                .unwrap_or(defaults.registered_clients_pkce),
         }
     }
 }
 
 /// Checks settings against their bounds. A client nobody vetted is never
-/// allowed the scope of the administration plane.
+/// allowed the scope of the administration plane, and may always ask for a
+/// code: each type is named once.
 ///
 /// # Errors
 ///
@@ -134,7 +195,13 @@ pub fn check_realm_settings(settings: &RealmSettings) -> Result<(), Failure> {
     let allowed = scopes
         .iter()
         .all(|scope| check_scope_token(scope).is_ok() && scope != ADMIN_SCOPE);
-    if bounded && allowed {
+    let types = &settings.registrable_response_types;
+    let listed = types.contains(&ResponseType::Code)
+        && types
+            .iter()
+            .enumerate()
+            .all(|(at, kind)| !types[..at].contains(kind));
+    if bounded && allowed && listed {
         Ok(())
     } else {
         Err(Failure::new(ErrorCode::RealmSettingsInvalid))
@@ -243,7 +310,13 @@ pub async fn change_realm_settings(
         "max_daily_registrations": wanted.max_daily_registrations,
         "max_redirect_uris": wanted.max_redirect_uris,
         "max_registered_clients": wanted.max_registered_clients,
+        "registrable_response_types": wanted
+            .registrable_response_types
+            .iter()
+            .map(|kind| kind.name())
+            .collect::<Vec<_>>(),
         "registrable_scopes": wanted.registrable_scopes,
+        "registered_clients_pkce": wanted.registered_clients_pkce.name(),
         "registration": wanted.registration.name(),
     });
     record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
@@ -255,14 +328,17 @@ pub async fn change_realm_settings(
 mod tests {
     use serde_json::json;
 
+    use serde::Deserialize;
+
     use super::{
-        RealmSettings, RegistrationPolicy, WantedSettings, change_realm_settings,
-        check_realm_settings, check_registration_budget, check_registration_quota,
-        list_scopes_handed_out, read_settings_closed,
+        RealmSettings, RegisteredClientsPkce, RegistrationPolicy, WantedSettings,
+        change_realm_settings, check_realm_settings, check_registration_budget,
+        check_registration_quota, list_scopes_handed_out, read_settings_closed,
     };
     use crate::authz::admin::authorize_admin_call;
     use crate::authz::capability::Capability;
     use crate::error::ErrorCode;
+    use crate::oidc::response::ResponseType;
     use crate::oidc::scenario::Scenario;
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::create_administrator;
@@ -282,7 +358,21 @@ mod tests {
             max_registered_clients: Some(settings.max_registered_clients),
             max_redirect_uris: Some(settings.max_redirect_uris),
             max_daily_registrations: Some(settings.max_daily_registrations),
+            registrable_response_types: Some(settings.registrable_response_types),
+            registered_clients_pkce: Some(settings.registered_clients_pkce),
         }
+    }
+
+    /// The settings as a node of the version before reads them: whatever it
+    /// does not know, it reads closed.
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SettingsReadBefore {
+        registration: RegistrationPolicy,
+        registrable_scopes: Vec<String>,
+        max_registered_clients: u32,
+        max_redirect_uris: u32,
+        max_daily_registrations: u32,
     }
 
     #[test]
@@ -369,6 +459,8 @@ mod tests {
             max_registered_clients: Some(7),
             max_redirect_uris: None,
             max_daily_registrations: None,
+            registrable_response_types: None,
+            registered_clients_pkce: None,
         };
 
         assert_eq!(
@@ -454,6 +546,14 @@ mod tests {
                 max_daily_registrations: 10_001,
                 ..open()
             },
+            RealmSettings {
+                registrable_response_types: vec![ResponseType::IdToken],
+                ..open()
+            },
+            RealmSettings {
+                registrable_response_types: vec![ResponseType::Code, ResponseType::Code],
+                ..open()
+            },
         ] {
             assert_eq!(
                 check_realm_settings(&refused).map_err(|failure| failure.code),
@@ -466,9 +566,51 @@ mod tests {
             max_registered_clients: 10_000,
             max_redirect_uris: 10,
             max_daily_registrations: 10_000,
+            registrable_response_types: ResponseType::ALL.to_vec(),
+            registered_clients_pkce: RegisteredClientsPkce::PublicClients,
             ..open()
         };
         assert_eq!(check_realm_settings(&widest), Ok(()));
+    }
+
+    #[test]
+    fn settings_at_their_defaults_are_written_as_a_node_before_reads_them_and_opened_are_not() {
+        let open = open();
+        let written = serde_json::to_value(&open).expect("a document");
+        assert_eq!(
+            serde_json::from_value::<SettingsReadBefore>(written.clone()).ok(),
+            Some(SettingsReadBefore {
+                registration: open.registration,
+                registrable_scopes: open.registrable_scopes.clone(),
+                max_registered_clients: open.max_registered_clients,
+                max_redirect_uris: open.max_redirect_uris,
+                max_daily_registrations: open.max_daily_registrations,
+            })
+        );
+        assert_eq!(read_settings_closed(Some(written)), open);
+
+        let opened = RealmSettings {
+            registrable_response_types: vec![ResponseType::Code, ResponseType::CodeIdToken],
+            registered_clients_pkce: RegisteredClientsPkce::PublicClients,
+            ..open
+        };
+        let written = serde_json::to_value(&opened).expect("a document");
+        assert_eq!(
+            (
+                &written["registrable_response_types"],
+                &written["registered_clients_pkce"]
+            ),
+            (&json!(["code", "code id_token"]), &json!("public_clients"))
+        );
+        assert!(
+            serde_json::from_value::<SettingsReadBefore>(written.clone()).is_err(),
+            "a node before reads the realm closed"
+        );
+        assert_eq!(read_settings_closed(Some(written)), opened);
+        for pkce in RegisteredClientsPkce::ALL {
+            assert_eq!(serde_json::to_value(pkce).ok(), Some(json!(pkce.name())));
+            assert_eq!(RegisteredClientsPkce::parse(pkce.name()), Some(pkce));
+        }
     }
 
     #[test]
@@ -527,7 +669,9 @@ mod tests {
                 "max_daily_registrations": 100,
                 "max_redirect_uris": 5,
                 "max_registered_clients": 100,
+                "registrable_response_types": ["code"],
                 "registrable_scopes": ["openid"],
+                "registered_clients_pkce": "always",
                 "registration": "open",
             })
         );

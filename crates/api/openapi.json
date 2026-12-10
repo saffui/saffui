@@ -3511,6 +3511,7 @@
           "backchannel_logout_uri",
           "jwks_uri",
           "request_uris",
+          "initiate_login_uri",
           "response_types",
           "consent",
           "scopes",
@@ -3567,6 +3568,13 @@
               "null"
             ],
             "description": "The algorithm of its identity tokens. Null: the default of the realm."
+          },
+          "initiate_login_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where another party starts a sign-in at it: said back, never called."
           },
           "jwks_uri": {
             "type": [
@@ -4126,6 +4134,13 @@
             ],
             "description": "The algorithm of its identity tokens, among those the realm signs in."
           },
+          "initiate_login_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where another party starts a sign-in at an application (OpenID Connect\nCore 1.0, section 4): an `https` URL of 2000 bytes at most, without a\nfragment. Said back, never called."
+          },
           "jwks": {
             "description": "The public keys of a client that proves itself with a key."
           },
@@ -4384,6 +4399,23 @@
             ],
             "format": "int32",
             "minimum": 0
+          },
+          "registered_clients_pkce": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`always` when left out."
+          },
+          "registrable_response_types": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Among the six types, `code` with them, each named once. Each type\nwith `token` puts an access token in an address the browser holds."
           },
           "registrable_scopes": {
             "type": [
@@ -4828,7 +4860,9 @@
           "registrable_scopes",
           "max_registered_clients",
           "max_redirect_uris",
-          "max_daily_registrations"
+          "max_daily_registrations",
+          "registrable_response_types",
+          "registered_clients_pkce"
         ],
         "properties": {
           "max_daily_registrations": {
@@ -4846,6 +4880,17 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "registered_clients_pkce": {
+            "type": "string",
+            "description": "`always`, or `public_clients`: a client that keeps a secret and is\nsent back to no loopback address then binds its codes to nothing."
+          },
+          "registrable_response_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What a registered client may ask to be handed back: `code` always."
           },
           "registrable_scopes": {
             "type": "array",

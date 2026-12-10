@@ -113,21 +113,31 @@ def read_modules(export):
 
 
 def read_plans(path):
-    """Each plan of plans.txt, by its name, and the configuration it runs with."""
-    plans = {}
+    """Each plan of plans.txt: its name, the values of the variants it sets,
+    and the configuration it runs with."""
+    plans = []
     with open(path) as file:
         for line in file:
             words = line.split()
             if len(words) == 2 and not words[0].startswith("#"):
-                plans[words[0].split("[")[0]] = words[1]
+                name, _, variants = words[0].partition("[")
+                values = [pair.partition("=")[2] for pair in variants.rstrip("]").split("][") if pair]
+                plans.append((name, values, words[1]))
     return plans
 
 
 def find_configuration(export, plans):
     """The configuration an export was made with, as the runner was given it:
-    an export is named after its plan, then its variants."""
-    named = [plan for plan in plans if os.path.basename(export).startswith(plan + "-")]
-    return "configs/" + plans[max(named, key=len)] if named else ""
+    an export is named after its plan, then its variants. Of a plan run twice,
+    the run whose variants the name says the most of."""
+    base = os.path.basename(export)
+    named = [plan for plan in plans if base.startswith(plan[0] + "-")]
+    if not named:
+        return ""
+    _, _, configuration = max(
+        named, key=lambda plan: (len(plan[0]), sum(value in base for value in plan[1]))
+    )
+    return "configs/" + configuration
 
 
 def is_expected_skip(skip, info, configuration):

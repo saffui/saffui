@@ -140,11 +140,14 @@ pub struct Client {
     /// ends.
     pub backchannel_logout_uri: Option<String>,
     /// Where it publishes the keys it signs with, read by this node in place
-    /// of keys the realm keeps. Named by an administrator alone.
+    /// of keys the realm keeps.
     pub jwks_uri: Option<String>,
     /// Where it publishes request objects, each read only when a request
-    /// names it exactly. Named by an administrator alone.
+    /// names it exactly.
     pub request_uris: Vec<String>,
+    /// Where another party may start a sign-in at the client (OpenID
+    /// Connect Core 1.0, section 4). Kept and said back, never called.
+    pub initiate_login_uri: Option<String>,
     /// How it is told who a person is. Written when it is made, never after.
     pub subject_type: SubjectType,
     /// Where the document of its sector was read when it was made.
@@ -180,11 +183,11 @@ impl Client {
     }
 
     /// Whether each code of the client is bound to a verifier. Read from its
-    /// method and its origin too, whatever the column says: a client that
-    /// proves nothing, or that nobody of the realm vetted, is never let off.
+    /// method too, whatever the column says: a client that proves nothing is
+    /// never let off. One that registered itself is let off as its realm said.
     #[must_use]
     pub fn is_pkce_required(&self) -> bool {
-        self.require_pkce || self.is_public() || self.self_registered
+        self.require_pkce || self.is_public()
     }
 }
 
@@ -870,8 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_that_proves_nothing_or_registered_itself_is_held_to_its_verifier_whatever_its_column_says()
-     {
+    fn a_client_that_proves_nothing_is_held_to_its_verifier_whatever_its_column_says() {
         let let_off = Client {
             id: uuid::Uuid::nil(),
             client_id: "portal".to_owned(),
@@ -887,6 +889,7 @@ mod tests {
             backchannel_logout_uri: None,
             jwks_uri: None,
             request_uris: Vec::new(),
+            initiate_login_uri: None,
             requires_consent: false,
             scopes: Vec::new(),
             capabilities: Vec::new(),
@@ -901,9 +904,13 @@ mod tests {
             subject_type: SubjectType::Public,
         };
 
+        let registered = Client {
+            self_registered: true,
+            ..let_off.clone()
+        };
         assert!(
-            !let_off.is_pkce_required(),
-            "a confidential client the administrator let off"
+            !let_off.is_pkce_required() && !registered.is_pkce_required(),
+            "a confidential client its administrator, or its realm, let off"
         );
         for held in [
             Client {
@@ -912,11 +919,7 @@ mod tests {
             },
             Client {
                 auth_method: ClientAuthMethod::None,
-                ..let_off.clone()
-            },
-            Client {
-                self_registered: true,
-                ..let_off.clone()
+                ..registered
             },
         ] {
             assert!(held.is_pkce_required(), "{held:?}");

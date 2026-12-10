@@ -86,6 +86,7 @@ async fn an_application_with_a_capability_a_service_without_a_secret_and_a_flow_
         backchannel_logout_uri: None,
         jwks_uri: None,
         request_uris: Vec::new(),
+        initiate_login_uri: None,
         requires_consent: true,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),
@@ -151,12 +152,6 @@ async fn an_application_with_a_capability_a_service_without_a_secret_and_a_flow_
             backchannel_logout_uri: None,
             ..application.clone()
         },
-        // A client registered by anyone is handed back a code alone.
-        Client {
-            self_registered: true,
-            response_types: vec![ResponseType::Code, ResponseType::IdToken],
-            ..application.clone()
-        },
         Client {
             response_types: Vec::new(),
             ..application.clone()
@@ -168,6 +163,13 @@ async fn an_application_with_a_capability_a_service_without_a_secret_and_a_flow_
             "a rule of applications is held by the database"
         );
     }
+    // Which types a client that registered itself is handed, its realm says.
+    let registered = Client {
+        self_registered: true,
+        response_types: vec![ResponseType::Code, ResponseType::IdToken],
+        ..application.clone()
+    };
+    assert_eq!(insert(registered).await, Ok(()));
 }
 
 /// Only an application that signs people in is loaded in a frame when a
@@ -191,6 +193,7 @@ async fn a_service_is_given_no_address_to_be_loaded_or_posted_at_whatever_writes
         backchannel_logout_uri: None,
         jwks_uri: None,
         request_uris: Vec::new(),
+        initiate_login_uri: None,
         requires_consent: false,
         scopes: vec!["invoices:read".to_owned()],
         capabilities: Vec::new(),
@@ -259,6 +262,7 @@ async fn a_client_is_handed_back_six_known_types_at_most_whatever_writes_it() {
         backchannel_logout_uri: None,
         jwks_uri: None,
         request_uris: Vec::new(),
+        initiate_login_uri: None,
         requires_consent: false,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),
@@ -362,15 +366,16 @@ async fn a_waiting_request_asks_a_known_type_in_a_mode_it_may_travel_in_whatever
     }
 }
 
-/// Only a confidential client an administrator made is let off binding its
-/// codes to a verifier, whatever writes it, and the role that serves never
-/// changes the setting once the client is made.
+/// Only a confidential client is let off binding its codes to a verifier,
+/// whatever writes it, and the role that serves changes the setting of a
+/// client that registered itself alone, once it is made.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "three clients, read from top to bottom"
 )]
-async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_and_never_after() {
+async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_only_its_registration_changes_it()
+ {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;
     let confidential = Client {
@@ -388,6 +393,7 @@ async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_
         backchannel_logout_uri: None,
         jwks_uri: None,
         request_uris: Vec::new(),
+        initiate_login_uri: None,
         requires_consent: false,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),
@@ -428,15 +434,10 @@ async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_
     for (client, rule) in [
         (&confidential, None),
         (&public, Some("clients_public_require_pkce")),
-        (&registered, Some("clients_registered_require_pkce")),
+        (&registered, None),
     ] {
-        let refused = update_as_owner(
-            &database,
-            scope,
-            "UPDATE clients SET require_pkce = false WHERE client_row_id = $1",
-            client.id,
-        )
-        .await;
+        let refused =
+            insert_copy_as_owner(&database, scope, client.id, "require_pkce = false").await;
         assert_eq!(refused.as_deref(), rule, "{}", client.client_id);
     }
 
@@ -463,17 +464,22 @@ async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_was_vetted_
         1,
         "the row is reached"
     );
+    let let_off = "UPDATE clients SET require_pkce = false WHERE client_row_id = $1";
+    assert_eq!(
+        writing
+            .execute(let_off, &[&registered.id])
+            .await
+            .expect("a change of a registration"),
+        1
+    );
     let changed = writing
-        .execute(
-            "UPDATE clients SET require_pkce = false WHERE client_row_id = $1",
-            &[&confidential.id],
-        )
+        .execute(let_off, &[&confidential.id])
         .await
         .expect_err("a change of the setting");
     assert_eq!(
         changed.code(),
-        Some(&SqlState::INSUFFICIENT_PRIVILEGE),
-        "the serving role changes no setting of a verifier: {changed}"
+        Some(&SqlState::CHECK_VIOLATION),
+        "the serving role changes no setting of a client an administrator made: {changed}"
     );
 }
 
@@ -616,7 +622,15 @@ async fn a_client_reads_its_keys_one_way_and_its_requests_at_ten_bounded_address
         ),
         (
             application.id,
-            format!("{published}, self_registered = true, request_object_signing_alg = NULL"),
+            format!("{published}, self_registered = true"),
+            None,
+        ),
+        (
+            application.id,
+            format!(
+                "jwks = NULL, jwks_uri = 'https://keys.example.org/{}'",
+                "k".repeat(1_976)
+            ),
             Some("clients_jwks_uri_bounded"),
         ),
         (

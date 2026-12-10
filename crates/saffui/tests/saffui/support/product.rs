@@ -19,7 +19,7 @@ use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
 use saffui_core::login::fairness::HashingShares;
-use saffui_core::ports::documents::RegistrationDocuments;
+use saffui_core::ports::documents::{RegistrationDocuments, SelfRegisteredDocuments};
 use saffui_core::ports::storage::Storage;
 use saffui_core::secret::Secret;
 use saffui_core::settings::{PublicOrigin, Settings};
@@ -56,12 +56,16 @@ pub fn wire_app(database: &TestDatabase, root_key: &Secret) -> App {
         registration_documents: Arc::new(RegistrationDocuments::new(
             saffui_core::testkit::documents::PublishingClients::default(),
         )),
+        self_registered_documents: Arc::new(SelfRegisteredDocuments::new(
+            saffui_core::testkit::documents::PublishingClients::default(),
+        )),
         published_keys: Arc::default(),
         hashing_shares: Arc::new(hashing_shares),
         decision_shares: Arc::default(),
         key_shares: Arc::default(),
         registration_key_shares: Arc::default(),
         published_key_shares: Arc::default(),
+        self_registered_key_shares: Arc::default(),
         signer: Arc::new(JoseSigner::new(provider)),
         decoy_hash: Arc::new(std::sync::OnceLock::new()),
     }

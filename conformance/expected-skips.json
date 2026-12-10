@@ -28,5 +28,17 @@
         "variant": "*",
         "configuration-filename": "*",
         "comment": "Discovery 1.0, section 3, says servers SHOULD support none for request objects: saffui declines that SHOULD, since a request object that is not signed binds nothing to its client. It leaves none out of request_object_signing_alg_values_supported, and the module skips itself on reading so."
+    },
+    {
+        "test-name": "oidcc-idtoken-unsigned",
+        "variant": "*",
+        "configuration-filename": "*-dynamic.json",
+        "comment": "OpenID Connect Core 1.0, section 2: an ID token takes the alg none only when a client asked for it at registration and the authorization endpoint returns no ID token. saffui signs every ID token, lists no none in id_token_signing_alg_values_supported, and the module skips itself on reading so."
+    },
+    {
+        "test-name": "oidcc-request-uri-unsigned-supported-correctly-or-rejected-as-unsupported",
+        "variant": "*",
+        "configuration-filename": "*-dynamic.json",
+        "comment": "RFC 9101, section 10.2: the source of a request object is always verified. saffui verifies it by its signature alone, lists no none in request_object_signing_alg_values_supported, and the module skips itself on reading so."
     }
 ]

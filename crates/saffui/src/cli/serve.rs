@@ -14,7 +14,7 @@ use actix_rt::System;
 use actix_rt::signal::unix::{SignalKind, signal};
 use clap::Args;
 use saffui_core::events::webhooks::deliver::Courier;
-use saffui_core::settings::{MailService, Settings};
+use saffui_core::settings::{MailService, RegistrationParity, Settings};
 use server::serve::{
     BindError, BoundPlanes, DEFAULT_DRAIN_TIMEOUT_SECONDS, PlaneAddresses, ShutdownOptions,
     bind_planes,
@@ -30,6 +30,7 @@ use crate::config::egress::{describe_egress, resolve_egress};
 use crate::config::hashing::{PASSWORD_HASHERS, PasswordHashersError, resolve_password_hashers};
 use crate::config::mail::{MailSettingsError, SMTP_URL, describe_service, resolve_mail};
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
+use crate::config::parity::{ParitySettingError, REGISTRATION_PARITY, resolve_registration_parity};
 use crate::config::proxy::resolve_trusted_proxies;
 use crate::config::ranges::RangesError;
 use crate::config::subjects::{PairwiseSettingError, resolve_pairwise_subjects};
@@ -124,6 +125,7 @@ enum ServeError {
     Retention(RetentionSettingError),
     Relay(RelaySettingError),
     Pairwise(PairwiseSettingError),
+    Parity(ParitySettingError),
     Mail(MailSettingsError),
     TrustRoots(TrustRootsError),
     RootKey(RootKeyError),
@@ -146,6 +148,7 @@ impl ServeError {
             | Self::Retention(_)
             | Self::Relay(_)
             | Self::Pairwise(_)
+            | Self::Parity(_)
             | Self::Mail(_)
             | Self::TrustRoots(_)
             | Self::RootKey(_) => ExitCode::from(2),
@@ -168,6 +171,7 @@ impl fmt::Display for ServeError {
             Self::Retention(error) => error.fmt(formatter),
             Self::Relay(error) => error.fmt(formatter),
             Self::Pairwise(error) => error.fmt(formatter),
+            Self::Parity(error) => error.fmt(formatter),
             Self::Mail(error) => error.fmt(formatter),
             Self::TrustRoots(error) => error.fmt(formatter),
             Self::RootKey(error) => error.fmt(formatter),
@@ -181,6 +185,10 @@ impl fmt::Display for ServeError {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "each setting of the node read in turn, before the journal starts"
+)]
 fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     let settings = resolve_serving_settings(
         options.listen.as_deref(),
@@ -221,6 +229,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     let relay =
         resolve_relay(options.database_tls.as_deref(), read_variable).map_err(ServeError::Relay)?;
     let pairwise = resolve_pairwise_subjects(read_variable).map_err(ServeError::Pairwise)?;
+    let parity = resolve_registration_parity(read_variable).map_err(ServeError::Parity)?;
     telemetry::start_journal();
     let settings_of_the_product = Settings {
         public_origin,
@@ -230,6 +239,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         email_codes_per_realm,
         egress,
         pairwise_subjects: pairwise,
+        registration_parity: parity,
     };
     let wired = wire_product(
         settings_of_the_product,
@@ -303,6 +313,11 @@ fn say_changed_settings(settings: &Settings) {
     }
     for said in describe_egress(&settings.egress) {
         warn!("{said}");
+    }
+    if settings.registration_parity == RegistrationParity::Open {
+        warn!(
+            "{REGISTRATION_PARITY} is open: a client that registers itself is judged by its realm"
+        );
     }
 }
 

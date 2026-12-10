@@ -76,8 +76,52 @@ async fn an_open_realm_registers_a_client_and_manages_it_with_a_token_that_serve
             "max_registered_clients": 100,
             "max_redirect_uris": 5,
             "max_daily_registrations": 100,
+            "registrable_response_types": ["code"],
+            "registered_clients_pkce": "always",
         })
     );
+    let widened = send(
+        &product,
+        Method::PUT,
+        "/admin/v1/realms/acme/settings/registration",
+        Some(&operator),
+        Some(&json!({
+            "registration": "open",
+            "registrable_response_types": ["code", "id_token"],
+            "registered_clients_pkce": "public_clients",
+        })),
+    )
+    .await;
+    assert_eq!(widened.status, StatusCode::OK, "{}", widened.body);
+    assert_eq!(
+        (
+            &widened.body["registrable_response_types"],
+            &widened.body["registered_clients_pkce"]
+        ),
+        (&json!(["code", "id_token"]), &json!("public_clients"))
+    );
+    for refused in [
+        json!({ "registrable_response_types": ["id_token"] }),
+        json!({ "registered_clients_pkce": "never" }),
+    ] {
+        let mut settings = json!({ "registration": "open" });
+        settings.as_object_mut().expect("an object").extend(
+            refused
+                .as_object()
+                .expect("an object")
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        let answer = send(
+            &product,
+            Method::PUT,
+            "/admin/v1/realms/acme/settings/registration",
+            Some(&operator),
+            Some(&settings),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{refused}");
+    }
     let discovered = send(
         &product,
         Method::GET,

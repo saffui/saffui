@@ -240,6 +240,9 @@ pub enum KeyCheckLane {
     /// On another lane of its own: for the keys a client publishes, read
     /// again as they change, which hold up neither of the others.
     Published,
+    /// On a last lane: for the keys a client that registered itself
+    /// publishes, which nobody proved and which hold up none of the others.
+    SelfRegistered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

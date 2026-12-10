@@ -340,6 +340,7 @@ async fn plant_relay(product: &saffui_core::app::App, scope: RealmScope, redirec
         backchannel_logout_uri: None,
         jwks_uri: None,
         request_uris: Vec::new(),
+        initiate_login_uri: None,
         requires_consent: false,
         scopes: vec!["openid".to_owned()],
         capabilities: Vec::new(),

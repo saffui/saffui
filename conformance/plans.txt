@@ -1,7 +1,9 @@
 # The plans the bench runs, one a line: the plan and the variants it leaves
 # free, then the configuration provision.py writes for it. Discovery and the
 # clients run.sh provisions are the variants wherever they are free; a plan
-# of sign-out is run for the code flow alone.
+# of sign-out, or of a sign-in another party starts, is run for the code
+# flow alone. A plan of dynamic clients registers its own in the realm,
+# which provision.py opens to registration.
 oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client] basic.json
 oidcc-formpost-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client] formpost-basic.json
 oidcc-implicit-certification-test-plan[server_metadata=discovery][client_registration=static_client] implicit.json
@@ -9,6 +11,10 @@ oidcc-formpost-implicit-certification-test-plan[server_metadata=discovery][clien
 oidcc-hybrid-certification-test-plan[server_metadata=discovery][client_registration=static_client] hybrid.json
 oidcc-formpost-hybrid-certification-test-plan[server_metadata=discovery][client_registration=static_client] formpost-hybrid.json
 oidcc-config-certification-test-plan config.json
+oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=dynamic_client] basic-dynamic.json
+oidcc-implicit-certification-test-plan[server_metadata=discovery][client_registration=dynamic_client] implicit-dynamic.json
+oidcc-hybrid-certification-test-plan[server_metadata=discovery][client_registration=dynamic_client] hybrid-dynamic.json
+oidcc-3rdparty-init-login-certification-test-plan[response_type=code] init-login.json
 oidcc-rp-initiated-logout-certification-test-plan[client_registration=static_client][response_type=code] rp-initiated-logout.json
 oidcc-frontchannel-rp-initiated-logout-certification-test-plan[client_registration=static_client][response_type=code] frontchannel-logout.json
 oidcc-backchannel-rp-initiated-logout-certification-test-plan[client_registration=static_client][response_type=code] backchannel-logout.json

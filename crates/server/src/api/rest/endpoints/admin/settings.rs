@@ -10,8 +10,10 @@ use saffui_core::clients::registration::{
     create_initial_access_token, delete_initial_access_token, list_initial_access_tokens,
 };
 use saffui_core::error::{ErrorCode, Failure};
+use saffui_core::oidc::response::ResponseType;
 use saffui_core::tenancy::settings::{
-    RegistrationPolicy, WantedSettings, change_realm_settings, read_realm_settings,
+    RegisteredClientsPkce, RegistrationPolicy, WantedSettings, change_realm_settings,
+    read_realm_settings,
 };
 use uuid::Uuid;
 
@@ -46,17 +48,34 @@ pub async fn write_registration_settings(
     wanted: web::Json<NewRealmSettings>,
 ) -> HttpResponse {
     let wanted = wanted.into_inner();
-    let Some(registration) = RegistrationPolicy::parse(&wanted.registration) else {
-        return render_failure(&Failure::new(ErrorCode::RealmSettingsInvalid));
+    let invalid = || Failure::new(ErrorCode::RealmSettingsInvalid);
+    let read = async {
+        let registration = RegistrationPolicy::parse(&wanted.registration).ok_or_else(invalid)?;
+        let registrable_response_types = wanted
+            .registrable_response_types
+            .map(|named| {
+                named
+                    .iter()
+                    .map(|kind| ResponseType::read(kind).ok_or_else(invalid))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        let registered_clients_pkce = wanted
+            .registered_clients_pkce
+            .map(|name| RegisteredClientsPkce::parse(&name).ok_or_else(invalid))
+            .transpose()?;
+        let settings = WantedSettings {
+            registration,
+            registrable_scopes: wanted.registrable_scopes,
+            max_registered_clients: wanted.max_registered_clients,
+            max_redirect_uris: wanted.max_redirect_uris,
+            max_daily_registrations: wanted.max_daily_registrations,
+            registrable_response_types,
+            registered_clients_pkce,
+        };
+        change_realm_settings(&product, &caller, settings).await
     };
-    let settings = WantedSettings {
-        registration,
-        registrable_scopes: wanted.registrable_scopes,
-        max_registered_clients: wanted.max_registered_clients,
-        max_redirect_uris: wanted.max_redirect_uris,
-        max_daily_registrations: wanted.max_daily_registrations,
-    };
-    match change_realm_settings(&product, &caller, settings).await {
+    match read.await {
         Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings)),
         Err(failure) => render_failure(&failure),
     }

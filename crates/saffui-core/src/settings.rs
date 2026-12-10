@@ -214,6 +214,16 @@ pub enum PairwiseSubjects {
     Open,
 }
 
+/// Whether a client that registers itself is judged by what its realm opens
+/// beyond the defaults, and may name keys and requests the node reads. Closed
+/// until each node of the deployment judges the row it writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RegistrationParity {
+    #[default]
+    Closed,
+    Open,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub public_origin: PublicOrigin,
@@ -230,6 +240,9 @@ pub struct Settings {
     /// Whether a client may be made pairwise. One made stays served as such
     /// once it is closed again.
     pub pairwise_subjects: PairwiseSubjects,
+    /// Closed, a client that registers itself is judged as the defaults of
+    /// its realm say. One made while open stays served.
+    pub registration_parity: RegistrationParity,
 }
 
 impl Settings {
@@ -245,6 +258,7 @@ impl Settings {
             email_codes_per_realm: MAX_DAILY_EMAIL_CODES_PER_REALM,
             egress: EgressRanges::default(),
             pairwise_subjects: PairwiseSubjects::Closed,
+            registration_parity: RegistrationParity::Closed,
         }
     }
 }

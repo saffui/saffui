@@ -386,6 +386,7 @@ mod tests {
             jwks: (!keys.is_empty()).then_some(&jwks),
             jwks_uri: None,
             request_uris: &[],
+            initiate_login_uri: None,
             auth_signing_alg: signing,
             request_object_signing_alg: None,
             require_signed_request_object: false,

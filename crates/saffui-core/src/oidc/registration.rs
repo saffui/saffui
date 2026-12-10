@@ -20,16 +20,21 @@ use crate::audit::append::record_event;
 use crate::authz::admin::AdminCaller;
 use crate::authz::roles::describe_actor;
 use crate::clients::authenticate::is_current_secret;
-use crate::clients::metadata::{WantedMetadata, judge_wanted_metadata, read_client_metadata};
+use crate::clients::metadata::{
+    WantedMetadata, judge_registered_types, judge_wanted_metadata, list_registered_grant_types,
+    read_client_metadata,
+};
 use crate::clients::register::{
-    CheckedClient, ClientChecker, NewClient, check_new_client, describe_backchannel_host,
-    insert_checked_client, is_on_a_return_host, read_sector_document, rewrite_client,
+    CheckedClient, ClientChecker, NewClient, check_new_client, choose_pkce_requirement,
+    describe_backchannel_host, describe_called_hosts, insert_checked_client, is_on_a_return_host,
+    judge_merged_client, provision_assertion_algorithm, read_sector_document, rewrite_client,
 };
 use crate::clients::registration::{draw_bearer_token, draw_client_identifier};
 use crate::clients::store::RegistrationCounts;
 use crate::clients::subject::{SubjectType, WantedSubject};
 use crate::clients::{
-    Client, ClientAuthMethod, check_client_identifier, read_client_keys, read_redirect_host,
+    AssertionAlgorithm, Client, ClientAuthMethod, check_client_identifier, read_client_keys,
+    read_redirect_host,
 };
 use crate::error::{ErrorCode, ErrorKind, Failure};
 use crate::events::webhooks::target::Destination;
@@ -38,10 +43,11 @@ use crate::login::throttle::{admit_client_change, admit_registration, admit_regi
 use crate::ports::storage::{StorageError, UnitOfWork};
 use crate::ports::transport::ServerName;
 use crate::secret::Secret;
+use crate::settings::RegistrationParity;
 use crate::tenancy::resolve::resolve_realm;
 use crate::tenancy::settings::{
-    RealmSettings, RegistrationPolicy, check_registration_budget, check_registration_quota,
-    read_settings_closed,
+    RealmSettings, RegisteredClientsPkce, RegistrationPolicy, check_registration_budget,
+    check_registration_quota, read_settings_closed,
 };
 use crate::tenancy::{RealmName, RealmScope};
 
@@ -177,6 +183,23 @@ fn read_document(body: &[u8]) -> Result<Value, Failure> {
         .map_err(|_| Failure::with_detail(ErrorCode::ClientMetadataInvalid, "not JSON"))
 }
 
+/// The settings of a realm as this node judges a client that registers
+/// itself under them: closed, as if the realm kept the defaults a node of a
+/// version before reads, whatever it says.
+fn narrow_to_node(app: &App, settings: RealmSettings) -> RealmSettings {
+    match app.settings.registration_parity {
+        RegistrationParity::Open => settings,
+        RegistrationParity::Closed => {
+            let defaults = RealmSettings::default();
+            RealmSettings {
+                registrable_response_types: defaults.registrable_response_types,
+                registered_clients_pkce: defaults.registered_clients_pkce,
+                ..settings
+            }
+        }
+    }
+}
+
 /// Checks that a realm under `settings` takes one more registration: below
 /// its bound of clients, and of registrations in a day.
 fn check_registration_room(
@@ -202,7 +225,7 @@ async fn admit_registration_request(
     request: &RegistrationRequest<'_>,
 ) -> Result<(RealmSettings, Option<Uuid>), Failure> {
     let mut work = app.storage.begin(scope).await?;
-    let settings = read_settings_closed(work.read_realm_settings().await?);
+    let settings = narrow_to_node(app, read_settings_closed(work.read_realm_settings().await?));
     let asks_initial_token = match settings.registration {
         RegistrationPolicy::Closed => return Err(Failure::new(ErrorCode::RegistrationClosed)),
         RegistrationPolicy::InitialToken => true,
@@ -264,16 +287,20 @@ async fn look_at_id_token_algorithm(
 /// Checks what a client asks of its registration as any client is checked,
 /// by [`check_new_client`]: its addresses, name, method, keys with the share
 /// of the realm, and algorithms. Registered by anyone the realm let in, it
-/// asks each person before it acts in their name, holds no capability, and
-/// is handed back a code alone, bound to a verifier whatever it says of
-/// itself. Its scopes are judged on the settings held where it is written.
+/// asks each person before it acts in their name, holds no capability, is
+/// handed back `types`, and binds its codes to a verifier as `pkce` says.
+/// Its scopes, types and verifier are judged again on the settings held
+/// where it is written.
 async fn check_registered_metadata<'a>(
     app: &App,
     scope: RealmScope,
     client_id: &'a str,
     wanted: &'a WantedMetadata,
+    registered: (&'a [ResponseType], RegisteredClientsPkce),
     subject: WantedSubject<'a>,
 ) -> Result<CheckedClient<'a>, Failure> {
+    let (types, pkce) = registered;
+    let jwks_uri = wanted.jwks_uri.as_deref();
     let wanted = NewClient {
         client_id,
         name: wanted.name.as_deref().unwrap_or(client_id),
@@ -283,18 +310,19 @@ async fn check_registered_metadata<'a>(
         post_logout_redirect_uris: &wanted.post_logout_redirect_uris,
         frontchannel_logout_uri: wanted.frontchannel_logout_uri.as_deref(),
         backchannel_logout_uri: wanted.backchannel_logout_uri.as_deref(),
-        response_types: &[ResponseType::Code],
+        response_types: types,
         public: wanted.method == ClientAuthMethod::None,
         requires_consent: true,
         id_token_signed_response_alg: Some(wanted.id_token_alg),
         auth_method: Some(wanted.method),
         jwks: wanted.jwks.as_ref(),
-        jwks_uri: None,
-        request_uris: &[],
-        auth_signing_alg: wanted.signing,
-        request_object_signing_alg: None,
+        jwks_uri,
+        request_uris: &wanted.request_uris,
+        initiate_login_uri: wanted.initiate_login_uri.as_deref(),
+        auth_signing_alg: provision_assertion_algorithm(app, wanted.signing, jwks_uri),
+        request_object_signing_alg: wanted.request_object_signing_alg,
         require_signed_request_object: false,
-        require_pkce: true,
+        require_pkce: choose_pkce_requirement(wanted.method, &wanted.redirect_uris, pkce),
         subject,
         created_by: None,
     };
@@ -318,11 +346,21 @@ pub async fn register_dynamic_client(
     let (realm_name, scope) = resolve_realm(app, realm).await?;
     let (admitted, initial_token) = admit_registration_request(app, scope, &request).await?;
 
-    let wanted = read_client_metadata(&read_document(request.body)?)?;
+    let parity = app.settings.registration_parity;
+    let wanted = read_client_metadata(&read_document(request.body)?, parity)?;
+    let types = judge_registered_types(&wanted, &admitted)?;
     look_at_id_token_algorithm(app, scope, &wanted).await?;
     let client_id = draw_client_identifier(app)?;
-    let checked =
-        check_registered_metadata(app, scope, &client_id, &wanted, wanted.subject()).await?;
+    let registered = (types.as_slice(), admitted.registered_clients_pkce);
+    let checked = check_registered_metadata(
+        app,
+        scope,
+        &client_id,
+        &wanted,
+        registered,
+        wanted.subject(),
+    )
+    .await?;
     // What the realm refuses is refused before a document is counted and read.
     judge_wanted_metadata(&wanted, &admitted)?;
     let daily_reads = Some(admitted.max_daily_registrations);
@@ -333,7 +371,10 @@ pub async fn register_dynamic_client(
     let mut work = app.storage.begin(scope).await?;
     // Counted under the row of the settings: two registrations of the realm
     // count one after the other, and a change of the settings waits.
-    let held = read_settings_closed(work.read_realm_settings_for_update().await?);
+    let held = narrow_to_node(
+        app,
+        read_settings_closed(work.read_realm_settings_for_update().await?),
+    );
     // Changed since the request was let in: it was let in under another rule.
     if held.registration != admitted.registration {
         return Err(ErrorCode::RegistrationClosed.into());
@@ -344,8 +385,11 @@ pub async fn register_dynamic_client(
         &held,
     )?;
     let scopes = judge_wanted_metadata(&wanted, &held)?;
-    let (client, secret, mut told) =
-        insert_checked_client(app, work.as_mut(), checked.with_scopes(&scopes)?).await?;
+    judge_registered_types(&wanted, &held)?;
+    let checked = checked
+        .with_pkce(held.registered_clients_pkce)
+        .with_scopes(&scopes)?;
+    let (client, secret, mut told) = insert_checked_client(app, work.as_mut(), checked).await?;
     work.insert_client_registration(&client.client_id, &token_digest, now)
         .await?;
     told["actor"] = match initial_token {
@@ -432,7 +476,17 @@ fn is_consent_to_renew(
         .redirect_uris
         .iter()
         .any(|uri| !kept_hosts.contains(&read_redirect_host(uri)));
-    adds_host || moves_posted_host(kept, wanted) || kept_keys != keys
+    adds_host
+        || moves_posted_host(kept, wanted)
+        || kept_keys != keys
+        || moves_published_keys(kept, wanted)
+}
+
+/// Whether the client is to publish its keys at another address than the
+/// one it held, written as it is: whoever serves there proves it. Keys read
+/// again at the same address are not other keys.
+fn moves_published_keys(kept: &Client, wanted: &WantedMetadata) -> bool {
+    kept.jwks_uri.as_deref() != wanted.jwks_uri.as_deref()
 }
 
 fn list_redirect_hosts(client: &Client) -> Vec<&str> {
@@ -511,6 +565,32 @@ async fn revoke_client_grants(
     }))
 }
 
+/// What the chain keeps of a registered client changed: where it is called,
+/// by its host, as the chain keeps every destination; and whether its codes
+/// are bound, or its requests read, otherwise than they `were`.
+fn describe_changed_client(client: &Client, were: (bool, Option<AssertionAlgorithm>)) -> Value {
+    let mut told = json!({
+        "actor": { "client_id": client.client_id },
+        "client_id": client.client_id,
+        "redirect_uris": client.redirect_uris,
+        "frontchannel_logout_uri": client.frontchannel_logout_uri,
+        "backchannel_logout_host": describe_backchannel_host(client),
+        "scopes": client.scopes,
+    });
+    describe_called_hosts(client, &mut told);
+    if client.require_pkce != were.0 {
+        told["require_pkce"] = json!(client.require_pkce);
+    }
+    if client.request_object_signing_alg != were.1 {
+        told["request_object_signing_alg"] = json!(
+            client
+                .request_object_signing_alg
+                .map(AssertionAlgorithm::name)
+        );
+    }
+    told
+}
+
 /// Replaces what a registered client says of itself (RFC 7592, section
 /// 2.2). The request names the client it changes, and a secret it presents
 /// is the one the client keeps. It is counted against its caller and its
@@ -545,19 +625,33 @@ pub async fn update_registered_client(
     admit_client_change(app, work.as_mut(), client_id).await?;
     work.commit().await?;
 
-    let wanted = read_client_metadata(&read_document(request.body)?)?;
+    let parity = app.settings.registration_parity;
+    let wanted = read_client_metadata(&read_document(request.body)?, parity)?;
     if wanted.client_id.as_deref() != Some(client_id) {
         return Err(Failure::with_detail(ErrorCode::ClientMetadataInvalid, "client_id").into());
     }
     let mut counting = app.storage.begin(scope).await?;
     let settings = read_settings_closed(counting.read_realm_settings().await?);
+    let settings = narrow_to_node(app, settings);
     admit_registration_change(app, counting.as_mut(), settings.max_daily_registrations).await?;
     counting.commit().await?;
     look_at_id_token_algorithm(app, scope, &wanted).await?;
-    // What its subjects are stays as it was made: checked against what is
-    // kept, below.
-    let checked =
-        check_registered_metadata(app, scope, client_id, &wanted, WantedSubject::Public).await?;
+    // What its types and its subjects are stays as it was made: checked
+    // against what is kept, below.
+    let types = wanted
+        .response_types
+        .as_deref()
+        .unwrap_or(&[ResponseType::Code]);
+    let registered = (types, settings.registered_clients_pkce);
+    let checked = check_registered_metadata(
+        app,
+        scope,
+        client_id,
+        &wanted,
+        registered,
+        WantedSubject::Public,
+    )
+    .await?;
     let (next, next_digest) = draw_bearer_token(app)?;
 
     let mut work = app.storage.begin(scope).await?;
@@ -570,6 +664,7 @@ pub async fn update_registered_client(
     // Read once, and shared until the commit: a change of the settings
     // waits, and so does a registration, while other changes do not.
     let held = read_settings_closed(work.read_realm_settings_for_share().await?);
+    let held = narrow_to_node(app, held);
     if held.registration == RegistrationPolicy::Closed {
         return Err(ErrorCode::RegistrationClosed.into());
     }
@@ -582,6 +677,7 @@ pub async fn update_registered_client(
         .filter(|client| client.enabled)
         .ok_or(ErrorCode::RegistrationTokenInvalid)?;
     check_kept_subjects(&kept, &wanted)?;
+    judge_merged_client(&kept, &wanted)?;
     if let Some(secret) = &wanted.client_secret {
         let proof = work
             .read_client_with_proof(client_id)
@@ -597,18 +693,12 @@ pub async fn update_registered_client(
     let kept_keys = read_client_keys(work.as_mut(), &kept).await?;
     let renewed = is_consent_to_renew(&kept, kept_keys.as_ref(), &wanted, checked.kept_keys());
     let moved_at = changes_posted_host(&kept, &wanted).then(|| app.now());
-    let checked = checked.with_scopes(&scopes)?;
+    let was = (kept.require_pkce, kept.request_object_signing_alg);
+    let checked = checked
+        .with_pkce(held.registered_clients_pkce)
+        .with_scopes(&scopes)?;
     let (client, keys) = rewrite_client(app, work.as_mut(), kept, checked, moved_at).await?;
-    // Where the client is posted, by its host, as the chain keeps every
-    // destination.
-    let mut told = json!({
-        "actor": { "client_id": client_id },
-        "client_id": client_id,
-        "redirect_uris": client.redirect_uris,
-        "frontchannel_logout_uri": client.frontchannel_logout_uri,
-        "backchannel_logout_host": describe_backchannel_host(&client),
-        "scopes": client.scopes,
-    });
+    let mut told = describe_changed_client(&client, was);
     if renewed {
         told["consents_renewed"] = withdraw_client_consents(app, work.as_mut(), client_id).await?;
     }
@@ -795,8 +885,12 @@ fn describe_registered_client(
         "client_name": client.name,
         "redirect_uris": client.redirect_uris,
         "post_logout_redirect_uris": client.post_logout_redirect_uris,
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
+        "grant_types": list_registered_grant_types(&client.response_types),
+        "response_types": client
+            .response_types
+            .iter()
+            .map(|kind| kind.name())
+            .collect::<Vec<_>>(),
         "token_endpoint_auth_method": client.auth_method.name(),
         "scope": client.scopes.join(" "),
         "registration_client_uri": format!("{issuer}/oauth2/register/{}", client.client_id),
@@ -825,6 +919,18 @@ fn describe_registered_client(
     }
     if let Some(keys) = keys {
         described["jwks"] = keys.clone();
+    }
+    if let Some(uri) = &client.jwks_uri {
+        described["jwks_uri"] = json!(uri);
+    }
+    if !client.request_uris.is_empty() {
+        described["request_uris"] = json!(client.request_uris);
+    }
+    if let Some(algorithm) = client.request_object_signing_alg {
+        described["request_object_signing_alg"] = json!(algorithm.name());
+    }
+    if let Some(uri) = &client.initiate_login_uri {
+        described["initiate_login_uri"] = json!(uri);
     }
     if let Some(secret) = client_secret {
         described["client_secret"] = json!(as_text(secret));
@@ -859,12 +965,15 @@ mod tests {
     };
     use crate::oidc::discovery::read_provider_metadata;
     use crate::oidc::errors::OAuthError;
+    use crate::oidc::response::ResponseType;
     use crate::oidc::scenario::{CALLBACK, Scenario, VERIFIER};
     use crate::oidc::token::{TokenRequest, TokenResponse, grant_token};
     use crate::ports::crypto::SignatureAlgorithm;
     use crate::secret::Secret;
+    use crate::settings::RegistrationParity;
     use crate::tenancy::settings::{
-        RealmSettings, RegistrationPolicy, WantedSettings, change_realm_settings,
+        RealmSettings, RegisteredClientsPkce, RegistrationPolicy, WantedSettings,
+        change_realm_settings,
     };
     use crate::testkit::crypto::WeakSigner;
     use crate::testkit::drive::complete;
@@ -878,6 +987,8 @@ mod tests {
             max_registered_clients: Some(settings.max_registered_clients),
             max_redirect_uris: Some(settings.max_redirect_uris),
             max_daily_registrations: Some(settings.max_daily_registrations),
+            registrable_response_types: Some(settings.registrable_response_types),
+            registered_clients_pkce: Some(settings.registered_clients_pkce),
         }
     }
 
@@ -1950,9 +2061,9 @@ mod tests {
                 "a scope the realm does not let it have",
             ),
             (
-                changed(json!({ "jwks_uri": "https://registered.example.org/jwks" })),
+                changed(json!({ "request_uris": ["https://registered.example.org/r"] })),
                 RegistrationError::InvalidClientMetadata,
-                "a member any registration refuses",
+                "a member a closed node refuses",
             ),
         ] {
             assert_eq!(
@@ -2173,6 +2284,14 @@ mod tests {
         holding: std::sync::atomic::AtomicBool,
         checks: std::sync::atomic::AtomicUsize,
         held: std::sync::Mutex<Vec<crate::ports::crypto::KeyMakingGuard>>,
+        before_check: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl HeldChecks {
+        /// Runs `act` as the next check begins, as a hand elsewhere would.
+        fn act_before_next_check(&self, act: impl FnOnce() + Send + 'static) {
+            *self.before_check.lock().expect("the act") = Some(Box::new(act));
+        }
     }
 
     #[async_trait::async_trait]
@@ -2208,6 +2327,10 @@ mod tests {
             use std::sync::atomic::Ordering;
 
             self.checks.fetch_add(1, Ordering::SeqCst);
+            let act = self.before_check.lock().expect("the act").take();
+            if let Some(act) = act {
+                act();
+            }
             if lane == crate::ports::crypto::KeyCheckLane::Registration
                 && self.holding.load(Ordering::SeqCst)
             {
@@ -2235,6 +2358,7 @@ mod tests {
             holding: std::sync::atomic::AtomicBool::new(holding),
             checks: std::sync::atomic::AtomicUsize::new(0),
             held: std::sync::Mutex::default(),
+            before_check: std::sync::Mutex::default(),
         });
         scenario.app.signer = held.clone();
         held
@@ -2413,6 +2537,7 @@ mod tests {
                 jwks: Some(&keys),
                 jwks_uri: None,
                 request_uris: &[],
+                initiate_login_uri: None,
                 auth_signing_alg: None,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -3690,6 +3815,7 @@ mod tests {
                 jwks: None,
                 jwks_uri: None,
                 request_uris: &[],
+                initiate_login_uri: None,
                 auth_signing_alg: None,
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
@@ -4401,5 +4527,600 @@ mod tests {
         ] {
             assert!(check_metadata_media_type(written).is_err(), "{written:?}");
         }
+    }
+
+    const LOOPBACK: &str = "http://127.0.0.1:8080/cb";
+    const KEYS: &str = "https://keys.saffui.github.io/jwks";
+    const REQUESTS: &str = "https://requests.saffui.github.io/r";
+
+    /// Opens `acme` to registration with `types` and `pkce`, on a node that
+    /// judges what a client that registers itself names beyond the defaults.
+    fn open_parity(
+        scenario: &mut Scenario,
+        types: &[ResponseType],
+        pkce: RegisteredClientsPkce,
+    ) -> AdminCaller {
+        scenario.app.settings.registration_parity = RegistrationParity::Open;
+        open_with(
+            scenario,
+            RealmSettings {
+                registration: RegistrationPolicy::Open,
+                registrable_response_types: types.to_vec(),
+                registered_clients_pkce: pkce,
+                ..RealmSettings::default()
+            },
+        )
+    }
+
+    /// Registers, and tells a refusal by the member it names.
+    fn register_naming(scenario: &Scenario, metadata: &Value) -> Result<Value, Option<String>> {
+        let body = metadata.to_string();
+        let request = RegistrationRequest {
+            caller: None,
+            token: None,
+            body: body.as_bytes(),
+        };
+        complete(register_dynamic_client(&scenario.app, "acme", request))
+            .map(super::RegistrationAnswer::into_document)
+            .map_err(|failure| failure.cause.detail)
+    }
+
+    /// Changes `client_id` with `members` over its address, and tells a
+    /// refusal by the member it names.
+    fn change_naming(
+        scenario: &Scenario,
+        (client_id, token): (&str, &str),
+        members: &Value,
+    ) -> Result<Value, Option<String>> {
+        let mut metadata = json!({ "client_id": client_id, "redirect_uris": [CALLBACK] });
+        for (name, value) in members.as_object().expect("members") {
+            metadata[name] = value.clone();
+        }
+        let body = metadata.to_string();
+        let request = RegistrationRequest {
+            caller: None,
+            token: Some(token),
+            body: body.as_bytes(),
+        };
+        complete(update_registered_client(
+            &scenario.app,
+            "acme",
+            client_id,
+            request,
+        ))
+        .map(super::RegistrationAnswer::into_document)
+        .map_err(|failure| failure.cause.detail)
+    }
+
+    #[test]
+    fn a_closed_node_judges_a_client_that_registers_itself_by_the_defaults_and_serves_one_made_open()
+     {
+        let mut scenario = Scenario::start();
+        let types = [ResponseType::Code, ResponseType::IdToken];
+        open_parity(&mut scenario, &types, RegisteredClientsPkce::PublicClients);
+        scenario.app.settings.registration_parity = RegistrationParity::Closed;
+        let implicit = json!({
+            "redirect_uris": [CALLBACK],
+            "response_types": ["id_token"],
+            "grant_types": ["implicit"],
+        });
+        let confidential = json!({ "redirect_uris": [CALLBACK] });
+        let refused = |member: &str| Err(Some(member.to_owned()));
+
+        let closed = register_naming(&scenario, &implicit).map(|_| ());
+        assert_eq!(closed, refused("response_types"));
+        let bound = register(&scenario, &confidential).expect("a client");
+        assert!(read_client(&scenario, &text(&bound, "client_id")).require_pkce);
+        for (member, value) in [
+            ("jwks_uri", json!(KEYS)),
+            ("request_uris", json!([REQUESTS])),
+            ("request_object_signing_alg", json!("RS256")),
+        ] {
+            let mut named = json!({
+                "redirect_uris": [CALLBACK],
+                "token_endpoint_auth_method": "private_key_jwt",
+            });
+            named[member] = value;
+            let named = register_naming(&scenario, &named).map(|_| ());
+            assert_eq!(named, refused(member), "{member}");
+        }
+
+        scenario.app.settings.registration_parity = RegistrationParity::Open;
+        let made = register(&scenario, &implicit).expect("an implicit client");
+        assert_eq!(made["response_types"], json!(["id_token"]));
+        assert_eq!(made["grant_types"], json!(["implicit"]));
+        let let_off = register(&scenario, &confidential).expect("a confidential client");
+        let client_id = text(&let_off, "client_id");
+        let token = text(&let_off, "registration_access_token");
+        assert!(!read_client(&scenario, &client_id).require_pkce);
+        let public = json!({ "redirect_uris": [CALLBACK], "token_endpoint_auth_method": "none" });
+        let public = register(&scenario, &public).expect("a public client");
+        assert!(read_client(&scenario, &text(&public, "client_id")).require_pkce);
+        let keyed = json!({
+            "redirect_uris": [CALLBACK],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "jwks_uri": KEYS,
+        });
+        let keyed = register_naming(&scenario, &keyed).expect("a client of published keys");
+        let keyed = (
+            text(&keyed, "client_id"),
+            text(&keyed, "registration_access_token"),
+        );
+
+        scenario.app.settings.registration_parity = RegistrationParity::Closed;
+        let made_id = text(&made, "client_id");
+        let asked = AuthorizationParameters {
+            response_type: Some("id_token"),
+            client_id: Some(&made_id),
+            redirect_uri: Some(CALLBACK),
+            scope: Some("openid"),
+            nonce: Some("a-nonce"),
+            ..AuthorizationParameters::default()
+        };
+        let served = complete(begin_authorization(&scenario.app, "acme", asked, None));
+        assert!(served.is_ok(), "made open, it is served: {served:?}");
+        let keys = json!({ "token_endpoint_auth_method": "private_key_jwt", "jwks_uri": KEYS });
+        let named = change_naming(&scenario, (&keyed.0, &keyed.1), &keys);
+        assert_eq!(named.map(|_| ()), refused("jwks_uri"));
+        let unused = json!({ "jwks_uri": KEYS });
+        let passed = change_naming(&scenario, (&client_id, &token), &unused).expect("a change");
+        assert!(
+            passed["jwks_uri"].is_null(),
+            "keys nothing reads are passed over"
+        );
+        assert!(
+            read_client(&scenario, &client_id).require_pkce,
+            "bound again"
+        );
+        let said = read_last_payload(&scenario, "client.registration_updated");
+        assert_eq!(said["require_pkce"], json!(true));
+    }
+
+    #[test]
+    fn a_client_handed_back_more_than_a_code_keeps_its_types_and_never_returns_to_this_machine() {
+        let mut scenario = Scenario::start();
+        let types = [ResponseType::Code, ResponseType::CodeIdToken];
+        let operator = open_parity(&mut scenario, &types, RegisteredClientsPkce::Always);
+        let hybrid = |redirect: &str| {
+            json!({
+                "redirect_uris": [redirect],
+                "response_types": ["code id_token"],
+                "grant_types": ["authorization_code", "implicit", "refresh_token"],
+            })
+        };
+        let refused = |member: &str| Err(Some(member.to_owned()));
+
+        let native = register_naming(&scenario, &hybrid(LOOPBACK)).map(|_| ());
+        assert_eq!(native, refused("response_types"));
+        let made = register(&scenario, &hybrid(CALLBACK)).expect("a hybrid client");
+        let client_id = text(&made, "client_id");
+        let mut token = text(&made, "registration_access_token");
+        let change =
+            |token: &str, members: Value| change_naming(&scenario, (&client_id, token), &members);
+        for (members, member) in [
+            (
+                json!({ "redirect_uris": [CALLBACK, LOOPBACK] }),
+                "response_types",
+            ),
+            (json!({ "response_types": ["code"] }), "response_types"),
+            (
+                json!({ "grant_types": ["authorization_code"] }),
+                "grant_types",
+            ),
+        ] {
+            assert_eq!(
+                change(&token, members.clone()).map(|_| ()),
+                refused(member),
+                "{members}"
+            );
+        }
+        assert_eq!(read_client(&scenario, &client_id).redirect_uris, [CALLBACK]);
+        let said = read_as(&scenario, &client_id, &token).expect("the registration");
+        token = text(&said, "registration_access_token");
+        let sent_back = json!({
+            "response_types": said["response_types"],
+            "grant_types": said["grant_types"],
+        });
+        token = text(
+            &change(&token, sent_back).expect("sent back as said"),
+            "registration_access_token",
+        );
+        let left_out = change(&token, json!({})).expect("types left out");
+        assert_eq!(left_out["response_types"], json!(["code id_token"]));
+
+        let code = register(&scenario, &json!({ "redirect_uris": [CALLBACK] })).expect("a client");
+        let (code_id, code_token) = (
+            text(&code, "client_id"),
+            text(&code, "registration_access_token"),
+        );
+        let granted = json!({ "grant_types": ["authorization_code"] });
+        let changed = change_naming(&scenario, (&code_id, &code_token), &granted);
+        assert!(
+            changed.is_ok(),
+            "a code alone, without its refresh: {changed:?}"
+        );
+
+        let checks = hold_checks(&mut scenario, false);
+        let app = scenario.app.clone();
+        checks.act_before_next_check(move || {
+            let settings = RealmSettings {
+                registration: RegistrationPolicy::Open,
+                ..RealmSettings::default()
+            };
+            complete(change_realm_settings(&app, &operator, want(settings))).expect("settings");
+        });
+        let mut keyed = hybrid(CALLBACK);
+        keyed["token_endpoint_auth_method"] = json!("private_key_jwt");
+        keyed["jwks"] = make_key_set();
+        let narrowed = register_naming(&scenario, &keyed).map(|_| ());
+        assert_eq!(narrowed, refused("response_types"), "as held where written");
+    }
+
+    #[test]
+    fn a_confidential_client_that_registers_itself_is_let_off_as_its_realm_holds_where_it_is_written()
+     {
+        let mut scenario = Scenario::start();
+        let operator = open_parity(
+            &mut scenario,
+            &[ResponseType::Code],
+            RegisteredClientsPkce::PublicClients,
+        );
+        let checks = hold_checks(&mut scenario, false);
+        let switch_to = |pkce| {
+            let (app, operator) = (scenario.app.clone(), operator.clone());
+            move || {
+                let settings = RealmSettings {
+                    registration: RegistrationPolicy::Open,
+                    registered_clients_pkce: pkce,
+                    ..RealmSettings::default()
+                };
+                complete(change_realm_settings(&app, &operator, want(settings))).expect("settings");
+            }
+        };
+        let keyed = json!({
+            "redirect_uris": [CALLBACK],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "jwks": make_key_set(),
+        });
+
+        checks.act_before_next_check(switch_to(RegisteredClientsPkce::Always));
+        let made = register(&scenario, &keyed).expect("a client of a key");
+        let client_id = text(&made, "client_id");
+        assert!(
+            read_client(&scenario, &client_id).require_pkce,
+            "as held where written"
+        );
+        checks.act_before_next_check(switch_to(RegisteredClientsPkce::PublicClients));
+        let mut change = keyed.clone();
+        change["client_id"] = json!(client_id);
+        let token = text(&made, "registration_access_token");
+        let changed = update_as(&scenario, &client_id, &token, &change).expect("a change");
+        assert!(
+            !read_client(&scenario, &client_id).require_pkce,
+            "as held where written"
+        );
+        let said = read_last_payload(&scenario, "client.registration_updated");
+        assert_eq!(said["require_pkce"], json!(false));
+
+        let unbound = AuthorizationParameters {
+            response_type: Some("code"),
+            client_id: Some(&client_id),
+            redirect_uri: Some(CALLBACK),
+            scope: Some("openid"),
+            ..AuthorizationParameters::default()
+        };
+        let asked = complete(begin_authorization(&scenario.app, "acme", unbound, None));
+        assert!(asked.is_ok(), "let off, it sends no challenge: {asked:?}");
+        change["redirect_uris"] = json!([CALLBACK, LOOPBACK]);
+        let token = text(&changed, "registration_access_token");
+        update_as(&scenario, &client_id, &token, &change).expect("sent back to this machine");
+        assert!(
+            read_client(&scenario, &client_id).require_pkce,
+            "whatever listens there"
+        );
+        let said = read_last_payload(&scenario, "client.registration_updated");
+        assert_eq!(said["require_pkce"], json!(true));
+    }
+
+    #[test]
+    fn what_a_client_publishes_is_said_back_as_kept_read_by_nobody_at_registration_and_dropped_when_left_out()
+     {
+        use std::sync::atomic::Ordering;
+
+        use crate::ports::documents::SelfRegisteredDocuments;
+        use crate::testkit::documents::PublishingClients;
+
+        let mut scenario = Scenario::start();
+        open_parity(
+            &mut scenario,
+            &[ResponseType::Code],
+            RegisteredClientsPkce::Always,
+        );
+        let checks = hold_checks(&mut scenario, false);
+        let administered = Arc::new(PublishingClients::default());
+        let registered = Arc::new(PublishingClients::default());
+        scenario.app.documents = administered.clone();
+        let reader = SelfRegisteredDocuments::new(Arc::clone(&registered));
+        scenario.app.self_registered_documents = Arc::new(reader);
+        let start = "https://rp.saffui.github.io/start?from=idp";
+        let digest = "a".repeat(44);
+        let publishing = json!({
+            "redirect_uris": [CALLBACK],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "jwks_uri": KEYS,
+            "request_object_signing_alg": "RS256",
+            "request_uris": [format!("{REQUESTS}#{digest}")],
+            "initiate_login_uri": start,
+        });
+
+        let made = register(&scenario, &publishing).expect("a client that publishes");
+        let client_id = text(&made, "client_id");
+        let token = text(&made, "registration_access_token");
+        let read = read_as(&scenario, &client_id, &token).expect("the registration");
+        let token = text(&read, "registration_access_token");
+        for said in [&made, &read] {
+            assert_eq!(said["jwks_uri"], KEYS);
+            assert_eq!(said["token_endpoint_auth_signing_alg"], "RS256");
+            assert_eq!(said["request_uris"], json!([REQUESTS]));
+            assert_eq!(said["request_object_signing_alg"], "RS256");
+            assert_eq!(said["initiate_login_uri"], start);
+            assert_eq!(
+                said["grant_types"],
+                json!(["authorization_code", "refresh_token"])
+            );
+        }
+        let created = read_last_payload(&scenario, "client.registered");
+        assert_eq!(created["jwks_uri_host"], "keys.saffui.github.io");
+        assert!(created.get("initiate_login_uri").is_none(), "never told on");
+        let basic = json!({ "redirect_uris": [CALLBACK], "jwks": make_key_set() });
+        let basic = register(&scenario, &basic).expect("keys passed over");
+        assert!(basic.get("jwks").is_none());
+        let longest = format!("{REQUESTS}/{}", "a".repeat(476));
+        assert_eq!(longest.len(), 512);
+        let mut bounded = publishing.clone();
+        bounded["request_uris"] = json!([format!("{longest}a#{digest}")]);
+        let refused = register_naming(&scenario, &bounded).map(|_| ());
+        assert_eq!(refused, Err(Some("request_uris".to_owned())), "513 bytes");
+        bounded["request_uris"] = json!([format!("{longest}#{digest}")]);
+        let at_bound = register(&scenario, &bounded).expect("its fragment counted for nothing");
+        assert_eq!(at_bound["request_uris"], json!([longest]));
+        assert_eq!(checks.checks.load(Ordering::SeqCst), 0, "nothing checked");
+        let nothing_read = administered.list_read().is_empty() && registered.list_read().is_empty();
+        assert!(nothing_read, "nothing read where a client registers");
+        for uri in [
+            "https://user:pass@rp.saffui.github.io/start".to_owned(),
+            "http://rp.saffui.github.io/start".to_owned(),
+            "https://rp.saffui.github.io/a/../start".to_owned(),
+            format!("https://rp.saffui.github.io/{}", "a".repeat(1_977)),
+        ] {
+            let asked = json!({ "redirect_uris": [CALLBACK], "initiate_login_uri": uri });
+            let refused = register_naming(&scenario, &asked).map(|_| ());
+            assert_eq!(refused, Err(Some("initiate_login_uri".to_owned())), "{uri}");
+        }
+
+        let moved = json!({
+            "token_endpoint_auth_method": "private_key_jwt",
+            "jwks_uri": "https://keys.saffui.github.io/JWKS",
+        });
+        let changed = change_naming(&scenario, (&client_id, &token), &moved).expect("a change");
+        for left_out in [
+            "request_uris",
+            "request_object_signing_alg",
+            "initiate_login_uri",
+        ] {
+            assert!(changed.get(left_out).is_none(), "{left_out}");
+        }
+        let kept = read_client(&scenario, &client_id);
+        assert!(kept.request_uris.is_empty() && kept.initiate_login_uri.is_none());
+        let said = read_last_payload(&scenario, "client.registration_updated");
+        assert!(
+            said["consents_renewed"].is_object(),
+            "another address, by its case"
+        );
+        assert_eq!(said["request_object_signing_alg"], Value::Null);
+        let token = text(&changed, "registration_access_token");
+        let mut again = moved.clone();
+        again["initiate_login_uri"] = json!(start);
+        change_naming(&scenario, (&client_id, &token), &again).expect("a change");
+        let said = read_last_payload(&scenario, "client.registration_updated");
+        assert!(said.get("consents_renewed").is_none(), "the same address");
+    }
+
+    #[test]
+    fn an_object_a_client_that_registered_itself_publishes_is_read_by_its_own_reader_alone() {
+        use crate::oidc::scenario::ISSUER;
+        use crate::ports::documents::SelfRegisteredDocuments;
+        use crate::testkit::documents::PublishingClients;
+
+        let mut scenario = Scenario::start();
+        open_parity(
+            &mut scenario,
+            &[ResponseType::Code],
+            RegisteredClientsPkce::Always,
+        );
+        let administered = Arc::new(PublishingClients::default());
+        let registered = Arc::new(PublishingClients::default());
+        scenario.app.documents = administered.clone();
+        let reader = SelfRegisteredDocuments::new(Arc::clone(&registered));
+        scenario.app.self_registered_documents = Arc::new(reader);
+        let publishing = json!({
+            "redirect_uris": [CALLBACK],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "jwks_uri": KEYS,
+            "request_object_signing_alg": "RS256",
+            "request_uris": [format!("{REQUESTS}#{}", "a".repeat(44))],
+        });
+        let made = register(&scenario, &publishing).expect("a client that publishes");
+        let client_id = text(&made, "client_id");
+        let rs256 = SignatureAlgorithm::Rs256;
+        let key = complete(scenario.app.signer.generate_key(rs256, Box::new(()))).expect("a key");
+        let challenge = URL_SAFE_NO_PAD.encode(scenario.app.digester.sha256(VERIFIER.as_bytes()));
+        let sign = |changes: Value| {
+            let mut claims = json!({
+                "iss": client_id, "aud": ISSUER, "exp": scenario.app.now().unix_timestamp() + 60,
+                "response_type": "code", "redirect_uri": CALLBACK, "scope": "openid",
+                "code_challenge": challenge, "code_challenge_method": "S256",
+            });
+            for (name, value) in changes.as_object().expect("changes") {
+                claims[name] = value.clone();
+            }
+            let header = json!({ "alg": "RS256", "kid": key.key_id });
+            let input = [header, claims].map(|part| URL_SAFE_NO_PAD.encode(part.to_string()));
+            let input = input.join(".");
+            let signature = scenario
+                .app
+                .signer
+                .sign(rs256, &key.private_key, input.as_bytes());
+            format!(
+                "{input}.{}",
+                URL_SAFE_NO_PAD.encode(signature.expect("a signature"))
+            )
+        };
+        let asked = format!("{REQUESTS}#{}", "b".repeat(44));
+        let send = || {
+            let parameters = AuthorizationParameters {
+                client_id: Some(&client_id),
+                request_uri: Some(&asked),
+                redirect_uri: Some(CALLBACK),
+                ..AuthorizationParameters::default()
+            };
+            complete(begin_authorization(&scenario.app, "acme", parameters, None))
+        };
+        let keys = json!({ "keys": [key.public_jwk] });
+        registered.publish(KEYS, Ok(keys.to_string().into_bytes()));
+
+        for (changes, why) in [
+            (
+                json!({ "aud": "https://id.example.test/realms/other" }),
+                "another issuer",
+            ),
+            (json!({ "iss": "webapp" }), "another client"),
+        ] {
+            registered.publish(REQUESTS, Ok(sign(changes).into_bytes()));
+            let refused = send();
+            let Err(AuthorizationRefusal::Returned { response }) = refused else {
+                panic!("returned to the client: {refused:?}");
+            };
+            let error = response.read_parameter("error");
+            assert_eq!(error, Some("invalid_request_object"), "{why}");
+        }
+        registered.publish(REQUESTS, Ok(sign(json!({})).into_bytes()));
+        let answer = send();
+        assert!(
+            matches!(answer, Ok(Authorization::SignInRequired { .. })),
+            "{answer:?}"
+        );
+        assert!(
+            administered.list_read().is_empty(),
+            "read by no other reader"
+        );
+        let read: Vec<String> = registered
+            .list_read()
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect();
+        assert_eq!(read, [REQUESTS, REQUESTS, REQUESTS, KEYS]);
+        assert_eq!(
+            registered.list_public_only(),
+            [true; 4],
+            "the public network alone"
+        );
+    }
+
+    #[test]
+    fn a_client_let_off_by_its_realm_exchanges_its_code_without_a_verifier_and_a_bound_one_does_not()
+     {
+        use crate::consent::answer::{ConsentDecision, answer_consent, describe_consent};
+
+        let mut scenario = Scenario::start();
+        let operator = open_parity(
+            &mut scenario,
+            &[ResponseType::Code],
+            RegisteredClientsPkce::PublicClients,
+        );
+        let ticket = scenario.sign_in("openid").ticket;
+        let ask_code = |client_id: &str, challenge: Option<&str>| {
+            let parameters = AuthorizationParameters {
+                response_type: Some("code"),
+                client_id: Some(client_id),
+                redirect_uri: Some(CALLBACK),
+                scope: Some("openid"),
+                code_challenge: challenge,
+                code_challenge_method: challenge.map(|_| "S256"),
+                ..AuthorizationParameters::default()
+            };
+            let asked = complete(begin_authorization(
+                &scenario.app,
+                "acme",
+                parameters,
+                Some(&ticket),
+            ));
+            let Ok(Authorization::ConsentRequired {
+                request,
+                browser_secret,
+            }) = asked
+            else {
+                panic!("the person answers on the page: {asked:?}");
+            };
+            let page = describe_consent(
+                &scenario.app,
+                "acme",
+                request,
+                &browser_secret,
+                Some(&ticket),
+            );
+            let shown = complete(page).expect("a page").shown;
+            let allowed = ConsentDecision::Allow { shown };
+            let location = complete(answer_consent(
+                &scenario.app,
+                "acme",
+                request,
+                &browser_secret,
+                Some(&ticket),
+                allowed,
+            ));
+            let location = location.expect("an allowed client");
+            location.read_parameter("code").expect("a code").to_owned()
+        };
+        let exchange = |made: &Value, code: &str, verifier| {
+            let (client_id, secret) = (text(made, "client_id"), text(made, "client_secret"));
+            let exchange = TokenRequest {
+                grant_type: Some("authorization_code"),
+                client_id: Some(&client_id),
+                client_secret: Some(PresentedSecret::Basic(Secret::new(secret.into_bytes()))),
+                code: Some(code),
+                redirect_uri: Some(CALLBACK),
+                code_verifier: verifier,
+                ..TokenRequest::default()
+            };
+            complete(grant_token(&scenario.app, "acme", exchange))
+                .map(|_| ())
+                .map_err(|failure| failure.error)
+        };
+        let confidential = json!({ "redirect_uris": [CALLBACK] });
+
+        let let_off = register(&scenario, &confidential).expect("a confidential client");
+        let code = ask_code(&text(&let_off, "client_id"), None);
+        assert_eq!(exchange(&let_off, &code, None), Ok(()), "let off");
+
+        let always = RealmSettings {
+            registration: RegistrationPolicy::Open,
+            registrable_response_types: vec![ResponseType::Code],
+            registered_clients_pkce: RegisteredClientsPkce::Always,
+            ..RealmSettings::default()
+        };
+        complete(change_realm_settings(
+            &scenario.app,
+            &operator,
+            want(always),
+        ))
+        .expect("settings");
+        let bound = register(&scenario, &confidential).expect("a confidential client");
+        let challenge = URL_SAFE_NO_PAD.encode(scenario.app.digester.sha256(VERIFIER.as_bytes()));
+        let code = ask_code(&text(&bound, "client_id"), Some(&challenge));
+        let unverified = exchange(&bound, &code, None);
+        assert_eq!(unverified, Err(OAuthError::InvalidRequest), "bound");
+        let verified = exchange(&bound, &code, Some(VERIFIER));
+        assert_eq!(verified, Ok(()), "the code left to the request that has it");
     }
 }

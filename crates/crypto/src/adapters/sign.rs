@@ -49,6 +49,12 @@ const REGISTRATION_CHECKERS: usize = 1;
 /// make nor any client that registers.
 const PUBLISHED_CHECKERS: usize = 2;
 
+/// How many sets clients that registered themselves publish are checked at
+/// once, apart from all three: whoever registers may serve a new set at each
+/// read, and holds up none of those an administrator made. A set of ten RSA
+/// keys of 4096 bits keeps one core some 110 ms: nine sets a second at most.
+const SELF_REGISTERED_CHECKERS: usize = 1;
+
 /// The lengths of an RSA modulus read, in bits, the zeros in front aside. The
 /// JOSE layer counts its floor in bytes, and 2041 bits fill 256 of them.
 const RSA_MODULUS_BITS: RangeInclusive<usize> = 2048..=4096;
@@ -61,6 +67,7 @@ pub struct JoseSigner {
     makers: Arc<Semaphore>,
     registration_checkers: Arc<Semaphore>,
     published_checkers: Arc<Semaphore>,
+    self_registered_checkers: Arc<Semaphore>,
     /// The places of the sets of tokens signed at once, away from the threads
     /// that serve requests: an RSA signature keeps a core a millisecond or
     /// more. And those of each tenant it signed for, as many as its share.
@@ -95,6 +102,7 @@ impl JoseSigner {
             makers: Arc::new(Semaphore::new(KEY_MAKERS)),
             registration_checkers: Arc::new(Semaphore::new(REGISTRATION_CHECKERS)),
             published_checkers: Arc::new(Semaphore::new(PUBLISHED_CHECKERS)),
+            self_registered_checkers: Arc::new(Semaphore::new(SELF_REGISTERED_CHECKERS)),
             signers: Arc::new(Semaphore::new(places.node)),
             tenants: Mutex::default(),
             share: places.tenant,
@@ -574,6 +582,7 @@ impl Signer for JoseSigner {
             KeyCheckLane::KeyMakers => self.take_maker()?,
             KeyCheckLane::Registration => take_place(&self.registration_checkers)?,
             KeyCheckLane::Published => take_place(&self.published_checkers)?,
+            KeyCheckLane::SelfRegistered => take_place(&self.self_registered_checkers)?,
         };
         spawn_blocking(move || {
             let _held = (guard, place);
@@ -621,7 +630,9 @@ mod tests {
 
     use tokio::sync::Semaphore;
 
-    use super::{JoseSigner, KEY_MAKERS, PUBLISHED_CHECKERS, REGISTRATION_CHECKERS};
+    use super::{
+        JoseSigner, KEY_MAKERS, PUBLISHED_CHECKERS, REGISTRATION_CHECKERS, SELF_REGISTERED_CHECKERS,
+    };
     use crate::adapters::{SharedProvider, open_provider};
     use crate::provider::{
         AeadProvider, CbcProvider, CryptoProvider, DigestProvider, HashAlg, HmacProvider,
@@ -1563,6 +1574,72 @@ mod tests {
         }
         drop(at_work);
         assert_eq!(check(KeyCheckLane::Published).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn keys_of_clients_that_registered_themselves_are_checked_on_a_lane_that_holds_up_no_other()
+     {
+        let signer = open_signer();
+        let key = signer
+            .generate_key(ES256, Box::new(()))
+            .await
+            .expect("a key");
+        let check = |lane| {
+            signer.check_client_keys(vec![(ES256, key.public_jwk.clone())], lane, Box::new(()))
+        };
+        let count = |checkers: usize| u32::try_from(checkers).expect("a count");
+        let others = (
+            Arc::clone(&signer.makers)
+                .try_acquire_many_owned(count(KEY_MAKERS))
+                .expect("every maker"),
+            Arc::clone(&signer.registration_checkers)
+                .try_acquire_many_owned(count(REGISTRATION_CHECKERS))
+                .expect("every registration"),
+            Arc::clone(&signer.published_checkers)
+                .try_acquire_many_owned(count(PUBLISHED_CHECKERS))
+                .expect("every published set"),
+        );
+        assert_eq!(check(KeyCheckLane::SelfRegistered).await, Ok(true));
+        let at_work = Arc::clone(&signer.self_registered_checkers)
+            .try_acquire_many_owned(count(SELF_REGISTERED_CHECKERS))
+            .expect("every place of the lane");
+        drop(others);
+        assert_eq!(
+            check(KeyCheckLane::SelfRegistered).await,
+            Err(KeyMakingFailure::Busy)
+        );
+        for lane in [
+            KeyCheckLane::KeyMakers,
+            KeyCheckLane::Registration,
+            KeyCheckLane::Published,
+        ] {
+            assert_eq!(check(lane).await, Ok(true), "{lane:?}");
+        }
+        drop(at_work);
+        assert_eq!(check(KeyCheckLane::SelfRegistered).await, Ok(true));
+    }
+
+    /// What a set of ten RSA keys of 4096 bits costs to check, ten times:
+    /// `cargo test -p crypto --release -- --ignored --nocapture <its name>`.
+    #[tokio::test]
+    #[ignore = "a measure, run by hand in release"]
+    async fn a_set_of_ten_rsa_keys_of_4096_bits_is_checked_in_a_time_this_prints() {
+        let signer = open_signer();
+        let set: Vec<_> = (0..10)
+            .map(|_| {
+                let modulus = multiply(&draw_prime(2048), &draw_prime(2048));
+                let key = write_rsa_key(&modulus.to_vec(), &[1, 0, 1]);
+                (SignatureAlgorithm::Rs256, key)
+            })
+            .collect();
+        for run in 1..=10 {
+            let started = Instant::now();
+            let checked = signer
+                .check_client_keys(set.clone(), KeyCheckLane::SelfRegistered, Box::new(()))
+                .await;
+            assert_eq!(checked, Ok(true));
+            println!("run {run}: {:?}", started.elapsed());
+        }
     }
 
     #[tokio::test]

@@ -6,8 +6,10 @@
 //! once, or refuses the read: a read waits behind no other. The reader of
 //! what tokens need takes 32 and 16 of them; the reader of what a
 //! registration names, which an unknown caller may set off, has an egress of
-//! its own and takes 4 and 1. Names are asked two at a time by a realm and
-//! eight by a tenant, past their reads or not.
+//! its own and takes 4 and 1; the reader of what tokens of a client that
+//! registered itself need, which an unknown caller names too, has an egress
+//! of its own and takes 8 and 4. Names are asked two at a time by a realm
+//! and eight by a tenant, of each egress, past their reads or not.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,7 +17,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use saffui_core::ports::delivery::CallFailure;
-use saffui_core::ports::documents::{ApartWork, ClientDocuments, DocumentFailure, DocumentRequest};
+use saffui_core::ports::documents::{
+    ApartWork, ClientDocuments, DocumentFailure, DocumentRequest, RegistrationDocuments,
+    SelfRegisteredDocuments,
+};
 use saffui_core::tenancy::TenantId;
 use ureq::Error;
 use ureq::http::header::{CONNECTION, CONTENT_TYPE};
@@ -36,6 +41,10 @@ const MOST_READS_OF_A_TENANT: usize = 16;
 const MOST_REGISTRATION_READS: usize = 4;
 const MOST_REGISTRATION_READS_OF_A_TENANT: usize = 1;
 
+/// The same, for the documents of clients that registered themselves.
+const MOST_SELF_REGISTERED_READS: usize = 8;
+const MOST_SELF_REGISTERED_READS_OF_A_TENANT: usize = 4;
+
 /// The most names of one tenant unanswered at once.
 const MOST_LOOKUPS_OF_A_TENANT: usize = 8;
 
@@ -55,12 +64,21 @@ impl HttpsDocumentReader {
 
     /// A reader of the documents registrations name, that goes out by
     /// `egress`, which it shares with nothing else.
-    #[must_use]
-    pub fn for_registrations(egress: Egress) -> Self {
+    fn for_registrations(egress: Egress) -> Self {
         Self::with_places(
             egress,
             MOST_REGISTRATION_READS,
             MOST_REGISTRATION_READS_OF_A_TENANT,
+        )
+    }
+
+    /// A reader of the documents of clients that registered themselves,
+    /// that goes out by `egress`, which it shares with nothing else.
+    fn for_self_registered(egress: Egress) -> Self {
+        Self::with_places(
+            egress,
+            MOST_SELF_REGISTERED_READS,
+            MOST_SELF_REGISTERED_READS_OF_A_TENANT,
         )
     }
 
@@ -75,6 +93,45 @@ impl HttpsDocumentReader {
             patience: READ_PATIENCE,
         }
     }
+}
+
+/// The three readers of a node, each of the type its use takes: none can be
+/// wired in the place of another.
+pub struct DocumentReaders {
+    pub tokens: Arc<dyn ClientDocuments>,
+    pub registrations: RegistrationDocuments,
+    pub self_registered: SelfRegisteredDocuments,
+}
+
+/// Makes the three readers of a node, each with an egress `make_egress`
+/// makes for it alone and places of its own: what registrations, and clients
+/// that registered themselves, make the node read never holds a name nor a
+/// place a token of a client an administrator made needs.
+///
+/// # Errors
+///
+/// The first error `make_egress` returns.
+pub fn wire_document_readers<E>(
+    make_egress: impl FnMut() -> Result<Egress, E>,
+) -> Result<DocumentReaders, E> {
+    let [tokens, registrations, self_registered] = make_document_readers(make_egress)?;
+    Ok(DocumentReaders {
+        tokens: Arc::new(tokens),
+        registrations: RegistrationDocuments::new(registrations),
+        self_registered: SelfRegisteredDocuments::new(self_registered),
+    })
+}
+
+/// The readers of tokens, of registrations and of clients that registered
+/// themselves, in that order, before each takes the type of its use.
+fn make_document_readers<E>(
+    mut make_egress: impl FnMut() -> Result<Egress, E>,
+) -> Result<[HttpsDocumentReader; 3], E> {
+    Ok([
+        HttpsDocumentReader::new(make_egress()?),
+        HttpsDocumentReader::for_registrations(make_egress()?),
+        HttpsDocumentReader::for_self_registered(make_egress()?),
+    ])
 }
 
 /// The reads in flight, of the node and of each tenant, and how many each
@@ -213,8 +270,10 @@ impl ClientDocuments for RefusingDocuments {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::pin::Pin;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, mpsc};
+    use std::task::{Context, Waker};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -232,7 +291,9 @@ mod tests {
 
     use super::{
         HttpsDocumentReader, MOST_READS, MOST_READS_OF_A_TENANT, MOST_REGISTRATION_READS,
-        MOST_REGISTRATION_READS_OF_A_TENANT, Places,
+        MOST_REGISTRATION_READS_OF_A_TENANT, MOST_SELF_REGISTERED_READS,
+        MOST_SELF_REGISTERED_READS_OF_A_TENANT, Places, make_document_readers,
+        wire_document_readers,
     };
     use crate::egress::{Egress, EgressTransports};
     use crate::testing::{Veil, VeiledEnd, start_receiver};
@@ -242,29 +303,43 @@ mod tests {
     /// A request of a client of a realm of its own, which registered itself
     /// or not.
     fn ask(url: &str, kind: DocumentKind, self_registered: bool) -> DocumentRequest {
+        ask_in_one_realm(&[(url, self_registered)], kind).remove(0)
+    }
+
+    /// Requests of clients of one realm, each of whom registered itself or not.
+    fn ask_in_one_realm(asked: &[(&str, bool)], kind: DocumentKind) -> Vec<DocumentRequest> {
         let (app, _) = MemoryStorage::wire();
         let scope = complete(create_realm(&app, "acme"));
         complete(create_service_client(&app, scope, "service", &[]));
         let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
         let read = complete(work.read_client("service")).expect("a read");
-        let client = Client {
-            self_registered,
-            ..read.expect("the service")
+        let service = read.expect("the service");
+        let ask = |(url, self_registered): &(&str, bool)| {
+            let client = Client {
+                self_registered: *self_registered,
+                ..service.clone()
+            };
+            DocumentRequest::for_client(&client, scope, url, kind)
         };
-        DocumentRequest::for_client(&client, scope, url, kind)
+        asked.iter().map(ask).collect()
     }
 
-    /// A reader whose names all lead to `address`, opened to the loopback.
-    fn read_from(address: SocketAddr, patience: Duration) -> HttpsDocumentReader {
+    /// An egress whose names are answered by `lookup`, opened to the loopback.
+    fn go_out_by(
+        lookup: impl Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    ) -> Egress {
         let transports = EgressTransports {
             public: Arc::new(Veil::default()),
             opened: Arc::new(Veil::default()),
         };
-        let lookup = move |_: &str, _| Ok(vec![address]);
-        let egress = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
+        Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address)
+    }
+
+    /// A reader whose names all lead to `address`, opened to the loopback.
+    fn read_from(address: SocketAddr, patience: Duration) -> HttpsDocumentReader {
         HttpsDocumentReader {
             patience,
-            ..HttpsDocumentReader::new(egress)
+            ..HttpsDocumentReader::new(go_out_by(move |_, _| Ok(vec![address])))
         }
     }
 
@@ -443,6 +518,57 @@ mod tests {
         assert_eq!(connected.load(Ordering::SeqCst), 0);
     }
 
+    /// A name a client that registered itself publishes and nobody answers
+    /// holds names of its own reader alone: a client an administrator made,
+    /// of its realm, is read meanwhile by the other.
+    #[tokio::test]
+    async fn a_name_left_unanswered_by_a_client_that_registered_itself_holds_no_name_of_another_client()
+     {
+        let (address, _) = start_receiver(|mut end: VeiledEnd| {
+            end.hear_request();
+            let _ = end.say(&answer(
+                "200 OK\r\nContent-Type: application/jwk-set+json\r\nContent-Length: 2",
+                b"{}",
+            ));
+        });
+        let lookup = move |name: &str, _| {
+            if name.starts_with("silent.") {
+                thread::sleep(Duration::from_secs(20));
+            }
+            Ok(vec![address])
+        };
+        let patient = |reader: HttpsDocumentReader| HttpsDocumentReader {
+            patience: Duration::from_millis(300),
+            ..reader
+        };
+        let apart = patient(HttpsDocumentReader::for_self_registered(go_out_by(lookup)));
+        let administered = patient(HttpsDocumentReader::new(go_out_by(lookup)));
+        let silent = "https://silent.saffui.github.io/jwks";
+        let mut asked = ask_in_one_realm(
+            &[(silent, true), (silent, true), (silent, true), (URL, false)],
+            DocumentKind::KeySet,
+        );
+        let served = asked.pop().expect("a client an administrator made");
+
+        for gives_up in asked.drain(..2) {
+            let read = apart.read_document(gives_up).await;
+            assert_eq!(read, Err(DocumentFailure::Call(CallFailure::TimedOut)));
+        }
+        let crowded = apart.read_document(asked.remove(0)).await;
+
+        assert_eq!(
+            crowded,
+            Err(DocumentFailure::Call(CallFailure::Crowded)),
+            "its realm waits for two names"
+        );
+        assert_eq!(administered.read_document(served).await, Ok(b"{}".to_vec()));
+        let asked_again = ask(URL, DocumentKind::KeySet, false);
+        assert_eq!(
+            administered.read_document(asked_again).await,
+            Ok(b"{}".to_vec())
+        );
+    }
+
     fn place_reads(most: usize, most_of_a_tenant: usize) -> Arc<Places> {
         Arc::new(Places {
             held: Mutex::default(),
@@ -486,5 +612,88 @@ mod tests {
         let first = places.take(tenant(1)).expect("a place");
         assert!(places.take(tenant(1)).is_none(), "its share is full");
         drop(first);
+    }
+
+    #[test]
+    fn a_node_reads_eight_documents_of_clients_that_registered_themselves_and_a_tenant_four() {
+        let tenant = |number| TenantId::from_uuid(Uuid::from_u128(number));
+        let apart = HttpsDocumentReader::for_self_registered(go_out_by(|_, _| Ok(Vec::new())));
+        let mut held: Vec<_> = (0..MOST_SELF_REGISTERED_READS_OF_A_TENANT)
+            .map(|_| apart.places.take(tenant(1)).expect("a place"))
+            .collect();
+        assert!(apart.places.take(tenant(1)).is_none(), "its share is full");
+        held.push(apart.places.take(tenant(2)).expect("another tenant"));
+        held.remove(0);
+        held.push(apart.places.take(tenant(1)).expect("a place given back"));
+        held.extend((3..=5).map(|number| apart.places.take(tenant(number)).expect("a place")));
+        assert_eq!(held.len(), MOST_SELF_REGISTERED_READS);
+        assert!(apart.places.take(tenant(6)).is_none(), "the node is full");
+    }
+
+    /// A read in flight, as a reader of a node starts it.
+    type Reading<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, DocumentFailure>> + 'a>>;
+
+    /// What comes of a read of a tenant at `url` while `held` others of it
+    /// are under way: each is polled once, which takes its place.
+    async fn read_past<'a>(
+        held: usize,
+        url: &str,
+        read: impl Fn(DocumentRequest) -> Reading<'a>,
+    ) -> Result<Vec<u8>, DocumentFailure> {
+        let mut asked = ask_in_one_realm(&vec![(url, false); held + 1], DocumentKind::KeySet);
+        let last = asked.pop().expect("one more");
+        // Kept to the end: a read dropped gives its place back.
+        let _under_way: Vec<Reading<'a>> = asked
+            .into_iter()
+            .map(|request| {
+                let mut reading = read(request);
+                let polled = reading
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()));
+                assert!(polled.is_pending(), "a read under way");
+                reading
+            })
+            .collect();
+        read(last).await
+    }
+
+    #[tokio::test]
+    async fn a_node_is_wired_three_readers_each_with_places_of_its_own() {
+        let (address, _) = start_receiver(|mut end: VeiledEnd| end.wait_for_the_end());
+        let mut made = 0;
+        let readers = wire_document_readers(|| {
+            made += 1;
+            Ok::<_, ()>(go_out_by(|_, _| Ok(Vec::new())))
+        })
+        .expect("three readers");
+        let url = format!("https://{address}/jwks");
+
+        assert_eq!(made, 3, "an egress each");
+        let tokens = read_past(16, &url, |asked| readers.tokens.read_document(asked)).await;
+        assert_eq!(tokens, Err(DocumentFailure::Busy), "sixteen of a tenant");
+        let registrations = read_past(1, &url, |asked| {
+            Box::pin(readers.registrations.read_document(asked))
+        })
+        .await;
+        assert_eq!(registrations, Err(DocumentFailure::Busy), "one of a tenant");
+        let apart = read_past(4, &url, |asked| {
+            readers.self_registered.read_document(asked)
+        })
+        .await;
+        assert_eq!(apart, Err(DocumentFailure::Busy), "four of a tenant");
+    }
+
+    #[test]
+    fn each_reader_of_a_node_is_made_with_the_places_of_its_use() {
+        let readers = make_document_readers(|| Ok::<_, ()>(go_out_by(|_, _| Ok(Vec::new()))));
+        let places = readers
+            .expect("three readers")
+            .map(|reader| (reader.places.most, reader.places.most_of_a_tenant));
+
+        assert_eq!(
+            places,
+            [(32, 16), (4, 1), (8, 4)],
+            "tokens, registrations, then clients that registered themselves"
+        );
     }
 }

@@ -5,6 +5,7 @@ pub(crate) mod egress;
 pub(crate) mod hashing;
 pub(crate) mod mail;
 pub(crate) mod origin;
+pub(crate) mod parity;
 pub(crate) mod proxy;
 pub(crate) mod ranges;
 pub(crate) mod serving;

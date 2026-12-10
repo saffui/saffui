@@ -51,7 +51,9 @@ const WRITE_CLIENT_METADATA: &str = "
         post_logout_redirect_uris = $7, id_token_signed_response_alg = $8,
         auth_signing_alg = $9, jwks = $10, frontchannel_logout_uri = $11,
         backchannel_logout_uri = $12,
-        backchannel_host_changed_at = COALESCE($13, backchannel_host_changed_at)
+        backchannel_host_changed_at = COALESCE($13, backchannel_host_changed_at),
+        jwks_uri = $14, request_uris = $15, request_object_signing_alg = $16,
+        initiate_login_uri = $17, require_pkce = $18
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND self_registered
       AND EXISTS (
           SELECT 1 FROM client_registrations AS registration
@@ -87,6 +89,7 @@ const CLIENT: &[Column] = &[
     clients::REQUEST_URIS,
     clients::SUBJECT_SECTOR,
     clients::SECTOR_IDENTIFIER_URI,
+    clients::INITIATE_LOGIN_URI,
 ];
 
 /// Constant SQL: the columns of [`CLIENT`], in its order, and the row stays
@@ -97,7 +100,8 @@ const READ_CLIENT_FOR_UPDATE: &str = "
         post_logout_redirect_uris, requires_consent, id_token_signed_response_alg, auth_method,
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
-        backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri
+        backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri,
+        initiate_login_uri
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR NO KEY UPDATE";
@@ -111,7 +115,8 @@ const READ_CLIENT_FOR_SHARE: &str = "
         post_logout_redirect_uris, requires_consent, id_token_signed_response_alg, auth_method,
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
-        backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri
+        backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri,
+        initiate_login_uri
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR SHARE";
@@ -151,6 +156,7 @@ const CLIENT_WITH_PROOF: &[Column] = &[
     clients::REQUEST_URIS,
     clients::SUBJECT_SECTOR,
     clients::SECTOR_IDENTIFIER_URI,
+    clients::INITIATE_LOGIN_URI,
     clients::SECRET_DIGEST,
     clients::SEALED_SECRET,
     clients::JWKS,
@@ -185,6 +191,7 @@ fn read_client_row(row: &Row) -> Result<Client, StorageError> {
         backchannel_logout_uri: row.get(21),
         jwks_uri: row.get(22),
         request_uris: row.get(23),
+        initiate_login_uri: row.get(26),
         subject_type: read_subject_type(row.get(24))?,
         sector_identifier_uri: row.get(25),
         requires_consent: row.get(11),
@@ -300,6 +307,7 @@ impl ClientStore for PgUnitOfWork {
                 ),
                 col(clients::JWKS_URI, &client.jwks_uri),
                 col(clients::REQUEST_URIS, &client.request_uris),
+                col(clients::INITIATE_LOGIN_URI, &client.initiate_login_uri),
                 col(clients::SUBJECT_SECTOR, &subject_sector),
                 col(
                     clients::SECTOR_IDENTIFIER_URI,
@@ -481,6 +489,9 @@ impl ClientStore for PgUnitOfWork {
             .id_token_signed_response_alg
             .map(SignatureAlgorithm::name);
         let auth_signing_alg = client.auth_signing_alg.map(AssertionAlgorithm::name);
+        let request_object_signing_alg = client
+            .request_object_signing_alg
+            .map(AssertionAlgorithm::name);
         let written = self
             .execute_raw(
                 WRITE_CLIENT_METADATA,
@@ -498,6 +509,11 @@ impl ClientStore for PgUnitOfWork {
                     &client.frontchannel_logout_uri,
                     &client.backchannel_logout_uri,
                     &moved_at,
+                    &client.jwks_uri,
+                    &client.request_uris,
+                    &request_object_signing_alg,
+                    &client.initiate_login_uri,
+                    &client.require_pkce,
                 ],
             )
             .await?;

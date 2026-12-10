@@ -672,6 +672,7 @@ pub async fn check_clients_contract(app: &App) {
         backchannel_logout_uri: None,
         jwks_uri: None,
         request_uris: Vec::new(),
+        initiate_login_uri: None,
         requires_consent: false,
         scopes: vec!["invoices:read".to_owned(), "invoices:write".to_owned()],
         capabilities: vec![
@@ -766,8 +767,8 @@ pub async fn check_clients_contract(app: &App) {
     work.commit().await.expect("a commit");
 
     // A confidential application may be let off binding its codes to a
-    // verifier, and is read back so. One that proves nothing, or that
-    // registered itself, never is.
+    // verifier, and is read back so, whoever made it. One that proves
+    // nothing never is.
     let let_off = Client {
         id: mint_id(app).expect("an identifier"),
         client_id: "portal".to_owned(),
@@ -776,39 +777,34 @@ pub async fn check_clients_contract(app: &App) {
         require_pkce: false,
         ..application.clone()
     };
-    for (refused, kept) in [
-        (
-            Client {
-                auth_method: ClientAuthMethod::None,
-                ..let_off.clone()
-            },
-            nothing(),
-        ),
-        (
-            Client {
-                self_registered: true,
-                ..let_off.clone()
-            },
-            digested(),
-        ),
-    ] {
-        let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
-        assert_eq!(
-            work.insert_client(&refused, &kept).await,
-            Err(StorageError::Failed),
-            "{refused:?}"
-        );
-    }
     let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
-    work.insert_client(&let_off, &digested())
-        .await
-        .expect("a confidential application let off");
+    let public = Client {
+        auth_method: ClientAuthMethod::None,
+        ..let_off.clone()
+    };
     assert_eq!(
-        work.read_client("portal").await,
-        Ok(Some(let_off)),
-        "a confidential application let off is read back as written"
+        work.insert_client(&public, &nothing()).await,
+        Err(StorageError::Failed),
+        "{public:?}"
     );
     drop(work);
+    for let_off in [
+        let_off.clone(),
+        Client {
+            self_registered: true,
+            ..let_off.clone()
+        },
+    ] {
+        let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
+        work.insert_client(&let_off, &digested())
+            .await
+            .expect("a confidential application let off");
+        assert_eq!(
+            work.read_client("portal").await,
+            Ok(Some(let_off)),
+            "a confidential application let off is read back as written"
+        );
+    }
 
     // A list runs by identifier, either way, cut by its window, and its
     // count is the size of the realm, not of the page.
@@ -1111,6 +1107,10 @@ pub async fn check_clients_contract(app: &App) {
         ..changes
     };
     let large = serde_json::json!({ "keys": [{ "kty": "RSA", "n": "x".repeat(40 * 1024) }] });
+    let starting = |uri: &str| Client {
+        initiate_login_uri: Some(uri.to_owned()),
+        ..application.clone()
+    };
     for (refused, kept, why) in [
         (
             client.clone(),
@@ -1201,15 +1201,6 @@ pub async fn check_clients_contract(app: &App) {
             "requests required and read in no algorithm",
         ),
         (
-            Client {
-                self_registered: true,
-                require_signed_request_object: false,
-                ..keyed.clone()
-            },
-            proof(None, None, Some(keys.clone())),
-            "requests signed by a client that registered itself",
-        ),
-        (
             keyed.clone(),
             proof(None, None, Some(serde_json::json!([keys.clone()]))),
             "keys that are no object",
@@ -1265,6 +1256,35 @@ pub async fn check_clients_contract(app: &App) {
             nothing(),
             "addresses of requests read in no algorithm",
         ),
+        (
+            starting("http://app.example.org/start"),
+            nothing(),
+            "a sign-in started over http",
+        ),
+        (
+            starting("https://app.example.org/start#top"),
+            nothing(),
+            "a sign-in started at a fragment",
+        ),
+        (
+            starting("https://app.example.org/a b"),
+            nothing(),
+            "a sign-in started at a space",
+        ),
+        (starting("https://"), nothing(), "a sign-in started nowhere"),
+        (
+            starting(&format!("https://app.example.org/{}", "s".repeat(1_977))),
+            nothing(),
+            "a sign-in started past its bound",
+        ),
+        (
+            Client {
+                initiate_login_uri: Some("https://app.example.org/start".to_owned()),
+                ..client.clone()
+            },
+            digested(),
+            "a sign-in started at a client that signs nobody in",
+        ),
     ] {
         let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
         assert_eq!(
@@ -1272,6 +1292,42 @@ pub async fn check_clients_contract(app: &App) {
             Err(StorageError::Failed),
             "{why}"
         );
+    }
+    // The table holds the form of what a client that registered itself
+    // publishes, and of where a sign-in starts: the rest was judged before.
+    for (fits, kept, why) in [
+        (
+            Client {
+                self_registered: true,
+                require_signed_request_object: false,
+                ..keyed.clone()
+            },
+            proof(None, None, Some(keys.clone())),
+            "requests signed by a client that registered itself",
+        ),
+        (
+            Client {
+                self_registered: true,
+                ..publishing.clone()
+            },
+            nothing(),
+            "keys and requests a client that registered itself publishes",
+        ),
+        (
+            starting("https://user:pass@app.example.org/start"),
+            nothing(),
+            "a sign-in started at an address that names a user",
+        ),
+        (
+            starting(&format!("https://app.example.org/{}", "s".repeat(1_976))),
+            nothing(),
+            "a sign-in started at its bound",
+        ),
+    ] {
+        let fits = misfit(fits);
+        let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
+        assert_eq!(work.insert_client(&fits, &kept).await, Ok(()), "{why}");
+        assert_eq!(work.read_client("misfit").await, Ok(Some(fits)), "{why}");
     }
 
     // An assertion is first once for its client, across units of work. One
@@ -2707,6 +2763,7 @@ pub async fn check_served_clients_contract(app: &App) {
             jwks: None,
             jwks_uri: None,
             request_uris: &[],
+            initiate_login_uri: None,
             auth_signing_alg: None,
             request_object_signing_alg: None,
             require_signed_request_object: false,
@@ -5470,7 +5527,7 @@ pub async fn check_registration_contract(app: &App) {
     use crate::clients::registration::InitialAccessToken;
     use crate::clients::store::ListDirection::{Ascending, Descending};
     use crate::clients::store::{InitialTokenOrder, ListWindow, RegistrationCounts};
-    use crate::clients::{Client, ClientAuthMethod, ClientStanding, KeptProof};
+    use crate::clients::{AssertionAlgorithm, Client, ClientAuthMethod, ClientStanding, KeptProof};
     use crate::ports::crypto::SignatureAlgorithm;
     use crate::testkit::fixtures::{Application, create_realm, register_application};
 
@@ -5809,6 +5866,7 @@ pub async fn check_registration_contract(app: &App) {
         frontchannel_logout_uri: Some("https://app.example.org/signed-out".to_owned()),
         backchannel_logout_uri: Some("https://rp.saffui.github.io/moved".to_owned()),
         id_token_signed_response_alg: Some(SignatureAlgorithm::Rs256),
+        initiate_login_uri: Some("https://app.example.org/start".to_owned()),
         enabled: false,
         requires_consent: false,
         ..registered.clone()
@@ -5845,14 +5903,24 @@ pub async fn check_registration_contract(app: &App) {
     );
     assert_eq!(work.read_client("portal").await, Ok(Some(kept.clone())));
     work.commit().await.expect("a commit");
-    let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    assert!(
-        work.write_client_metadata(&registered, Some(&json!({ "keys": [] })), None)
-            .await
-            .is_err(),
-        "a public client holds no keys"
-    );
-    drop(work);
+    let unbound = Client {
+        require_pkce: false,
+        ..registered.clone()
+    };
+    for (written, keys, why) in [
+        (
+            &registered,
+            Some(json!({ "keys": [] })),
+            "a public client holds no keys",
+        ),
+        (&unbound, None, "nor is let off its verifier"),
+    ] {
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let written = work
+            .write_client_metadata(written, keys.as_ref(), None)
+            .await;
+        assert!(written.is_err(), "{why}");
+    }
 
     // Ended with the token kept, once: the registration stays, without a
     // token, still counted, and its client is written no more.
@@ -5966,6 +6034,56 @@ pub async fn check_registration_contract(app: &App) {
             .await,
         Ok(false)
     );
+    drop(work);
+
+    // A client of a key rewrites where it publishes and whether its codes
+    // are bound, then leaves them out: each is read back as written.
+    let publishing = Client {
+        id: mint_id(app).expect("an identifier"),
+        client_id: "publishing".to_owned(),
+        auth_method: ClientAuthMethod::PrivateKeyJwt,
+        auth_signing_alg: AssertionAlgorithm::parse("RS256"),
+        jwks_uri: Some("https://keys.saffui.github.io/jwks".to_owned()),
+        request_uris: vec!["https://requests.saffui.github.io/r".to_owned()],
+        request_object_signing_alg: AssertionAlgorithm::parse("RS256"),
+        require_pkce: false,
+        ..registered.clone()
+    };
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.insert_client(&publishing, &nothing())
+        .await
+        .expect("a client of a key");
+    work.insert_client_registration("publishing", &[13; 32], now)
+        .await
+        .expect("a registration");
+    work.commit().await.expect("a commit");
+    let moved = Client {
+        jwks_uri: Some("https://keys.saffui.github.io/moved".to_owned()),
+        request_uris: vec!["https://requests.saffui.github.io/moved".to_owned()],
+        request_object_signing_alg: AssertionAlgorithm::parse("PS256"),
+        require_pkce: true,
+        ..publishing.clone()
+    };
+    let left_out = Client {
+        jwks_uri: None,
+        request_uris: Vec::new(),
+        request_object_signing_alg: None,
+        require_pkce: false,
+        ..publishing.clone()
+    };
+    let keys = json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": "AA" }] });
+    for (written, keys) in [(&moved, None), (&left_out, Some(&keys))] {
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        assert_eq!(
+            work.write_client_metadata(written, keys, None).await,
+            Ok(true)
+        );
+        assert_eq!(
+            work.read_client("publishing").await,
+            Ok(Some(written.clone()))
+        );
+        work.commit().await.expect("a commit");
+    }
 }
 
 /// Plays the contract of the end of every grant a client holds: the offline

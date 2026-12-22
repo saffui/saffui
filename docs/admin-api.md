@@ -267,7 +267,13 @@ In this order, before it believes anything of the body:
 
 An answer is waited for 15 seconds, from the resolution of the name to the
 end of the head. Its body is not read, and a head past 16 KiB or 64 headers
-is no answer.
+is no answer. A node asks the names of the webhooks of a realm two at a
+time, and those of a tenant eight at a time, each from the moment it is
+asked until it is answered, past its call or not: the others of that realm
+or tenant wait for the next round, and count no failure. A node asks sixteen
+names at once at most for all its webhooks: those of two tenants that are
+never answered can take them all, and meanwhile the webhooks of every other
+tenant wait, and count no failure.
 
 - 200 to 299: the event is taken, and the next is sent.
 - 410: the webhook is stopped, and its `disabled_because` says `gone`.
@@ -634,15 +640,18 @@ whoever its client; the fourth takes those of clients an administrator made
 alone: of the clients it heard answer within a second first, then of those
 it never heard, never of one it heard answer late. A client that registered
 itself never holds that sender. One an administrator made holds it for its
-call, and for as long as its name is not answered, until it is heard late; a
-node keeps the pace of a thousand clients, and calls one it forgot as one
-never heard. A call is given ten seconds in all, its resolution included, on
-places to resolve names of its own, one for that sender and three for the
-others. The names of the clients of a realm that registered themselves take
-two of those three places at most, from the moment they are asked until
-they are answered, past their call or not: while two are unanswered, the
-clients of that realm that registered themselves wait, and those an
-administrator made do not. No redirection is followed.
+call, until it is heard late; a node keeps the pace of a thousand clients,
+and calls one it forgot as one never heard. A call is given ten seconds in
+all, its resolution included, on places to resolve names of its own, on each
+lane: one for each sender of the lane, and the eight a tenant may hold; on
+the lane of the three senders, the clients that registered themselves have
+as many places of their own, apart from those of the other clients. On each
+of its lanes, and apart for those clients, a node asks the names of a tenant
+eight at a time, and those of a realm three at a time, two on the quick lane,
+each from the moment it is
+asked until it is answered: while as many are unanswered, the other tokens
+of that realm or tenant wait, of the same sort of client alone. No
+redirection is followed.
 
 What delays a token, in words:
 
@@ -654,14 +663,20 @@ What delays a token, in words:
 - among the clients that registered themselves in a realm open to
   registration, the most numerous delay the others: a node posts the token
   of one that answers once the many before it were tried;
-- names that are never answered: those of clients that registered
-  themselves hold two places of their realm at most, and delay the other
-  clients of that realm that registered themselves; those of clients an
-  administrator made, of any tenant, hold a place each for as long as the
-  resolver of the node does, and delay every client the three senders serve;
+- names that are never answered hold three places of their realm at most,
+  two on the quick lane, and eight of their tenant, on each of its lanes and
+  for each sort of client, for as long as the resolver of the node does, and
+  delay the other clients of that realm or tenant of the same sort;
+- the names of two tenants that are never answered can take every place a
+  lane has for one sort of client, and delay every other token of that sort:
+  eight and three on the lane of the three senders, for the clients an
+  administrator made as for those that registered themselves in realms open
+  to registration, and eight and one on the quick one;
+- while the places of the clients that registered themselves are all taken,
+  the third sender rests a few seconds at the first of their tokens it takes;
 - a claim reads past the tokens it does not take: under a backlog of
-  tokens that wait, of a realm whose names are asked already, each claim
-  costs the database more.
+  tokens that wait, of a realm or a tenant whose names are asked already,
+  each claim costs the database more.
 
 What comes of a call:
 

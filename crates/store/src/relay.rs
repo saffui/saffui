@@ -346,6 +346,7 @@ mod tests {
     /// found by its index, whatever the outbox held when it was last analyzed
     /// and whichever realms a claim passes over, the one that fills it too.
     #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "each statement, one after another")]
     async fn every_statement_of_the_relay_finds_its_rows_by_an_index_whatever_the_statistics() {
         for known in ["-2 hours", "1 hour", "5 minutes"] {
             let database = fill_outbox(known).await;
@@ -361,7 +362,7 @@ mod tests {
             for passed_over in [Vec::new(), full.clone(), [full, others].concat()] {
                 let mail: [&(dyn ToSql + Sync); 4] =
                     [&held_for, &token, &MAIL_CHANNEL, &passed_over];
-                let notices: [&(dyn ToSql + Sync); 10] = [
+                let notices: [&(dyn ToSql + Sync); 13] = [
                     &held_for,
                     &token,
                     &NOTICE_CHANNEL,
@@ -372,8 +373,11 @@ mod tests {
                     &WRAPPED_KEY_MAX_BYTES,
                     &none_of,
                     &crowded,
+                    &crowded,
+                    &crowded,
+                    &crowded,
                 ];
-                let mut named: [&(dyn ToSql + Sync); 10] = [
+                let mut named: [&(dyn ToSql + Sync); 13] = [
                     &held_for,
                     &token,
                     &NOTICE_CHANNEL,
@@ -383,6 +387,9 @@ mod tests {
                     &clients,
                     &WRAPPED_KEY_MAX_BYTES,
                     &among,
+                    &crowded,
+                    &crowded,
+                    &crowded,
                     &crowded,
                 ];
                 let mut not_named = named;

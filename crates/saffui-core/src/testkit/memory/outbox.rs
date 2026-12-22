@@ -268,7 +268,18 @@ impl NoticeRelay for MemoryStorage {
             NoticeChoice::AmongThese(clients) => is_admins(kept) && is_among(kept, clients),
             NoticeChoice::NoneOfThese(clients) => is_admins(kept) && !is_among(kept, clients),
         };
-        let waits = |kept: &KeptMessage| !is_admins(kept) && asked.crowded.contains(&kept.realm);
+        let waits = |kept: &KeptMessage| {
+            let crowded = asked.crowded;
+            let (realms, tenants) = if is_admins(kept) {
+                (&crowded.realms, &crowded.tenants)
+            } else {
+                (
+                    &crowded.self_registered_realms,
+                    &crowded.self_registered_tenants,
+                )
+            };
+            realms.contains(&kept.realm) || tenants.contains(&kept.tenant)
+        };
         let goes_first = |kept: &KeptMessage| match asked.choice {
             NoticeChoice::ByAge => true,
             NoticeChoice::AdminsFirst

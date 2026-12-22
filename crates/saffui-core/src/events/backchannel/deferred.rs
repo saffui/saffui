@@ -417,7 +417,7 @@ mod tests {
     use crate::events::backchannel::enqueue::enqueue_logout_notices;
     use crate::events::backchannel::{
         CatchUpRoom, DeferringRealm, LogoutNotice, NoticeChoice, NoticeClaim, NoticeClaimed,
-        NoticeRelay,
+        NoticeCrowds, NoticeRelay,
     };
     use crate::events::relay::{Claim, ClaimedMessage, ExpiredMessage, Settled, Settlement};
     use crate::events::{Channel, NoticeSource};
@@ -886,7 +886,7 @@ mod tests {
                 claim: &claim,
                 left: time::Duration::seconds(15),
                 choice: NoticeChoice::AdminsFirst,
-                crowded: &[],
+                crowded: &NoticeCrowds::default(),
             };
             let Ok(NoticeClaimed::Notice(notice)) = complete(storage.claim_notice(&asked)) else {
                 panic!("a notice to post");

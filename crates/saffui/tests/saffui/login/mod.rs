@@ -2176,18 +2176,31 @@ fn prompt_none_is_answered_at_once_and_an_offline_grant_outlives_the_sign_out() 
     let offline = granted["refresh_token"].as_str().expect("a refresh token");
 
     // Signed in, the person is shown nothing, unless the sign-in is too
-    // old; a level no other factor of theirs can reach asks nothing more.
+    // old or a level named essential is out of their reach.
     let with_cookie = |path: &str| {
         http::send_request(node.data, "GET", path, &[("Cookie", &session)], "").expect("an answer")
+    };
+    let essential = |level: &str| {
+        format!(
+            "{silent}&claims=%7B%22id_token%22%3A%7B%22acr%22%3A%7B%22essential%22%3Atrue\
+             %2C%22values%22%3A%5B%22{level}%22%5D%7D%7D%7D"
+        )
     };
     for (path, error) in [
         (silent.clone(), None),
         (format!("{silent}&max_age=0"), Some("login_required")),
         (format!("{silent}&acr_values=2"), None),
+        (essential("1"), None),
+        (essential("2"), Some("login_required")),
     ] {
         let answered = with_cookie(&path);
         assert_eq!(answered.status, 303, "{}", answered.body);
         assert_eq!(error_of(&answered).as_deref(), error, "{path}");
+        assert_eq!(
+            read_header(&answered, "location").and_then(|location| read_parameter(location, "iss")),
+            Some(ISSUER_IN_A_QUERY.to_owned()),
+            "{path}"
+        );
     }
 
     // The hint names the offline session, not this browser: the person is

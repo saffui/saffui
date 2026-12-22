@@ -42,7 +42,7 @@ use crate::error::Failure;
 use crate::ids::mint_id;
 use crate::oidc::discovery::name_issuer;
 use crate::ports::crypto::WrappedDataKey;
-use crate::ports::delivery::{CallFailure, WebhookCaller};
+use crate::ports::delivery::{CallFailure, CrowdKind, WebhookCaller};
 use crate::ports::random::Random;
 use crate::ports::storage::StorageError;
 use crate::secret::Secret;
@@ -289,8 +289,10 @@ pub enum Looked {
 pub enum Turn {
     /// No webhook waits that it may take.
     Nothing,
+    /// The sender goes on: it took a webhook, missed its claim, or gave back
+    /// one whose realm or tenant asks as many names as it may.
     Taken,
-    /// It gave back what it took: the node cannot send it now.
+    /// It gave back what it took, for what the node lacks: the sender rests.
     GaveBack,
 }
 
@@ -300,6 +302,8 @@ pub struct Tally {
     pub sent: u32,
     /// Attempts that were not taken.
     pub failed: u32,
+    /// Webhooks given back for what the node lacks, each said in a warning:
+    /// those of a crowd count in `crowded` alone.
     pub given_back: u32,
     /// Webhooks nothing more is sent to, each said in the journal.
     pub stopped: u32,
@@ -308,6 +312,9 @@ pub struct Tally {
     pub lost: u32,
     /// Claims that took nothing of a webhook found due.
     pub missed: u32,
+    /// Webhooks given back while their realm or tenant asks as many names as
+    /// it may: apart from `given_back`, and said in no warning of their own.
+    pub crowded: u32,
 }
 
 /// Where the node found each realm clean.
@@ -629,7 +636,7 @@ impl Courier {
         event: &EventBody,
     ) -> Result<(Verdict, std::time::Duration), Unwritable> {
         let digester = self.app.digester.as_ref();
-        let request = write_request(digester, target, event, self.app.now())?;
+        let request = write_request(digester, claimed.key, target, event, self.app.now())?;
         let started = Instant::now();
         let answered = self.caller.post_webhook(request).await;
         let took = started.elapsed();
@@ -711,6 +718,18 @@ impl Courier {
         reason: GivenBack,
     ) -> Result<(Turn, Option<DueWebhook>), Failure> {
         match reason {
+            // Its realm or its tenant asks as many names as it may: the other
+            // webhooks of that one would wait too, and nothing keeps the sender
+            // from the next.
+            GivenBack::Uncalled(CallFailure::Crowded(crowd)) => {
+                match crowd {
+                    CrowdKind::Realm => self.lock_waiting().turns.pass_over(claimed.key),
+                    CrowdKind::Tenant => self.lock_waiting().turns.pass_over_tenant(claimed.key),
+                }
+                self.count(|tally| tally.crowded += 1);
+                self.settle(claimed, Settlement::Returned).await?;
+                return Ok((Turn::Taken, None));
+            }
             GivenBack::Uncalled(_) => {}
             GivenBack::Sealed | GivenBack::KeyUnread(_) | GivenBack::Unsigned(_) => {
                 self.lock_waiting().turns.pass_over(claimed.key);
@@ -809,12 +828,15 @@ mod tests {
     };
     use crate::ids::mint_id;
     use crate::ports::crypto::{CryptoFailure, Digester, WrappedDataKey};
-    use crate::ports::delivery::{CallFailure, WebhookAnswer, WebhookCaller, WebhookRequest};
+    use crate::ports::delivery::{
+        CallFailure, CrowdKind, WebhookAnswer, WebhookCaller, WebhookRequest,
+    };
     use crate::ports::random::{Random, RandomUnavailable};
     use crate::ports::storage::{StorageError, StorageUnavailable};
     use crate::secret::Secret;
     use crate::tenancy::RealmScope;
     use crate::testkit::clock::FixedClock;
+    use crate::testkit::contract::notices::create_realm_beside;
     use crate::testkit::delivery::{CALL_BUDGET, RecordingCaller};
     use crate::testkit::digest::WeakDigester;
     use crate::testkit::drive::complete;
@@ -1002,6 +1024,7 @@ mod tests {
         stopped: 0,
         lost: 0,
         missed: 0,
+        crowded: 0,
     };
 
     #[test]
@@ -1899,6 +1922,157 @@ mod tests {
 
         assert_eq!(turns, [Turn::GaveBack, Turn::Taken]);
         assert_eq!(scene.read_told(), ["ada", "ada"]);
+    }
+
+    /// Answers that the names of one realm, or of one tenant, wait for others
+    /// while it is told so, and as the recording caller does every other call.
+    struct Crowding {
+        crowd: (CrowdKind, Uuid),
+        crowds: AtomicBool,
+        crowded: AtomicUsize,
+        recording: RecordingCaller,
+    }
+
+    impl Crowding {
+        fn refusing(kind: CrowdKind, whose: Uuid) -> Self {
+            Self {
+                crowd: (kind, whose),
+                crowds: AtomicBool::new(false),
+                crowded: AtomicUsize::new(0),
+                recording: RecordingCaller::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WebhookCaller for Crowding {
+        fn budget(&self) -> std::time::Duration {
+            CALL_BUDGET
+        }
+
+        async fn post_webhook(
+            &self,
+            request: WebhookRequest,
+        ) -> Result<WebhookAnswer, CallFailure> {
+            let (kind, whose) = self.crowd;
+            let of = match kind {
+                CrowdKind::Realm => request.realm.as_uuid(),
+                CrowdKind::Tenant => request.tenant.as_uuid(),
+            };
+            if of == whose && self.crowds.load(Ordering::SeqCst) {
+                self.crowded.fetch_add(1, Ordering::SeqCst);
+                return Err(CallFailure::Crowded(kind));
+            }
+            self.recording.post_webhook(request).await
+        }
+    }
+
+    /// Names of its realm or tenant that wait for others cost a webhook
+    /// nothing: its realm is claimed once and passed over for the round, the
+    /// other realms, of its tenant or not, are sent to in the same round, and
+    /// the round after sends to it.
+    #[test]
+    fn a_realm_whose_names_wait_for_others_is_passed_over_for_the_round_at_no_cost() {
+        let scene = Scene::start();
+        let webhooks: [Uuid; 20] = std::array::from_fn(|_| scene.open());
+        let globex = complete(create_realm(&scene.app, "globex"));
+        let beside = complete(create_realm_beside(&scene.app, scene.scope, "acme-two"));
+        let others = [globex, beside];
+        let opened = others.map(|scope| scene.open_in(scope));
+        let refused = scene.scope.realm().as_uuid();
+        let caller = Arc::new(Crowding::refusing(CrowdKind::Realm, refused));
+        let courier = scene.hand_to(scene.storage.clone(), caller.clone());
+        let write_both = |name: &str| {
+            scene.write(name);
+            for scope in others {
+                scene.write_in(scope, EventKind::PersonCreated, json!({ "username": name }));
+            }
+        };
+        write_both("ada");
+        assert_eq!(scene.go_round_with(&courier), [Turn::Taken; 22]);
+        assert_eq!(courier.take_tally(), Tally { sent: 22, ..NONE });
+        assert_eq!(caller.recording.take_posted().len(), 22);
+        // A round that hears of no realm forgets their parts, and the others
+        // are due after it: its realm is claimed first.
+        assert!(scene.go_round_with(&courier).is_empty());
+        scene.advance(1);
+        for webhook in opened {
+            scene.storage.make_due(webhook);
+        }
+        write_both("bob");
+        let before = webhooks.map(|webhook| scene.read_state(webhook));
+        assert_eq!(before[0].last_status, Some(204), "a status to keep");
+        caller.crowds.store(true, Ordering::SeqCst);
+
+        let turns = scene.go_round_with(&courier);
+
+        assert_eq!(turns, [Turn::Taken; 3], "a turn of each realm, and no rest");
+        let crowded = caller.crowded.load(Ordering::SeqCst);
+        assert_eq!(crowded, 1, "one claim of its realm a round");
+        let tally = Tally {
+            sent: 2,
+            crowded: 1,
+            ..NONE
+        };
+        assert_eq!(courier.take_tally(), tally, "neither failed nor given back");
+        let after = webhooks.map(|webhook| scene.read_state(webhook));
+        assert_eq!(after, before, "no failure counted, no status changed");
+        let posted = caller.recording.take_posted();
+        let whose: Vec<_> = posted.iter().map(|sent| sent.realm).collect();
+        let sent = others.iter().all(|scope| whose.contains(&scope.realm()));
+        assert!(sent, "the other realms, of its tenant or not: {whose:?}");
+        caller.crowds.store(false, Ordering::SeqCst);
+        assert_eq!(scene.go_round_with(&courier), [Turn::Taken; 20]);
+        let posted = caller.recording.take_posted();
+        assert_eq!(
+            posted.iter().map(read_name).collect::<Vec<_>>(),
+            ["bob"; 20]
+        );
+    }
+
+    /// Names of a tenant that wait for others pass each of its realms over for
+    /// the round at one claim, and leave another tenant its turns.
+    #[test]
+    fn a_tenant_whose_names_wait_for_others_costs_one_claim_a_round() {
+        let scene = Scene::start();
+        let beside = ["acme-two", "acme-three"];
+        let beside =
+            beside.map(|name| complete(create_realm_beside(&scene.app, scene.scope, name)));
+        let globex = complete(create_realm(&scene.app, "globex"));
+        let realms = [scene.scope, beside[0], beside[1], globex];
+        for scope in realms {
+            scene.open_in(scope);
+        }
+        let refused = scene.scope.tenant().as_uuid();
+        let caller = Arc::new(Crowding::refusing(CrowdKind::Tenant, refused));
+        let courier = scene.hand_to(scene.storage.clone(), caller.clone());
+        let write_all = |name: &str| {
+            for scope in realms {
+                let told = json!({ "username": name });
+                scene.write_in(scope, EventKind::PersonCreated, told);
+            }
+        };
+        write_all("ada");
+        assert_eq!(scene.go_round_with(&courier), [Turn::Taken; 4]);
+        assert_eq!(courier.take_tally(), Tally { sent: 4, ..NONE });
+        assert_eq!(caller.recording.take_posted().len(), 4);
+        write_all("bob");
+        caller.crowds.store(true, Ordering::SeqCst);
+
+        let turns = scene.go_round_with(&courier);
+
+        assert_eq!(turns, [Turn::Taken; 2], "a turn of each tenant");
+        let crowded = caller.crowded.load(Ordering::SeqCst);
+        assert_eq!(crowded, 1, "one claim of its tenant a round");
+        let tally = Tally {
+            sent: 1,
+            crowded: 1,
+            ..NONE
+        };
+        assert_eq!(courier.take_tally(), tally);
+        let posted = caller.recording.take_posted();
+        let whose: Vec<_> = posted.iter().map(|sent| sent.tenant).collect();
+        assert_eq!(whose, [globex.tenant()]);
     }
 
     /// Which realm each claim was of, in their order.

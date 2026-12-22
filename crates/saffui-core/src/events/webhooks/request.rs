@@ -10,10 +10,12 @@ use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use super::WebhookTarget;
+use super::turns::WebhookKey;
 use crate::audit::canonical::canonicalize;
 use crate::ports::crypto::{CryptoFailure, Digester};
 use crate::ports::delivery::WebhookRequest;
 use crate::secret::Secret;
+use crate::tenancy::{RealmId, TenantId};
 
 /// What a secret starts with, so that whoever finds one knows what it is.
 pub(super) const SECRET_PREFIX: &str = "whsec_";
@@ -120,9 +122,10 @@ pub fn sign_content(
     Ok(signature)
 }
 
-/// Writes the request of one attempt, made `now`.
+/// Writes the request of one attempt at `webhook`, made `now`.
 pub(super) fn write_request(
     digester: &dyn Digester,
+    webhook: WebhookKey,
     target: &WebhookTarget<'_>,
     event: &EventBody,
     now: OffsetDateTime,
@@ -141,6 +144,8 @@ pub(super) fn write_request(
             ("webhook-signature", signature),
         ],
         body: event.body.clone(),
+        tenant: TenantId::from_uuid(webhook.tenant),
+        realm: RealmId::from_uuid(webhook.realm),
     })
 }
 
@@ -153,8 +158,10 @@ mod tests {
 
     use super::{Unwritable, WebhookTarget, read_key, sign_content, write_event, write_request};
     use crate::audit::canonical::canonicalize;
+    use crate::events::webhooks::turns::WebhookKey;
     use crate::ports::crypto::Digester;
     use crate::secret::Secret;
+    use crate::tenancy::{RealmId, TenantId};
     use crate::testkit::digest::WeakDigester;
 
     const ISSUER: &str = "https://id.example.test/realms/acme";
@@ -282,9 +289,17 @@ mod tests {
         };
         let now = OffsetDateTime::from_unix_timestamp(now).expect("an instant");
         let now = now + time::Duration::milliseconds(999);
-        write_request(&WeakDigester, &target, &event, now).map(|request| {
+        let id = |number| uuid::Uuid::from_u128(number);
+        let webhook = WebhookKey {
+            tenant: id(1),
+            realm: id(2),
+            webhook: id(3),
+        };
+        write_request(&WeakDigester, webhook, &target, &event, now).map(|request| {
             assert_eq!(request.body, event.body, "what is signed is what is sent");
             assert_eq!(request.url.expose(), target.url.as_bytes());
+            let whose = (TenantId::from_uuid(id(1)), RealmId::from_uuid(id(2)));
+            assert_eq!((request.tenant, request.realm), whose);
             request.headers
         })
     }

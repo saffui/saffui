@@ -986,7 +986,7 @@ mod tests {
         complete(check_that_no_order_of_two_nodes_loses_or_reorders_an_event(
             &deliveries,
             40,
-            300,
+            400,
         ));
     }
 

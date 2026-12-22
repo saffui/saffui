@@ -48,6 +48,8 @@ pub struct DueWebhook {
     /// Whether its last attempt failed.
     pub failing: bool,
     pub due_at: OffsetDateTime,
+    /// Where its cursor was.
+    pub cursor: i64,
 }
 
 /// Which realms a sender takes.
@@ -200,10 +202,11 @@ impl Turns {
         self.rank(due.key.realm);
     }
 
-    /// Takes the next webhook of those that wait, whose realm is at hand from
-    /// then on. Once every realm that waits had its part, each is given
-    /// another, but by a sender that takes some of them alone.
-    pub fn choose(&mut self, lane: Lane) -> Option<WebhookKey> {
+    /// Takes the next webhook of those that wait, as it was looked at, whose
+    /// realm is at hand from then on. Once every realm that waits had its
+    /// part, each is given another, but by a sender that takes some of them
+    /// alone.
+    pub fn choose(&mut self, lane: Lane) -> Option<DueWebhook> {
         let chosen = match lane {
             Lane::Any => {
                 if self.ready.first().is_some_and(|rank| rank.had_its_part) {
@@ -217,7 +220,9 @@ impl Turns {
             }),
         };
         let key = chosen?.key;
+        let mut due = None;
         if let Some(realm) = self.realms.get_mut(&key.realm) {
+            due = realm.waiting.iter().find(|due| due.key == key).copied();
             let before = realm.waiting.len();
             realm.waiting.retain(|due| due.key.webhook != key.webhook);
             self.counted -= before - realm.waiting.len();
@@ -228,7 +233,7 @@ impl Turns {
             realm.seen = true;
         }
         self.rank(key.realm);
-        Some(key)
+        due
     }
 
     /// Counts an event, and how long its call took: what its realm had of its
@@ -374,6 +379,7 @@ mod tests {
             key: key(realm, webhook),
             failing: false,
             due_at: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(seconds),
+            cursor: 0,
         }
     }
 
@@ -392,9 +398,13 @@ mod tests {
         turns
     }
 
+    fn choose(turns: &mut Turns, lane: Lane) -> Option<WebhookKey> {
+        turns.choose(lane).map(|due| due.key)
+    }
+
     /// Chooses, sends one event that takes that long, and lets go.
     fn send_one(turns: &mut Turns, lane: Lane, took: Duration) -> Option<(u128, u128)> {
-        let chosen = turns.choose(lane)?;
+        let chosen = choose(turns, lane)?;
         turns.record_call(chosen, took);
         turns.release(chosen.realm, None);
         Some((chosen.realm.as_u128(), chosen.webhook.as_u128()))
@@ -422,20 +432,24 @@ mod tests {
     fn a_realm_a_sender_has_at_hand_is_taken_by_no_other_until_it_is_let_go() {
         let mut turns = turns(&[due(1, 1, 10), due(1, 2, 20), due(2, 3, 30)]);
 
-        assert_eq!(turns.choose(Lane::Any), Some(key(1, 1)));
-        assert_eq!(turns.choose(Lane::Any), Some(key(2, 3)));
-        assert_eq!(turns.choose(Lane::Any), None);
-        assert_eq!(turns.choose(Lane::Quick), None);
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(1, 1)));
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(2, 3)));
+        assert_eq!(choose(&mut turns, Lane::Any), None);
+        assert_eq!(choose(&mut turns, Lane::Quick), None);
         // What is found of it meanwhile waits as well.
         turns.note(due(1, 4, 1));
-        assert_eq!(turns.choose(Lane::Any), None);
+        assert_eq!(choose(&mut turns, Lane::Any), None);
 
         turns.release(Uuid::from_u128(1), None);
-        assert_eq!(turns.choose(Lane::Any), Some(key(1, 4)));
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(1, 4)));
         turns.release(Uuid::from_u128(1), Some(due(1, 1, 40)));
-        assert_eq!(turns.choose(Lane::Any), Some(key(1, 2)));
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(1, 2)));
         turns.release(Uuid::from_u128(1), None);
-        assert_eq!(turns.choose(Lane::Any), Some(key(1, 1)), "more to send");
+        assert_eq!(
+            choose(&mut turns, Lane::Any),
+            Some(key(1, 1)),
+            "more to send"
+        );
     }
 
     /// One thing at a time tells two webhooks apart, the first that does.
@@ -444,7 +458,7 @@ mod tests {
         let chosen = |prepare: &dyn Fn(&mut Turns), webhooks: &[DueWebhook]| {
             let mut turns = turns(webhooks);
             prepare(&mut turns);
-            let chosen = turns.choose(Lane::Any).expect("a webhook");
+            let chosen = choose(&mut turns, Lane::Any).expect("a webhook");
             chosen.realm.as_u128()
         };
         // Realm 1 had its part, and is quick, sound, unspent and due first.
@@ -506,10 +520,10 @@ mod tests {
         spend_part(&mut turns, 2, INSTANT);
 
         // Realm 3 had none: the two others wait for it.
-        assert_eq!(turns.choose(Lane::Any), Some(key(3, 3)));
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(3, 3)));
         assert!(!turns.goes_on(Uuid::from_u128(1), Lane::Any, INSTANT));
         // It is at hand, and waits no more: the two others have another part.
-        assert_eq!(turns.choose(Lane::Any), Some(key(1, 1)));
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(1, 1)));
         assert!(turns.goes_on(Uuid::from_u128(1), Lane::Any, INSTANT));
         assert!(turns.goes_on(Uuid::from_u128(2), Lane::Any, INSTANT));
     }
@@ -520,20 +534,24 @@ mod tests {
     fn the_time_spent_on_a_webhook_is_forgotten_when_parts_are_given_again() {
         let mut turns = turns(&[due(1, 1, 1), due(1, 2, 2)]);
         turns.record_call(key(1, 1), INSTANT);
-        assert_eq!(turns.choose(Lane::Any), Some(key(1, 2)), "spent less");
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(1, 2)), "spent less");
         turns.release(Uuid::from_u128(1), Some(due(1, 2, 2)));
 
         for _ in 0..10 {
             turns.record_call(key(1, 1), INSTANT);
         }
-        assert_eq!(turns.choose(Lane::Any), Some(key(1, 1)), "due longest");
+        assert_eq!(
+            choose(&mut turns, Lane::Any),
+            Some(key(1, 1)),
+            "due longest"
+        );
     }
 
     #[test]
     fn a_realm_is_slow_once_a_call_took_a_second_and_until_one_does_not() {
         let mut turns = turns(&[due(1, 1, 1)]);
         let takes_it = |turns: &mut Turns| {
-            let chosen = turns.choose(Lane::Quick);
+            let chosen = choose(turns, Lane::Quick);
             if chosen.is_some() {
                 turns.release(Uuid::from_u128(1), Some(due(1, 1, 1)));
             }
@@ -560,10 +578,14 @@ mod tests {
         turns.record_call(key(3, 3), SLOW);
 
         // The only one that is not slow had its part: it is taken all the same.
-        assert_eq!(turns.choose(Lane::Quick), Some(key(2, 2)));
-        assert_eq!(turns.choose(Lane::Quick), None);
+        assert_eq!(choose(&mut turns, Lane::Quick), Some(key(2, 2)));
+        assert_eq!(choose(&mut turns, Lane::Quick), None);
         assert!(!turns.goes_on(Uuid::from_u128(2), Lane::Quick, INSTANT));
-        assert_eq!(turns.choose(Lane::Any), Some(key(3, 3)), "its part is left");
+        assert_eq!(
+            choose(&mut turns, Lane::Any),
+            Some(key(3, 3)),
+            "its part is left"
+        );
 
         turns.release(Uuid::from_u128(3), None);
         let realm = Uuid::from_u128(4);
@@ -583,7 +605,7 @@ mod tests {
         turns.record_call(key(4, 4), INSTANT);
 
         let order = [(); 4].map(|()| {
-            let chosen = turns.choose(Lane::Quick);
+            let chosen = choose(&mut turns, Lane::Quick);
             chosen.map(|key| key.realm.as_u128())
         });
 
@@ -593,18 +615,18 @@ mod tests {
     #[test]
     fn a_realm_the_node_does_not_open_is_passed_over_until_it_went_round() {
         let mut turns = turns(&[due(1, 1, 1), due(1, 2, 2), due(2, 3, 3)]);
-        let chosen = turns.choose(Lane::Any).expect("a webhook");
+        let chosen = choose(&mut turns, Lane::Any).expect("a webhook");
         assert_eq!(chosen, key(1, 1));
 
         turns.pass_over(chosen);
         turns.release(chosen.realm, Some(due(1, 1, 1)));
         turns.note(due(1, 4, 0));
 
-        assert_eq!(turns.choose(Lane::Any), Some(key(2, 3)));
-        assert_eq!(turns.choose(Lane::Any), None);
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(2, 3)));
+        assert_eq!(choose(&mut turns, Lane::Any), None);
         turns.start_round();
         turns.note(due(1, 4, 0));
-        assert_eq!(turns.choose(Lane::Any), Some(key(1, 4)));
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(1, 4)));
     }
 
     /// Found again, it comes after the others of its realm, which it would
@@ -612,7 +634,7 @@ mod tests {
     #[test]
     fn a_webhook_the_node_does_not_open_keeps_none_of_its_realm_from_its_turn() {
         let mut turns = turns(&[due(1, 1, 1), due(1, 2, 9)]);
-        let chosen = turns.choose(Lane::Any).expect("a webhook");
+        let chosen = choose(&mut turns, Lane::Any).expect("a webhook");
         assert_eq!(chosen, key(1, 1));
         // The one the quick lane took of the realm cost it some of its part.
         turns.record_call(key(1, 2), INSTANT);
@@ -625,7 +647,7 @@ mod tests {
         }
 
         let order = [(); 3].map(|()| {
-            let chosen = turns.choose(Lane::Quick)?;
+            let chosen = choose(&mut turns, Lane::Quick)?;
             turns.release(chosen.realm, None);
             Some(chosen)
         });
@@ -642,11 +664,11 @@ mod tests {
         turns.start_round();
         // Heard of in the round that ended: kept, slow and spent.
         turns.note(due(1, 1, 1));
-        assert_eq!(turns.choose(Lane::Quick), None, "slow");
+        assert_eq!(choose(&mut turns, Lane::Quick), None, "slow");
         turns.start_round();
         turns.start_round();
         assert_eq!(turns.realms.len(), 1, "the one that waits");
-        turns.choose(Lane::Any).expect("the one that waits");
+        choose(&mut turns, Lane::Any).expect("the one that waits");
         turns.release(Uuid::from_u128(1), None);
         turns.start_round();
         turns.start_round();
@@ -654,9 +676,13 @@ mod tests {
         assert!(turns.realms.is_empty());
         turns.note(due(1, 1, 1));
         turns.note(due(3, 3, 0));
-        assert_eq!(turns.choose(Lane::Quick), Some(key(3, 3)), "due first");
         assert_eq!(
-            turns.choose(Lane::Quick),
+            choose(&mut turns, Lane::Quick),
+            Some(key(3, 3)),
+            "due first"
+        );
+        assert_eq!(
+            choose(&mut turns, Lane::Quick),
             Some(key(1, 1)),
             "not known as slow"
         );
@@ -675,7 +701,7 @@ mod tests {
         spend_part(&mut turns, 1, SLOW);
         spend_part(&mut turns, 2, INSTANT);
         spend_part(&mut turns, 3, SLOW);
-        turns.choose(Lane::Any).expect("parts given again");
+        choose(&mut turns, Lane::Any).expect("parts given again");
 
         let realm = &turns.realms[&Uuid::from_u128(2)];
         assert!(realm.spent.is_empty());
@@ -715,7 +741,7 @@ mod tests {
         turns.note(realms(100_000));
         assert_eq!(turns.counted, 80_001, "each once");
 
-        let chosen = turns.choose(Lane::Any).expect("a webhook");
+        let chosen = choose(&mut turns, Lane::Any).expect("a webhook");
         assert!(turns.has_room(), "one had its turn");
         turns.pass_over(chosen);
         assert_eq!(turns.counted, 79_981);

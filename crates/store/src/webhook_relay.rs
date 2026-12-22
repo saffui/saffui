@@ -61,7 +61,7 @@ const FIND_HEADS: &str = "
 /// look. What a window adds is bounded by the head before it is added. A
 /// resume asked of one has it due, and not stopped, whatever its wait. Each
 /// row is told as it is after, with the requests that wait for it; none of a
-/// realm that is not enabled.
+/// realm that is not enabled. A row moved says when.
 const EXAMINE: &str = "
     WITH realm AS (
         SELECT head.seq AS head FROM public.audit_chain_heads AS head
@@ -111,7 +111,7 @@ const EXAMINE: &str = "
         ORDER BY free.webhook_id
         FOR NO KEY UPDATE OF free SKIP LOCKED
     ), moved AS (
-        UPDATE public.webhook_deliveries AS row SET cursor = judged.window_end
+        UPDATE public.webhook_deliveries AS row SET cursor = judged.window_end, stepped_at = now()
         FROM locked, judged
         WHERE row.tenant_id = $1 AND row.realm_id = $2 AND row.webhook_id = locked.webhook_id
           AND judged.webhook_id = locked.webhook_id
@@ -129,13 +129,30 @@ const EXAMINE: &str = "
 /// or a change an administrator has not committed, is passed over at once and
 /// taken at a later pass: the link, which every realm shares, waits for none.
 /// The head is the one this statement sees: every rank up to it committed.
-/// What was asked is applied and forgotten: the cursor goes back to a replay
-/// that waits, never forward; a resume forgets the failures, the stop and the
-/// wait. A replay alone takes no webhook that is stopped.
+/// A resume asked is applied and forgotten: it forgets the failures, the stop
+/// and the wait. A replay asked moves the cursor back to it, never forward,
+/// says when, and is bound by the head read here; it waits, alone, while one
+/// under way has not reached the head it read. One that moves nothing back is
+/// forgotten at once, the bound left as it was. A replay alone takes no
+/// webhook that is stopped.
 const CLAIM: &str = "
     UPDATE public.webhook_deliveries AS delivery
     SET claimed_until = now() + make_interval(secs => $5), claim_token = $4,
-        cursor = least(delivery.cursor, delivery.replay_after), replay_after = NULL,
+        cursor = CASE WHEN delivery.replay_after < delivery.cursor
+                           AND (delivery.replay_until IS NULL
+                                OR delivery.cursor >= delivery.replay_until)
+            THEN delivery.replay_after ELSE delivery.cursor END,
+        replay_until = CASE WHEN delivery.replay_after < delivery.cursor
+                                 AND (delivery.replay_until IS NULL
+                                      OR delivery.cursor >= delivery.replay_until)
+            THEN head.seq ELSE delivery.replay_until END,
+        stepped_at = CASE WHEN delivery.replay_after < delivery.cursor
+                               AND (delivery.replay_until IS NULL
+                                    OR delivery.cursor >= delivery.replay_until)
+            THEN now() ELSE delivery.stepped_at END,
+        replay_after = CASE WHEN delivery.replay_after < delivery.cursor
+                                 AND delivery.cursor < delivery.replay_until
+            THEN delivery.replay_after END,
         failures = CASE WHEN delivery.resume_asked THEN 0 ELSE delivery.failures END,
         due_at = least(delivery.due_at, now()), disabled_because = NULL, resume_asked = false
     FROM public.audit_chain_heads AS head, public.webhooks AS webhook, public.realms AS realm
@@ -143,6 +160,7 @@ const CLAIM: &str = "
       AND head.tenant_id = $1 AND head.realm_id = $2
       AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
       AND realm.tenant_id = $1 AND realm.realm_id = $2 AND realm.enabled
+      AND delivery.start_rank BETWEEN 0 AND head.seq
       AND (delivery.resume_asked
            OR (delivery.disabled_because IS NULL AND delivery.due_at <= now()))
       AND (delivery.claimed_until IS NULL OR delivery.claimed_until <= now())
@@ -168,23 +186,27 @@ const READ_EVENTS: &str = "
 /// Each settles a delivery as long as it is held under the token of the claim,
 /// whether or not it ran out, and applies a resume asked since the claim: no
 /// failure is left of it, and a replay that waits is kept for the next claim.
+/// A cursor that goes to another rank says when.
 const TAKE_AND_HOLD: &str = "
     UPDATE public.webhook_deliveries
-    SET cursor = $5, failures = 0, last_status = $6, resume_asked = false,
+    SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
+        failures = 0, last_status = $6, resume_asked = false,
         claimed_until = now() + make_interval(secs => $7)
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because";
 
 const TAKE_AND_LET_GO: &str = "
     UPDATE public.webhook_deliveries
-    SET cursor = $5, failures = 0, last_status = $6, due_at = now(), resume_asked = false,
+    SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
+        failures = 0, last_status = $6, due_at = now(), resume_asked = false,
         claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because";
 
 const SKIP: &str = "
     UPDATE public.webhook_deliveries
-    SET cursor = $5, failures = CASE WHEN resume_asked THEN 0 ELSE failures END,
+    SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
+        failures = CASE WHEN resume_asked THEN 0 ELSE failures END,
         due_at = now(), resume_asked = false, claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because";
@@ -378,6 +400,7 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
             },
             failing: row.failures > 0 && row.asked != Asked::Resume,
             due_at: row.due_at,
+            cursor: row.cursor,
         })
         .collect();
     due.sort_unstable_by_key(|due| due.key);

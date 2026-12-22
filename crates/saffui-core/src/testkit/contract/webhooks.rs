@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use super::outbox::Passage;
 use crate::app::App;
-use crate::events::webhooks::{DeliveryState, MOST_WEBHOOKS, NewWebhook, Webhook};
+use crate::events::webhooks::{DeliveryState, ListedWebhook, MOST_WEBHOOKS, NewWebhook, Webhook};
 use crate::ids::mint_id;
 use crate::ports::storage::StorageError;
 use crate::tenancy::RealmScope;
@@ -29,7 +29,13 @@ fn show(webhook: &NewWebhook<'_>, created_at: OffsetDateTime) -> Webhook {
         created_by: webhook.created_by.to_owned(),
         created_at,
         delivery: DeliveryState::default(),
+        progress: None,
     }
+}
+
+/// The webhooks of a list, their progress apart.
+fn read_webhooks(listed: Vec<ListedWebhook>) -> Vec<Webhook> {
+    listed.into_iter().map(|listed| listed.webhook).collect()
 }
 
 /// Writes webhooks in one unit of work, and returns what a list reads of them.
@@ -49,7 +55,7 @@ async fn write(app: &App, scope: RealmScope, webhooks: &[&NewWebhook<'_>]) -> Ve
 
 async fn list(app: &App, scope: RealmScope) -> Vec<Webhook> {
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    work.list_webhooks().await.expect("a list")
+    read_webhooks(work.list_webhooks().await.expect("a list"))
 }
 
 async fn count(app: &App, scope: RealmScope) -> u64 {
@@ -105,7 +111,8 @@ async fn check_that_a_webhook_is_there_once_committed(app: &App) {
     assert_eq!(count(app, scope).await, 1);
     assert_eq!(list(app, scope).await, written);
     let mut snapshot = app.storage.begin_snapshot(scope).await.expect("a snapshot");
-    assert_eq!(snapshot.list_webhooks().await, Ok(written));
+    let listed = snapshot.list_webhooks().await.map(read_webhooks);
+    assert_eq!(listed, Ok(written));
     assert_eq!(snapshot.count_webhooks().await, Ok(1));
     assert!(snapshot.delete_webhook(webhook.id).await.is_err());
     let mut snapshot = app.storage.begin_snapshot(scope).await.expect("a snapshot");

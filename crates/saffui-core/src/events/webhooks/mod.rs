@@ -8,6 +8,7 @@
 pub mod deliver;
 pub mod kinds;
 pub mod manage;
+pub mod missed;
 pub mod request;
 pub mod target;
 pub mod turns;
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::authz::capability::Capability;
 use crate::ports::crypto::SealPlace;
 
 /// What the target of a webhook is sealed for.
@@ -101,6 +103,86 @@ pub struct Webhook {
     pub created_by: String,
     pub created_at: OffsetDateTime,
     pub delivery: DeliveryState,
+    /// How far its sending went, for a caller who reads the chain it sends.
+    pub progress: Option<DeliveryProgress>,
+}
+
+/// How far the sending to a webhook went, as it is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryProgress {
+    /// Where its sending started: no replay goes before it.
+    pub start_rank: i64,
+    /// Every event it asks for up to this rank was sent, or let go.
+    pub reached_rank: i64,
+    /// The head of the chain of its realm, read with the rest.
+    pub head_rank: i64,
+    /// When the cursor last moved to another rank, since the upgrade that tells it.
+    pub stepped_at: Option<OffsetDateTime>,
+    /// A replay that no claim took yet.
+    pub replay_after: Option<i64>,
+    /// The rank a replay under way goes to, while the cursor is short of it.
+    pub replaying_until: Option<i64>,
+    pub resume_asked: bool,
+}
+
+impl DeliveryProgress {
+    /// Of a delivery that starts at `rank`, the head of its chain.
+    #[must_use]
+    pub fn start_at(rank: i64) -> Self {
+        Self {
+            start_rank: rank,
+            reached_rank: rank,
+            head_rank: rank,
+            stepped_at: None,
+            replay_after: None,
+            replaying_until: None,
+            resume_asked: false,
+        }
+    }
+
+    /// The rank a replay goes to, while a cursor at `reached_rank` is short of
+    /// it: once there, the replay is over.
+    #[must_use]
+    pub fn find_replaying_until(reached_rank: i64, replay_until: Option<i64>) -> Option<i64> {
+        replay_until.filter(|until| reached_rank < *until)
+    }
+}
+
+/// A webhook as the storage lists it, its progress apart: only
+/// [`ProgressReach`] puts that in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedWebhook {
+    pub webhook: Webhook,
+    pub progress: DeliveryProgress,
+}
+
+/// Whether a caller is shown how far the sending to a webhook went: a rank
+/// of the chain tells how many events its realm wrote, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressReach {
+    Hidden,
+    Shown,
+}
+
+impl ProgressReach {
+    /// What a caller with these capabilities reads: the progress, to whoever
+    /// reads the chain.
+    #[must_use]
+    pub fn read_by(capabilities: &[Capability]) -> Self {
+        if capabilities.contains(&Capability::AuditRead) {
+            Self::Shown
+        } else {
+            Self::Hidden
+        }
+    }
+
+    #[must_use]
+    pub fn keep(self, progress: DeliveryProgress) -> Option<DeliveryProgress> {
+        match self {
+            Self::Hidden => None,
+            Self::Shown => Some(progress),
+        }
+    }
 }
 
 /// What came of asking that a webhook be sent to again.
@@ -124,7 +206,8 @@ pub struct NewWebhook<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::StopReason;
+    use super::{DeliveryProgress, ProgressReach, StopReason};
+    use crate::authz::capability::Capability;
 
     /// As each is stored, shown and written in the journal: a node of another
     /// version reads it as this one wrote it.
@@ -137,5 +220,32 @@ mod tests {
         for unknown in ["Gone", "failed", ""] {
             assert_eq!(StopReason::parse(unknown), None);
         }
+    }
+
+    #[test]
+    fn the_progress_is_kept_for_a_caller_who_reads_the_chain_alone() {
+        let progress = DeliveryProgress::start_at(7);
+        for (capabilities, kept) in [
+            (&[Capability::EgressWrite][..], None),
+            (
+                &[Capability::EgressWrite, Capability::AuditRead],
+                Some(progress),
+            ),
+            (&[Capability::AuditRead], Some(progress)),
+        ] {
+            let reach = ProgressReach::read_by(capabilities);
+            assert_eq!(reach.keep(progress), kept, "{capabilities:?}");
+        }
+    }
+
+    #[test]
+    fn a_replay_is_under_way_while_the_cursor_is_short_of_its_rank() {
+        assert_eq!(
+            DeliveryProgress::find_replaying_until(9, Some(10)),
+            Some(10)
+        );
+        assert_eq!(DeliveryProgress::find_replaying_until(10, Some(10)), None);
+        assert_eq!(DeliveryProgress::find_replaying_until(11, Some(10)), None);
+        assert_eq!(DeliveryProgress::find_replaying_until(9, None), None);
     }
 }

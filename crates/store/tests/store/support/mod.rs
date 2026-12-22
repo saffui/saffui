@@ -168,7 +168,7 @@ impl Ledger for PgLedger {
             .relay
             .query_opt(
                 "SELECT cursor, failures, claim_token, coalesce(claimed_until > now(), false),
-                        disabled_because, replay_after, resume_asked
+                        disabled_because, replay_after, resume_asked, replay_until, stepped_at
                  FROM webhook_deliveries WHERE webhook_id = $1",
                 &[&webhook],
             )
@@ -183,6 +183,8 @@ impl Ledger for PgLedger {
             stopped: stopped.map(|name| StopReason::parse(name).expect("a reason")),
             replay_after: row.get(5),
             resume_asked: row.get(6),
+            replay_until: row.get(7),
+            stepped_at: row.get(8),
         })
     }
 
@@ -218,7 +220,8 @@ pub fn write_relay_grants(role: &str) -> String {
              ON outbox_messages TO {role};
          GRANT SELECT ON realm_data_keys TO {role};
          GRANT SELECT, UPDATE (cursor, failures, due_at, claimed_until, claim_token, last_status,
-                               disabled_because, replay_after, resume_asked)
+                               disabled_because, replay_after, resume_asked, stepped_at,
+                               replay_until)
              ON webhook_deliveries TO {role};
          GRANT SELECT (tenant_id, realm_id, webhook_id, sealed_target, kinds) ON webhooks TO {role};
          GRANT SELECT (tenant_id, realm_id, seq) ON audit_chain_heads TO {role};

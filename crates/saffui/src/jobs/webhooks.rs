@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use actix_rt::task::JoinHandle;
 use saffui_core::events::webhooks::deliver::{Courier, Looked, Tally, Turn};
+use saffui_core::events::webhooks::missed::MissedReport;
 use saffui_core::events::webhooks::turns::Lane;
 use saffui_core::ports::random::Random;
 use tracing::{error, info, warn};
@@ -65,7 +66,7 @@ fn start_webhooks_resting(
             let _ = sender.await;
         }
         let _ = looking.await;
-        say_sent(courier.take_tally());
+        say_sent(courier.take_tally(), courier.count_long_missed());
     })
 }
 
@@ -92,6 +93,7 @@ impl Sending {
 async fn keep_looking(courier: Arc<Courier>, node: Arc<Sending>) {
     let mut after = None;
     let mut was_full = false;
+    let mut unclaimed = (0, 0);
     while !node.stopping.load(Ordering::Relaxed) {
         let courier = Arc::clone(&courier);
         let looking = Arc::clone(&courier);
@@ -131,7 +133,14 @@ async fn keep_looking(courier: Arc<Courier>, node: Arc<Sending>) {
                 node.draw_rest()
             }
         };
-        say_sent(courier.take_tally());
+        let (tally, stuck) = (courier.take_tally(), courier.count_long_missed());
+        let before = std::mem::replace(&mut unclaimed, (tally.missed, stuck));
+        if unclaimed != before || (Tally { missed: 0, ..tally }) != Tally::default() {
+            say_sent(tally, stuck);
+        }
+        if let Some(report) = courier.find_long_missed() {
+            say_missed(&report);
+        }
         node.rest(rest).await;
     }
 }
@@ -167,18 +176,39 @@ async fn keep_sending(courier: Arc<Courier>, lane: Lane, node: Arc<Sending>) {
     }
 }
 
-/// Says what was sent to webhooks since it was last said, if anything was.
-fn say_sent(tally: Tally) {
-    if tally != Tally::default() {
+/// Says what was sent to webhooks since the last rest, if anything was,
+/// and how many found due were not claimed for long.
+fn say_sent(tally: Tally, stuck: usize) {
+    if tally != Tally::default() || stuck > 0 {
         info!(
             sent = tally.sent,
             failed = tally.failed,
             given_back = tally.given_back,
             stopped = tally.stopped,
             lost = tally.lost,
+            missed = tally.missed,
+            stuck,
             "webhook round done"
         );
     }
+}
+
+/// Warns of the webhooks found due and not claimed for long: how many, since
+/// when, the oldest few by realm and webhook, and whether there may be more
+/// than the node keeps.
+fn say_missed(report: &MissedReport) {
+    let examples: Vec<String> = report
+        .examples
+        .iter()
+        .map(|key| format!("{}/{}", key.realm, key.webhook))
+        .collect();
+    warn!(
+        count = report.count,
+        since = %report.since,
+        ?examples,
+        full = report.full,
+        "webhooks found due cannot be claimed"
+    );
 }
 
 #[cfg(test)]
@@ -400,6 +430,7 @@ mod tests {
                 },
                 failing: false,
                 due_at: time::OffsetDateTime::UNIX_EPOCH,
+                cursor: 0,
             });
             Ok(Examined {
                 head: Some(1),

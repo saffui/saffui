@@ -14,10 +14,11 @@
 //! so that no settlement moves a cursor back, nor past what was taken. What a
 //! claim is held for bounds duplicates alone. Both are judged by the clock of
 //! the storage, as whether a webhook is due. A replay an administrator asks
-//! for waits for the next claim, which moves the cursor back to it and never
-//! forward: the claim at hand goes on as it was. So does a resume, which the
-//! next claim applies, or the settlement of the one at hand, and no look:
-//! when a webhook is due and whether it is stopped are the relay's.
+//! for waits for a claim, which moves the cursor back to it and never
+//! forward: the next one, or the first once a replay under way reached the
+//! head it read. The claim at hand goes on as it was. A resume waits for the
+//! next claim, or the settlement of the one at hand, and no look: when a
+//! webhook is due and whether it is stopped are the relay's.
 //!
 //! The head a claim read is never gone past: every rank up to it is there,
 //! and one after it may not be yet.
@@ -31,6 +32,7 @@ use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use super::missed::{MissedClaims, MissedReport};
 use super::request::{EventBody, Unwritable, write_event, write_request};
 use super::turns::{DueWebhook, LOOK_REALMS, Lane, MOST_EVENTS_PER_PART, Turns, WebhookKey};
 use super::verdict::{Verdict, judge_call, plan_waits};
@@ -204,9 +206,10 @@ pub trait WebhookRelay: Send + Sync {
 
     /// Claims a webhook that is due, or that a resume was asked of even
     /// stopped, behind the head or with a replay or a resume waiting, and
-    /// applies both: the cursor goes back to the replay, never forward, and a
-    /// resume forgets the failures, the stop and the wait. One operation: no
-    /// two claims hold one.
+    /// applies both: a resume forgets the failures, the stop and the wait;
+    /// the cursor goes back to the replay, never forward, unless a replay
+    /// under way has not reached the head it read. One operation: no two
+    /// claims hold one.
     async fn claim_webhook(&self, claim: &WebhookClaim) -> Result<Claimed, StorageError>;
 
     /// The events of its realm a claimed webhook asks for, after its cursor
@@ -303,6 +306,8 @@ pub struct Tally {
     /// Webhooks another node took meanwhile, or that were deleted: what this
     /// one did of them stands.
     pub lost: u32,
+    /// Claims that took nothing of a webhook found due.
+    pub missed: u32,
 }
 
 /// Where the node found each realm clean.
@@ -316,12 +321,19 @@ struct Looking {
     spent: std::time::Duration,
 }
 
+/// What waits for the senders, and what they could not claim: one lock.
+#[derive(Default)]
+struct Waiting {
+    turns: Turns,
+    missed: MissedClaims,
+}
+
 /// What a node sends to webhooks with. Its senders share it.
 pub struct Courier {
     app: App,
     relay: Arc<dyn WebhookRelay>,
     caller: Arc<dyn WebhookCaller>,
-    turns: Mutex<Turns>,
+    waiting: Mutex<Waiting>,
     tally: Mutex<Tally>,
     looking: Mutex<Looking>,
 }
@@ -337,7 +349,7 @@ struct HeldRealm<'a> {
 impl Drop for HeldRealm<'_> {
     fn drop(&mut self) {
         let again = self.again.take();
-        self.courier.lock_turns().release(self.realm, again);
+        self.courier.lock_waiting().turns.release(self.realm, again);
     }
 }
 
@@ -348,7 +360,7 @@ impl Courier {
             app,
             relay,
             caller,
-            turns: Mutex::default(),
+            waiting: Mutex::default(),
             tally: Mutex::default(),
             looking: Mutex::default(),
         }
@@ -359,9 +371,10 @@ impl Courier {
         self.looking.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_turns(&self) -> MutexGuard<'_, Turns> {
-        // Whatever became of who held it, it only orders what is tried.
-        self.turns.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_waiting(&self) -> MutexGuard<'_, Waiting> {
+        // Whatever became of who held it, it only orders what is tried, and
+        // what is said of it.
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn count(&self, count: impl FnOnce(&mut Tally)) {
@@ -371,6 +384,18 @@ impl Courier {
     /// What was done since this was last asked.
     pub fn take_tally(&self) -> Tally {
         std::mem::take(&mut *self.tally.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// How many webhooks found due were not claimed for long.
+    pub fn count_long_missed(&self) -> usize {
+        self.lock_waiting().missed.count_long_missed()
+    }
+
+    /// What to warn of webhooks found due and not claimed for long, at most
+    /// once a period for the node.
+    pub fn find_long_missed(&self) -> Option<MissedReport> {
+        let now = self.app.clock.now();
+        self.lock_waiting().missed.find_long_missed(now)
     }
 
     /// What the storage took to answer the looks since this was last asked,
@@ -391,12 +416,16 @@ impl Courier {
     /// Returns the failure to read the heads. What was looked at before it
     /// stays done.
     pub async fn look(&self, after: Option<RealmKey>) -> Result<Looked, Failure> {
-        if !self.lock_turns().has_room() {
+        if !self.lock_waiting().turns.has_room() {
             return Ok(Looked::Full);
         }
         let heads = self.relay.find_heads(after, LOOK_REALMS).await?;
         if after.is_none() {
-            self.lock_turns().start_round();
+            {
+                let mut waiting = self.lock_waiting();
+                waiting.turns.start_round();
+                waiting.missed.forget_claims_not_noted();
+            }
             let mut looking = self.lock_looking();
             looking.kept = std::mem::take(&mut looking.found);
         }
@@ -425,9 +454,10 @@ impl Courier {
                     looking.found.insert(head.key, at);
                 }
             }
-            let mut turns = self.lock_turns();
+            let mut waiting = self.lock_waiting();
             for due in examined.due {
-                turns.note(due);
+                waiting.missed.note_looked_cursor(due.key, due.cursor);
+                waiting.turns.note(due);
             }
         }
         Ok(heads.next.map_or(Looked::Round, Looked::Further))
@@ -443,9 +473,10 @@ impl Courier {
         if stopping.load(Ordering::Relaxed) {
             return Ok(Turn::Nothing);
         }
-        let Some(key) = self.lock_turns().choose(lane) else {
+        let Some(due) = self.lock_waiting().turns.choose(lane) else {
             return Ok(Turn::Nothing);
         };
+        let key = due.key;
         let mut held = HeldRealm {
             courier: self,
             realm: key.realm,
@@ -457,8 +488,18 @@ impl Courier {
             held_for: self.plan_hold(),
         };
         let claimed = match self.relay.claim_webhook(&claim).await? {
-            Claimed::Webhook(claimed) => claimed,
-            Claimed::Undecodable | Claimed::Nothing => return Ok(Turn::Taken),
+            Claimed::Webhook(claimed) => {
+                self.lock_waiting().missed.forget_missed_claim(key);
+                claimed
+            }
+            // Said by the storage, and left held.
+            Claimed::Undecodable => return Ok(Turn::Taken),
+            Claimed::Nothing => {
+                self.count(|tally| tally.missed += 1);
+                let now = self.app.clock.now();
+                self.lock_waiting().missed.record_missed_claim(due, now);
+                return Ok(Turn::Taken);
+            }
         };
         let (turn, again) = self.send_claimed(&claimed, lane, stopping).await?;
         held.again = again;
@@ -486,7 +527,8 @@ impl Courier {
         if events.is_empty() {
             let skipped = Settlement::Skipped { cursor: last };
             let settled = self.settle(claimed, skipped).await?;
-            self.lock_turns()
+            self.lock_waiting()
+                .turns
                 .record_turn(claimed.key, started.elapsed());
             let again = find_again(claimed, last, settled);
             return Ok((Turn::Taken, again));
@@ -517,15 +559,15 @@ impl Courier {
                     return self.give_back(claimed, reason).await;
                 }
                 Verdict::Gone { .. } | Verdict::Refused { .. } | Verdict::Unreachable(_) => {
-                    self.lock_turns().record_call(claimed.key, took);
+                    self.lock_waiting().turns.record_call(claimed.key, took);
                     self.put_off(claimed, verdict).await?;
                     return Ok((Turn::Taken, None));
                 }
             };
             let goes_on = {
-                let mut turns = self.lock_turns();
-                turns.record_call(claimed.key, took);
-                turns.goes_on(claimed.key.realm, lane, took)
+                let mut waiting = self.lock_waiting();
+                waiting.turns.record_call(claimed.key, took);
+                waiting.turns.goes_on(claimed.key.realm, lane, took)
             };
             let goes_on = goes_on && follows > 0 && !stopping.load(Ordering::Relaxed);
             let cursor = if follows > 0 || whole_part {
@@ -629,7 +671,8 @@ impl Courier {
             cause = %reason,
             "a webhook was sent nothing of an event: it counts as an attempt that failed"
         );
-        self.lock_turns()
+        self.lock_waiting()
+            .turns
             .record_turn(claimed.key, std::time::Duration::ZERO);
         self.settle_failure(claimed, None, None, false).await?;
         Ok((Turn::Taken, None))
@@ -670,7 +713,7 @@ impl Courier {
         match reason {
             GivenBack::Uncalled(_) => {}
             GivenBack::Sealed | GivenBack::KeyUnread(_) | GivenBack::Unsigned(_) => {
-                self.lock_turns().pass_over(claimed.key);
+                self.lock_waiting().turns.pass_over(claimed.key);
             }
         }
         self.count(|tally| tally.given_back += 1);
@@ -710,6 +753,7 @@ fn find_again(claimed: &ClaimedWebhook, cursor: i64, settled: Settled) -> Option
             key: claimed.key,
             failing: false,
             due_at,
+            cursor,
         }),
         Settled::Written { .. } | Settled::Stopped(_) | Settled::ClaimLost => None,
     }
@@ -930,8 +974,10 @@ mod tests {
                 let mut work = self.app.storage.begin(self.scope).await.expect("a unit");
                 work.list_webhooks().await.expect("a list")
             });
-            let found = listed.into_iter().find(|listed| listed.id == webhook);
-            found.expect("the webhook").delivery
+            let found = listed
+                .into_iter()
+                .find(|listed| listed.webhook.id == webhook);
+            found.expect("the webhook").webhook.delivery
         }
     }
 
@@ -955,6 +1001,7 @@ mod tests {
         given_back: 0,
         stopped: 0,
         lost: 0,
+        missed: 0,
     };
 
     #[test]
@@ -1273,6 +1320,11 @@ mod tests {
             scene.go_round();
             assert_eq!(scene.read_told(), ["ada"], "{what}");
             assert!(scene.read_state(second).last_status.is_some(), "{what}");
+            // Nor does it move, round after round: it shows behind the head.
+            assert_eq!(scene.read_state(webhook), before, "{what}");
+            let row = scene.storage.read_delivery(webhook).expect("a delivery");
+            assert_eq!(row.stepped_at, None, "{what}");
+            assert!(row.cursor < scene.read_head(), "{what}");
         }
     }
 
@@ -1443,6 +1495,7 @@ mod tests {
                     },
                     failing: false,
                     due_at: OffsetDateTime::UNIX_EPOCH,
+                    cursor: 0,
                 });
                 return Ok(Examined {
                     head: Some(0),
@@ -1463,6 +1516,7 @@ mod tests {
                     },
                     failing: false,
                     due_at: OffsetDateTime::UNIX_EPOCH,
+                    cursor: 0,
                 })
                 .collect();
             Ok(Examined {
@@ -2296,6 +2350,64 @@ mod tests {
         assert_eq!(scene.read_state(webhook).failures, 0);
     }
 
+    /// A webhook found due while another holds it is said after ten minutes,
+    /// until a claim takes it or no round finds it; one not decoded never is.
+    #[test]
+    fn a_webhook_found_due_and_not_claimed_is_said_after_ten_minutes() {
+        let scene = Scene::start();
+        let webhooks = [scene.open(), scene.open()];
+        scene.write("ada");
+        let keys = webhooks.map(|webhook| WebhookKey {
+            tenant: scene.scope.tenant().as_uuid(),
+            realm: scene.scope.realm().as_uuid(),
+            webhook,
+        });
+        for key in keys {
+            let held = WebhookClaim {
+                key,
+                token: mint_id(&scene.app).expect("a token"),
+                held_for: Duration::hours(1),
+            };
+            let taken = complete(scene.storage.claim_webhook(&held));
+            assert!(matches!(taken, Ok(Claimed::Webhook(_))), "held by another");
+        }
+        let found_due = |undecodable| {
+            let relay = Arc::new(Steered {
+                hands_every_one: true,
+                undecodable: AtomicUsize::new(undecodable),
+                ..Steered::over(&scene)
+            });
+            scene.hand_to(relay, scene.caller.clone())
+        };
+        let courier = found_due(0);
+
+        assert_eq!(scene.go_round_with(&courier), [Turn::Taken; 2]);
+        assert_eq!(courier.take_tally(), Tally { missed: 2, ..NONE });
+        scene.advance(599);
+        scene.go_round_with(&courier);
+        assert_eq!(courier.find_long_missed(), None);
+        scene.advance(1);
+        scene.go_round_with(&courier);
+        assert_eq!(courier.count_long_missed(), 2);
+        let said = courier.find_long_missed().expect("a warning");
+        assert_eq!((said.count, said.examples.len()), (2, 2));
+
+        let blind = found_due(usize::MAX);
+        scene.go_round_with(&blind);
+        scene.advance(600);
+        scene.go_round_with(&blind);
+        assert_eq!(blind.take_tally(), NONE);
+        assert_eq!(blind.find_long_missed(), None);
+
+        scene.storage.run_out_claim(webhooks[0]);
+        scene.go_round_with(&courier);
+        assert_eq!(courier.count_long_missed(), 1, "one is claimed");
+        scene.storage.disable_realm("acme");
+        scene.go_round_with(&courier);
+        scene.go_round_with(&courier);
+        assert_eq!(courier.count_long_missed(), 0, "none is found due");
+    }
+
     /// A sender that panics leaves the realm to the others.
     #[test]
     fn a_part_that_panics_lets_go_of_its_realm() {
@@ -2348,7 +2460,7 @@ mod tests {
 
         assert!(scene.caller.take_posted().is_empty());
         assert_eq!(scene.read_cursor(webhook), cursor);
-        assert_eq!(scene.tally(), NONE);
+        assert_eq!(scene.tally(), Tally { missed: 1, ..NONE });
     }
 
     #[test]

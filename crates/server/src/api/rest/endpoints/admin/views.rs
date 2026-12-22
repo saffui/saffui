@@ -2,7 +2,8 @@
 
 use api::{
     ClientView, ConsentView, GrantView, GroupView, HeldRoleView, InitialTokenView, KeyView,
-    MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, UserView, WebhookView,
+    MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, UserView, WebhookProgress,
+    WebhookView,
 };
 use saffui_core::authz::grants::{Grant, HeldRole};
 use saffui_core::authz::policy::Policy;
@@ -12,7 +13,7 @@ use saffui_core::clients::Client;
 use saffui_core::clients::registration::InitialAccessToken;
 use saffui_core::consent::ListedConsent;
 use saffui_core::directory::Person;
-use saffui_core::events::webhooks::Webhook;
+use saffui_core::events::webhooks::{DeliveryProgress, Webhook};
 use saffui_core::instant::write_instant;
 use saffui_core::keys::SigningKey;
 use saffui_core::tenancy::Realm;
@@ -219,5 +220,18 @@ pub(super) fn show_webhook(webhook: &Webhook) -> WebhookView {
         failures: delivery.failures,
         last_status: delivery.last_status,
         next_attempt_at: delivery.next_attempt_at.map(write_instant),
+        progress: webhook.progress.as_ref().map(show_progress),
+    }
+}
+
+fn show_progress(progress: &DeliveryProgress) -> WebhookProgress {
+    WebhookProgress {
+        start_rank: progress.start_rank,
+        reached_rank: progress.reached_rank,
+        head_rank: progress.head_rank,
+        stepped_at: progress.stepped_at.map(write_instant),
+        replay_after: progress.replay_after,
+        replaying_until: progress.replaying_until,
+        resume_asked: progress.resume_asked,
     }
 }

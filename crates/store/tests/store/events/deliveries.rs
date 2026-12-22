@@ -41,7 +41,7 @@ use crate::support::{self, connect};
 
 const OWNER: &str = "saffui_owner";
 const URL: &str = "https://hooks.saffui.github.io/in";
-const COLUMNS: [&str; 13] = [
+const COLUMNS: [&str; 15] = [
     "tenant_id",
     "realm_id",
     "webhook_id",
@@ -55,6 +55,8 @@ const COLUMNS: [&str; 13] = [
     "start_rank",
     "replay_after",
     "resume_asked",
+    "stepped_at",
+    "replay_until",
 ];
 
 /// What the role that serves changes of a delivery: it asks for a replay or
@@ -63,7 +65,7 @@ const COLUMNS: [&str; 13] = [
 const CHANGED_BY_THE_APP: [&str; 2] = ["replay_after", "resume_asked"];
 
 /// What the role that serves never reads of a delivery.
-const OF_THE_RELAY: [&str; 4] = ["cursor", "claimed_until", "claim_token", "replay_after"];
+const OF_THE_RELAY: [&str; 2] = ["claimed_until", "claim_token"];
 
 async fn prepare() -> (App, TestDatabase, AdminCaller) {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
@@ -213,8 +215,7 @@ async fn assert_held_by_each_role(owner: &Client) {
 }
 
 #[tokio::test]
-async fn the_role_that_serves_starts_a_delivery_asks_for_a_replay_or_a_resume_and_reads_no_cursor()
-{
+async fn the_role_that_serves_starts_a_delivery_asks_for_a_replay_or_a_resume_and_reads_no_claim() {
     let (_app, database, _caller) = prepare().await;
     let owner = connect(&database, OWNER).await;
 
@@ -291,11 +292,11 @@ async fn a_statement_on_a_delivery_beyond_what_its_role_holds_is_refused() {
     let session = connect(&database, APP_ROLE).await;
     let mut statements = vec![
         "SELECT * FROM webhook_deliveries".to_owned(),
-        "SELECT webhook_id FROM webhook_deliveries WHERE cursor > 0".to_owned(),
+        "SELECT webhook_id FROM webhook_deliveries WHERE claimed_until > now()".to_owned(),
         "SELECT webhook_id FROM webhook_deliveries ORDER BY claim_token".to_owned(),
         "SELECT webhook_deliveries::text FROM webhook_deliveries".to_owned(),
         "UPDATE webhook_deliveries SET due_at = now() WHERE claim_token IS NULL".to_owned(),
-        "UPDATE webhook_deliveries SET failures = 0 RETURNING cursor".to_owned(),
+        "UPDATE webhook_deliveries SET failures = 0 RETURNING claim_token".to_owned(),
         "UPDATE webhook_deliveries SET due_at = claimed_until".to_owned(),
         "DELETE FROM webhook_deliveries".to_owned(),
         "TRUNCATE webhook_deliveries".to_owned(),
@@ -328,8 +329,8 @@ async fn a_statement_on_a_delivery_beyond_what_its_role_holds_is_refused() {
         assert_eq!(outcome, refused, "{statement}");
     }
     for allowed in [
-        "SELECT tenant_id, realm_id, webhook_id, failures, due_at, last_status, disabled_because,
-             start_rank, resume_asked
+        "SELECT tenant_id, realm_id, webhook_id, cursor, failures, due_at, last_status,
+             disabled_because, start_rank, replay_after, resume_asked, stepped_at, replay_until
          FROM webhook_deliveries",
         "UPDATE webhook_deliveries SET resume_asked = NOT resume_asked",
         "UPDATE webhook_deliveries SET replay_after = start_rank",
@@ -550,6 +551,9 @@ async fn no_delivery_holds_what_a_relay_or_a_list_does_not_read() {
         "claimed_until = NULL, claim_token = NULL",
         "resume_asked = true",
         "resume_asked = false",
+        "stepped_at = now()",
+        "replay_until = start_rank",
+        "stepped_at = NULL, replay_until = NULL",
     ] {
         assert_eq!(change(set).await, None, "{set}");
     }
@@ -576,6 +580,8 @@ async fn no_delivery_holds_what_a_relay_or_a_list_does_not_read() {
         ("start_rank = NULL", "start_kept"),
         ("replay_after = start_rank - 1", "replay_after_start"),
         ("replay_after = -1", "replay_after_start"),
+        ("stepped_at = 'infinity'", "stepped_at_finite"),
+        ("replay_until = start_rank - 1", "replay_until_start"),
     ] {
         let refused = change(set).await;
         let rule = format!("webhook_deliveries_{rule}");
@@ -1509,6 +1515,169 @@ async fn a_webhook_closed_while_another_replays_it_is_not_found() {
     assert_eq!(replayed, Err(ErrorCode::WebhookNotFound));
 }
 
+/// Of two replays asked at once, the second waits for the first, and the one
+/// that goes back further stays.
+#[tokio::test]
+async fn of_two_who_replay_one_webhook_at_once_the_wider_replay_stays() {
+    let (app, database, caller) = prepare().await;
+    let key = open(&app, &caller).await;
+    let start = read_cursor(&database, key.webhook).await;
+    for _ in 0..3 {
+        write_event(&app, caller.scope).await;
+    }
+    let replay = |after| {
+        let (app, caller) = (app.clone(), caller.clone());
+        async move { replay_webhook(&app, &caller, key.webhook, after).await }
+    };
+
+    let (waited, first, second) = race_two_writers(
+        &database,
+        "LOCK TABLE audit_chain_heads IN SHARE MODE",
+        replay(start + 1),
+        replay(start + 2),
+    )
+    .await;
+
+    assert!(waited, "the second waits for the row");
+    assert_eq!((first, second), (Ok(()), Ok(())));
+    let row = support::PgLedger::open(&database).await;
+    let row = row.read_row(key.webhook).await.expect("a delivery");
+    assert_eq!(row.replay_after, Some(start + 1));
+}
+
+/// A claim ran out, a replay waits, and two nodes claim at once: one applies
+/// it, bound by the head it read, and the node that came late writes nothing.
+#[tokio::test]
+async fn of_two_nodes_that_claim_after_one_that_ran_out_one_applies_the_replay() {
+    let (app, database, caller) = prepare().await;
+    let key = open(&app, &caller).await;
+    let start = read_cursor(&database, key.webhook).await;
+    let sent = write_event(&app, caller.scope).await;
+    let nodes = [(); 3].map(|()| support::open_webhook_relay(&database, RELAY_ROLE));
+    let taken = |cursor| Settlement::Taken {
+        cursor,
+        status: 204,
+        held_for: None,
+    };
+    let first = claim(&app, &nodes[0], key).await;
+    let settled = nodes[0].settle_webhook(&first, taken(sent)).await;
+    assert!(
+        matches!(settled, Ok(Settled::Written { .. })),
+        "{settled:?}"
+    );
+    write_event(&app, caller.scope).await;
+    let late = claim(&app, &nodes[0], key).await;
+    let passage = support::AgedDeliveries(&database);
+    passage.let_pass(time::Duration::seconds(80)).await;
+    let replayed = replay_webhook(&app, &caller, key.webhook, start).await;
+    assert_eq!(replayed, Ok(()));
+    let head = write_event(&app, caller.scope).await;
+
+    let claims = tokio::join!(
+        try_claim(&app, &nodes[1], key),
+        try_claim(&app, &nodes[2], key)
+    );
+
+    let one = match claims {
+        (Claimed::Webhook(one), Claimed::Nothing) | (Claimed::Nothing, Claimed::Webhook(one)) => {
+            one
+        }
+        both => panic!("one of the two: {both:?}"),
+    };
+    assert_eq!((one.cursor, one.head), (start, head));
+    let settled = nodes[0].settle_webhook(&late, taken(late.head)).await;
+    assert_eq!(settled, Ok(Settled::ClaimLost));
+    let row = support::PgLedger::open(&database).await;
+    let row = row.read_row(key.webhook).await.expect("a delivery");
+    let left = (row.cursor, row.replay_after, row.replay_until);
+    assert_eq!(left, (start, None, Some(head)));
+}
+
+/// A replay or an enable, once asked, stays until a relay applies it: the
+/// role that asks widens a replay, and neither narrows it nor takes one back,
+/// whatever operators the schema has. Each statement of the relay goes
+/// through with both waiting.
+#[tokio::test]
+async fn a_request_stays_until_a_relay_applies_it() {
+    let (app, database, caller) = prepare().await;
+    let key = open(&app, &caller).await;
+    let start = read_cursor(&database, key.webhook).await;
+    for _ in 0..3 {
+        write_event(&app, caller.scope).await;
+    }
+    let session = connect(&database, APP_ROLE).await;
+    open_scope(&session, caller.scope).await;
+    session
+        .batch_execute(
+            "UPDATE webhook_deliveries SET replay_after = start_rank + 2, resume_asked = true;
+             COMMIT",
+        )
+        .await
+        .expect("both asked for");
+    let owner = connect(&database, OWNER).await;
+    for made in [
+        "",
+        "CREATE FUNCTION public.disagree(bigint, bigint) RETURNS boolean LANGUAGE sql IMMUTABLE
+             AS 'SELECT false';
+         CREATE OPERATOR public.> (LEFTARG = bigint, RIGHTARG = bigint,
+                                   FUNCTION = public.disagree);",
+    ] {
+        owner.batch_execute(made).await.expect("an operator");
+        let path = "SET search_path = public, pg_catalog";
+        session.batch_execute(path).await.expect("found first");
+        for (set, kept) in [
+            ("replay_after = NULL", true),
+            ("replay_after = replay_after + 1", true),
+            ("resume_asked = false", true),
+            (
+                "replay_after = replay_after - 1, resume_asked = false",
+                true,
+            ),
+            ("replay_after = replay_after, resume_asked = true", false),
+            ("replay_after = replay_after - 1", false),
+        ] {
+            let statement = format!("UPDATE webhook_deliveries SET {set}");
+            let expected = if kept {
+                Err(Some(SqlState::CHECK_VIOLATION))
+            } else {
+                Ok(1)
+            };
+            let outcome = run(&session, caller.scope, &statement).await;
+            assert_eq!(outcome, expected, "{set}");
+        }
+    }
+
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+    let put_off = Settlement::PutOff {
+        status: Some(500),
+        waits: [time::Duration::ZERO; 9],
+        gone: false,
+    };
+    let taken = |cursor, held_for| Settlement::Taken {
+        cursor,
+        status: 204,
+        held_for,
+    };
+    let held_for = Some(time::Duration::seconds(75));
+    for settlements in [
+        &[taken(start + 1, held_for), taken(start + 2, None)][..],
+        &[Settlement::Skipped { cursor: start }],
+        &[Settlement::Skipped { cursor: start + 3 }],
+        &[put_off],
+        &[Settlement::Returned],
+    ] {
+        // The claim applies what waits, and a settlement what is asked since.
+        let claimed = claim(&app, &relay, key).await;
+        for settlement in settlements {
+            let replayed = replay_webhook(&app, &caller, key.webhook, start).await;
+            assert_eq!(replayed, Ok(()));
+            let settled = relay.settle_webhook(&claimed, *settlement).await;
+            let written = matches!(settled, Ok(Settled::Written { .. }));
+            assert!(written, "{settlement:?}: {settled:?}");
+        }
+    }
+}
+
 /// What passes since is told by the clock of the database, as it is here.
 #[tokio::test]
 async fn a_claim_is_held_by_the_clock_of_the_database_whatever_hour_a_node_reads() {
@@ -1605,9 +1774,9 @@ async fn a_row_another_transaction_holds_keeps_no_other_webhook_of_its_realm_wai
 }
 
 /// A replay holds the row of its webhook until it commits, after the head of
-/// the chain it waits for: a claim passes the row over at once, and the link
-/// of the node, which every realm shares, waits for nothing. The webhook is
-/// taken at the next pass.
+/// the chain it waits for: a look still finds the webhook due, a claim passes
+/// the row over at once, and the link of the node, which every realm shares,
+/// waits for nothing. The webhook is taken at the next pass.
 #[tokio::test]
 async fn a_row_held_by_a_replay_is_passed_over_and_keeps_no_other_realm_waiting() {
     let (app, database, acme) = prepare().await;
@@ -1627,10 +1796,14 @@ async fn a_row_held_by_a_replay_is_passed_over_and_keeps_no_other_realm_waiting(
         token: mint_id(&app).expect("an identifier"),
         held_for: time::Duration::seconds(75),
     };
-    let realm = RealmKey {
-        tenant: other.tenant,
-        realm: other.realm,
+    let realm_of = |key: WebhookKey| RealmKey {
+        tenant: key.tenant,
+        realm: key.realm,
     };
+    let looked = relay.examine_realm(realm_of(held)).await.expect("a look");
+    let found: Vec<WebhookKey> = looked.due.iter().map(|due| due.key).collect();
+    assert_eq!(found, [held], "due, whoever holds its row");
+    let realm = realm_of(other);
 
     let started = Instant::now();
     let (claimed, (examined, waited)) = tokio::join!(relay.claim_webhook(&taking), async {

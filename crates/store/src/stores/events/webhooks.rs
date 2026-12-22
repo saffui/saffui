@@ -6,7 +6,8 @@ use std::ops::RangeInclusive;
 use async_trait::async_trait;
 use saffui_core::events::store::WebhookStore;
 use saffui_core::events::webhooks::{
-    DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, StopReason, Webhook,
+    DeliveryProgress, DeliveryState, Enabled, ListedWebhook, MOST_WEBHOOKS, NewWebhook, StopReason,
+    Webhook,
 };
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
@@ -35,12 +36,14 @@ const INSERT_WEBHOOK: &str = "
     RETURNING created_at";
 
 /// Constant SQL: the head this statement sees is the one its own unit of work
-/// wrote last, and holds. The sending starts after it, and so does a replay.
+/// wrote last, and holds. The sending starts after it, and so does a replay;
+/// the rank is told back.
 const START_DELIVERY: &str = "
     INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank)
     SELECT $1, $2, $3, head.seq, head.seq
     FROM audit_chain_heads AS head
-    WHERE head.tenant_id = $1 AND head.realm_id = $2";
+    WHERE head.tenant_id = $1 AND head.realm_id = $2
+    RETURNING cursor";
 
 /// Constant SQL: what failed, waits or was stopped is asked once, and the
 /// relay applies it. Of two that ask at once, the second waits for the first,
@@ -63,12 +66,13 @@ const READ_REPLAY_SPAN: &str = "
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
       AND head.tenant_id = $1 AND head.realm_id = $2";
 
-/// Constant SQL: a rank before its start breaks the rule of the table. The
-/// cursor, the claim and what the attempts left are the relay's: the next
-/// claim takes the replay; the resume, the claim under way or the next one.
+/// Constant SQL: a rank before its start breaks the rule of the table. Of two
+/// that wait, the one that goes back further stays: `least` passes over none.
+/// The cursor, the claim and what the attempts left are the relay's: a claim
+/// takes the replay; the resume, the claim under way or the next one.
 const REQUEST_REPLAY: &str = "
     UPDATE webhook_deliveries AS delivery
-    SET replay_after = $4, resume_asked = true
+    SET replay_after = least(delivery.replay_after, $4), resume_asked = true
     FROM webhooks AS webhook
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
       AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
@@ -81,11 +85,15 @@ const FIND_WEBHOOK: &str = "
 
 /// Constant SQL: a realm holds twenty at most, by the rules of the table, and
 /// each has its delivery, by a rule as well. Whether one is due is judged by
-/// the instant of the snapshot.
+/// the instant of the snapshot. The head is read once, by its key: a realm
+/// without one is at 0, and none of its webhooks is left out.
 const LIST_WEBHOOKS: &str = "
     SELECT webhook.webhook_id, webhook.host, webhook.kinds, webhook.created_by,
         webhook.created_at, delivery.failures, delivery.due_at, delivery.due_at > now(),
-        delivery.last_status, delivery.disabled_because
+        delivery.last_status, delivery.disabled_because, delivery.start_rank, delivery.cursor,
+        coalesce((SELECT head.seq FROM audit_chain_heads AS head
+                  WHERE head.tenant_id = $1 AND head.realm_id = $2), 0),
+        delivery.stepped_at, delivery.replay_after, delivery.replay_until, delivery.resume_asked
     FROM webhooks AS webhook
     JOIN webhook_deliveries AS delivery
         ON delivery.tenant_id = $1 AND delivery.realm_id = $2
@@ -102,7 +110,7 @@ const DELETE_WEBHOOK: &str = "
 
 /// A row the product did not write may hold what does not decode: it fails
 /// the list of its realm, and nothing else.
-fn read_webhook(row: &Row) -> Result<Webhook, StorageError> {
+fn read_webhook(row: &Row) -> Result<ListedWebhook, StorageError> {
     let unreadable = |_| StorageError::Failed;
     let failures: i16 = row.try_get(5).map_err(unreadable)?;
     let due_at: OffsetDateTime = row.try_get(6).map_err(unreadable)?;
@@ -111,7 +119,9 @@ fn read_webhook(row: &Row) -> Result<Webhook, StorageError> {
     let stopped: Option<&str> = row.try_get(9).map_err(unreadable)?;
     let known = |name| StopReason::parse(name).ok_or(StorageError::Failed);
     let stopped = stopped.map(known).transpose()?;
-    Ok(Webhook {
+    let reached_rank: i64 = row.try_get(11).map_err(unreadable)?;
+    let replay_until: Option<i64> = row.try_get(15).map_err(unreadable)?;
+    let webhook = Webhook {
         id: row.try_get(0).map_err(unreadable)?,
         host: row.try_get(1).map_err(unreadable)?,
         kinds: row.try_get(2).map_err(unreadable)?,
@@ -123,7 +133,18 @@ fn read_webhook(row: &Row) -> Result<Webhook, StorageError> {
             last_status: status.and_then(|status| u16::try_from(status).ok()),
             next_attempt_at: (waits && stopped.is_none()).then_some(due_at),
         },
-    })
+        progress: None,
+    };
+    let progress = DeliveryProgress {
+        start_rank: row.try_get(10).map_err(unreadable)?,
+        reached_rank,
+        head_rank: row.try_get(12).map_err(unreadable)?,
+        stepped_at: row.try_get(13).map_err(unreadable)?,
+        replay_after: row.try_get(14).map_err(unreadable)?,
+        replaying_until: DeliveryProgress::find_replaying_until(reached_rank, replay_until),
+        resume_asked: row.try_get(16).map_err(unreadable)?,
+    };
+    Ok(ListedWebhook { webhook, progress })
 }
 
 #[async_trait]
@@ -155,15 +176,14 @@ impl WebhookStore for PgUnitOfWork {
             .transpose()
     }
 
-    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<(), StorageError> {
+    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<i64, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let written = self
-            .execute_raw(START_DELIVERY, &[&tenant, &realm, &webhook])
+            .read_raw(START_DELIVERY, &[&tenant, &realm, &webhook])
             .await?;
-        if written == 1 {
-            Ok(())
-        } else {
-            Err(StorageError::Failed)
+        match written.as_slice() {
+            [row] => row.try_get(0).map_err(|_| StorageError::Failed),
+            _ => Err(StorageError::Failed),
         }
     }
 
@@ -210,7 +230,7 @@ impl WebhookStore for PgUnitOfWork {
             .transpose()
     }
 
-    async fn list_webhooks(&mut self) -> Result<Vec<Webhook>, StorageError> {
+    async fn list_webhooks(&mut self) -> Result<Vec<ListedWebhook>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         self.read_raw(LIST_WEBHOOKS, &[&tenant, &realm])
             .await?
@@ -263,7 +283,11 @@ mod tests {
             read(LIST_WEBHOOKS),
             "SELECT webhook.webhook_id, webhook.host, webhook.kinds, webhook.created_by, \
              webhook.created_at, delivery.failures, delivery.due_at, delivery.due_at > now(), \
-             delivery.last_status, delivery.disabled_because FROM webhooks AS webhook \
+             delivery.last_status, delivery.disabled_because, delivery.start_rank, \
+             delivery.cursor, coalesce((SELECT head.seq FROM audit_chain_heads AS head \
+             WHERE head.tenant_id = $1 AND head.realm_id = $2), 0), delivery.stepped_at, \
+             delivery.replay_after, delivery.replay_until, delivery.resume_asked \
+             FROM webhooks AS webhook \
              JOIN webhook_deliveries AS delivery \
              ON delivery.tenant_id = $1 AND delivery.realm_id = $2 \
              AND delivery.webhook_id = webhook.webhook_id \
@@ -274,7 +298,7 @@ mod tests {
             read(START_DELIVERY),
             "INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank) \
              SELECT $1, $2, $3, head.seq, head.seq FROM audit_chain_heads AS head \
-             WHERE head.tenant_id = $1 AND head.realm_id = $2"
+             WHERE head.tenant_id = $1 AND head.realm_id = $2 RETURNING cursor"
         );
         assert_eq!(
             read(REQUEST_RESUME),
@@ -297,7 +321,7 @@ mod tests {
         assert_eq!(
             read(REQUEST_REPLAY),
             "UPDATE webhook_deliveries AS delivery \
-             SET replay_after = $4, resume_asked = true \
+             SET replay_after = least(delivery.replay_after, $4), resume_asked = true \
              FROM webhooks AS webhook \
              WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
              AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3 \

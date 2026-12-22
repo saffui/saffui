@@ -19,6 +19,7 @@ use saffui_core::tenancy::realm::{
     FirstClient, NewRealm, Provisioned, provision_realm_with_client,
 };
 
+use crate::cli::output::neutralize;
 use crate::cli::serve::read_variable;
 use crate::config::crypto::{RootKeyError, resolve_root_key};
 use crate::config::database::{
@@ -71,7 +72,7 @@ enum BootstrapError {
     RootKey(#[from] RootKeyError),
     #[error(transparent)]
     Wiring(#[from] WiringError),
-    #[error("refusing to write: {0}")]
+    #[error("refusing to write: {}", neutralize(&.0.to_string()))]
     Refused(#[from] StartupRefusal),
     #[error("{}", .0.code.message())]
     Failed(Failure),

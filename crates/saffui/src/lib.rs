@@ -20,7 +20,7 @@ struct Cli {
 enum Command {
     /// Serve the data plane and the operations plane until a signal asks to stop.
     Serve(cli::serve::ServeOptions),
-    /// Apply the pending migrations, as the role that owns the schema.
+    /// Apply the pending migrations.
     Migrate(cli::migrate::MigrateOptions),
     /// Create a tenant and its first realm.
     Bootstrap(cli::bootstrap::BootstrapOptions),

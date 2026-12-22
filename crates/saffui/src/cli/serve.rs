@@ -20,6 +20,7 @@ use server::serve::{
     bind_planes,
 };
 
+use crate::cli::output::neutralize;
 use crate::config::crypto::{RootKeyError, resolve_root_key};
 use crate::config::database::{
     DATABASE_POOL_SIZE, DATABASE_TLS, DATABASE_URL, DatabaseSettingsError, RELAY, RETENTION,
@@ -176,7 +177,10 @@ impl fmt::Display for ServeError {
             Self::TrustRoots(error) => error.fmt(formatter),
             Self::RootKey(error) => error.fmt(formatter),
             Self::Wiring(error) => error.fmt(formatter),
-            Self::Refused(error) => write!(formatter, "refusing to serve: {error}"),
+            Self::Refused(error) => {
+                let told = neutralize(&error.to_string());
+                write!(formatter, "refusing to serve: {told}")
+            }
             Self::Bind(BindError { address, source }) => {
                 write!(formatter, "cannot listen on {address}: {source}")
             }

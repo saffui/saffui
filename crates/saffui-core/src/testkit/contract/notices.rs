@@ -7,7 +7,7 @@ use crate::clients::register::ClientChecker;
 use crate::clients::subject::WantedSubject;
 use crate::events::backchannel::{
     CatchUpClient, CatchUpRoom, ClaimedNotice, DeferringRealm, NoticeChoice, NoticeClaim,
-    NoticeClaimed, NoticeClient, NoticeRelay,
+    NoticeClaimed, NoticeClient, NoticeCrowds, NoticeRelay,
 };
 use crate::events::relay::{Claim, Claimed, ClaimedMessage, Relay, Settled, Settlement};
 use crate::events::{Channel, NoticeRecipient, NoticeSource, OutboxMessage};
@@ -85,15 +85,15 @@ async fn claim_of(
     relay: &dyn NoticeRelay,
     choice: NoticeChoice<'_>,
 ) -> Option<ClaimedNotice> {
-    claim_crowded(app, relay, choice, &[]).await
+    claim_crowded(app, relay, choice, &NoticeCrowds::default()).await
 }
 
-/// The same, with the realms whose clients that registered themselves wait.
+/// The same, with the realms and tenants whose names wait.
 async fn claim_crowded(
     app: &App,
     relay: &dyn NoticeRelay,
     choice: NoticeChoice<'_>,
-    crowded: &[uuid::Uuid],
+    crowded: &NoticeCrowds,
 ) -> Option<ClaimedNotice> {
     let claim = make_claim(app);
     let asked = NoticeClaim {
@@ -158,6 +158,7 @@ pub async fn check_notices_contract(
     )
     .await;
     check_that_a_claim_by_age_takes_the_oldest_and_a_crowded_realm_its_own_alone(app, relay).await;
+    check_that_a_claim_passes_over_a_crowded_realm_or_tenant_and_takes_the_others(app, relay).await;
     check_that_a_notice_is_claimed_while_a_call_ends_before_it_expires(app, relay, passage, scope)
         .await;
     check_that_a_notice_waits_only_when_a_call_ends_before_it_expires(app, relay, passage, scope)
@@ -376,7 +377,7 @@ async fn check_that_a_client_is_counted_in_its_own_realm_alone(app: &App, relay:
 
 /// Creates a realm of that name in the tenant of `scope`, born as the first
 /// realm of a tenant is, and returns its scope.
-async fn create_realm_beside(app: &App, scope: RealmScope, name: &str) -> RealmScope {
+pub(crate) async fn create_realm_beside(app: &App, scope: RealmScope, name: &str) -> RealmScope {
     use crate::audit::EventKind;
     use crate::audit::append::record_event;
     use crate::keys::generate::{create_first_keys, generate_first_keys};
@@ -868,7 +869,8 @@ async fn check_that_a_claim_reads_the_client_and_the_key_of_its_notice(
 /// among them or none of them, never of one that registered itself.
 /// A claim by age takes the notice due longest whatever its client; of a
 /// realm whose names are asked already, those of clients that registered
-/// themselves wait, never those of clients an administrator made.
+/// themselves wait, never those of clients an administrator made, and the
+/// other way.
 async fn check_that_a_claim_by_age_takes_the_oldest_and_a_crowded_realm_its_own_alone(
     app: &App,
     relay: &dyn NoticeRelay,
@@ -882,7 +884,7 @@ async fn check_that_a_claim_by_age_takes_the_oldest_and_a_crowded_realm_its_own_
     write(app, realm, &[&itself]).await;
     write(app, realm, &[&admins]).await;
     write(app, realm, &[&later]).await;
-    let crowded = [realm.realm().as_uuid()];
+    let crowded = vec![realm.realm().as_uuid()];
 
     let oldest = claim_of(app, relay, NoticeChoice::ByAge).await;
     let oldest = oldest.expect("the notice due longest");
@@ -890,20 +892,86 @@ async fn check_that_a_claim_by_age_takes_the_oldest_and_a_crowded_realm_its_own_
         oldest.message.id, itself.id,
         "whatever its client, before one an administrator made"
     );
-    let first = claim_crowded(app, relay, NoticeChoice::ByAge, &crowded).await;
+    let apart = NoticeCrowds {
+        self_registered_realms: crowded.clone(),
+        ..NoticeCrowds::default()
+    };
+    let first = claim_crowded(app, relay, NoticeChoice::ByAge, &apart).await;
     let first = first.expect("the notice of a client an administrator made");
     assert_eq!(
         first.message.id, admins.id,
-        "the one that registered itself waits"
+        "those that registered themselves wait"
     );
-    let last = claim_of(app, relay, NoticeChoice::ByAge).await;
-    let last = last.expect("the last notice");
-    assert_eq!(last.message.id, later.id);
+    let of_admins = NoticeCrowds {
+        realms: crowded,
+        ..NoticeCrowds::default()
+    };
+    let last = claim_crowded(app, relay, NoticeChoice::ByAge, &of_admins).await;
+    let last = last.expect("the notice of a client that registered itself");
+    assert_eq!(
+        last.message.id, later.id,
+        "those an administrator made wait, never the others"
+    );
     for held in [&first.message, &oldest.message, &last.message] {
         assert_eq!(
             settle(relay, held, Settlement::Removed).await,
             Settled::Written
         );
+    }
+}
+
+/// A claim passes over a realm whose names are asked already, and a tenant,
+/// and takes a notice of another realm of the tenant, then of another tenant
+/// and none of the tenant passed over: by age, and of clients an
+/// administrator made first, as for clients that registered themselves.
+async fn check_that_a_claim_passes_over_a_crowded_realm_or_tenant_and_takes_the_others(
+    app: &App,
+    relay: &dyn NoticeRelay,
+) {
+    let acme = create_realm(app, "contract-crowds").await;
+    let beside = create_realm_beside(app, acme, "contract-crowds-beside").await;
+    let other = create_realm(app, "contract-crowds-other").await;
+    let (realm, tenant) = (acme.realm().as_uuid(), acme.tenant().as_uuid());
+    let all = [NoticeChoice::ByAge, NoticeChoice::AdminsFirst];
+    let sorts = all.map(|choice| (choice, false)).into_iter();
+    for (choice, itself) in sorts.chain([(NoticeChoice::ByAge, true)]) {
+        let notices = [acme, beside, other].map(|scope| (scope, describe_of(app, "rp", itself)));
+        for (scope, notice) in &notices {
+            write(app, *scope, &[notice]).await;
+        }
+        let crowds = |realms: Vec<Uuid>, tenants: Vec<Uuid>| {
+            if itself {
+                NoticeCrowds {
+                    self_registered_realms: realms,
+                    self_registered_tenants: tenants,
+                    ..NoticeCrowds::default()
+                }
+            } else {
+                NoticeCrowds {
+                    realms,
+                    tenants,
+                    ..NoticeCrowds::default()
+                }
+            }
+        };
+        let (by_realm, by_tenant) = (crowds(vec![realm], vec![]), crowds(vec![], vec![tenant]));
+
+        let beside_one = claim_crowded(app, relay, choice, &by_realm).await;
+        let beside_one = beside_one.expect("a notice of another realm of the tenant");
+        assert_eq!(beside_one.message.id, notices[1].1.id, "{choice:?}");
+        let other_one = claim_crowded(app, relay, choice, &by_tenant).await;
+        let other_one = other_one.expect("a notice of another tenant");
+        assert_eq!(other_one.message.id, notices[2].1.id, "{choice:?}");
+        let none = claim_crowded(app, relay, choice, &by_tenant).await;
+        assert!(none.is_none(), "none of the tenant passed over");
+
+        let last = claim_of(app, relay, choice).await.expect("the last notice");
+        for held in [&beside_one.message, &other_one.message, &last.message] {
+            assert_eq!(
+                settle(relay, held, Settlement::Removed).await,
+                Settled::Written
+            );
+        }
     }
 }
 

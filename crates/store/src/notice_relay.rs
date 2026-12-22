@@ -31,10 +31,12 @@ pub(crate) const NOTICE_CHANNEL: &str = Channel::BackchannelLogout.name();
 /// longer: a call that starts within its grace ends before it expires. Of the
 /// rows `$rows` names, in the order it is given. With clients named (`$6` and
 /// `$7`), only a notice of a client an administrator made, among them when
-/// `$9` says so and none of them otherwise. Of the realms of `$10`, those of
-/// clients that registered themselves wait. The latest data key of its realm
-/// comes back with it, bounded as the relay reads any: the relay reads that
-/// table already. The expiry is written so that no index serves it.
+/// `$9` says so and none of them otherwise. Of the realms of `$10` and the
+/// tenants of `$11`, the notices of clients an administrator made wait; of
+/// those of `$12` and `$13`, those of clients that registered themselves. The
+/// latest data key of its realm comes back with it, bounded as the relay
+/// reads any: the relay reads that table already. The expiry is written so
+/// that no index serves it.
 macro_rules! claim_notice {
     ($rows:literal, $order:literal) => {
         concat!(
@@ -48,7 +50,9 @@ macro_rules! claim_notice {
           AND channel = $3
           AND (claimed_until IS NULL OR claimed_until <= now())
           AND COALESCE(realm_id, tenant_id) <> ALL ($4::uuid[])
-          AND NOT (self_registered AND realm_id = ANY ($10::uuid[]))
+          AND CASE WHEN self_registered
+                   THEN realm_id <> ALL ($12::uuid[]) AND tenant_id <> ALL ($13::uuid[])
+                   ELSE realm_id <> ALL ($10::uuid[]) AND tenant_id <> ALL ($11::uuid[]) END
           AND ($6::uuid[] IS NULL
                OR NOT self_registered
                   AND ((realm_id, client_id) IN (SELECT * FROM unnest($6::uuid[], $7::text[])))
@@ -360,7 +364,8 @@ impl NoticeRelay for PgNoticeRelay {
                 (realms, clients.collect())
             })
             .unzip();
-        let values: [&(dyn ToSql + Sync); 10] = [
+        let crowded = asked.crowded;
+        let values: [&(dyn ToSql + Sync); 13] = [
             &held_for,
             &claim.token,
             &NOTICE_CHANNEL,
@@ -370,7 +375,10 @@ impl NoticeRelay for PgNoticeRelay {
             &clients,
             &WRAPPED_KEY_MAX_BYTES,
             &among,
-            &asked.crowded,
+            &crowded.realms,
+            &crowded.tenants,
+            &crowded.self_registered_realms,
+            &crowded.self_registered_tenants,
         ];
         let claimed = self.link.read_rows(statement, &values).await?;
         let Some(row) = claimed.first() else {

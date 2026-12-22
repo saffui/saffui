@@ -2,7 +2,8 @@
 //! who it is. A call is a link of its own, judged and secured before anything
 //! is written: no proxy of the environment has a part in it, no redirection is
 //! followed, nothing is kept for the next one, and nothing of the body of an
-//! answer is read.
+//! answer is read. Names are asked two at a time by a realm and eight by a
+//! tenant, past their calls or not.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -76,6 +77,7 @@ impl WebhookCaller for HttpsCaller {
 
     async fn post_webhook(&self, request: WebhookRequest) -> Result<WebhookAnswer, CallFailure> {
         let egress = Arc::clone(&self.egress);
+        let crowds = self.egress.list_crowds(request.tenant, request.realm);
         call_on_a_thread(self.patience, move |waits| {
             post_request(
                 &egress,
@@ -84,7 +86,7 @@ impl WebhookCaller for HttpsCaller {
                 &request.body,
                 waits,
                 false,
-                &[],
+                &crowds,
             )
         })
         .await
@@ -292,17 +294,29 @@ impl Transport for SecuredTransport {
 mod tests {
     use std::io::ErrorKind;
     use std::net::SocketAddr;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use saffui_core::app::App;
+    use saffui_core::authz::admin::authorize_admin_call;
+    use saffui_core::authz::capability::Capability;
     use saffui_core::egress::judge_address;
+    use saffui_core::events::webhooks::deliver::{Courier, Looked, Tally, Turn};
+    use saffui_core::events::webhooks::manage::create_webhook;
     use saffui_core::events::webhooks::target::Destination;
-    use saffui_core::ports::delivery::{CallFailure, WebhookAnswer, WebhookCaller, WebhookRequest};
+    use saffui_core::events::webhooks::turns::Lane;
+    use saffui_core::ports::delivery::{
+        CallFailure, CrowdKind, WebhookAnswer, WebhookCaller, WebhookRequest,
+    };
     use saffui_core::ports::transport::ServerName;
     use saffui_core::secret::Secret;
+    use saffui_core::tenancy::{RealmId, RealmScope, TenantId};
+    use saffui_core::testkit::fixtures::{create_administrator, create_person, create_realm};
+    use saffui_core::testkit::memory::MemoryStorage;
     use ureq::http::Uri;
+    use uuid::Uuid;
 
     use super::{CALL_PATIENCE, HttpsCaller};
     use crate::egress::{Egress, EgressTransports, open_ranges};
@@ -326,6 +340,17 @@ mod tests {
     }
 
     fn write_request(url: &str) -> WebhookRequest {
+        write_request_of(url, number(1, 2))
+    }
+
+    /// The tenant and the realm these numbers name.
+    fn number(tenant: u128, realm: u128) -> (TenantId, RealmId) {
+        let (tenant, realm) = (Uuid::from_u128(tenant), Uuid::from_u128(realm));
+        (TenantId::from_uuid(tenant), RealmId::from_uuid(realm))
+    }
+
+    /// A request to `url` of a webhook of that tenant and realm.
+    fn write_request_of(url: &str, (tenant, realm): (TenantId, RealmId)) -> WebhookRequest {
         WebhookRequest {
             url: Secret::new(url.as_bytes().to_vec()),
             headers: [
@@ -340,6 +365,8 @@ mod tests {
             ]
             .map(|(name, value)| (name, value.to_owned())),
             body: BODY.as_bytes().to_vec(),
+            tenant,
+            realm,
         }
     }
 
@@ -537,6 +564,136 @@ mod tests {
             assert_eq!(posted, Ok(answered(200, None)));
             assert_eq!(connected.load(Ordering::SeqCst), calls);
         }
+    }
+
+    /// An egress whose names under `held.saffui.github.io` are not answered
+    /// until the returned sender is dropped; every other leads to `address`.
+    fn wire_held(address: SocketAddr) -> (Arc<Egress>, mpsc::Sender<()>) {
+        let (let_go, holding) = mpsc::channel::<()>();
+        let holding = Mutex::new(holding);
+        let lookup = move |name: &str, _| {
+            if name.ends_with(".held.saffui.github.io.") {
+                let _ = holding.lock().expect("the hold").recv();
+            }
+            Ok(vec![address])
+        };
+        let transports = EgressTransports {
+            public: Arc::new(Veil::default()),
+            opened: Arc::new(Veil::default()),
+        };
+        let egress = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
+        (Arc::new(egress), let_go)
+    }
+
+    /// Posts by `egress` to a name nobody answers for each of these, in calls
+    /// given up past a fifth of a second.
+    async fn hold(egress: &Arc<Egress>, whose: impl IntoIterator<Item = (TenantId, RealmId)>) {
+        let hurried = Arc::new(HttpsCaller {
+            patience: Duration::from_millis(200),
+            ..HttpsCaller::new(Arc::clone(egress))
+        });
+        let holding: Vec<_> = (whose.into_iter().enumerate())
+            .map(|(at, whose)| {
+                let caller = Arc::clone(&hurried);
+                let url = format!("https://{at}.held.saffui.github.io/in");
+                let request = write_request_of(&url, whose);
+                tokio::spawn(async move { caller.post_webhook(request).await })
+            })
+            .collect();
+        for held in holding {
+            let ended = held.await.expect("a call");
+            assert_eq!(ended, Err(CallFailure::TimedOut), "a name nobody answers");
+        }
+    }
+
+    /// A receiver that answers 204 to whatever it hears.
+    fn receive_all() -> SocketAddr {
+        let (address, _) = start_receiver(|mut end: VeiledEnd| {
+            end.hear_request();
+            let _ = end.say(b"HTTP/1.1 204 No Content\r\n\r\n");
+        });
+        address
+    }
+
+    /// Names nobody answers outlive their calls: two of a realm keep its
+    /// webhooks waiting, eight of a tenant those of each of its realms, and
+    /// the others are posted.
+    #[tokio::test]
+    async fn the_names_of_a_realm_are_asked_two_at_a_time_and_those_of_a_tenant_eight() {
+        let (egress, let_go) = wire_held(receive_all());
+        // Two names of realm 1 of tenant 100, and one of each of eight realms
+        // of tenant 200.
+        let of_tenant = (10..18).map(|realm| number(200, realm));
+        hold(&egress, [number(100, 1); 2].into_iter().chain(of_tenant)).await;
+        let caller = HttpsCaller::new(egress);
+        let post =
+            |tenant, realm| caller.post_webhook(write_request_of(URL, number(tenant, realm)));
+
+        let crowded = |kind| Err(CallFailure::Crowded(kind));
+        assert_eq!(post(100, 1).await, crowded(CrowdKind::Realm));
+        assert_eq!(post(200, 20).await, crowded(CrowdKind::Tenant));
+        let posted = Ok(answered(204, None));
+        assert_eq!(post(100, 3).await, posted, "another realm of the tenant");
+        assert_eq!(post(300, 1_000).await, posted, "another tenant");
+        drop(let_go);
+    }
+
+    /// Opens `count` webhooks in a realm of its own, which ask for the people
+    /// who are made.
+    async fn open_webhooks(app: &App, realm: &str, count: usize) -> RealmScope {
+        let opens = [Capability::EgressWrite, Capability::AuditRead];
+        let scope = create_realm(app, realm).await;
+        let token = create_administrator(app, realm, scope, "operator", &opens).await;
+        let caller = authorize_admin_call(app, realm, Some(&token), Capability::EgressWrite);
+        let caller = caller.await.expect("an administrator");
+        for _ in 0..count {
+            let kinds = ["person.created".to_owned()];
+            let created = create_webhook(app, &caller, URL, &kinds).await;
+            created.expect("a webhook");
+        }
+        scope
+    }
+
+    /// Makes a person of that name in each realm, and goes round the heads
+    /// once, then sends until nothing waits.
+    async fn go_round(app: &App, courier: &Courier, realms: &[RealmScope], name: &str) -> Tally {
+        for scope in realms {
+            create_person(app, *scope, name, "a passphrase of hers").await;
+        }
+        let stopping = AtomicBool::new(false);
+        assert_eq!(courier.look(None).await, Ok(Looked::Round));
+        for _ in 0..100 {
+            if courier.send_next(Lane::Any, &stopping).await == Ok(Turn::Nothing) {
+                return courier.take_tally();
+            }
+        }
+        panic!("it never ends");
+    }
+
+    /// A realm of twenty webhooks, two names of which nobody answers past
+    /// their calls, is claimed once a round, at no failure: another realm is
+    /// sent to in the same round.
+    #[tokio::test]
+    async fn twenty_webhooks_of_a_realm_whose_names_are_held_leave_another_realm_its_rounds() {
+        let (egress, let_go) = wire_held(receive_all());
+        let (app, storage) = MemoryStorage::wire();
+        let held = open_webhooks(&app, "acme", 20).await;
+        let realms = [held, open_webhooks(&app, "globex", 1).await];
+        let caller = Arc::new(HttpsCaller::new(Arc::clone(&egress)));
+        let courier = Courier::new(app.clone(), storage, caller);
+        let before = go_round(&app, &courier, &realms, "ada").await;
+
+        hold(&egress, [(held.tenant(), held.realm()); 2]).await;
+
+        let after = go_round(&app, &courier, &realms, "bob").await;
+        assert_eq!(before.sent, 21, "{before:?}");
+        let tally = Tally {
+            sent: 1,
+            crowded: 1,
+            ..Tally::default()
+        };
+        assert_eq!(after, tally, "one claim of the realm held, and none failed");
+        drop(let_go);
     }
 
     #[tokio::test]

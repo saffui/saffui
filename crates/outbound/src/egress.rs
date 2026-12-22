@@ -11,12 +11,15 @@ use std::time::Duration;
 
 use saffui_core::egress::{EgressRanges, Reach, admits_host, judge_address};
 use saffui_core::events::webhooks::target::Destination;
-use saffui_core::ports::delivery::CallFailure;
+use saffui_core::ports::delivery::{CallFailure, CrowdKind};
 use saffui_core::ports::transport::{HandshakeFailure, SecureStream, SecureTransport, ServerName};
 use saffui_core::settings::PublicOrigin;
+use saffui_core::tenancy::{RealmId, TenantId};
 
 use crate::link::{TcpLink, Waits};
-use crate::lookup::{Crowd, Lookups, alternate_families};
+use crate::lookup::{
+    Crowd, Lookups, MOST_LOOKUPS_OF_A_REALM, MOST_LOOKUPS_OF_A_TENANT, alternate_families,
+};
 
 /// How many names are asked for at once by the calls of a node. A resolver
 /// that does not answer keeps its place until it does.
@@ -47,6 +50,8 @@ pub struct Egress {
     origin: PublicOrigin,
     transports: EgressTransports,
     lookups: Lookups,
+    /// How many names of a realm it asks at once.
+    most_of_a_realm: usize,
     judge: Judge,
     /// How long the addresses of a name are waited for, taken together.
     addresses_patience: Duration,
@@ -62,6 +67,7 @@ impl Egress {
             origin,
             transports,
             lookups: Lookups::of_the_system(MOST_LOOKUPS),
+            most_of_a_realm: MOST_LOOKUPS_OF_A_REALM,
             judge: judge_address,
             addresses_patience: ADDRESSES_PATIENCE,
         }
@@ -85,9 +91,10 @@ impl Egress {
     }
 
     /// The same egress, whose names are asked on places of its own, as many
-    /// as `places`: what it waits for keeps no place of this one.
+    /// as `places`, and `most_of_a_realm` of a realm at once: what it waits
+    /// for keeps no place of this one.
     #[must_use]
-    pub fn apart(&self, places: usize) -> Self {
+    pub fn apart(&self, places: usize, most_of_a_realm: usize) -> Self {
         Self {
             ranges: self.ranges.clone(),
             public_ranges: self.public_ranges.clone(),
@@ -97,9 +104,26 @@ impl Egress {
                 opened: Arc::clone(&self.transports.opened),
             },
             lookups: self.lookups.apart(places),
+            most_of_a_realm,
             judge: self.judge,
             addresses_patience: self.addresses_patience,
         }
+    }
+
+    /// The crowds a name of that realm is asked in: its realm, then its tenant.
+    pub(crate) fn list_crowds(&self, tenant: TenantId, realm: RealmId) -> [Crowd; 2] {
+        [
+            Crowd {
+                kind: CrowdKind::Realm,
+                key: realm.as_uuid().as_u128(),
+                most: self.most_of_a_realm,
+            },
+            Crowd {
+                kind: CrowdKind::Tenant,
+                key: tenant.as_uuid().as_u128(),
+                most: MOST_LOOKUPS_OF_A_TENANT,
+            },
+        ]
     }
 
     /// Opens a link to where a URL leads, over which the other end proved who
@@ -162,7 +186,11 @@ impl Egress {
         };
         let crowds = crowds
             .iter()
-            .map(|crowd| self.lookups.join_crowd(*crowd).ok_or(CallFailure::Crowded))
+            .map(|crowd| {
+                self.lookups
+                    .join_crowd(*crowd)
+                    .ok_or(CallFailure::Crowded(crowd.kind))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let found = self.lookups.find(name, destination.port, waits, crowds);
         let found = found.map_err(|error| match error.kind() {

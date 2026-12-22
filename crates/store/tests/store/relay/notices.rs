@@ -14,7 +14,8 @@ use saffui_core::events::backchannel::enqueue::enqueue_logout_notices;
 use saffui_core::events::backchannel::pace::NoticePaces;
 use saffui_core::events::backchannel::send::{NoticeReport, NoticeSender, run_notice_pass};
 use saffui_core::events::backchannel::{
-    CatchUpRoom, LogoutNotice, NoticeChoice, NoticeClaim, NoticeClaimed, NoticeLane, NoticeRelay,
+    CatchUpRoom, LogoutNotice, NoticeChoice, NoticeClaim, NoticeClaimed, NoticeCrowds, NoticeLane,
+    NoticeRelay,
 };
 use saffui_core::events::relay::{
     Claim, ClaimedMessage, Parts, PassBounds, RelayReport, Settled, Settlement,
@@ -106,7 +107,7 @@ async fn a_notice_is_sealed_for_its_row_and_the_relay_of_the_mail_leaves_it() {
         claim: &claim,
         left: Duration::seconds(15),
         choice: NoticeChoice::AdminsFirst,
-        crowded: &[],
+        crowded: &NoticeCrowds::default(),
     };
     let Ok(NoticeClaimed::Notice(notice)) = relay.claim_notice(&asked).await else {
         panic!("the notice");
@@ -194,7 +195,7 @@ async fn a_claim_reads_the_latest_data_key_of_the_realm_of_its_notice() {
         claim: &claim,
         left: Duration::seconds(15),
         choice: NoticeChoice::AdminsFirst,
-        crowded: &[],
+        crowded: &NoticeCrowds::default(),
     };
 
     let Ok(NoticeClaimed::Notice(notice)) = relay.claim_notice(&asked).await else {
@@ -306,7 +307,7 @@ async fn a_settlement_waits_no_longer_than_the_patience_of_its_link_all_included
             claim: &claim,
             left: Duration::seconds(15),
             choice: NoticeChoice::AdminsFirst,
-            crowded: &[],
+            crowded: &NoticeCrowds::default(),
         };
         let Ok(NoticeClaimed::Notice(notice)) = relay.claim_notice(&asked).await else {
             panic!("a notice");
@@ -571,7 +572,7 @@ async fn claim_any(app: &App, relay: &PgNoticeRelay) -> ClaimedMessage {
         claim: &claim,
         left: Duration::seconds(15),
         choice: NoticeChoice::ByAge,
-        crowded: &[],
+        crowded: &NoticeCrowds::default(),
     };
     let Ok(NoticeClaimed::Notice(notice)) = relay.claim_notice(&asked).await else {
         panic!("a notice");

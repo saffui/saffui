@@ -27,7 +27,6 @@ use ureq::http::header::{CONNECTION, CONTENT_TYPE};
 
 use crate::egress::Egress;
 use crate::link::Waits;
-use crate::lookup::{Crowd, MOST_IN_A_CROWD};
 use crate::webhook::{MOST_HEADERS, call_on_a_thread, judge_error, make_agent};
 
 /// How long a read may take, from its name to the last byte of its body.
@@ -44,9 +43,6 @@ const MOST_REGISTRATION_READS_OF_A_TENANT: usize = 1;
 /// The same, for the documents of clients that registered themselves.
 const MOST_SELF_REGISTERED_READS: usize = 8;
 const MOST_SELF_REGISTERED_READS_OF_A_TENANT: usize = 4;
-
-/// The most names of one tenant unanswered at once.
-const MOST_LOOKUPS_OF_A_TENANT: usize = 8;
 
 /// Reads what clients publish, by HTTPS.
 pub struct HttpsDocumentReader {
@@ -214,16 +210,7 @@ fn read_on_a_link(
     waits: &Waits,
 ) -> Result<Vec<u8>, DocumentFailure> {
     let url = std::str::from_utf8(request.url().expose()).map_err(|_| CallFailure::Unreadable)?;
-    let crowds = [
-        Crowd {
-            key: request.realm().as_uuid().as_u128(),
-            most: MOST_IN_A_CROWD,
-        },
-        Crowd {
-            key: request.tenant().as_uuid().as_u128(),
-            most: MOST_LOOKUPS_OF_A_TENANT,
-        },
-    ];
+    let crowds = egress.list_crowds(request.tenant(), request.realm());
     let (stream, address) = egress.open(url, waits, request.is_public_only(), &crowds)?;
     let agent = make_agent(stream, address, waits);
     let mut answer = agent
@@ -279,7 +266,7 @@ mod tests {
 
     use saffui_core::clients::Client;
     use saffui_core::egress::judge_address;
-    use saffui_core::ports::delivery::CallFailure;
+    use saffui_core::ports::delivery::{CallFailure, CrowdKind};
     use saffui_core::ports::documents::{
         ClientDocuments, DocumentFailure, DocumentKind, DocumentRequest,
     };
@@ -559,7 +546,9 @@ mod tests {
 
         assert_eq!(
             crowded,
-            Err(DocumentFailure::Call(CallFailure::Crowded)),
+            Err(DocumentFailure::Call(CallFailure::Crowded(
+                CrowdKind::Realm
+            ))),
             "its realm waits for two names"
         );
         assert_eq!(administered.read_document(served).await, Ok(b"{}".to_vec()));

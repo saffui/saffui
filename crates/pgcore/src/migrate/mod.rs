@@ -5,6 +5,7 @@ pub mod window;
 use tokio_postgres::Client;
 
 use crate::connect::{ConnectionPlan, DirectConnectionError};
+use crate::creators::{Standpoint, UntrustedCreator, find_in_transaction, find_untrusted_creator};
 use crate::lock::{LockError, MIGRATION_LOCK, SessionLock};
 use crate::probe::describe_driver_error;
 use crate::{APP_ROLE, MAINTENANCE_ROLE, RELAY_ROLE, RETENTION_ROLE};
@@ -119,6 +120,8 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(95, "0095_pairwise_subjects_checked"),
     embed!(96, "0096_registration_parity"),
     embed!(97, "0097_registration_parity_validated"),
+    embed!(98, "0098_function_paths"),
+    embed!(99, "0099_trigger_paths"),
 ];
 
 /// One numbered step of the schema, as SQL text.
@@ -144,9 +147,11 @@ pub enum MigrateError {
     #[error("the role {0} does not exist: provision the roles of the cluster first")]
     MissingRole(&'static str),
     #[error(
-        "the role {0} bypasses row security, and every SECURITY DEFINER function of the migrations would run with its rights: migrate as the role that owns the tables"
+        "the role {0} bypasses row security, and every SECURITY DEFINER function of the migrations would run with its rights: migrate as the role you have always migrated under"
     )]
     RunnerBypassesRowSecurity(String),
+    #[error(transparent)]
+    Creator(#[from] UntrustedCreator),
     #[error(transparent)]
     Plan(#[from] PlanError),
     // The message of the server, and never its detail, which holds the row. A
@@ -197,7 +202,9 @@ async fn apply_under_lock(
     // other statement behind its own lock request. Its objects go to public,
     // where the pool looks for them, whatever schema bears the name of the role.
     // Without pg_temp, a database that has no public refuses the first table
-    // instead of keeping it until the end of the session.
+    // instead of keeping it until the end of the session. The catalog cannot be
+    // named first: the objects would go there. Who may create in public is
+    // judged instead.
     client
         .batch_execute("SET lock_timeout = '5s'; SET search_path = public")
         .await?;
@@ -225,7 +232,10 @@ async fn apply_under_lock(
     if runner.get::<_, bool>(1) {
         return Err(MigrateError::RunnerBypassesRowSecurity(runner.get(0)));
     }
+    // Before anything is written, then once the name of the history is taken.
+    refuse_untrusted_creator(client, Standpoint::BeforeRun).await?;
     history::create_history_table(client).await?;
+    refuse_untrusted_creator(client, Standpoint::DuringRun).await?;
 
     let embedded = history::fingerprint_embedded(client, migrations).await?;
     let applied = history::read_applied(client).await?;
@@ -236,12 +246,9 @@ async fn apply_under_lock(
             .iter()
             .find(|m| m.version == *version)
             .ok_or(PlanError::EmbeddedOutOfOrder)?;
-        if let Err(source) = apply_one(client, migration).await {
+        if let Err(error) = apply_one(client, migration).await {
             let _ = client.batch_execute("ROLLBACK").await;
-            return Err(MigrateError::Failed {
-                version: *version,
-                source,
-            });
+            return Err(error);
         }
     }
     Ok(MigrationReport {
@@ -250,13 +257,37 @@ async fn apply_under_lock(
     })
 }
 
-async fn apply_one(client: &Client, migration: &Migration) -> Result<(), tokio_postgres::Error> {
+async fn refuse_untrusted_creator(
+    client: &Client,
+    standpoint: Standpoint,
+) -> Result<(), MigrateError> {
+    match find_untrusted_creator(client, standpoint).await? {
+        Some(creator) => Err(creator.into()),
+        None => Ok(()),
+    }
+}
+
+async fn apply_one(client: &Client, migration: &Migration) -> Result<(), MigrateError> {
+    let failed = |source| MigrateError::Failed {
+        version: migration.version,
+        source,
+    };
     // A fill reaches the rows written while its migration waited for a lock:
     // each statement sees what committed before it, whatever the default.
     client
         .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
-    client.batch_execute(migration.sql).await?;
-    history::record_applied(client, migration).await?;
-    client.batch_execute("COMMIT").await
+        .await
+        .map_err(failed)?;
+    client.batch_execute(migration.sql).await.map_err(failed)?;
+    history::record_applied(client, migration)
+        .await
+        .map_err(failed)?;
+    // Judged again last, so that a change committed meanwhile undoes it.
+    if let Some(creator) = find_in_transaction(client, Standpoint::DuringRun)
+        .await
+        .map_err(failed)?
+    {
+        return Err(creator.into());
+    }
+    client.batch_execute("COMMIT").await.map_err(failed)
 }

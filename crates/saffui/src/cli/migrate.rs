@@ -8,6 +8,7 @@ use actix_rt::System;
 use clap::Args;
 use pgcore::migrate::{EMBEDDED, MigrateError, apply_pending};
 
+use crate::cli::output::neutralize;
 use crate::cli::serve::read_variable;
 use crate::config::database::{
     DATABASE_TLS, DatabaseSettingsError, MIGRATION_DATABASE_URL, resolve_connection,
@@ -27,7 +28,7 @@ pub(crate) struct MigrateOptions {
 enum MigrateCommandError {
     #[error(transparent)]
     Settings(#[from] DatabaseSettingsError),
-    #[error("cannot migrate: {0}")]
+    #[error("cannot migrate: {}", neutralize(&.0.to_string()))]
     Run(#[from] MigrateError),
 }
 

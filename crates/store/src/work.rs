@@ -65,8 +65,9 @@ impl PgUnitOfWork {
             .wait
             .map_or(DEFAULT_LOCK_BOUND_MILLIS, |wait| wait.as_millis());
         let opening = format!(
-            "{}; SELECT set_config('lock_timeout', '{lock_bound}', true), \
-             set_config('saffui.tenant', '{}', true), set_config('saffui.realm', '{}', true)",
+            "{}; SELECT pg_catalog.set_config('lock_timeout', '{lock_bound}', true), \
+             pg_catalog.set_config('saffui.tenant', '{}', true), \
+             pg_catalog.set_config('saffui.realm', '{}', true)",
             mode.begin(),
             scope.tenant().as_uuid(),
             scope.realm().as_uuid()

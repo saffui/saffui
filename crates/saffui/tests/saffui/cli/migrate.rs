@@ -101,7 +101,7 @@ async fn a_migration_that_fails_names_the_rule_that_refused_and_no_value_of_the_
         .batch_execute(&format!(
             "ALTER TABLE schema_migrations
                  ADD COLUMN note text NOT NULL DEFAULT 'a value of the row',
-                 ADD CONSTRAINT migrations_ended CHECK (version < {version})"
+                 ADD CONSTRAINT \"migrations\u{1b}ended\" CHECK (version < {version})"
         ))
         .await
         .expect("a row the server refuses");
@@ -117,10 +117,39 @@ async fn a_migration_that_fails_names_the_rule_that_refused_and_no_value_of_the_
     let stderr = String::from_utf8_lossy(&stopped.stderr);
     let told = format!(
         "migration {version} failed and was rolled back: 23514 new row for relation \
-         \"schema_migrations\" violates check constraint \"migrations_ended\""
+         \"schema_migrations\" violates check constraint \"migrations\\u{{1b}}ended\""
     );
     assert!(stderr.contains(&told), "{stderr}");
     assert!(!stderr.contains("a value of the row"), "{stderr}");
+}
+
+#[tokio::test]
+async fn migrate_refuses_where_everyone_may_create_until_its_command_is_run() {
+    let database = TestDatabase::create(&[]).await;
+    let owner = database.plan(OWNER);
+    let session = owner.connect_directly().await.expect("a connection");
+    let grant = "GRANT CREATE ON SCHEMA public TO PUBLIC";
+    session.batch_execute(grant).await.expect(grant);
+    let link = database.connection_string(OWNER);
+    let migrate = || {
+        run_migrate(|command| {
+            command.env("SAFFUI_MIGRATION_DATABASE_URL", &link);
+        })
+    };
+
+    let refused = migrate();
+
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    let command =
+        "SET ROLE pg_database_owner; REVOKE CREATE ON SCHEMA public FROM PUBLIC; RESET ROLE;";
+    let told = format!(
+        "error: cannot migrate: PUBLIC may create objects in SCHEMA public, \
+         granted by pg_database_owner: run {command}\n"
+    );
+    assert_eq!(stderr, told);
+    session.batch_execute(command).await.expect(command);
+    assert_eq!(migrate().status.code(), Some(0));
 }
 
 #[test]

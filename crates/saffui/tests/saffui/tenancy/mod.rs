@@ -363,6 +363,20 @@ fn bootstrap_refuses_to_write_under_a_role_that_row_security_does_not_bind() {
 }
 
 #[test]
+fn bootstrap_refuses_to_write_where_its_role_may_create() {
+    let database = database::create_database(EMBEDDED);
+    let odd = "CREATE SCHEMA \"els\u{1b}[2J\"; GRANT CREATE ON SCHEMA \"els\u{1b}[2J\"";
+    run_as(&database, OWNER, &format!("{odd} TO {APP_ROLE}"));
+
+    let refused = bootstrap(&database, "Acme", "acme");
+
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    let told = format!("write: {APP_ROLE} may create objects in SCHEMA \"els\\u{{1b}}[2J\",");
+    assert!(stderr.contains(&told), "{stderr}");
+}
+
+#[test]
 fn bootstrap_tells_its_journal_why_a_write_failed() {
     let database = database::create_database(EMBEDDED);
     run_as(

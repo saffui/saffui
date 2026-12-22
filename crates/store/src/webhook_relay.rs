@@ -18,17 +18,18 @@ use saffui_core::ports::storage::StorageError;
 use saffui_core::tenancy::RealmName;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{ToSql, Type};
 use uuid::Uuid;
 
-use crate::relay_link::{RelayLink, report_failure};
+use crate::relay_link::{RelayLink, Statement, report_failure};
 
 /// The realms that have webhooks, after one of them, `$3` at most: each found
 /// by one step down the key of the deliveries, from the one before, and
 /// neither table read whole. Its head and whether it is enabled are asked
 /// for by its key. A realm without a head, or disabled, is told all the same:
 /// where the next look starts is the last one gone over.
-const FIND_HEADS: &str = "
+pub(crate) const FIND_HEADS: Statement = Statement {
+    text: "
     WITH RECURSIVE found AS (
         (SELECT delivery.tenant_id, delivery.realm_id FROM public.webhook_deliveries AS delivery
          WHERE (delivery.tenant_id, delivery.realm_id) > ($1, $2)
@@ -46,7 +47,9 @@ const FIND_HEADS: &str = "
          WHERE head.tenant_id = seen.tenant_id AND head.realm_id = seen.realm_id),
         coalesce((SELECT realm.enabled FROM public.realms AS realm
                   WHERE realm.tenant_id = seen.tenant_id AND realm.realm_id = seen.realm_id), false)
-    FROM seen";
+    FROM seen",
+    types: &[Type::UUID, Type::UUID, Type::INT8],
+};
 
 /// Looks at the deliveries of a realm, twenty at most, by the prefix of their
 /// key, in one statement. Those held by nobody, not stopped and behind the
@@ -62,7 +65,8 @@ const FIND_HEADS: &str = "
 /// resume asked of one has it due, and not stopped, whatever its wait. Each
 /// row is told as it is after, with the requests that wait for it; none of a
 /// realm that is not enabled. A row moved says when.
-const EXAMINE: &str = "
+pub(crate) const EXAMINE: Statement = Statement {
+    text: "
     WITH realm AS (
         SELECT head.seq AS head FROM public.audit_chain_heads AS head
         WHERE head.tenant_id = $1 AND head.realm_id = $2
@@ -122,7 +126,9 @@ const EXAMINE: &str = "
         CASE WHEN judged.resume_asked THEN now() ELSE judged.due_at END, judged.due,
         judged.claimed, judged.held, judged.stopped, judged.asks, judged.replay_after,
         judged.resume_asked
-    FROM judged LEFT JOIN moved ON moved.webhook_id = judged.webhook_id";
+    FROM judged LEFT JOIN moved ON moved.webhook_id = judged.webhook_id",
+    types: &[Type::UUID, Type::UUID, Type::INT8],
+};
 
 /// Takes a webhook that is due, by its key, or that a resume was asked of,
 /// even stopped. A row another transaction holds, the claim of another node
@@ -135,7 +141,8 @@ const EXAMINE: &str = "
 /// under way has not reached the head it read. One that moves nothing back is
 /// forgotten at once, the bound left as it was. A replay alone takes no
 /// webhook that is stopped.
-const CLAIM: &str = "
+pub(crate) const CLAIM: Statement = Statement {
+    text: "
     UPDATE public.webhook_deliveries AS delivery
     SET claimed_until = now() + make_interval(secs => $5), claim_token = $4,
         cursor = CASE WHEN delivery.replay_after < delivery.cursor
@@ -170,51 +177,89 @@ const CLAIM: &str = "
           SELECT free.webhook_id FROM public.webhook_deliveries AS free
           WHERE free.tenant_id = $1 AND free.realm_id = $2 AND free.webhook_id = $3
           FOR NO KEY UPDATE SKIP LOCKED)
-    RETURNING delivery.cursor, head.seq, realm.name, webhook.sealed_target, webhook.kinds";
+    RETURNING delivery.cursor, head.seq, realm.name, webhook.sealed_target, webhook.kinds",
+    types: &[Type::UUID, Type::UUID, Type::UUID, Type::UUID, Type::FLOAT8],
+};
 
 /// An envelope longer than any the product writes is told by its length, and
 /// never unfolded.
 const ENVELOPE_MAX_BYTES: i32 = 1_048_576;
 
-const READ_EVENTS: &str = "
+pub(crate) const READ_EVENTS: Statement = Statement {
+    text: "
     SELECT seq, CASE WHEN octet_length(envelope) <= $7 THEN envelope END
     FROM public.audit_events
     WHERE tenant_id = $1 AND realm_id = $2 AND seq > $3 AND seq <= $4 AND kind = ANY ($5::text[])
     ORDER BY seq
-    LIMIT $6";
+    LIMIT $6",
+    types: &[
+        Type::UUID,
+        Type::UUID,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT_ARRAY,
+        Type::INT8,
+        Type::INT4,
+    ],
+};
 
 /// Each settles a delivery as long as it is held under the token of the claim,
 /// whether or not it ran out, and applies a resume asked since the claim: no
 /// failure is left of it, and a replay that waits is kept for the next claim.
 /// A cursor that goes to another rank says when.
-const TAKE_AND_HOLD: &str = "
+pub(crate) const TAKE_AND_HOLD: Statement = Statement {
+    text: "
     UPDATE public.webhook_deliveries
     SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
         failures = 0, last_status = $6, resume_asked = false,
         claimed_until = now() + make_interval(secs => $7)
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
-    RETURNING due_at, disabled_because";
+    RETURNING due_at, disabled_because",
+    types: &[
+        Type::UUID,
+        Type::UUID,
+        Type::UUID,
+        Type::UUID,
+        Type::INT8,
+        Type::INT2,
+        Type::FLOAT8,
+    ],
+};
 
-const TAKE_AND_LET_GO: &str = "
+pub(crate) const TAKE_AND_LET_GO: Statement = Statement {
+    text: "
     UPDATE public.webhook_deliveries
     SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
         failures = 0, last_status = $6, due_at = now(), resume_asked = false,
         claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
-    RETURNING due_at, disabled_because";
+    RETURNING due_at, disabled_because",
+    types: &[
+        Type::UUID,
+        Type::UUID,
+        Type::UUID,
+        Type::UUID,
+        Type::INT8,
+        Type::INT2,
+    ],
+};
 
-const SKIP: &str = "
+pub(crate) const SKIP: Statement = Statement {
+    text: "
     UPDATE public.webhook_deliveries
     SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
         failures = CASE WHEN resume_asked THEN 0 ELSE failures END,
         due_at = now(), resume_asked = false, claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
-    RETURNING due_at, disabled_because";
+    RETURNING due_at, disabled_because",
+    types: &[Type::UUID, Type::UUID, Type::UUID, Type::UUID, Type::INT8],
+};
 
 /// The row tells which failure this is, and so how long it waits: a resume
 /// asked meanwhile has it count from the first, and only a 410 stops it then.
 /// Past the last wait, it is stopped.
-const PUT_OFF: &str = "
+pub(crate) const PUT_OFF: Statement = Statement {
+    text: "
     UPDATE public.webhook_deliveries
     SET failures = CASE WHEN resume_asked THEN 1 ELSE LEAST(failures, 9) + 1 END,
         last_status = $5,
@@ -224,14 +269,27 @@ const PUT_OFF: &str = "
             WHEN failures >= 9 AND NOT resume_asked THEN 'failures' END,
         resume_asked = false, claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
-    RETURNING due_at, disabled_because";
+    RETURNING due_at, disabled_because",
+    types: &[
+        Type::UUID,
+        Type::UUID,
+        Type::UUID,
+        Type::UUID,
+        Type::INT2,
+        Type::FLOAT8_ARRAY,
+        Type::BOOL,
+    ],
+};
 
-const RETURN: &str = "
+pub(crate) const RETURN: Statement = Statement {
+    text: "
     UPDATE public.webhook_deliveries
     SET failures = CASE WHEN resume_asked THEN 0 ELSE failures END, due_at = now(),
         resume_asked = false, claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
-    RETURNING due_at, disabled_because";
+    RETURNING due_at, disabled_because",
+    types: &[Type::UUID, Type::UUID, Type::UUID, Type::UUID],
+};
 
 pub struct PgWebhookRelay {
     link: RelayLink,
@@ -261,7 +319,7 @@ impl PgWebhookRelay {
     /// Runs a statement that settles one delivery, and tells how it stands.
     async fn settle_row(
         &self,
-        statement: &str,
+        statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Settled, StorageError> {
         let settled = self.link.read_rows(statement, values).await?;
@@ -449,7 +507,7 @@ impl WebhookRelay for PgWebhookRelay {
         let limit = i64::from(most);
         let (rows, spent) = self
             .link
-            .read_rows_timed(FIND_HEADS, &[&after.tenant, &after.realm, &limit])
+            .read_rows_timed(&FIND_HEADS, &[&after.tenant, &after.realm, &limit])
             .await?;
         let heads = decode_heads(&rows, most).map_err(|error| report_failure(&error))?;
         Ok(Heads { spent, ..heads })
@@ -458,7 +516,7 @@ impl WebhookRelay for PgWebhookRelay {
     async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError> {
         let (rows, spent) = self
             .link
-            .read_rows_timed(EXAMINE, &[&realm.tenant, &realm.realm, &WINDOW_RANKS])
+            .read_rows_timed(&EXAMINE, &[&realm.tenant, &realm.realm, &WINDOW_RANKS])
             .await?;
         let looked: Vec<Looked> = rows
             .iter()
@@ -477,7 +535,7 @@ impl WebhookRelay for PgWebhookRelay {
         let claimed = self
             .link
             .read_rows(
-                CLAIM,
+                &CLAIM,
                 &[
                     &key.tenant,
                     &key.realm,
@@ -514,7 +572,7 @@ impl WebhookRelay for PgWebhookRelay {
         let rows = self
             .link
             .read_rows(
-                READ_EVENTS,
+                &READ_EVENTS,
                 &[
                     &key.tenant,
                     &key.realm,
@@ -558,7 +616,7 @@ impl WebhookRelay for PgWebhookRelay {
             } => {
                 let (status, held_for) = (store(status)?, held_for.as_seconds_f64());
                 let values = [&held[..], &[&cursor, &status, &held_for]].concat();
-                self.settle_row(TAKE_AND_HOLD, &values).await
+                self.settle_row(&TAKE_AND_HOLD, &values).await
             }
             Settlement::Taken {
                 cursor,
@@ -567,11 +625,11 @@ impl WebhookRelay for PgWebhookRelay {
             } => {
                 let status = store(status)?;
                 let values = [&held[..], &[&cursor, &status]].concat();
-                self.settle_row(TAKE_AND_LET_GO, &values).await
+                self.settle_row(&TAKE_AND_LET_GO, &values).await
             }
             Settlement::Skipped { cursor } => {
                 let values = [&held[..], &[&cursor]].concat();
-                self.settle_row(SKIP, &values).await
+                self.settle_row(&SKIP, &values).await
             }
             Settlement::PutOff {
                 status,
@@ -581,9 +639,9 @@ impl WebhookRelay for PgWebhookRelay {
                 let status = status.map(store).transpose()?;
                 let waits = waits.map(time::Duration::as_seconds_f64).to_vec();
                 let values = [&held[..], &[&status, &waits, &gone]].concat();
-                self.settle_row(PUT_OFF, &values).await
+                self.settle_row(&PUT_OFF, &values).await
             }
-            Settlement::Returned => self.settle_row(RETURN, &held).await,
+            Settlement::Returned => self.settle_row(&RETURN, &held).await,
         }
     }
 
@@ -598,22 +656,32 @@ impl WebhookRelay for PgWebhookRelay {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use pgcore::connect::{ConnectionPlan, TlsMode, plan_connection};
     use pgcore::migrate::EMBEDDED;
     use pgcore::testkit::TestDatabase;
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinHandle;
-    use tokio_postgres::types::ToSql;
+    use tokio_postgres::types::{ToSql, Type};
     use tokio_postgres::{Client, SimpleQueryMessage};
     use uuid::Uuid;
 
     use super::{
-        CLAIM, ENVELOPE_MAX_BYTES, EXAMINE, FIND_HEADS, PUT_OFF, PgWebhookRelay, READ_EVENTS,
-        RETURN, RealmKey, SKIP, TAKE_AND_HOLD, TAKE_AND_LET_GO, WINDOW_RANKS, WebhookRelay,
+        CLAIM, Claimed, ENVELOPE_MAX_BYTES, EXAMINE, FIND_HEADS, PUT_OFF, PgWebhookRelay,
+        READ_EVENTS, RETURN, RealmKey, RelayLink, SKIP, Settlement, Statement, StorageError,
+        TAKE_AND_HOLD, TAKE_AND_LET_GO, WINDOW_RANKS, WebhookClaim, WebhookRelay,
     };
 
-    fn read(statement: &str) -> String {
-        statement.split_whitespace().collect::<Vec<_>>().join(" ")
+    fn read(statement: &Statement) -> String {
+        statement
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Row security binds none of them: each names the tenant and the realm,
@@ -630,22 +698,22 @@ mod tests {
             READ_EVENTS,
             EXAMINE,
         ] {
-            let statement = read(statement);
+            let statement = read(&statement);
             assert!(statement.contains("tenant_id = $1"), "{statement}");
             assert!(statement.contains("realm_id = $2"), "{statement}");
         }
         for statement in [TAKE_AND_HOLD, TAKE_AND_LET_GO, SKIP, PUT_OFF, RETURN] {
             let key = "WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 \
                        AND claim_token = $4 RETURNING due_at, disabled_because";
-            let statement = read(statement);
+            let statement = read(&statement);
             assert!(statement.ends_with(key), "{statement}");
         }
-        let claim = read(CLAIM);
+        let claim = read(&CLAIM);
         for table in ["head", "webhook", "realm", "delivery", "free"] {
             let named = format!("{table}.tenant_id = $1 AND {table}.realm_id = $2");
             assert!(claim.contains(&named), "{table}: {claim}");
         }
-        let examine = read(EXAMINE);
+        let examine = read(&EXAMINE);
         for table in [
             "head", "realm", "delivery", "webhook", "event", "free", "row",
         ] {
@@ -653,7 +721,7 @@ mod tests {
             assert!(examine.contains(&named), "{table}: {examine}");
         }
         for statement in [FIND_HEADS, EXAMINE, CLAIM, READ_EVENTS, PUT_OFF] {
-            let statement = read(statement);
+            let statement = read(&statement);
             for word in statement.split(' ') {
                 for table in ["webhooks", "webhook_deliveries", "realms", "audit_events"] {
                     assert_ne!(word, table, "{statement}");
@@ -666,14 +734,14 @@ mod tests {
     /// the other: no plan is trusted with it.
     #[test]
     fn what_is_read_in_an_order_says_which() {
-        assert!(read(READ_EVENTS).contains("ORDER BY seq LIMIT $6"));
-        let look = read(FIND_HEADS);
+        assert!(read(&READ_EVENTS).contains("ORDER BY seq LIMIT $6"));
+        let look = read(&FIND_HEADS);
         let steps = look.matches("ORDER BY delivery.tenant_id, delivery.realm_id LIMIT 1");
         assert_eq!(steps.count(), 2, "the first and each next");
         // The rows a look moves are locked in the order of their webhook, and
         // one another holds is passed over.
         let sorted = "ORDER BY free.webhook_id FOR NO KEY UPDATE OF free SKIP LOCKED";
-        assert!(read(EXAMINE).contains(sorted));
+        assert!(read(&EXAMINE).contains(sorted));
     }
 
     /// Ten thousand webhooks of five hundred realms, and the events of some of
@@ -719,10 +787,10 @@ mod tests {
         database
     }
 
-    /// The plan of a statement, as the role of the relay is given it.
+    /// The plan of a statement, as the link of the relay sends it.
     async fn explain(
         database: &TestDatabase,
-        statement: &str,
+        statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> String {
         let relay = database
@@ -730,8 +798,13 @@ mod tests {
             .connect_directly()
             .await
             .expect("a connection");
+        let typed: Vec<_> = values
+            .iter()
+            .copied()
+            .zip(statement.types.iter().cloned())
+            .collect();
         let rows = relay
-            .query(&format!("EXPLAIN {statement}"), values)
+            .query_typed(&format!("EXPLAIN {}", statement.text), &typed)
             .await
             .expect("the plan of a statement");
         let lines: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
@@ -762,11 +835,11 @@ mod tests {
                 (PUT_OFF, &[&none, &waits, &gone]),
                 (RETURN, &[]),
             ] {
-                let plan = explain(&database, statement, &[&owned[..], more].concat()).await;
+                let plan = explain(&database, &statement, &[&owned[..], more].concat()).await;
                 assert!(plan.contains("webhook_deliveries_pkey"), "{plan}");
                 assert!(!plan.contains("Seq Scan"), "{plan}");
             }
-            let plan = explain(&database, CLAIM, &claim).await;
+            let plan = explain(&database, &CLAIM, &claim).await;
             for key in ["webhook_deliveries_pkey", "audit_chain_heads_pkey"] {
                 assert!(plan.contains(key), "{analyzed}: {plan}");
             }
@@ -775,7 +848,7 @@ mod tests {
             let (last, most) = (cursor + 10_000, 10_i64);
             let plan = explain(
                 &database,
-                READ_EVENTS,
+                &READ_EVENTS,
                 &[
                     &tenant,
                     &realm,
@@ -868,6 +941,7 @@ mod tests {
             .await
             .expect("a connection");
         let examine = EXAMINE
+            .text
             .replace("$1", &format!("'{TENANT}'::uuid"))
             .replace("$2", &format!("'{REALM}'::uuid"))
             .replace("$3", &format!("{WINDOW_RANKS}::int8"));
@@ -966,8 +1040,11 @@ mod tests {
             "FROM realm, pg_catalog.pg_advisory_xact_lock_shared({PAUSE}), \
              public.webhook_deliveries AS delivery"
         );
-        let paused_look = EXAMINE.replace(read, &pause);
-        assert_ne!(paused_look, EXAMINE, "a lock where the look reads the rows");
+        let paused_look = EXAMINE.text.replace(read, &pause);
+        assert_ne!(
+            paused_look, EXAMINE.text,
+            "a lock where the look reads the rows"
+        );
         let looker = plan.connect_directly().await.expect("a connection");
         // If `observer` never sees it wait, the look fails instead of hanging.
         looker
@@ -1041,7 +1118,7 @@ mod tests {
         let realm: Uuid = REALM.parse().expect("a realm");
         looker.batch_execute("BEGIN").await.expect("a transaction");
         let rows = looker
-            .query(EXAMINE, &[&tenant, &realm, &WINDOW_RANKS])
+            .query(EXAMINE.text, &[&tenant, &realm, &WINDOW_RANKS])
             .await;
         let moved = rows
             .expect("a look")
@@ -1150,7 +1227,7 @@ mod tests {
         for analyzed in [true, false] {
             let database = fill(analyzed).await;
             let (nil, most) = (Uuid::nil(), 1_000_i64);
-            let plan = explain(&database, FIND_HEADS, &[&nil, &nil, &most]).await;
+            let plan = explain(&database, &FIND_HEADS, &[&nil, &nil, &most]).await;
             assert!(!plan.contains("Seq Scan"), "{analyzed}: {plan}");
             assert!(!plan.contains("Hash Join"), "{analyzed}: {plan}");
             for key in ["webhook_deliveries_pkey", "audit_chain_heads_pkey"] {
@@ -1160,7 +1237,7 @@ mod tests {
             let realm: Uuid = "00000000-0000-0000-0001-000000000017"
                 .parse()
                 .expect("a realm");
-            let plan = explain(&database, EXAMINE, &[&tenant, &realm, &WINDOW_RANKS]).await;
+            let plan = explain(&database, &EXAMINE, &[&tenant, &realm, &WINDOW_RANKS]).await;
             assert!(!plan.contains("Seq Scan"), "{analyzed}: {plan}");
             for key in [
                 "webhook_deliveries_pkey",
@@ -1171,5 +1248,165 @@ mod tests {
                 assert!(plan.contains(key), "{analyzed}: {plan}");
             }
         }
+    }
+
+    /// Each message the link sent, by its type, 0 for the first, which has
+    /// none, and, for a Parse, whether it names its statement.
+    type Sent = Arc<Mutex<Vec<(u8, bool)>>>;
+
+    /// A plan of the relay to `database` by a port that leads to the cluster
+    /// of the tests, and tells what the one link it takes sends.
+    async fn start_counting_proxy(database: &TestDatabase, sent: Sent) -> ConnectionPlan {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let cluster: tokio_postgres::Config = std::env::var("SAFFUI_TEST_PG")
+            .expect("a cluster")
+            .parse()
+            .expect("a connection string");
+        let behind = cluster.get_ports().first().copied().unwrap_or(5432);
+        tokio::spawn(async move {
+            let (near, _) = listener.accept().await.expect("the link");
+            let far = TcpStream::connect(("127.0.0.1", behind))
+                .await
+                .expect("the cluster");
+            let ((near_read, near_write), (far_read, far_write)) =
+                (near.into_split(), far.into_split());
+            tokio::spawn(forward_counting_messages(far_read, near_write, None));
+            forward_counting_messages(near_read, far_write, Some(sent)).await;
+        });
+        let link = format!(
+            "host=127.0.0.1 port={port} user=saffui_relay dbname={}",
+            database.name()
+        );
+        plan_connection(&link, Some(TlsMode::Disable), None).expect("a plan")
+    }
+
+    /// Hands on what it reads, after it tells each whole message: past the
+    /// first, a byte of its type, then a length that counts itself.
+    async fn forward_counting_messages(
+        from: OwnedReadHalf,
+        to: OwnedWriteHalf,
+        sent: Option<Sent>,
+    ) {
+        let (mut piece, mut pending, mut started) = ([0_u8; 4_096], Vec::new(), false);
+        loop {
+            from.readable().await.expect("a socket");
+            let read = match from.try_read(&mut piece) {
+                Ok(0) => return,
+                Ok(read) => read,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
+                Err(_) => return,
+            };
+            if let Some(sent) = &sent {
+                pending.extend_from_slice(&piece[..read]);
+                loop {
+                    let typed = usize::from(started);
+                    let Some(length) = pending.get(typed..typed + 4) else {
+                        break;
+                    };
+                    let length = u32::from_be_bytes(length.try_into().expect("four bytes"));
+                    let whole = typed + usize::try_from(length).expect("a length");
+                    if pending.len() < whole {
+                        break;
+                    }
+                    let kind = if started { pending[0] } else { 0 };
+                    let named = kind == b'P' && pending.get(5).is_some_and(|byte| *byte != 0);
+                    sent.lock().expect("the messages").push((kind, named));
+                    pending.drain(..whole);
+                    started = true;
+                }
+            }
+            let mut written = 0;
+            while written < read {
+                if to.writable().await.is_err() {
+                    return;
+                }
+                match to.try_write(&piece[written..read]) {
+                    Ok(wrote) => written += wrote,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+
+    /// A round of the relay sends each statement whole and unnamed, in one
+    /// exchange, and leaves no statement prepared on its link.
+    #[tokio::test]
+    async fn a_round_sends_each_statement_in_one_exchange_and_leaves_none_prepared() {
+        let database = fill_realm(3, &[0], "SELECT 1").await;
+        let sent = Sent::default();
+        let plan = start_counting_proxy(&database, Arc::clone(&sent)).await;
+        let relay = PgWebhookRelay::new(plan, Duration::from_secs(15));
+        relay.verify_role().await.expect("a link that relays");
+        sent.lock().expect("the messages").clear();
+
+        let heads = relay.find_heads(None, 1_000).await.expect("the heads");
+        let realm = heads.heads.first().expect("a realm").key;
+        let examined = relay.examine_realm(realm).await.expect("a look");
+        let claim = WebhookClaim {
+            key: examined.due.first().expect("a webhook due").key,
+            token: Uuid::from_u128(7),
+            held_for: time::Duration::seconds(75),
+        };
+        let Ok(Claimed::Webhook(claimed)) = relay.claim_webhook(&claim).await else {
+            panic!("a webhook claimed");
+        };
+        let events = relay.read_events(&claimed, claimed.head, 10).await;
+        assert_eq!(events.map(|events| events.len()), Ok(1));
+        let key = relay.read_data_key(realm.tenant, realm.realm).await;
+        assert!(key.is_ok_and(|key| key.is_none()));
+        let settled = relay.settle_webhook(&claimed, Settlement::Returned).await;
+        settled.expect("a settlement");
+        let prepared = Statement {
+            text: "SELECT statement FROM pg_catalog.pg_prepared_statements",
+            types: &[],
+        };
+        let kept = relay.link.read_rows(&prepared, &[]).await;
+        let kept: Vec<String> = kept
+            .expect("those kept")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+
+        assert!(kept.is_empty(), "{kept:?}");
+        let sent = sent.lock().expect("the messages").clone();
+        let count = |kind: u8| sent.iter().filter(|message| message.0 == kind).count();
+        assert_eq!(
+            (count(b'B'), count(b'S'), count(b'C')),
+            (7, 7, 0),
+            "{sent:?}"
+        );
+        assert!(!sent.contains(&(b'P', true)), "{sent:?}");
+    }
+
+    /// A statement given more values than it declares types, or fewer, is
+    /// refused before the link is taken: none is started, an open one is kept.
+    #[tokio::test]
+    async fn a_statement_given_another_number_of_values_than_of_types_sends_nothing() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let sent = Sent::default();
+        let plan = start_counting_proxy(&database, Arc::clone(&sent)).await;
+        let link = RelayLink::new(plan, "saffui-test", Duration::from_secs(15));
+        let sum = Statement {
+            text: "SELECT $1::int8 + $2::int8",
+            types: &[Type::INT8, Type::INT8],
+        };
+
+        let fewer = link.read_rows(&sum, &[&1_i64]).await.err();
+        let more = link.read_rows(&sum, &[&1_i64, &2_i64, &3_i64]).await.err();
+        let told = sent.lock().expect("the messages").clone();
+        let opened = link.verify_role().await;
+        let again = link.read_rows(&sum, &[&1_i64]).await.err();
+        let kept = link.read_rows(&sum, &[&1_i64, &2_i64]).await;
+        let sent = sent.lock().expect("the messages").clone();
+
+        let refused = Some(StorageError::Failed);
+        assert!(told.is_empty(), "{told:?}");
+        assert_eq!((&fewer, &more, &again), (&refused, &refused, &refused));
+        assert_eq!(opened, Ok(()), "a link that relays");
+        assert_eq!(kept.map(|rows| rows.len()), Ok(1), "kept by a refusal");
+        let starts = sent.iter().filter(|message| message.0 == 0).count();
+        assert_eq!((sent.first(), starts), (Some(&(0, false)), 1), "{sent:?}");
     }
 }

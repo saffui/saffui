@@ -18,11 +18,11 @@ use saffui_core::events::relay::{ClaimedMessage, ExpiredMessage, Settled, Settle
 use saffui_core::ports::crypto::WrappedDataKey;
 use saffui_core::ports::storage::{StorageError, StorageUnavailable};
 use tokio_postgres::Row;
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{ToSql, Type};
 use uuid::Uuid;
 
 use crate::relay::{REMOVE_MESSAGE, RETURN_MESSAGE, decode_claimed, settle_row};
-use crate::relay_link::{RelayLink, WRAPPED_KEY_MAX_BYTES, report_failure};
+use crate::relay_link::{RelayLink, Statement, WRAPPED_KEY_MAX_BYTES, report_failure};
 
 /// What the outbox calls a notice of back-channel logout.
 pub(crate) const NOTICE_CHANNEL: &str = Channel::BackchannelLogout.name();
@@ -85,19 +85,40 @@ macro_rules! claim_notice {
 
 /// The claim of the notices, those of clients an administrator made first, by
 /// an index of the notices alone, in that order.
-pub(crate) const CLAIM_NOTICE: &str = claim_notice!(
-    "self_registered IS NOT NULL AND",
-    "self_registered, next_attempt_at"
-);
+pub(crate) const CLAIM_NOTICE: Statement = Statement {
+    text: claim_notice!(
+        "self_registered IS NOT NULL AND",
+        "self_registered, next_attempt_at"
+    ),
+    types: CLAIM_NOTICE_TYPES,
+};
 
 /// The claim of the notice due longest, whatever its client, by the index of
 /// the rows due of its channel, in that order: every notice names whether its
 /// client registered itself, which a rule of the table holds.
-pub(crate) const CLAIM_NOTICE_BY_AGE: &str = claim_notice!("", "next_attempt_at");
+pub(crate) const CLAIM_NOTICE_BY_AGE: Statement = Statement {
+    text: claim_notice!("", "next_attempt_at"),
+    types: CLAIM_NOTICE_TYPES,
+};
+
+/// What both claims are given, `$1` to `$10`.
+const CLAIM_NOTICE_TYPES: &[Type] = &[
+    Type::FLOAT8,
+    Type::UUID,
+    Type::TEXT,
+    Type::UUID_ARRAY,
+    Type::FLOAT8,
+    Type::UUID_ARRAY,
+    Type::TEXT_ARRAY,
+    Type::INT4,
+    Type::BOOL,
+    Type::UUID_ARRAY,
+];
 
 /// As the delay of a message, and the row leaves when it would not live `$6`
 /// seconds longer than the wait: no claim would take it again.
-pub(crate) const DELAY_NOTICE: &str = "
+pub(crate) const DELAY_NOTICE: Statement = Statement {
+    text: "
     WITH delayed AS (
         UPDATE public.outbox_messages
         SET next_attempt_at = now() + make_interval(secs => $5),
@@ -111,11 +132,21 @@ pub(crate) const DELAY_NOTICE: &str = "
           AND expires_at - make_interval(secs => $6) < now()
         RETURNING 1
     )
-    SELECT EXISTS (SELECT 1 FROM delayed), EXISTS (SELECT 1 FROM removed)";
+    SELECT EXISTS (SELECT 1 FROM delayed), EXISTS (SELECT 1 FROM removed)",
+    types: &[
+        Type::UUID,
+        Type::UUID,
+        Type::UUID,
+        Type::UUID,
+        Type::FLOAT8,
+        Type::FLOAT8,
+    ],
+};
 
 /// Removes the notices no claim holds that do not live `$3` seconds longer:
 /// no claim would take them any more, and a claim would read them through.
-pub(crate) const REMOVE_UNCLAIMABLE: &str = "
+pub(crate) const REMOVE_UNCLAIMABLE: Statement = Statement {
+    text: "
     WITH unclaimable AS MATERIALIZED (
         SELECT tenant_id, realm_id, message_id FROM public.outbox_messages
         WHERE expires_at < now() + make_interval(secs => $3) AND channel = $2
@@ -128,7 +159,9 @@ pub(crate) const REMOVE_UNCLAIMABLE: &str = "
     WHERE message.tenant_id = unclaimable.tenant_id
       AND message.realm_id = unclaimable.realm_id
       AND message.message_id = unclaimable.message_id
-    RETURNING message.realm_id, message.message_id";
+    RETURNING message.realm_id, message.message_id",
+    types: &[Type::INT8, Type::TEXT, Type::FLOAT8],
+};
 
 /// The enabled realms that keep pairs to be signed later, `$1` at most: the
 /// relay reads no more of those pairs than their keys. Each realm that keeps
@@ -152,7 +185,8 @@ pub(crate) const REMOVE_UNCLAIMABLE: &str = "
 /// by client some 4 ms of it, and some 49 ms once those buffers held other
 /// pages; with each of their tokens delayed three times under a snapshot
 /// held open, every entry of the index read through, some 130 ms.
-pub(crate) const LIST_DEFERRING_REALMS: &str = "
+pub(crate) const LIST_DEFERRING_REALMS: Statement = Statement {
+    text: "
     WITH RECURSIVE keeping AS (
         (SELECT tenant_id, realm_id FROM public.backchannel_deferred
          ORDER BY tenant_id, realm_id
@@ -227,7 +261,9 @@ pub(crate) const LIST_DEFERRING_REALMS: &str = "
     FROM chosen
     LEFT JOIN of_realm
       ON of_realm.tenant_id = chosen.tenant_id AND of_realm.realm_id = chosen.realm_id
-    ORDER BY chosen.held > $2 - $4, chosen.rank, chosen.name";
+    ORDER BY chosen.held > $2 - $4, chosen.rank, chosen.name",
+    types: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
+};
 
 pub struct PgNoticeRelay {
     link: RelayLink,
@@ -266,12 +302,12 @@ impl PgNoticeRelay {
         let (tenant, realm, id, token) = (claimed.tenant, claimed.realm, claimed.id, claimed.token);
         match settlement {
             Settlement::Removed => {
-                settle_row(&self.link, REMOVE_MESSAGE, &[&tenant, &realm, &id, &token]).await
+                settle_row(&self.link, &REMOVE_MESSAGE, &[&tenant, &realm, &id, &token]).await
             }
             Settlement::Delayed { wait } => {
                 let (wait, left) = (wait.as_seconds_f64(), (wait + left).as_seconds_f64());
                 let values: [&(dyn ToSql + Sync); 6] = [&tenant, &realm, &id, &token, &wait, &left];
-                let settled = self.link.read_rows(DELAY_NOTICE, &values).await?;
+                let settled = self.link.read_rows(&DELAY_NOTICE, &values).await?;
                 let settled = settled.first().ok_or(StorageError::Failed)?;
                 let (delayed, removed): (bool, bool) = (
                     settled.try_get(0).map_err(|error| report_failure(&error))?,
@@ -284,7 +320,7 @@ impl PgNoticeRelay {
                 })
             }
             Settlement::Returned => {
-                settle_row(&self.link, RETURN_MESSAGE, &[&tenant, &realm, &id, &token]).await
+                settle_row(&self.link, &RETURN_MESSAGE, &[&tenant, &realm, &id, &token]).await
             }
         }
     }
@@ -348,10 +384,10 @@ impl NoticeRelay for PgNoticeRelay {
         let held_for = claim.held_for.as_seconds_f64();
         let left = asked.left.as_seconds_f64();
         let (statement, named, among) = match asked.choice {
-            NoticeChoice::AdminsFirst => (CLAIM_NOTICE, None, false),
-            NoticeChoice::ByAge => (CLAIM_NOTICE_BY_AGE, None, false),
-            NoticeChoice::AmongThese(named) => (CLAIM_NOTICE, Some(named), true),
-            NoticeChoice::NoneOfThese(named) => (CLAIM_NOTICE, Some(named), false),
+            NoticeChoice::AdminsFirst => (&CLAIM_NOTICE, None, false),
+            NoticeChoice::ByAge => (&CLAIM_NOTICE_BY_AGE, None, false),
+            NoticeChoice::AmongThese(named) => (&CLAIM_NOTICE, Some(named), true),
+            NoticeChoice::NoneOfThese(named) => (&CLAIM_NOTICE, Some(named), false),
         };
         let (realms, clients): (Option<Vec<Uuid>>, Option<Vec<&str>>) = named
             .map(|named| {
@@ -415,7 +451,7 @@ impl NoticeRelay for PgNoticeRelay {
         let (most, left) = (i64::from(most), left.as_seconds_f64());
         let removed = self
             .link
-            .read_rows(REMOVE_UNCLAIMABLE, &[&most, &NOTICE_CHANNEL, &left])
+            .read_rows(&REMOVE_UNCLAIMABLE, &[&most, &NOTICE_CHANNEL, &left])
             .await?;
         removed
             .iter()
@@ -437,7 +473,7 @@ impl NoticeRelay for PgNoticeRelay {
         let (most, tokens) = (i64::from(most), i64::from(room.tokens));
         let (self_registered, set) = (i64::from(room.self_registered), i64::from(room.set));
         let values: [&(dyn ToSql + Sync); 4] = [&most, &tokens, &self_registered, &set];
-        let listed = self.link.read_rows(LIST_DEFERRING_REALMS, &values).await?;
+        let listed = self.link.read_rows(&LIST_DEFERRING_REALMS, &values).await?;
         listed.iter().map(decode_deferring_realm).collect()
     }
 }
@@ -457,7 +493,7 @@ mod tests {
     /// given to a realm by both its keys.
     #[test]
     fn the_list_counts_each_tenant_once_by_the_index_of_the_catch_up() {
-        let list = read(LIST_DEFERRING_REALMS);
+        let list = read(LIST_DEFERRING_REALMS.text);
         for counted in ["unposted AS MATERIALIZED", "by_client AS MATERIALIZED"] {
             assert!(list.contains(counted), "{list}");
         }

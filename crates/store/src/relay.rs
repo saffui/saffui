@@ -12,10 +12,10 @@ use saffui_core::events::relay::{
 use saffui_core::ports::crypto::WrappedDataKey;
 use saffui_core::ports::storage::StorageError;
 use tokio_postgres::Row;
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{ToSql, Type};
 use uuid::Uuid;
 
-use crate::relay_link::{RelayLink, report_failure};
+use crate::relay_link::{RelayLink, Statement, report_failure};
 
 /// What the outbox calls a message by mail. A relay takes the rows of the
 /// channels it knows and no other: one written by a later node waits for it.
@@ -28,7 +28,8 @@ pub(crate) const MAIL_CHANNEL: &str = Channel::Email.name();
 /// on. The expiry is written so that no index serves it, and the realm so
 /// that no statistics do: under those of another hour, or of an outbox one
 /// realm fills, the whole table would be read, then sorted, for one row.
-const CLAIM_MESSAGE: &str = "
+pub(crate) const CLAIM_MESSAGE: Statement = Statement {
+    text: "
     WITH due AS MATERIALIZED (
         SELECT tenant_id, realm_id, message_id FROM public.outbox_messages
         WHERE next_attempt_at <= now() AND expires_at - interval '0' > now() AND channel = $3
@@ -45,18 +46,24 @@ const CLAIM_MESSAGE: &str = "
     WHERE message.tenant_id = due.tenant_id AND message.realm_id = due.realm_id
       AND message.message_id = due.message_id
     RETURNING message.tenant_id, message.realm_id, message.message_id, message.sealed_content,
-              message.attempts, message.created_at";
+              message.attempts, message.created_at",
+    types: &[Type::FLOAT8, Type::UUID, Type::TEXT, Type::UUID_ARRAY],
+};
 
 /// Each settles a row as long as it is held under the token of the claim.
-pub(crate) const REMOVE_MESSAGE: &str = "
+pub(crate) const REMOVE_MESSAGE: Statement = Statement {
+    text: "
     DELETE FROM public.outbox_messages
     WHERE tenant_id = $1 AND realm_id = $2 AND message_id = $3 AND claim_token = $4
-    RETURNING 1";
+    RETURNING 1",
+    types: &[Type::UUID, Type::UUID, Type::UUID, Type::UUID],
+};
 
 /// One statement judges the wait and settles the row, one way or the other:
 /// the two halves keep apart rows that no instant puts in both. The expiry is
 /// written so that no index serves it: the row is found by its key.
-const DELAY_MESSAGE: &str = "
+pub(crate) const DELAY_MESSAGE: Statement = Statement {
+    text: "
     WITH delayed AS (
         UPDATE public.outbox_messages
         SET next_attempt_at = now() + make_interval(secs => $5),
@@ -70,18 +77,24 @@ const DELAY_MESSAGE: &str = "
           AND expires_at - make_interval(secs => $5) <= now()
         RETURNING 1
     )
-    SELECT EXISTS (SELECT 1 FROM delayed), EXISTS (SELECT 1 FROM removed)";
+    SELECT EXISTS (SELECT 1 FROM delayed), EXISTS (SELECT 1 FROM removed)",
+    types: &[Type::UUID, Type::UUID, Type::UUID, Type::UUID, Type::FLOAT8],
+};
 
 /// Due at once, and behind what already was.
-pub(crate) const RETURN_MESSAGE: &str = "
+pub(crate) const RETURN_MESSAGE: Statement = Statement {
+    text: "
     UPDATE public.outbox_messages
     SET next_attempt_at = now(), claimed_until = NULL, claim_token = NULL,
         attempts = GREATEST(attempts, 1) - 1
     WHERE tenant_id = $1 AND realm_id = $2 AND message_id = $3 AND claim_token = $4
-    RETURNING 1";
+    RETURNING 1",
+    types: &[Type::UUID, Type::UUID, Type::UUID, Type::UUID],
+};
 
 /// What expired of a channel and nobody holds, `$1` at most.
-const REMOVE_EXPIRED: &str = "
+pub(crate) const REMOVE_EXPIRED: Statement = Statement {
+    text: "
     WITH expired AS MATERIALIZED (
         SELECT tenant_id, realm_id, message_id FROM public.outbox_messages
         WHERE expires_at <= now() AND channel = $2
@@ -93,7 +106,9 @@ const REMOVE_EXPIRED: &str = "
     DELETE FROM public.outbox_messages AS message USING expired
     WHERE message.tenant_id = expired.tenant_id AND message.realm_id = expired.realm_id
       AND message.message_id = expired.message_id
-    RETURNING message.realm_id, message.message_id";
+    RETURNING message.realm_id, message.message_id",
+    types: &[Type::INT8, Type::TEXT],
+};
 
 pub struct PgRelay {
     link: RelayLink,
@@ -125,7 +140,7 @@ impl PgRelay {
 /// Runs a statement that settles one row, and tells whether it did.
 pub(crate) async fn settle_row(
     link: &RelayLink,
-    statement: &str,
+    statement: &Statement,
     values: &[&(dyn ToSql + Sync)],
 ) -> Result<Settled, StorageError> {
     let settled = link.read_rows(statement, values).await?;
@@ -161,7 +176,7 @@ impl Relay for PgRelay {
         let claimed = self
             .link
             .read_rows(
-                CLAIM_MESSAGE,
+                &CLAIM_MESSAGE,
                 &[&held_for, &claim.token, &MAIL_CHANNEL, &claim.passed_over],
             )
             .await?;
@@ -190,13 +205,13 @@ impl Relay for PgRelay {
         let (tenant, realm, id, token) = (claimed.tenant, claimed.realm, claimed.id, claimed.token);
         match settlement {
             Settlement::Removed => {
-                settle_row(&self.link, REMOVE_MESSAGE, &[&tenant, &realm, &id, &token]).await
+                settle_row(&self.link, &REMOVE_MESSAGE, &[&tenant, &realm, &id, &token]).await
             }
             Settlement::Delayed { wait } => {
                 let wait = wait.as_seconds_f64();
                 let settled = self
                     .link
-                    .read_rows(DELAY_MESSAGE, &[&tenant, &realm, &id, &token, &wait])
+                    .read_rows(&DELAY_MESSAGE, &[&tenant, &realm, &id, &token, &wait])
                     .await?;
                 let settled = settled.first().ok_or(StorageError::Failed)?;
                 let (delayed, removed): (bool, bool) = (
@@ -210,7 +225,7 @@ impl Relay for PgRelay {
                 })
             }
             Settlement::Returned => {
-                settle_row(&self.link, RETURN_MESSAGE, &[&tenant, &realm, &id, &token]).await
+                settle_row(&self.link, &RETURN_MESSAGE, &[&tenant, &realm, &id, &token]).await
             }
         }
     }
@@ -222,7 +237,7 @@ impl Relay for PgRelay {
         let most = i64::from(most);
         let removed = self
             .link
-            .read_rows(REMOVE_EXPIRED, &[&most, &MAIL_CHANNEL])
+            .read_rows(&REMOVE_EXPIRED, &[&most, &MAIL_CHANNEL])
             .await?;
         removed
             .iter()
@@ -252,7 +267,7 @@ mod tests {
     use tokio_postgres::types::ToSql;
     use uuid::Uuid;
 
-    use super::{CLAIM_MESSAGE, DELAY_MESSAGE, MAIL_CHANNEL, REMOVE_EXPIRED};
+    use super::{CLAIM_MESSAGE, DELAY_MESSAGE, MAIL_CHANNEL, REMOVE_EXPIRED, Statement};
     use crate::notice_relay::{
         CLAIM_NOTICE, CLAIM_NOTICE_BY_AGE, DELAY_NOTICE, NOTICE_CHANNEL, REMOVE_UNCLAIMABLE,
     };
@@ -302,10 +317,10 @@ mod tests {
         database
     }
 
-    /// The plan of a statement the relay runs, as its role is given it.
+    /// The plan of a statement the relay runs, as its link sends it.
     async fn explain(
         database: &TestDatabase,
-        statement: &str,
+        statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Vec<String> {
         let relay = database
@@ -313,8 +328,13 @@ mod tests {
             .connect_directly()
             .await
             .expect("a connection");
+        let typed: Vec<_> = values
+            .iter()
+            .copied()
+            .zip(statement.types.iter().cloned())
+            .collect();
         relay
-            .query(&format!("EXPLAIN {statement}"), values)
+            .query_typed(&format!("EXPLAIN {}", statement.text), &typed)
             .await
             .expect("the plan of a statement")
             .iter()
@@ -367,7 +387,7 @@ mod tests {
                 ];
                 let mut not_named = named;
                 not_named[8] = &none_of;
-                let told = explain(&database, CLAIM_MESSAGE, &mail).await.join("\n");
+                let told = explain(&database, &CLAIM_MESSAGE, &mail).await.join("\n");
                 let case = format!("{known}, {} passed over: {told}", passed_over.len());
                 assert!(told.contains("outbox_messages_due"), "{case}");
                 // Of its own channel alone, however many rows the other holds.
@@ -379,7 +399,7 @@ mod tests {
                 // in the order they are claimed.
                 named[8] = &among;
                 for values in [&notices[..], &named[..], &not_named[..]] {
-                    let told = explain(&database, CLAIM_NOTICE, values).await.join("\n");
+                    let told = explain(&database, &CLAIM_NOTICE, values).await.join("\n");
                     let case = format!("{known}, {} passed over: {told}", passed_over.len());
                     assert!(told.contains("outbox_notices_due"), "{case}");
                     assert!(told.contains("(next_attempt_at <= now())"), "{case}");
@@ -389,7 +409,7 @@ mod tests {
                 }
                 // The one due longest, whatever its client, by the index of
                 // the rows due of its channel, which the mail shares.
-                let told = explain(&database, CLAIM_NOTICE_BY_AGE, &notices).await;
+                let told = explain(&database, &CLAIM_NOTICE_BY_AGE, &notices).await;
                 let told = told.join("\n");
                 let case = format!("{known}, {} passed over: {told}", passed_over.len());
                 let bound = format!(
@@ -418,7 +438,7 @@ mod tests {
                     "expires_at < (now() + ",
                 ),
             ] {
-                let plan = explain(&database, statement, values).await;
+                let plan = explain(&database, &statement, values).await;
                 let told = plan.join("\n");
                 let bounded = plan
                     .iter()
@@ -431,7 +451,7 @@ mod tests {
             let mail: [&(dyn ToSql + Sync); 5] = [&tenant, &realm, &id, &token, &wait];
             let notices: [&(dyn ToSql + Sync); 6] = [&tenant, &realm, &id, &token, &wait, &wait];
             for (statement, values) in [(DELAY_MESSAGE, &mail[..]), (DELAY_NOTICE, &notices[..])] {
-                let told = explain(&database, statement, values).await.join("\n");
+                let told = explain(&database, &statement, values).await.join("\n");
                 assert_eq!(told.matches("outbox_messages_pkey").count(), 2, "{told}");
                 assert!(!told.contains("outbox_messages_expiry"), "{known}: {told}");
             }

@@ -295,7 +295,7 @@ mod tests {
         MOST_SELF_REGISTERED_READS_OF_A_TENANT, Places, make_document_readers,
         wire_document_readers,
     };
-    use crate::egress::{Egress, EgressTransports};
+    use crate::egress::{Egress, EgressTransports, open_ranges};
     use crate::testing::{Veil, VeiledEnd, start_receiver};
 
     const URL: &str = "https://app.saffui.github.io:8443/requests/one?x=1";
@@ -332,7 +332,8 @@ mod tests {
             public: Arc::new(Veil::default()),
             opened: Arc::new(Veil::default()),
         };
-        Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address)
+        let ranges = open_ranges(&["127.0.0.0/8"]);
+        Egress::for_a_test(ranges, lookup, transports, judge_address)
     }
 
     /// A reader whose names all lead to `address`, opened to the loopback.

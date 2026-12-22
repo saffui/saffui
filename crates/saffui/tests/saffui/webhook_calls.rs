@@ -36,6 +36,7 @@ fn wire_caller(permit: &[&str], authority: Option<&SoftAuthority>) -> HttpsCalle
     let ranges = EgressRanges {
         permit: permit.iter().map(read).collect(),
         refuse: Vec::new(),
+        nat64: Vec::new(),
     };
     let origin = PublicOrigin::parse("https://id.saffui.github.io").expect("an origin");
     HttpsCaller::new(Arc::new(Egress::new(ranges, origin, transports)))

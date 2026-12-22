@@ -3199,7 +3199,7 @@
         "operationId": "list_webhooks",
         "responses": {
           "200": {
-            "description": "Every webhook of the realm, twenty at most, the oldest first: never their URLs nor their secrets.",
+            "description": "Every webhook of the realm, twenty at most, the oldest first: never their URLs nor their secrets. With `audit:read` too, the progress of each.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3356,7 +3356,7 @@
         }
       ],
       "post": {
-        "description": "Asks that a webhook that was stopped, whose last attempts failed or that waits be sent to again at once, from the event it was at, or after the rank of a replay no attempt took yet if that is before: nothing is lost. The next claim of a node, or the end of the attempt under way, applies it; until then the list shows the webhook as its last attempt left it. It requires `audit:read` beside `egress:write`, as its creation does.",
+        "description": "Asks that a webhook that was stopped, whose last attempts failed or that waits be sent to again at once, from the event it was at: nothing is lost, and a replay no node took yet still waits. The next claim of a node, or the end of the attempt under way, applies it; until then the list shows the webhook as its last attempt left it. It requires `audit:read` beside `egress:write`, as its creation does.",
         "operationId": "enable_webhook",
         "responses": {
           "204": {
@@ -3407,7 +3407,7 @@
         }
       ],
       "post": {
-        "description": "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on: never one from before its sending started, and none it was not sent yet is passed over. An enable is asked with it: a webhook that was stopped is enabled by that claim, and no attempt counts as failed but one under way, as the first. It requires `audit:read` beside `egress:write`, as its creation does.",
+        "description": "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on, or once a replay under way reached the head it read: never one from before its sending started, and none it was not sent yet is passed over. An enable is asked with it: a webhook that was stopped is enabled by its next claim, and no attempt counts as failed but one under way, as the first. It requires `audit:read` beside `egress:write`, as its creation does.",
         "operationId": "replay_webhook",
         "requestBody": {
           "content": {
@@ -3421,7 +3421,7 @@
         },
         "responses": {
           "204": {
-            "description": "The replay is asked for: the claim after the one under way, due at once unless that one fails, starts after the rank, or from where it was if that is before."
+            "description": "The replay is asked for: the claim that takes it starts after the rank, or from where it was if that is before. Of two that no claim took yet, the one that goes back further stays."
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -5067,6 +5067,52 @@
           }
         }
       },
+      "WebhookProgress": {
+        "type": "object",
+        "description": "How far the sending to a webhook went, by ranks of the chain of its realm.",
+        "required": [
+          "start_rank",
+          "reached_rank",
+          "head_rank",
+          "resume_asked"
+        ],
+        "properties": {
+          "head_rank": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The last rank of the chain, read with the rest."
+          },
+          "reached_rank": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Each event it asks for up to this rank was sent, or let go."
+          },
+          "replay_after": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A replay that was asked and that no node took yet."
+          },
+          "replaying_until": {
+            "type": "integer",
+            "format": "int64",
+            "description": "While a replay is under way, the rank it goes to: a replay asked\nmeanwhile waits until `reached_rank` is there."
+          },
+          "resume_asked": {
+            "type": "boolean",
+            "description": "Whether an enable was asked that no node took yet."
+          },
+          "start_rank": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Where its sending started: no replay goes before it."
+          },
+          "stepped_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When `reached_rank` last changed since the upgrade that shows it."
+          }
+        }
+      },
       "WebhookReplay": {
         "type": "object",
         "description": "A replay of a webhook: each event it asks for after a rank of the chain of\nits realm is sent to it again, in order. The rank is no earlier than where\nthe sending to the webhook started: the event that created it or, for a\nwebhook created before saffui could replay, the rank its sending had\nreached at the upgrade. It is no later than the last event of the chain.",
@@ -5141,6 +5187,10 @@
             "type": "string",
             "format": "date-time",
             "description": "When the next attempt is made at the earliest, sooner for an enable that\nwaits: absent once it is due, and while it is stopped."
+          },
+          "progress": {
+            "$ref": "#/components/schemas/WebhookProgress",
+            "description": "How far its sending went: only to a caller that holds `audit:read`\ntoo, for a rank of the chain tells how many events its realm wrote."
           }
         }
       },

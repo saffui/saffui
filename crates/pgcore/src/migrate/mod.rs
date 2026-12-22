@@ -122,6 +122,9 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(97, "0097_registration_parity_validated"),
     embed!(98, "0098_function_paths"),
     embed!(99, "0099_trigger_paths"),
+    embed!(100, "0100_webhook_progress"),
+    embed!(101, "0101_webhook_progress_valid"),
+    embed!(102, "0102_webhook_requests_kept"),
 ];
 
 /// One numbered step of the schema, as SQL text.

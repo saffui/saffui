@@ -17,7 +17,8 @@ use crate::error::render_failure;
 use crate::extract::admin::Caller;
 use crate::middleware::admin_guard::RequireCapability;
 
-/// Every webhook of the realm, twenty at most.
+/// Every webhook of the realm, twenty at most, and how far the sending to
+/// each went to a caller that reads the chain.
 #[get(
     "/admin/v1/realms/{realm}/webhooks",
     wrap = "RequireCapability(Capability::EgressWrite)"
@@ -27,7 +28,7 @@ pub async fn list_webhooks(
     product: web::Data<Product>,
     _parameters: web::Query<NoParameters>,
 ) -> HttpResponse {
-    match manage::list_webhooks(&product, caller.scope).await {
+    match manage::list_webhooks(&product, &caller).await {
         Ok(webhooks) => answer_items(webhooks.iter().map(show_webhook).collect()),
         Err(failure) => render_failure(&failure),
     }

@@ -9,7 +9,8 @@ use super::kinds::read_kinds;
 use super::request::{KEY_BYTES, SECRET_PREFIX};
 use super::target::Destination;
 use super::{
-    DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, Webhook, WebhookTarget, locate_target,
+    DeliveryProgress, DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, ProgressReach, Webhook,
+    WebhookTarget, locate_target,
 };
 use crate::app::App;
 use crate::audit::EventKind;
@@ -22,7 +23,6 @@ use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
-use crate::tenancy::RealmScope;
 
 /// How many times a creation aims at a place, while others take the one it
 /// aimed at.
@@ -142,8 +142,9 @@ pub async fn create_webhook(
     // the chain stays locked from the event to the commit, and every token of
     // the realm waits for it.
     record_event(app, work.as_mut(), EventKind::WebhookCreated, told).await?;
-    work.start_webhook_delivery(id).await?;
+    let rank = work.start_webhook_delivery(id).await?;
     work.commit().await?;
+    let reach = ProgressReach::read_by(&caller.client.capabilities);
     let webhook = Webhook {
         id,
         kinds: kinds.into_iter().map(str::to_owned).collect(),
@@ -151,18 +152,26 @@ pub async fn create_webhook(
         created_at,
         host,
         delivery: DeliveryState::default(),
+        progress: reach.keep(DeliveryProgress::start_at(rank)),
     };
     Ok((webhook, secret))
 }
 
-/// Lists the webhooks of a realm, the oldest first.
+/// Lists the webhooks of the realm of the caller, the oldest first, with how
+/// far the sending to each went for a caller who reads the chain.
 ///
 /// # Errors
 ///
 /// Returns the storage failure.
-pub async fn list_webhooks(app: &App, scope: RealmScope) -> Result<Vec<Webhook>, Failure> {
-    let mut work = app.storage.begin_snapshot(scope).await?;
-    Ok(work.list_webhooks().await?)
+pub async fn list_webhooks(app: &App, caller: &AdminCaller) -> Result<Vec<Webhook>, Failure> {
+    let mut work = app.storage.begin_snapshot(caller.scope).await?;
+    let reach = ProgressReach::read_by(&caller.client.capabilities);
+    let listed = work.list_webhooks().await?.into_iter();
+    let shown = listed.map(|listed| Webhook {
+        progress: reach.keep(listed.progress),
+        ..listed.webhook
+    });
+    Ok(shown.collect())
 }
 
 /// Closes a webhook. The chain says where it led.
@@ -186,13 +195,13 @@ pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
     Ok(())
 }
 
-/// Asks that a webhook be sent to again, from the event it was at, or after
-/// the rank of a replay no claim took yet if that is before: a stop does not
-/// forget it. The next claim forgets its failures, lifts its stop and has it
-/// due at once; the settlement of the one under way counts its failure as the
-/// first, and only a 410 stops it. Nothing is lost, and all that came since
-/// goes. Nothing is written of one that nothing holds, nor of one asked
-/// already.
+/// Asks that a webhook be sent to again, from the event it was at: a stop
+/// does not forget a replay no claim took yet, which goes back once a replay
+/// under way is over. The next claim forgets its failures, lifts its stop
+/// and has it due at once; the settlement of the one under way counts its
+/// failure as the first, and only a 410 stops it. Nothing is lost, and all
+/// that came since goes. Nothing is written of one that nothing holds, nor
+/// of one asked already.
 ///
 /// # Errors
 ///
@@ -218,12 +227,15 @@ pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
 }
 
 /// Has a webhook sent again, in order, every event it asks for after rank
-/// `after` of the chain, from its next claim on: what its receiver lost, or
-/// all it was sent since its sending started. Its cursor goes back there and
-/// never forward, so that what was not sent yet is sent all the same. It is
-/// asked to go on as an enable asks it: one that was stopped is enabled, its
-/// failures forgotten. Each replay is in the chain, which also has every node
-/// look at the realm again.
+/// `after` of the chain: what its receiver lost, or all it was sent since its
+/// sending started. A claim moves its cursor back there and never forward,
+/// so that what was not sent yet is sent all the same: the next one, or the
+/// first once a replay under way reached the head it read. Of two asked
+/// before a claim takes them, the one that goes back further stays, and one
+/// that moves nothing back is taken at once. It is asked to go on as an
+/// enable asks it: one that was stopped is enabled, its failures forgotten.
+/// Each replay is in the chain, which also has every node look at the realm
+/// again.
 ///
 /// # Errors
 ///
@@ -314,8 +326,13 @@ mod tests {
         complete(delete_webhook(&scenario.app, caller, webhook)).map_err(|failure| failure.code)
     }
 
-    fn list(scenario: &Scenario) -> Vec<Webhook> {
-        complete(list_webhooks(&scenario.app, scenario.scope)).expect("a list")
+    fn list(scenario: &Scenario, caller: &AdminCaller) -> Vec<Webhook> {
+        complete(list_webhooks(&scenario.app, caller)).expect("a list")
+    }
+
+    fn list_ids(scenario: &Scenario, caller: &AdminCaller) -> Vec<Uuid> {
+        let listed = list(scenario, caller);
+        listed.iter().map(|webhook| webhook.id).collect()
     }
 
     /// The events of webhooks in the chain of the realm, oldest first.
@@ -354,7 +371,7 @@ mod tests {
         let (_, another) =
             open(&scenario, &operator, URL, &["person.created"]).expect("another webhook");
         assert_ne!(another.expose(), secret.expose(), "each its own");
-        assert!(list(&scenario).contains(&webhook));
+        assert!(list_ids(&scenario, &operator).contains(&webhook.id));
     }
 
     #[test]
@@ -472,7 +489,7 @@ mod tests {
                 "{url}: nothing is said of what was asked"
             );
         }
-        assert!(list(&scenario).is_empty());
+        assert!(list(&scenario, &blind).is_empty());
         assert!(read_events(&scenario).is_empty());
 
         let reader = AdminCaller {
@@ -483,8 +500,10 @@ mod tests {
             ..blind.clone()
         };
         let (webhook, _) = open(&scenario, &reader, URL, &["person.created"]).expect("a webhook");
+        assert_eq!(list(&scenario, &blind)[0].progress, None);
+        assert_eq!(list(&scenario, &reader)[0].progress, webhook.progress);
         assert_eq!(close(&scenario, &blind, webhook.id), Ok(()));
-        assert!(list(&scenario).is_empty());
+        assert!(list(&scenario, &blind).is_empty());
     }
 
     #[test]
@@ -532,7 +551,7 @@ mod tests {
             );
         }
         assert!(read_events(&scenario).is_empty());
-        assert!(list(&scenario).is_empty());
+        assert!(list(&scenario, &operator).is_empty());
         for url in ["https://8.8.8.8/", "https://[2a00:1450::1]/"] {
             assert!(open(&scenario, &operator, url, kinds).is_ok(), "{url}");
         }
@@ -678,7 +697,7 @@ mod tests {
     fn a_webhook_that_failed_or_was_stopped_is_enabled_and_the_chain_says_by_whom() {
         let (scenario, operator) = start();
         let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
-        let state = |scenario: &Scenario| list(scenario)[0].delivery;
+        let state = |scenario: &Scenario| list(scenario, &operator)[0].delivery;
         for gone in [false, true] {
             fail(&scenario, webhook.id, gone);
             let failed = state(&scenario);
@@ -815,7 +834,7 @@ mod tests {
             events,
             "what was refused is in no chain"
         );
-        assert_eq!(list(&scenario).len(), 20);
+        assert_eq!(list(&scenario, &operator).len(), 20);
         assert_eq!(close(&scenario, &operator, first.id), Ok(()));
         assert!(decide().is_ok());
     }
@@ -873,7 +892,10 @@ mod tests {
 
             assert_eq!(outcome, expected, "{taken}");
             assert_eq!(read_events(&scenario).len(), usize::from(expected.is_ok()));
-            assert_eq!(list(&scenario).len(), usize::from(expected.is_ok()));
+            assert_eq!(
+                list(&scenario, &operator).len(),
+                usize::from(expected.is_ok())
+            );
         }
     }
 
@@ -889,7 +911,7 @@ mod tests {
             Err(ErrorCode::StorageUnavailable)
         );
 
-        assert!(list(&scenario).is_empty());
+        assert!(list(&scenario, &operator).is_empty());
         assert!(read_events(&scenario).is_empty());
         scenario
             .storage
@@ -899,7 +921,7 @@ mod tests {
             close(&scenario, &operator, webhook.id),
             Err(ErrorCode::StorageUnavailable)
         );
-        assert_eq!(list(&scenario), [webhook], "nor closed without");
+        assert_eq!(list(&scenario, &operator), [webhook], "nor closed without");
     }
 
     #[test]
@@ -943,7 +965,7 @@ mod tests {
         .expect("a webhook");
         let snapshots = scenario.storage.count_snapshots();
 
-        assert_eq!(list(&scenario), [older, newer]);
+        assert_eq!(list_ids(&scenario, &operator), [older.id, newer.id]);
 
         assert_eq!(scenario.storage.count_snapshots(), snapshots + 1);
     }

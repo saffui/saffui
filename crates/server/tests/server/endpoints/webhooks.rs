@@ -176,6 +176,7 @@ async fn a_webhook_is_opened_with_its_secret_shown_this_once_listed_without_it_a
             "host",
             "id",
             "kinds",
+            "progress",
             "secret"
         ]
     );
@@ -226,6 +227,34 @@ async fn a_webhook_is_opened_with_its_secret_shown_this_once_listed_without_it_a
         }
     }
     assert_eq!(read(&product, &token, "").await.body["items"], json!([]));
+}
+
+/// Ranks of the chain are shown to whoever reads it, and to nobody else: an
+/// administrator who closes webhooks is shown the rest, as it was.
+#[actix_web::test]
+async fn how_far_a_webhook_was_sent_is_shown_to_whoever_reads_the_chain_alone() {
+    let (product, storage, _clock) = MemoryStorage::wire_with_clock();
+    let scope = create_realm(&product, "acme").await;
+    let reader = create_administrator(&product, "acme", scope, "operator", OPENS).await;
+    let closes = [Capability::EgressWrite];
+    let closer = create_administrator(&product, "acme", scope, "closer", &closes).await;
+    let opened = open(&product, &reader, &ask(URL, &["person.created"])).await;
+    let head = storage.read_head(scope.realm().as_uuid()).expect("a chain");
+
+    let shown = read(&product, &reader, "").await.body["items"][0].clone();
+    let mut hidden = read(&product, &closer, "").await.body["items"][0].clone();
+
+    let started = json!({
+        "start_rank": head,
+        "reached_rank": head,
+        "head_rank": head,
+        "resume_asked": false,
+    });
+    assert_eq!(opened.body["progress"], started);
+    assert_eq!(shown["progress"], started);
+    assert_eq!(hidden.get("progress"), None);
+    hidden["progress"] = started;
+    assert_eq!(hidden, shown, "and the rest");
 }
 
 #[actix_web::test]
@@ -485,7 +514,10 @@ impl Watched {
         let [shown] = &listed.body["items"].as_array().expect("items")[..] else {
             panic!("one webhook: {}", listed.body);
         };
-        (shown.clone(), token)
+        let mut shown = shown.clone();
+        // It goes on with the chain, where each who comes is written.
+        shown.as_object_mut().expect("it").remove("progress");
+        (shown, token)
     }
 
     /// Makes the next attempt, and tells what is shown after it.

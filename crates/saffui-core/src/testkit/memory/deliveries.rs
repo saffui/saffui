@@ -10,7 +10,7 @@ use crate::events::webhooks::deliver::{
     WINDOW_RANKS, WebhookClaim, WebhookRelay,
 };
 use crate::events::webhooks::turns::{DueWebhook, WebhookKey};
-use crate::events::webhooks::{DeliveryState, MOST_FAILURES, StopReason};
+use crate::events::webhooks::{DeliveryProgress, DeliveryState, MOST_FAILURES, StopReason};
 use crate::ports::crypto::WrappedDataKey;
 use crate::ports::storage::StorageError;
 use crate::testkit::contract::deliveries::{DeliveryRow, Ledger};
@@ -24,6 +24,10 @@ pub(crate) struct KeptDelivery {
     pub(crate) start_rank: i64,
     /// A replay asked for, until a claim takes it.
     pub(crate) replay_after: Option<i64>,
+    /// The head the last replay that moved the cursor back read.
+    pub(crate) replay_until: Option<i64>,
+    /// When the cursor last went to another rank.
+    pub(crate) stepped_at: Option<OffsetDateTime>,
     /// A resume asked for, until a claim or a settlement applies it.
     pub(crate) resume_asked: bool,
     pub(crate) failures: u8,
@@ -41,6 +45,8 @@ impl KeptDelivery {
             cursor,
             start_rank: cursor,
             replay_after: None,
+            replay_until: None,
+            stepped_at: None,
             resume_asked: false,
             failures: 0,
             due_at: now,
@@ -58,6 +64,26 @@ impl KeptDelivery {
             last_status: self.last_status,
             next_attempt_at: waits.then_some(self.due_at),
         }
+    }
+
+    pub(crate) fn show_progress(&self, head: i64) -> DeliveryProgress {
+        DeliveryProgress {
+            start_rank: self.start_rank,
+            reached_rank: self.cursor,
+            head_rank: head,
+            stepped_at: self.stepped_at,
+            replay_after: self.replay_after,
+            replaying_until: DeliveryProgress::find_replaying_until(self.cursor, self.replay_until),
+            resume_asked: self.resume_asked,
+        }
+    }
+
+    /// Moves the cursor, and says when if it went to another rank.
+    fn step(&mut self, cursor: i64, now: OffsetDateTime) {
+        if cursor != self.cursor {
+            self.stepped_at = Some(now);
+        }
+        self.cursor = cursor;
     }
 
     /// Held by nobody, and asked to go on or due and not stopped.
@@ -87,7 +113,7 @@ impl KeptDelivery {
                 status,
                 held_for,
             } => {
-                self.cursor = cursor;
+                self.step(cursor, now);
                 self.failures = 0;
                 self.last_status = Some(status);
                 match (held_for, &mut self.claim) {
@@ -96,7 +122,7 @@ impl KeptDelivery {
                 }
             }
             Settlement::Skipped { cursor } => {
-                self.cursor = cursor;
+                self.step(cursor, now);
                 self.let_go(now);
             }
             Settlement::PutOff {
@@ -146,6 +172,7 @@ impl State {
         enabled
             && self
                 .find_head(key.realm)
+                .filter(|head| (0..=*head).contains(&kept.start_rank))
                 .is_some_and(|head| kept.cursor < head || kept.is_asked())
     }
 
@@ -228,6 +255,8 @@ impl MemoryStorage {
                 held: kept.claim.is_some_and(|(until, _)| until > now),
                 stopped: kept.stopped,
                 replay_after: kept.replay_after,
+                replay_until: kept.replay_until,
+                stepped_at: kept.stepped_at,
                 resume_asked: kept.resume_asked,
             })
     }
@@ -372,13 +401,14 @@ impl WebhookRelay for MemoryStorage {
                 },
                 failing: kept.failures > 0 && !kept.resume_asked,
                 due_at: if kept.resume_asked { now } else { kept.due_at },
+                cursor: kept.cursor,
             };
             match kept.claim {
                 None if !asked => {
                     // A webhook stopped and asked to go on is moved by its claim.
                     if kept.stopped.is_none() {
                         examined.moved += u32::from(kept.cursor < end);
-                        kept.cursor = kept.cursor.max(end);
+                        kept.step(kept.cursor.max(end), now);
                     }
                     // Still behind, its claim goes on window after window; at
                     // the head, a request waits for one.
@@ -428,10 +458,13 @@ impl WebhookRelay for MemoryStorage {
         ) else {
             return Ok(Claimed::Nothing);
         };
-        // Back to a replay that waits, never forward, and it is taken.
-        let cursor = kept
-            .replay_after
-            .map_or(kept.cursor, |after| after.min(kept.cursor));
+        // A replay is taken once the one under way reached the head it read,
+        // or at once if it moves nothing back: back to it, never forward.
+        let applied = kept.replay_after.filter(|after| {
+            let over = kept.replay_until.is_none_or(|until| kept.cursor >= until);
+            over || *after >= kept.cursor
+        });
+        let cursor = applied.map_or(kept.cursor, |after| after.min(kept.cursor));
         let claimed = ClaimedWebhook {
             key,
             token: claim.token,
@@ -443,8 +476,13 @@ impl WebhookRelay for MemoryStorage {
         };
         if let Some(kept) = state.webhook_deliveries.get_mut(&(key.realm, key.webhook)) {
             kept.claim = Some((now + claim.held_for, claim.token));
-            kept.cursor = cursor;
-            kept.replay_after = None;
+            if cursor < kept.cursor {
+                kept.replay_until = Some(head);
+            }
+            kept.step(cursor, now);
+            if applied.is_some() {
+                kept.replay_after = None;
+            }
             // A resume forgets the failures, the stop and the wait.
             if std::mem::take(&mut kept.resume_asked) {
                 kept.failures = 0;

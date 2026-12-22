@@ -474,7 +474,7 @@ async fn a_migration_is_undone_when_another_role_creates_in_public_while_it_runs
     }
 }
 
-/// The fifteen functions, and no other: a path of their own, or a body bound
+/// The sixteen functions, and no other: a path of their own, or a body bound
 /// to the catalog when it was made.
 #[tokio::test]
 async fn every_function_of_the_schema_takes_one_of_the_two_forms() {
@@ -482,7 +482,7 @@ async fn every_function_of_the_schema_takes_one_of_the_two_forms() {
         ("saffui_current_realm()", "'saffui.realm'"),
         ("saffui_current_tenant()", "'saffui.tenant'"),
     ];
-    const OF_ITS_OWN_PATH: [&str; 13] = [
+    const OF_ITS_OWN_PATH: [&str; 14] = [
         "saffui_admit_relation(uuid, uuid, text, text, text, text, text, text)",
         "saffui_append_audit_event(bytea)",
         "saffui_bound_auth_method_change()",
@@ -492,6 +492,7 @@ async fn every_function_of_the_schema_takes_one_of_the_two_forms() {
         "saffui_mirror_realm()",
         "saffui_read_envelope(bytea)",
         "saffui_read_instant(text)",
+        "saffui_refuse_withdrawn_requests()",
         "saffui_remove_ended_clients_only()",
         "saffui_remove_ended_registrations_only()",
         "saffui_rewrite_registered_clients_only()",

@@ -695,11 +695,18 @@ fn a_webhook_replayed_is_sent_again_what_came_after_the_rank_as_it_was_and_never
     here.make_person("ada");
     here.make_person("bob");
     let first = [receiver.take(), receiver.take()];
+    let reached = |shown: &Value| {
+        let progress = &shown["progress"];
+        progress["reached_rank"] == progress["head_rank"] && progress["resume_asked"] == false
+    };
+    let sent = here.wait_until_shown(reached)["progress"].clone();
     let chain = read_chain(&database, &acme.realm);
     let opened = chain
         .iter()
         .find(|(_, event)| event["kind"] == "webhook.created");
     let start = opened.map(|(rank, _)| *rank).expect("its creation");
+    assert_eq!(sent["start_rank"], start, "{sent}");
+    assert!(sent["stepped_at"].is_string(), "{sent}");
 
     let refused = here.replay(&id, start - 1);
     assert_eq!(refused.status, 400, "{}", refused.body);
@@ -728,6 +735,8 @@ fn a_webhook_replayed_is_sent_again_what_came_after_the_rank_as_it_was_and_never
         })
     );
     receiver.take_nothing();
+    let again = here.wait_until_shown(reached)["progress"].clone();
+    assert_ne!(again["stepped_at"], sent["stepped_at"], "{again}");
     assert_eq!(node.count_journal_lines(&["T0KEN"]), 0);
 }
 

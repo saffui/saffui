@@ -10,7 +10,7 @@
 //! claim on is what is sent. It holds the realms it heard of in the last round
 //! of its looks, and is rebuilt whenever parts are given again.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use time::{OffsetDateTime, PrimitiveDateTime};
@@ -169,6 +169,8 @@ pub struct Turns {
     counted: usize,
     /// The rank of each realm a sender may take.
     ready: BTreeSet<Rank>,
+    /// The tenants none of whose realms is sent to, for the round.
+    passed_tenants: HashSet<Uuid>,
 }
 
 impl Turns {
@@ -180,11 +182,12 @@ impl Turns {
         self.counted.saturating_add(look) <= MOST_WAITING
     }
 
-    /// Keeps a webhook that is due, unless its realm is passed over.
+    /// Keeps a webhook that is due, unless its realm or its tenant is passed
+    /// over.
     pub fn note(&mut self, due: DueWebhook) {
         let realm = self.realms.entry(due.key.realm).or_default();
         realm.seen = true;
-        if realm.passed_over {
+        if realm.passed_over || self.passed_tenants.contains(&due.key.tenant) {
             return;
         }
         let known = realm
@@ -305,6 +308,31 @@ impl Turns {
         self.rank(key.realm);
     }
 
+    /// Passes the realm of `key` over as [`Self::pass_over`] does, and every
+    /// other realm of its tenant for the rest of the round: those that wait
+    /// already, and those noted later.
+    pub fn pass_over_tenant(&mut self, key: WebhookKey) {
+        self.pass_over(key);
+        self.passed_tenants.insert(key.tenant);
+        let of_tenant: Vec<Uuid> = (self.realms.iter())
+            .filter(|(_, realm)| {
+                realm
+                    .waiting
+                    .first()
+                    .is_some_and(|due| due.key.tenant == key.tenant)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in of_tenant {
+            if let Some(realm) = self.realms.get_mut(&id) {
+                realm.passed_over = true;
+                self.counted -= realm.waiting.len();
+                realm.waiting = Vec::new();
+            }
+            self.rank(id);
+        }
+    }
+
     /// Says that the node goes round once more. A realm it did not hear of in
     /// the last round, and that waits for nothing, is forgotten: its part, the
     /// time spent on it and its pace.
@@ -315,6 +343,7 @@ impl Turns {
             realm.seen = false;
             realm.passed_over = false;
         }
+        self.passed_tenants.clear();
         self.realms.shrink_to_fit();
     }
 
@@ -627,6 +656,36 @@ mod tests {
         turns.start_round();
         turns.note(due(1, 4, 0));
         assert_eq!(choose(&mut turns, Lane::Any), Some(key(1, 4)));
+    }
+
+    /// A tenant passed over keeps each of its realms from the rest of the
+    /// round, those that wait and those noted later, and no other realm.
+    #[test]
+    fn a_tenant_passed_over_keeps_each_of_its_realms_until_it_went_round() {
+        let elsewhere = |due: DueWebhook| DueWebhook {
+            key: WebhookKey {
+                tenant: Uuid::from_u128(2),
+                ..due.key
+            },
+            ..due
+        };
+        let mut turns = turns(&[due(1, 1, 1), due(2, 2, 2), elsewhere(due(3, 3, 3))]);
+        let chosen = choose(&mut turns, Lane::Any).expect("a webhook");
+        assert_eq!(chosen, key(1, 1));
+
+        turns.pass_over_tenant(chosen);
+        turns.release(chosen.realm, None);
+        turns.note(due(4, 4, 0));
+
+        assert_eq!(turns.counted, 1, "the one of the other tenant waits alone");
+        assert_eq!(
+            choose(&mut turns, Lane::Any),
+            Some(elsewhere(due(3, 3, 3)).key)
+        );
+        assert_eq!(choose(&mut turns, Lane::Any), None);
+        turns.start_round();
+        turns.note(due(2, 2, 2));
+        assert_eq!(choose(&mut turns, Lane::Any), Some(key(2, 2)));
     }
 
     /// Found again, it comes after the others of its realm, which it would

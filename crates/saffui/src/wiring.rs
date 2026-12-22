@@ -257,8 +257,8 @@ pub(crate) fn wire_relay(
 }
 
 /// The places each sender of the notices asks its names on, in their order:
-/// each lane asks as many names at once as it has senders, apart from the
-/// other lane and from the webhooks.
+/// each lane has places of its own, apart from the other lane and from the
+/// webhooks.
 fn list_notice_lanes() -> [Lane; 4] {
     NODE_SENDERS.map(NoticeLane::places)
 }

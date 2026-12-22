@@ -17,6 +17,8 @@ use saffui_core::ports::delivery::{CallFailure, WebhookAnswer, WebhookCaller, We
 use saffui_core::ports::transport::HandshakeFailure;
 use saffui_core::secret::Secret;
 use saffui_core::settings::{AddressRange, PublicOrigin};
+use saffui_core::tenancy::{RealmId, TenantId};
+use uuid::Uuid;
 
 use crate::support::receiver::{TakenRequest, start_receiver};
 
@@ -58,6 +60,8 @@ fn post(caller: &HttpsCaller, url: &str) -> Result<WebhookAnswer, CallFailure> {
         ]
         .map(|(name, value)| (name, value.to_owned())),
         body: b"{}".to_vec(),
+        tenant: TenantId::from_uuid(Uuid::from_u128(1)),
+        realm: RealmId::from_uuid(Uuid::from_u128(2)),
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

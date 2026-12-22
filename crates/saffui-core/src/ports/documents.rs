@@ -153,7 +153,7 @@ impl DocumentFailure {
     pub fn is_busy(self) -> bool {
         matches!(
             self,
-            Self::Busy | Self::Call(CallFailure::Busy | CallFailure::Crowded)
+            Self::Busy | Self::Call(CallFailure::Busy | CallFailure::Crowded(_))
         )
     }
 }

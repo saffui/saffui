@@ -1005,7 +1005,9 @@ mod tests {
     #[test]
     fn a_notice_settled_while_a_unit_was_open_stays_settled_once_it_commits() {
         use crate::events::Channel;
-        use crate::events::backchannel::{NoticeChoice, NoticeClaim, NoticeClaimed, NoticeRelay};
+        use crate::events::backchannel::{
+            NoticeChoice, NoticeClaim, NoticeClaimed, NoticeCrowds, NoticeRelay,
+        };
         use crate::events::relay::{Claim, Settled, Settlement};
         use crate::ids::mint_id;
         use crate::testkit::contract::notices::keep_pairs_to_tell;
@@ -1027,7 +1029,7 @@ mod tests {
             claim: &claim,
             left: time::Duration::seconds(15),
             choice: NoticeChoice::AdminsFirst,
-            crowded: &[],
+            crowded: &NoticeCrowds::default(),
         };
         let Ok(NoticeClaimed::Notice(notice)) = complete(storage.claim_notice(&asked)) else {
             panic!("the notice");

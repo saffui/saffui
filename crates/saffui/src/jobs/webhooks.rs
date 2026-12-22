@@ -135,7 +135,7 @@ async fn keep_looking(courier: Arc<Courier>, node: Arc<Sending>) {
         };
         let (tally, stuck) = (courier.take_tally(), courier.count_long_missed());
         let before = std::mem::replace(&mut unclaimed, (tally.missed, stuck));
-        if unclaimed != before || (Tally { missed: 0, ..tally }) != Tally::default() {
+        if is_worth_saying(tally, before, unclaimed) {
             say_sent(tally, stuck);
         }
         if let Some(report) = courier.find_long_missed() {
@@ -143,6 +143,12 @@ async fn keep_looking(courier: Arc<Courier>, node: Arc<Sending>) {
         }
         node.rest(rest).await;
     }
+}
+
+/// Whether a round line says anything: what the round did but missed claims,
+/// or how many are missed and stuck, from `before` to `after`.
+fn is_worth_saying(tally: Tally, before: (u32, usize), after: (u32, usize)) -> bool {
+    after != before || (Tally { missed: 0, ..tally }) != Tally::default()
 }
 
 /// How long to rest once the heads were gone round, after statements that
@@ -187,6 +193,7 @@ fn say_sent(tally: Tally, stuck: usize) {
             stopped = tally.stopped,
             lost = tally.lost,
             missed = tally.missed,
+            crowded = tally.crowded,
             stuck,
             "webhook round done"
         );
@@ -226,19 +233,23 @@ mod tests {
     use saffui_core::authz::capability::Capability;
     use saffui_core::events::webhooks::deliver::{
         ChainEvent, Claimed, ClaimedWebhook, Courier, Examined, Heads, RealmHead, RealmKey,
-        Settled, Settlement, WebhookClaim, WebhookRelay,
+        Settled, Settlement, Tally, WebhookClaim, WebhookRelay,
     };
     use saffui_core::events::webhooks::manage::create_webhook;
     use saffui_core::events::webhooks::turns::{DueWebhook, WebhookKey};
     use saffui_core::ports::crypto::WrappedDataKey;
-    use saffui_core::ports::delivery::{CallFailure, WebhookAnswer, WebhookCaller, WebhookRequest};
+    use saffui_core::ports::delivery::{
+        CallFailure, CrowdKind, WebhookAnswer, WebhookCaller, WebhookRequest,
+    };
     use saffui_core::ports::random::{Random, RandomUnavailable};
     use saffui_core::ports::storage::StorageError;
     use saffui_core::testkit::fixtures::{create_administrator, create_person, create_realm};
     use saffui_core::testkit::memory::MemoryStorage;
+    use tracing::Dispatch;
+    use tracing::subscriber::NoSubscriber;
     use uuid::Uuid;
 
-    use super::{rest_after_round, start_webhooks_resting};
+    use super::{is_worth_saying, rest_after_round, start_webhooks_resting};
     use crate::jobs::{Relaying, wait_for_relay};
 
     const HOUR: Duration = Duration::from_hours(1);
@@ -677,6 +688,23 @@ mod tests {
         });
     }
 
+    /// Missed claims as many as before say nothing; anything else done does,
+    /// webhooks whose names wait for others among it.
+    #[test]
+    fn a_round_line_is_written_for_what_was_done_but_the_same_missed_claims() {
+        let missed = Tally {
+            missed: 3,
+            ..Tally::default()
+        };
+        assert!(!is_worth_saying(missed, (3, 1), (3, 1)));
+        assert!(is_worth_saying(missed, (2, 1), (3, 1)), "more missed");
+        let crowded = Tally {
+            crowded: 1,
+            ..missed
+        };
+        assert!(is_worth_saying(crowded, (3, 1), (3, 1)));
+    }
+
     /// Half a minute at most: an event waits for the round and no more.
     #[test]
     fn a_round_that_took_long_is_followed_by_a_rest_ten_times_as_long_up_to_half_a_minute() {
@@ -852,6 +880,98 @@ mod tests {
                 assert_eq!(relay.count_claims(), 4, "one by each sender");
             }
         });
+    }
+
+    /// Answers that the names of each realm wait for others, but for the
+    /// realm `busy`, for which the node asks as many names as it may.
+    struct Crowding;
+
+    #[async_trait]
+    impl WebhookCaller for Crowding {
+        fn budget(&self) -> Duration {
+            Duration::from_secs(15)
+        }
+
+        async fn post_webhook(
+            &self,
+            request: WebhookRequest,
+        ) -> Result<WebhookAnswer, CallFailure> {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).expect("JSON");
+            let source = body["source"].as_str().expect("an issuer");
+            if source.ends_with("/realms/busy") {
+                return Err(CallFailure::Busy);
+            }
+            Err(CallFailure::Crowded(CrowdKind::Realm))
+        }
+    }
+
+    /// What the journal of a test is told, kept in memory.
+    #[derive(Clone, Default)]
+    struct Journal(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Journal {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the journal").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `work` and gives back what it wrote to the journal of this thread.
+    /// While one subscriber lives, tracing asks only the thread that first meets
+    /// an event whether it is wanted; a second one has every subscriber asked.
+    fn keep_journal(work: impl FnOnce()) -> String {
+        let journal = Journal::default();
+        let written = journal.clone();
+        let _deaf = Dispatch::new(NoSubscriber::new());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || written.clone())
+            .finish();
+        tracing::dispatcher::with_default(&Dispatch::new(subscriber), work);
+        let said = journal.0.lock().expect("the journal").clone();
+        String::from_utf8(said).expect("text")
+    }
+
+    /// Names of their realm or tenant that wait for others rest no sender,
+    /// and no warning says each webhook: every realm is claimed once, and the
+    /// lines of the rounds count them. A call the node cannot make is warned
+    /// of, and rests its sender.
+    #[test]
+    fn webhooks_whose_names_wait_for_others_rest_no_sender_and_are_said_in_the_round_line_alone() {
+        let said = keep_journal(|| {
+            run(async {
+                let (app, storage) = MemoryStorage::wire();
+                for number in 0..8 {
+                    open_webhook(&app, &format!("realm-{number}"), 1).await;
+                }
+                open_webhook(&app, "busy", 1).await;
+                let relay = Watched::over(&storage, Storage::Sound);
+                let (webhooks, stopping) = start(&app, &relay, Arc::new(Crowding), HOUR..=HOUR);
+                wait_until(|| relay.count_claims() >= 4).await;
+                wait_a_while().await;
+                stopping.store(true, Ordering::SeqCst);
+                let _ = webhooks.await;
+
+                assert_eq!(relay.count_claims(), 9, "each realm once, and no rest");
+            });
+        });
+
+        let warned = |line: &&str| line.contains("WARN") && line.contains("is given back");
+        assert_eq!(
+            said.lines().filter(warned).count(),
+            1,
+            "the busy one: {said}"
+        );
+        let crowded: u32 = said
+            .lines()
+            .filter(|line| line.contains("webhook round done"))
+            .filter_map(|line| line.split_once("crowded=")?.1.split(' ').next())
+            .map(|count| count.parse::<u32>().expect("a count"))
+            .sum();
+        assert_eq!(crowded, 8, "{said}");
     }
 
     #[test]

@@ -1042,7 +1042,7 @@ async fn a_row_that_does_not_decode_fails_the_list_of_its_realm_and_no_other() {
         .await
         .expect("a hand in the database");
     let list = async |caller: &AdminCaller| {
-        list_webhooks(&app, caller.scope)
+        list_webhooks(&app, caller)
             .await
             .map(|webhooks| webhooks.len())
             .map_err(|failure| failure.code)

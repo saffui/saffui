@@ -16,6 +16,7 @@ use saffui_core::keys::rotate::rotate_signing_key_as_operator;
 use saffui_core::ports::crypto::SignatureAlgorithm;
 use saffui_core::settings::Settings;
 
+use crate::cli::output::neutralize;
 use crate::cli::serve::read_variable;
 use crate::config::crypto::{ROOT_KEY, RootKeyError, resolve_root_key};
 use crate::config::database::{
@@ -108,7 +109,7 @@ enum OperatorError {
     Argument(&'static str),
     #[error(transparent)]
     Wiring(#[from] WiringError),
-    #[error("refusing to write: {0}")]
+    #[error("refusing to write: {}", neutralize(&.0.to_string()))]
     Refused(#[from] StartupRefusal),
     #[error("{}", .0.code.message())]
     Failed(Failure),

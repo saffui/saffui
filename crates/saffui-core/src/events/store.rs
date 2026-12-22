@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::OutboxMessage;
-use super::webhooks::{Enabled, NewWebhook, Webhook};
+use super::webhooks::{Enabled, ListedWebhook, NewWebhook};
 use crate::ports::storage::StorageError;
 
 #[async_trait]
@@ -38,9 +38,9 @@ pub trait WebhookStore {
     ) -> Result<Option<OffsetDateTime>, StorageError>;
 
     /// Writes where the sending to a webhook of the realm starts: after the
-    /// head of its chain, as this unit of work sees it. No unit commits a
-    /// webhook without it.
-    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<(), StorageError>;
+    /// head of its chain, as this unit of work sees it, and returns that rank.
+    /// No unit commits a webhook without it.
+    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<i64, StorageError>;
 
     /// Asks the relay, once, to forget what failed, stopped or holds back a
     /// webhook, at the claim under way or the next one. `None` for none.
@@ -53,16 +53,19 @@ pub trait WebhookStore {
         webhook: Uuid,
     ) -> Result<Option<RangeInclusive<i64>>, StorageError>;
 
-    /// Moves a webhook back to `after` at its next claim, never forward, with
-    /// an enable's resume; refuses a rank before its start. Its host or `None`.
+    /// Moves a webhook back to `after`, never forward, with an enable's
+    /// resume; refuses a rank before its start. Of two that wait, the one that
+    /// goes back further stays. A claim takes it once a replay under way is
+    /// over, or at once if it moves nothing back. Its host or `None`.
     async fn request_replay(
         &mut self,
         webhook: Uuid,
         after: i64,
     ) -> Result<Option<String>, StorageError>;
 
-    /// Every webhook of the realm, the oldest first, then by identifier.
-    async fn list_webhooks(&mut self) -> Result<Vec<Webhook>, StorageError>;
+    /// Every webhook of the realm, the oldest first, then by identifier, each
+    /// with its progress read in the same operation.
+    async fn list_webhooks(&mut self) -> Result<Vec<ListedWebhook>, StorageError>;
 
     /// How many webhooks the realm holds, without waiting for those that
     /// write one.

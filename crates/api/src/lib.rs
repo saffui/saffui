@@ -880,6 +880,38 @@ pub struct WebhookView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(format = DateTime, nullable = false))]
     pub next_attempt_at: Option<String>,
+    /// How far its sending went: only to a caller that holds `audit:read`
+    /// too, for a rank of the chain tells how many events its realm wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub progress: Option<WebhookProgress>,
+}
+
+/// How far the sending to a webhook went, by ranks of the chain of its realm.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct WebhookProgress {
+    /// Where its sending started: no replay goes before it.
+    pub start_rank: i64,
+    /// Each event it asks for up to this rank was sent, or let go.
+    pub reached_rank: i64,
+    /// The last rank of the chain, read with the rest.
+    pub head_rank: i64,
+    /// When `reached_rank` last changed since the upgrade that shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(format = DateTime, nullable = false))]
+    pub stepped_at: Option<String>,
+    /// A replay that was asked and that no node took yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub replay_after: Option<i64>,
+    /// While a replay is under way, the rank it goes to: a replay asked
+    /// meanwhile waits until `reached_rank` is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub replaying_until: Option<i64>,
+    /// Whether an enable was asked that no node took yet.
+    pub resume_asked: bool,
 }
 
 /// A webhook to create. Its URL is used as it was written: its path, if any,
@@ -1194,6 +1226,7 @@ mod tests {
                 failures: 0,
                 last_status: None,
                 next_attempt_at: None,
+                progress: None,
             },
             secret: "whsec_hunter2".to_owned(),
         };

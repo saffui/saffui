@@ -288,7 +288,8 @@ webhook, and its `disabled_because` says `failures`.
 Events are sent in the order of the chain, and none goes before one that was
 not taken: an event a receiver always refuses holds what follows it until the
 webhook stops. A replay starts that order again after its rank, or from where
-it was if that is before, once what a node is sending at that moment is done.
+it was if that is before, once what a node is sending at that moment is done,
+and the replay under way if there is one.
 A receiver answers 2xx to an event it does not read, or cannot use, rather
 than an error: anything else holds the events that follow.
 
@@ -299,8 +300,18 @@ in the journal of the node, and nowhere else; the list tells that it failed,
 and when it is tried again, and how long an attempt takes tells an address
 that answers from one that is mute. A target a node cannot open, or whose
 realm has lost its data key, is given back and tried again without end: it
-counts as no failure and does not show in the list, and the journal of the
-node alone says it.
+counts as no failure, and shows, to whoever reads the audit, as a webhook
+that does not move. The journal of the node alone says why.
+
+To a caller that holds `audit:read` too, the list and the answer to a
+creation say how far each went: `progress`, by ranks of the chain.
+`start_rank` is where its sending started. Each event it asks for up to
+`reached_rank` was sent, or let go, and `head_rank` is the last of the chain.
+`stepped_at` is when `reached_rank` last changed since the upgrade that shows it.
+`replay_after` is a replay no node took yet, `resume_asked` tells an enable
+none took, and `replaying_until`, there while a replay is under way, is the
+rank it goes to. The journal of a node warns, hourly at most, of webhooks it
+finds due and cannot claim for ten minutes.
 
 `POST /admin/v1/realms/{realm}/webhooks/{webhook}/enable` asks that a
 webhook that was stopped, whose last attempts failed or that waits be sent
@@ -310,18 +321,23 @@ end of the attempt under way: that attempt, if it fails, counts as the
 first, and stops the webhook only on a 410. Until then the list shows the
 webhook as its last attempt left it. An enable asked again before a node
 applied the first writes nothing. A replay that no attempt took yet waits
-through a stop: the webhook then goes on after its rank, or from where it
-was if that is before.
+through a stop, and is then taken as it would have been.
 
 `POST /admin/v1/realms/{realm}/webhooks/{webhook}/replay`, with
 `{"after": 41}`, has a webhook sent again what its receiver lost: each event
 it asks for whose `chainseq` is past 41, in the order of the chain. The
 claim after the one under way starts there, due at once unless that one
 fails: the webhook goes back to the rank, never forward, so an event it was
-not sent yet is sent all the same. A replay asked before that claim takes
-the place of one that waits. A replay asked again before the one before it
-reached the head it read starts over, and holds back what came after while
-it is asked again. What a node is sending at that moment goes on, and may
+not sent yet is sent all the same.
+
+A replay asked while another is under way waits until that one reached the
+head it read, then starts after its own rank: what came meanwhile goes with
+that pass, so that an event is sent within two passes, however often a
+replay is asked. One that moves nothing back is taken at once. Of two that
+no node took yet, the one that goes back further stays. A receiver may pass
+over a `chainseq` it already took.
+
+What a node is sending when a replay is asked goes on, and may
 come before the replay or, from a node that lost its claim, during it or
 after, out of its order. That attempt settles as it would: one that fails
 puts the next off, and a 410 stops the webhook again, the replay waiting
@@ -333,12 +349,20 @@ where the sending to the webhook started, the event that created it or, for
 a webhook created before saffui could replay, the rank its sending had
 reached at the upgrade, and at most the last of the chain; another is
 refused with `realm.webhook_replay_invalid`. An enable is asked with it: a
-webhook that was stopped is enabled by that claim, and no attempt counts as
-failed but one under way, as the first. Each replay is written in the audit
-chain, with the rank. A relay of the version before keeps the link it
-opened: it sends a replay, but neither applies an enable nor forgets it, and
-a link it opens from now on is refused. A node of the version before no
-longer enables or replays a webhook: it is refused, and writes nothing.
+webhook that was stopped is enabled by its next claim, and no attempt counts
+as failed but one under way, as the first. Each replay is written in the audit
+chain, with the rank.
+
+To upgrade from a version that shows no `progress`, have no node relay any
+more (`SAFFUI_RELAY=off`), migrate, then start the nodes of the new version.
+A relay of the version before keeps the link it opened: it applies a replay
+whatever is under way, and no `stepped_at` tells what it sends. A link it
+opens once the schema is migrated is refused, and it then sends neither
+events, mails nor logout tokens. Until the schema is migrated, a node of the
+new version lists no webhook and replays none. Once it is, a node of the
+version before fails a replay that goes back less far than one that waits,
+and writes nothing. A migration that gives up waiting for a lock has changed
+nothing: end the other sessions, and run it again.
 
 ### What is never sent
 

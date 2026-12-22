@@ -2,6 +2,7 @@
 //! migrations are carried as text and applied as text.
 
 pub mod connect;
+pub mod creators;
 pub mod lock;
 pub mod migrate;
 pub mod pool;

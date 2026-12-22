@@ -62,6 +62,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     RotatedSecret,
     SchemaFaultView,
     UserView,
+    WebhookProgress,
     WebhookReplay,
     WebhookView,
     WrittenRelationSchema,
@@ -513,7 +514,8 @@ fn an_instant_and_a_secret_are_told_by_their_format() {
         .as_object()
         .expect("schemas");
     let instants = name_all(
-        "created_at expires_at granted_at next_attempt_at until valid_from valid_until written_at",
+        "created_at expires_at granted_at next_attempt_at stepped_at until valid_from valid_until \
+         written_at",
     );
     let secrets = name_all("client_secret initial_access_token password secret");
     let (mut told, mut hidden) = (0, 0);

@@ -22,6 +22,7 @@ use outbound::logout::HttpsLogoutCaller;
 use outbound::mail::SmtpMailer;
 use outbound::webhook::HttpsCaller;
 use pgcore::connect::ConnectionPlan;
+use pgcore::creators::{Standpoint, UntrustedCreator, find_untrusted_creator};
 use pgcore::migrate::EMBEDDED;
 use pgcore::migrate::window::SchemaWindow;
 use pgcore::pool::{BuildPoolError, PoolSettings, build_pool};
@@ -112,6 +113,8 @@ pub(crate) enum StartupRefusal {
     RoleUnreadable,
     #[error(transparent)]
     Role(#[from] PrivilegedRole),
+    #[error(transparent)]
+    Creator(#[from] UntrustedCreator),
     #[error("the password hasher cannot answer")]
     Hasher,
     #[error(
@@ -304,8 +307,9 @@ fn describe_unserved_keys(service: KeyService) -> Option<&'static str> {
 }
 
 impl Wired {
-    /// Refuses to serve from a database this binary cannot read, or under a
-    /// role that row security does not bind.
+    /// Refuses to serve from a database this binary cannot read, under a role
+    /// that row security does not bind, or where a role that is not trusted
+    /// may create objects.
     pub(crate) async fn refuse_unfit_database(&self) -> Result<(), StartupRefusal> {
         self.app.storage.probe().await?;
         let client = self
@@ -313,15 +317,19 @@ impl Wired {
             .get()
             .await
             .map_err(|_| StorageUnavailable::Unreachable)?;
-        let facts = read_role_facts(&client).await.map_err(|error| {
+        let unreadable = |error| {
             tracing::error!(
                 cause = %describe_driver_error(&error),
                 "the role of the database link cannot be read"
             );
             StartupRefusal::RoleUnreadable
-        })?;
+        };
+        let facts = read_role_facts(&client).await.map_err(unreadable)?;
         refuse_privileged_role(&facts)?;
-        Ok(())
+        let found = find_untrusted_creator(&client, Standpoint::Node).await;
+        found
+            .map_err(unreadable)?
+            .map_or(Ok(()), |creator| Err(creator.into()))
     }
 
     /// Makes the hash an unknown name is verified against. Made here and not

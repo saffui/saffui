@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use async_trait::async_trait;
 use serde_json::json;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::outbox::Passage;
@@ -14,7 +14,9 @@ use crate::events::webhooks::deliver::{
     WebhookRelay,
 };
 use crate::events::webhooks::turns::WebhookKey;
-use crate::events::webhooks::{DeliveryState, Enabled, NewWebhook, StopReason, Webhook};
+use crate::events::webhooks::{
+    DeliveryProgress, DeliveryState, Enabled, ListedWebhook, NewWebhook, StopReason,
+};
 use crate::ids::mint_id;
 use crate::ports::storage::StorageError;
 use crate::tenancy::RealmScope;
@@ -38,6 +40,9 @@ pub struct DeliveryRow {
     pub replay_after: Option<i64>,
     /// A resume asked for that no claim or settlement applied yet.
     pub resume_asked: bool,
+    /// The head the last claim that went back read.
+    pub replay_until: Option<i64>,
+    pub stepped_at: Option<OffsetDateTime>,
 }
 
 /// What a test reads of a storage that no interface of the product shows.
@@ -104,8 +109,9 @@ impl Deliveries<'_> {
         };
         let written = work.insert_webhook(&webhook).await.expect("a write");
         assert!(written.is_some(), "a place");
-        let started = work.start_webhook_delivery(webhook.id).await;
-        assert_eq!(started, Ok(()));
+        work.start_webhook_delivery(webhook.id)
+            .await
+            .expect("a delivery");
         work.commit().await.expect("a commit");
         webhook.id
     }
@@ -144,11 +150,21 @@ impl Deliveries<'_> {
         work.read_replay_span(webhook).await.expect("an answer")
     }
 
-    async fn show(&self, scope: RealmScope, webhook: Uuid) -> DeliveryState {
+    async fn find_listed(&self, scope: RealmScope, webhook: Uuid) -> ListedWebhook {
         let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
-        let listed: Vec<Webhook> = work.list_webhooks().await.expect("a list");
-        let found = listed.into_iter().find(|listed| listed.id == webhook);
-        found.expect("the webhook").delivery
+        let listed = work.list_webhooks().await.expect("a list");
+        let found = listed
+            .into_iter()
+            .find(|listed| listed.webhook.id == webhook);
+        found.expect("the webhook")
+    }
+
+    async fn show(&self, scope: RealmScope, webhook: Uuid) -> DeliveryState {
+        self.find_listed(scope, webhook).await.webhook.delivery
+    }
+
+    async fn show_progress(&self, scope: RealmScope, webhook: Uuid) -> DeliveryProgress {
+        self.find_listed(scope, webhook).await.progress
     }
 
     /// Writes an event, and tells its rank.
@@ -253,6 +269,10 @@ pub async fn check_deliveries_contract(storage: &Deliveries<'_>) {
     check_that_a_webhook_put_off_says_when_and_is_enabled_at_once(storage).await;
     check_that_a_webhook_is_replayed_from_a_rank_after_its_start(storage).await;
     check_that_a_replay_waits_through_a_stop(storage).await;
+    check_that_progress_steps_with_the_cursor(storage).await;
+    check_that_a_replay_waits_for_the_one_under_way(storage).await;
+    check_that_a_replay_that_moves_nothing_is_taken_at_once(storage).await;
+    check_that_the_wider_replay_stays(storage).await;
     check_that_events_are_read_in_order_in_their_realm(storage).await;
     check_that_heads_are_found_window_by_window(storage).await;
     check_that_a_disabled_realm_counts_in_its_window_of_heads(storage).await;
@@ -304,13 +324,14 @@ async fn check_that_a_webhook_is_there_with_its_delivery(storage: &Deliveries<'_
     record_event(app, work.as_mut(), EventKind::WebhookCreated, json!({}))
         .await
         .expect("an event");
-    work.start_webhook_delivery(written.id).await.expect("it");
+    let rank = work.start_webhook_delivery(written.id).await.expect("it");
     work.commit().await.expect("a commit");
     let started = storage.row(written.id).await;
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let head = work.read_audit_head().await.expect("a head");
     drop(work);
     assert_eq!(started.cursor, head.expect("an event").seq);
+    assert_eq!(rank, started.cursor, "the rank it starts at");
     let fresh = DeliveryRow {
         cursor: started.cursor,
         failures: 0,
@@ -319,6 +340,8 @@ async fn check_that_a_webhook_is_there_with_its_delivery(storage: &Deliveries<'_
         stopped: None,
         replay_after: None,
         resume_asked: false,
+        replay_until: None,
+        stepped_at: None,
     };
     assert_eq!(started, fresh);
     let state = storage.show(scope, written.id).await;
@@ -466,6 +489,13 @@ async fn check_that_each_settlement_writes_what_it_says(storage: &Deliveries<'_>
         stopped: None,
         replay_after: None,
         resume_asked: false,
+        replay_until: None,
+        stepped_at: None,
+    };
+    // When it stepped is checked on its own.
+    let read = async || DeliveryRow {
+        stepped_at: None,
+        ..storage.row(webhook).await
     };
 
     let claimed = storage.claim(key).await;
@@ -476,7 +506,7 @@ async fn check_that_each_settlement_writes_what_it_says(storage: &Deliveries<'_>
         held: true,
         ..free
     };
-    assert_eq!(storage.row(webhook).await, on);
+    assert_eq!(read().await, on);
     storage
         .write_taken(&claimed, taken(cursor + 2, false))
         .await;
@@ -484,7 +514,7 @@ async fn check_that_each_settlement_writes_what_it_says(storage: &Deliveries<'_>
         cursor: cursor + 2,
         ..free
     };
-    assert_eq!(storage.row(webhook).await, moved);
+    assert_eq!(read().await, moved);
     let state = storage.show(scope, webhook).await;
     assert_eq!(state.last_status, Some(204));
     assert_eq!((state.failures, state.next_attempt_at), (0, None));
@@ -498,7 +528,7 @@ async fn check_that_each_settlement_writes_what_it_says(storage: &Deliveries<'_>
         failures: 1,
         ..moved
     };
-    assert_eq!(storage.row(webhook).await, failed);
+    assert_eq!(read().await, failed);
     let state = storage.show(scope, webhook).await;
     assert_eq!((state.failures, state.last_status), (1, Some(503)));
     assert_eq!(state.next_attempt_at, Some(due_at));
@@ -510,7 +540,7 @@ async fn check_that_each_settlement_writes_what_it_says(storage: &Deliveries<'_>
     // Given back, it is due at once, and as it was.
     let claimed = storage.claim(key).await;
     storage.write_taken(&claimed, Settlement::Returned).await;
-    assert_eq!(storage.row(webhook).await, failed);
+    assert_eq!(read().await, failed);
     assert_eq!(storage.show(scope, webhook).await.last_status, Some(503));
     // Gone past without a call, it failed as often as before.
     let claimed = storage.claim(key).await;
@@ -520,7 +550,7 @@ async fn check_that_each_settlement_writes_what_it_says(storage: &Deliveries<'_>
         cursor: cursor + 3,
         ..failed
     };
-    assert_eq!(storage.row(webhook).await, further);
+    assert_eq!(read().await, further);
     assert_eq!(storage.show(scope, webhook).await.last_status, Some(503));
     let claimed = storage.claim(key).await;
     storage.write_taken(&claimed, taken(cursor + 4, true)).await;
@@ -774,16 +804,11 @@ async fn check_that_a_webhook_is_replayed_from_a_rank_after_its_start(storage: &
     // Asked for, a replay moves nothing: it waits for the next claim, and a
     // look tells it due even at the head.
     assert_eq!(storage.replay(scope, webhook, start).await, host());
-    let asked = DeliveryRow {
-        cursor: head,
-        failures: 0,
-        token: None,
-        held: false,
-        stopped: None,
-        replay_after: Some(start),
-        resume_asked: true,
-    };
-    assert_eq!(storage.row(webhook).await, asked);
+    let row = storage.row(webhook).await;
+    let waits = (row.cursor, row.failures, row.token, row.held, row.stopped);
+    assert_eq!(waits, (head, 0, None, false, None));
+    let requests = (row.replay_after, row.resume_asked, row.replay_until);
+    assert_eq!(requests, (Some(start), true, None));
     let examined = storage.examine(scope).await;
     let told = (examined.clean, examined.moved, list_due(&examined));
     assert_eq!(told, (false, 0, vec![webhook]), "a replay waits");
@@ -804,16 +829,16 @@ async fn check_that_a_webhook_is_replayed_from_a_rank_after_its_start(storage: &
     assert_eq!(at_hand.cursor, sent, "what was not sent is sent");
 
     // Asked while a claim holds it: that claim settles as it would, and the
-    // next one takes the replay. One asked meanwhile takes its place.
+    // next one takes the replay. Of one asked meanwhile, the wider one stays.
     assert_eq!(storage.replay(scope, webhook, start + 1).await, host());
     assert_eq!(storage.replay(scope, webhook, start + 2).await, host());
     storage.write_taken(&at_hand, taken(head, true)).await;
     let row = storage.row(webhook).await;
     let holding = (row.cursor, row.token, row.replay_after);
-    assert_eq!(holding, (head, Some(at_hand.token), Some(start + 2)));
+    assert_eq!(holding, (head, Some(at_hand.token), Some(start + 1)));
     storage.write_taken(&at_hand, taken(head, false)).await;
     let third = storage.claim(key).await;
-    assert_eq!(third.cursor, start + 2);
+    assert_eq!(third.cursor, start + 1);
 
     // Stopped, it is asked to go on: the next claim enables it, its failures
     // forgotten.
@@ -832,13 +857,18 @@ async fn check_that_a_webhook_is_replayed_from_a_rank_after_its_start(storage: &
     assert_eq!(list_due(&examined), [webhook]);
     assert!(!examined.due[0].failing, "as the claim leaves it");
     let fourth = storage.claim(key).await;
-    assert_eq!(fourth.cursor, start);
+    assert_eq!(fourth.cursor, start + 1, "the replay under way goes on");
     storage.settle(&fourth, Settlement::Returned).await;
     let resumed = DeliveryState {
         last_status: Some(410),
         ..DeliveryState::default()
     };
     assert_eq!(storage.show(scope, webhook).await, resumed);
+    let fifth = storage.claim(key).await;
+    storage.write_taken(&fifth, taken(head, false)).await;
+    let sixth = storage.claim(key).await;
+    assert_eq!(sixth.cursor, start, "then the one asked after the 410");
+    storage.settle(&sixth, Settlement::Returned).await;
 
     // Never before its start: the storage refuses it, and nothing changes;
     // nor does a snapshot, or a unit of work that is abandoned.
@@ -904,6 +934,175 @@ async fn check_that_a_replay_waits_through_a_stop(storage: &Deliveries<'_>) {
     assert_eq!(storage.enable(scope, webhook).await, unchanged, "asked");
     let last = storage.claim(key).await;
     assert_eq!(last.cursor, start, "the rank of the replay");
+}
+
+/// When the cursor last went to another rank: a claim, a skip where it is,
+/// a wait, a claim given back, a resume or a request leave it as it was.
+async fn check_that_progress_steps_with_the_cursor(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-steps").await;
+    let webhook = storage.open(scope).await;
+    let key = locate(scope, webhook);
+    let start = storage.row(webhook).await.cursor;
+    let mut head = start;
+    for _ in 0..3 {
+        head = storage.write_person(scope).await;
+    }
+    let host = || Ok(Some("hooks.saffui.github.io".to_owned()));
+    let stepped = async || {
+        let row = storage.row(webhook).await;
+        storage.pass(Duration::SECOND).await;
+        row.stepped_at
+    };
+
+    let claimed = storage.claim(key).await;
+    assert_eq!(stepped().await, None, "a claim alone");
+    storage.write_taken(&claimed, taken(start + 1, true)).await;
+    let first = stepped().await;
+    assert!(first.is_some(), "taken");
+    let skipped = Settlement::Skipped { cursor: start + 1 };
+    storage.write_taken(&claimed, skipped).await;
+    assert_eq!(stepped().await, first, "skipped where it was");
+    let claimed = storage.claim(key).await;
+    storage.settle(&claimed, put_off(Some(500))).await;
+    assert_eq!(stepped().await, first, "put off");
+    storage.ledger.put_off_row(webhook, Duration::ZERO).await;
+    assert!(matches!(
+        storage.enable(scope, webhook).await,
+        Some(Enabled::Asked(_))
+    ));
+    let claimed = storage.claim(key).await;
+    storage.settle(&claimed, Settlement::Returned).await;
+    assert_eq!(stepped().await, first, "resumed, and given back");
+    let claimed = storage.claim(key).await;
+    storage
+        .write_taken(&claimed, Settlement::Skipped { cursor: head })
+        .await;
+    let second = stepped().await;
+    assert!(second > first, "skipped to another rank");
+
+    assert_eq!(storage.replay(scope, webhook, head).await, host());
+    let claimed = storage.claim(key).await;
+    assert_eq!(claimed.cursor, head);
+    storage.settle(&claimed, Settlement::Returned).await;
+    assert_eq!(stepped().await, second, "a replay that moves nothing back");
+    assert_eq!(storage.replay(scope, webhook, start).await, host());
+    let claimed = storage.claim(key).await;
+    assert_eq!(claimed.cursor, start);
+    let third = stepped().await;
+    assert!(third > second, "a replay that goes back");
+    storage.write_taken(&claimed, taken(head, false)).await;
+    assert!(stepped().await > third, "taken, and let go");
+}
+
+/// A replay asked while another is under way waits until the cursor reached
+/// the head the claim of the other read, and no longer: a cursor exactly
+/// there takes it. The list says so meanwhile, as the storage holds it.
+async fn check_that_a_replay_waits_for_the_one_under_way(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-replay-under-way").await;
+    let webhook = storage.open(scope).await;
+    let key = locate(scope, webhook);
+    let start = storage.row(webhook).await.cursor;
+    let progress = storage.show_progress(scope, webhook).await;
+    assert_eq!(progress, DeliveryProgress::start_at(start), "as it starts");
+    let mut head = start;
+    for _ in 0..3 {
+        head = storage.write_person(scope).await;
+    }
+    let host = || Ok(Some("hooks.saffui.github.io".to_owned()));
+    let claimed = storage.claim(key).await;
+    storage.write_taken(&claimed, taken(head, false)).await;
+    assert_eq!(storage.replay(scope, webhook, start).await, host());
+    let first = storage.claim(key).await;
+    assert_eq!(first.cursor, start);
+    assert_eq!(storage.row(webhook).await.replay_until, Some(head));
+    let bound = head;
+    head = storage.write_person(scope).await;
+
+    storage.write_taken(&first, taken(start + 2, false)).await;
+    assert_eq!(storage.replay(scope, webhook, start + 1).await, host());
+    let row = storage.row(webhook).await;
+    let progress = DeliveryProgress {
+        start_rank: start,
+        reached_rank: start + 2,
+        head_rank: head,
+        stepped_at: row.stepped_at,
+        replay_after: Some(start + 1),
+        replaying_until: Some(bound),
+        resume_asked: true,
+    };
+    assert_eq!(storage.show_progress(scope, webhook).await, progress);
+    let waits = storage.claim(key).await;
+    assert_eq!(waits.cursor, start + 2, "it waits");
+    assert_eq!(storage.row(webhook).await.replay_after, Some(start + 1));
+    storage.write_taken(&waits, taken(bound, false)).await;
+    let progress = storage.show_progress(scope, webhook).await;
+    assert_eq!(progress.replaying_until, None, "at the head it read");
+    let second = storage.claim(key).await;
+    assert_eq!(second.cursor, start + 1, "taken there");
+    let row = storage.row(webhook).await;
+    assert_eq!((row.replay_after, row.replay_until), (None, Some(head)));
+    storage.settle(&second, Settlement::Returned).await;
+}
+
+/// A replay that moves nothing back is taken by the next claim, during a
+/// replay or not, and leaves the head the last one read as it was.
+async fn check_that_a_replay_that_moves_nothing_is_taken_at_once(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-replay-absorbed").await;
+    let webhook = storage.open(scope).await;
+    let key = locate(scope, webhook);
+    let start = storage.row(webhook).await.cursor;
+    let mut head = start;
+    for _ in 0..3 {
+        head = storage.write_person(scope).await;
+    }
+    let host = || Ok(Some("hooks.saffui.github.io".to_owned()));
+    let claimed = storage.claim(key).await;
+    storage.write_taken(&claimed, taken(start + 2, false)).await;
+    let mut until = None;
+    for back in [false, true] {
+        if back {
+            assert_eq!(storage.replay(scope, webhook, start).await, host());
+            let claimed = storage.claim(key).await;
+            storage.write_taken(&claimed, taken(start + 1, false)).await;
+            until = Some(head);
+            head = storage.write_person(scope).await;
+        }
+        let cursor = storage.row(webhook).await.cursor;
+        for after in [cursor, cursor + 1] {
+            assert_eq!(storage.replay(scope, webhook, after).await, host());
+            let claimed = storage.claim(key).await;
+            assert_eq!(claimed.cursor, cursor, "{back}: after {after}");
+            storage.settle(&claimed, Settlement::Returned).await;
+            let row = storage.row(webhook).await;
+            let left = (row.cursor, row.replay_after, row.replay_until);
+            assert_eq!(left, (cursor, None, until), "{back}: after {after}");
+        }
+    }
+}
+
+/// Of two replays asked before a claim takes one, the one that goes back
+/// further stays, whichever came first.
+async fn check_that_the_wider_replay_stays(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-replay-wider").await;
+    let webhook = storage.open(scope).await;
+    let key = locate(scope, webhook);
+    let start = storage.row(webhook).await.cursor;
+    let mut head = start;
+    for _ in 0..3 {
+        head = storage.write_person(scope).await;
+    }
+    let claimed = storage.claim(key).await;
+    storage.write_taken(&claimed, taken(head, false)).await;
+    for asked in [[start + 1, start + 2], [start + 2, start + 1]] {
+        for after in asked {
+            let replayed = storage.replay(scope, webhook, after).await;
+            assert!(matches!(replayed, Ok(Some(_))), "{asked:?}");
+        }
+        assert_eq!(storage.row(webhook).await.replay_after, Some(start + 1));
+        let claimed = storage.claim(key).await;
+        assert_eq!(claimed.cursor, start + 1, "{asked:?}");
+        storage.write_taken(&claimed, taken(head, false)).await;
+    }
 }
 
 async fn check_that_events_are_read_in_order_in_their_realm(storage: &Deliveries<'_>) {
@@ -1075,8 +1274,10 @@ async fn check_that_a_look_moves_past_what_none_asks_for(storage: &Deliveries<'_
     assert_eq!((examined.moved, list_due(&examined)), (2, Vec::new()));
     for webhook in [one, two] {
         let row = storage.row(webhook).await;
+        assert!(row.stepped_at.is_some(), "a step");
         let moved = DeliveryRow {
             cursor: head,
+            stepped_at: row.stepped_at,
             ..before
         };
         assert_eq!(row, moved, "to the head, and nothing else");
@@ -1270,16 +1471,19 @@ enum Hand {
 /// come in: events come that the webhook asks for or not, a node looks at the
 /// realm, a claim runs out at any instant, a node freezes, dies, or answers
 /// late, and an administrator enables, replays from any rank or closes the
-/// webhook. The receiver sees each event it asks for first in the order of
-/// the chain, without a hole, and again from the rank of a replay, in that
-/// order and without a hole, but for what a claim taken before sends late. A
-/// cursor goes back only when a claim takes a replay, to its rank and never
-/// forward, and never past one it asks for that was not taken, nor sent again
-/// since; a look moves no webhook that a claim holds or held, and tells one a
-/// replay or a resume waits for as due; an enable asks once and changes
-/// nothing else, and the claim that applies it leaves no failure and no
-/// stop; and only the token of the claim that the storage holds settles
-/// anything.
+/// webhook; in a world of an odd seed, a replay is asked before each claim.
+/// The receiver sees each event it asks for first in the order of the chain,
+/// without a hole, and again from the rank of a replay, in that order and
+/// without a hole, but for what a claim taken before sends late. A cursor
+/// goes back only when a claim takes a replay, to its rank and never forward,
+/// and never past one it asks for that was not taken, nor sent again since;
+/// of two replays asked the wider stays, and a claim takes it once the one
+/// under way reached the head it read, or at once if it moves nothing back,
+/// so that each event goes in two passes at most; a look moves no webhook
+/// that a claim holds or held, and tells one a replay or a resume waits for
+/// as due; an enable asks once and changes nothing else, and the claim that
+/// applies it leaves no failure and no stop; and only the token of the claim
+/// that the storage holds settles anything.
 ///
 /// # Panics
 ///
@@ -1293,7 +1497,7 @@ pub async fn check_that_no_order_of_two_nodes_loses_or_reorders_an_event(
         let mut draws = Draws(seed);
         let name = format!("contract-world-{seed}");
         let scope = create_realm(storage.app, &name).await;
-        let mut world = World::open(storage, scope).await;
+        let mut world = World::open(storage, scope, seed % 2 == 1).await;
         for step in 0..steps {
             let told = format!("world {seed}, step {step}");
             world.play(storage, &mut draws, &told).await;
@@ -1313,8 +1517,11 @@ struct World {
     /// The ranks of the events the webhook asks for.
     asked: Vec<i64>,
     before: DeliveryRow,
-    /// The rank of the last replay asked for, until a claim takes it.
+    /// The rank of the widest replay asked for, until a claim takes it.
     replay: Option<i64>,
+    /// The head the last claim that went back read.
+    until: Option<i64>,
+    replays_each_claim: bool,
     /// Since a claim last moved the cursor back: the last event sent again,
     /// or the rank it went back to.
     resent: Option<i64>,
@@ -1323,7 +1530,7 @@ struct World {
 }
 
 impl World {
-    async fn open(storage: &Deliveries<'_>, scope: RealmScope) -> Self {
+    async fn open(storage: &Deliveries<'_>, scope: RealmScope, replays_each_claim: bool) -> Self {
         let webhook = storage.open(scope).await;
         let before = storage.row(webhook).await;
         Self {
@@ -1336,6 +1543,8 @@ impl World {
             asked: Vec::new(),
             before,
             replay: None,
+            until: None,
+            replays_each_claim,
             resent: None,
             taken_before: Vec::new(),
         }
@@ -1363,7 +1572,7 @@ impl World {
                 for hand in self.nodes.clone() {
                     self.settle_after_the_end(storage, hand, told).await;
                 }
-                *self = Self::open(storage, self.scope).await;
+                *self = Self::open(storage, self.scope, self.replays_each_claim).await;
                 return;
             }
             35..40 => self.nodes[node] = Hand::Idle,
@@ -1384,7 +1593,12 @@ impl World {
                 }
             }
             50..53 => self.replay(storage, chance, told).await,
-            _ => self.move_on(storage, node, drawn, told).await,
+            _ => {
+                if self.replays_each_claim && matches!(self.nodes[node], Hand::Idle) {
+                    self.replay(storage, chance, told).await;
+                }
+                self.move_on(storage, node, drawn, told).await;
+            }
         }
         let row = storage.row(self.webhook).await;
         assert!(
@@ -1412,9 +1626,9 @@ impl World {
         let asked = storage.replay(self.scope, self.webhook, after).await;
         assert!(matches!(asked, Ok(Some(_))), "{told}: {asked:?}");
         self.head = storage.write(self.scope, EventKind::WebhookReplayed).await;
-        self.replay = Some(after);
+        self.replay = Some(self.replay.map_or(after, |asked| asked.min(after)));
         let asked = DeliveryRow {
-            replay_after: Some(after),
+            replay_after: self.replay,
             resume_asked: true,
             ..before
         };
@@ -1445,6 +1659,17 @@ impl World {
         }
     }
 
+    /// The replay a claim at `cursor` takes: once the one under way reached
+    /// the head it read, or at once if it moves nothing back.
+    fn take_replay(&mut self, cursor: i64) -> Option<i64> {
+        let over = self.until.is_none_or(|until| cursor >= until);
+        let taken = self.replay.filter(|after| over || *after >= cursor);
+        if taken.is_some() {
+            self.replay = None;
+        }
+        taken
+    }
+
     async fn settle_after_the_end(&self, storage: &Deliveries<'_>, hand: Hand, told: &str) {
         if let Hand::Calling(claimed, _) | Hand::Answered(claimed, ..) = hand {
             let settled = storage.settle(&claimed, taken(i64::MAX, true)).await;
@@ -1463,13 +1688,16 @@ impl World {
                         let goes_on = before.stopped.is_none() || before.resume_asked;
                         assert!(!before.held && goes_on, "{told}");
                         assert_eq!(before.replay_after, self.replay, "{told}");
-                        let back = self
-                            .replay
-                            .take()
-                            .map_or(before.cursor, |after| after.min(before.cursor));
+                        let asked = self.take_replay(before.cursor);
+                        let back = asked.map_or(before.cursor, |after| after.min(before.cursor));
                         assert_eq!(claimed.cursor, back, "{told}: back, never forward");
                         assert_eq!(claimed.head, self.head, "{told}");
                         if back < before.cursor {
+                            let left = self
+                                .until
+                                .and_then(|end| self.find_asked(self.received, end));
+                            assert_eq!(left, None, "{told}: two passes at most");
+                            self.until = Some(claimed.head);
                             let other = &self.nodes[1 - node];
                             if let Hand::Calling(late, _) | Hand::Answered(late, ..) = other {
                                 self.taken_before.push(late.token);
@@ -1478,10 +1706,12 @@ impl World {
                         }
                         self.before = storage.row(self.webhook).await;
                         let row = self.before;
+                        let still = row.stepped_at == before.stepped_at;
+                        assert!(back < before.cursor || still, "{told}: no step");
                         assert!(!row.resume_asked && row.stopped.is_none(), "{told}");
-                        if before.resume_asked {
-                            assert_eq!(row.failures, 0, "{told}: a resume");
-                        }
+                        let requests = (row.replay_after, row.replay_until);
+                        assert_eq!(requests, (self.replay, self.until), "{told}");
+                        assert!(!before.resume_asked || row.failures == 0, "{told}");
                         if let Some(next) = self.find_asked(claimed.cursor, claimed.head) {
                             Hand::Calling(claimed, next)
                         } else {

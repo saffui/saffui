@@ -10,7 +10,9 @@ use super::deliveries::KeptDelivery;
 use super::outbox::read_clock;
 use crate::clients::check_client_identifier;
 use crate::events::store::WebhookStore;
-use crate::events::webhooks::{DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, Webhook};
+use crate::events::webhooks::{
+    DeliveryProgress, DeliveryState, Enabled, ListedWebhook, MOST_WEBHOOKS, NewWebhook, Webhook,
+};
 use crate::ports::storage::StorageError;
 
 /// As the rules of the table: each text within its bound, and the kinds
@@ -42,6 +44,14 @@ impl MemoryUnitOfWork {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// As the list joins them: none for a webhook without its delivery.
+    fn show_progress(&self, webhook: Uuid) -> Option<DeliveryProgress> {
+        let realm = self.scope.realm().as_uuid();
+        let head = self.working.find_head(realm).unwrap_or(0);
+        let kept = self.working.webhook_deliveries.get(&(realm, webhook))?;
+        Some(kept.show_progress(head))
     }
 
     fn show_delivery(&self, webhook: Uuid) -> DeliveryState {
@@ -103,12 +113,13 @@ impl WebhookStore for MemoryUnitOfWork {
             created_by: webhook.created_by.to_owned(),
             created_at,
             delivery: DeliveryState::default(),
+            progress: None,
         };
         kept.insert(place, (written, webhook.sealed_target.to_vec()));
         Ok(Some(created_at))
     }
 
-    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<(), StorageError> {
+    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<i64, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
         let (tenant, realm) = (self.scope.tenant().as_uuid(), self.scope.realm().as_uuid());
@@ -127,7 +138,7 @@ impl WebhookStore for MemoryUnitOfWork {
         self.working
             .webhook_deliveries
             .insert((realm, webhook), started);
-        Ok(())
+        Ok(cursor)
     }
 
     async fn enable_webhook(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError> {
@@ -183,15 +194,20 @@ impl WebhookStore for MemoryUnitOfWork {
         if after < held.start_rank {
             return self.record_refusal(Err(StorageError::Failed));
         }
-        held.replay_after = Some(after);
+        // Of two that wait, the one that goes back further stays.
+        held.replay_after = Some(held.replay_after.map_or(after, |asked| asked.min(after)));
         held.resume_asked = true;
         Ok(Some(kept.host))
     }
 
-    async fn list_webhooks(&mut self) -> Result<Vec<Webhook>, StorageError> {
+    async fn list_webhooks(&mut self) -> Result<Vec<ListedWebhook>, StorageError> {
         let mut webhooks = self.list_kept_webhooks();
         webhooks.sort_by_key(|webhook| (webhook.created_at, webhook.id));
-        Ok(webhooks)
+        let listed = webhooks.into_iter().filter_map(|webhook| {
+            let progress = self.show_progress(webhook.id)?;
+            Some(ListedWebhook { webhook, progress })
+        });
+        Ok(listed.collect())
     }
 
     async fn count_webhooks(&mut self) -> Result<u64, StorageError> {

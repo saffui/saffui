@@ -431,6 +431,21 @@ pub fn is_self_signed(der: &[u8]) -> bool {
     named && signs_itself(&certificate)
 }
 
+/// Whether a certificate is a root, as OpenSSL ends a chain at one: issued by
+/// itself as its names and key identifiers say, under a signature algorithm its
+/// key makes, with extensions it could read. Its own signature is not verified,
+/// nor does OpenSSL verify it. False for bytes that are none.
+pub fn is_root(der: &[u8]) -> bool {
+    let Ok(certificate) = X509::from_der(der) else {
+        return false;
+    };
+    // Not `X509_check_issued`: it asks for the key usage of an authority, and
+    // refuses a server certificate trusted as its own root that states another.
+    // SAFETY: as in `is_authority`.
+    let flags = unsafe { openssl_sys::X509_get_extension_flags(certificate.as_ptr()) };
+    flags & openssl_sys::EXFLAG_SS != 0 && flags & openssl_sys::EXFLAG_INVALID == 0
+}
+
 /// The subject key identifier a certificate states: how a certificate issued
 /// under it names it (RFC 5280 §4.2.1.2), and how a verifier asks a wallet for
 /// credentials under that authority. Nothing when it states none.
@@ -2108,6 +2123,32 @@ mod chains {
             ..Issuing::authority("Malformed", None)
         });
         assert!(!super::is_authority(&malformed.der()));
+    }
+
+    /// A root is told apart from what an authority issued, from a certificate
+    /// issued by itself whose extensions OpenSSL finds malformed, and from
+    /// bytes that are none.
+    #[test]
+    fn a_root_is_told_apart() {
+        let (_, intermediate, leaf) = hierarchy();
+        let sound = issue(Issuing::authority("Sound", None));
+        let malformed = issue(Issuing {
+            usage_twice: true,
+            ..Issuing::authority("Malformed", None)
+        });
+        // A server's own certificate, issued by itself: what its key is for
+        // does not matter.
+        let server = issue(Issuing {
+            authority: false,
+            ..Issuing::authority("Server", None)
+        });
+        assert!(super::is_root(&sound.der()));
+        assert!(super::is_root(&server.der()));
+        assert!(super::is_self_signed(&malformed.der()), "issued by itself");
+        assert!(!super::is_root(&malformed.der()));
+        assert!(!super::is_root(&intermediate.der()));
+        assert!(!super::is_root(&leaf.der()));
+        assert!(!super::is_root(b"not a certificate"));
     }
 
     /// A PEM text gives back every certificate it carries, in order, and a

@@ -6,7 +6,7 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use tokio_postgres::NoTls;
 
-use crate::connect::{ConnectionPlan, ConnectionPolicyError};
+use crate::connect::ConnectionPlan;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PoolSettings {
@@ -29,8 +29,6 @@ impl Default for PoolSettings {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildPoolError {
-    #[error(transparent)]
-    Policy(#[from] ConnectionPolicyError),
     #[error("the pool settings cannot be used")]
     Settings,
 }
@@ -39,7 +37,7 @@ pub enum BuildPoolError {
 ///
 /// # Errors
 ///
-/// Returns the policy error when the TLS settings cannot be loaded.
+/// Returns an error when the pool settings cannot be used.
 pub fn build_pool(plan: &ConnectionPlan, settings: PoolSettings) -> Result<Pool, BuildPoolError> {
     // Set on the pooled sessions only: a migration or a held lock legitimately
     // keeps a transaction open for longer.
@@ -64,7 +62,7 @@ pub fn build_pool(plan: &ConnectionPlan, settings: PoolSettings) -> Result<Pool,
     let manager_config = ManagerConfig {
         recycling_method: RecyclingMethod::Custom("ROLLBACK; RESET ALL".to_string()),
     };
-    let manager = match plan.build_tls_connector()? {
+    let manager = match plan.connector {
         None => Manager::from_config(plan.config, NoTls, manager_config),
         Some(connector) => Manager::from_config(plan.config, connector, manager_config),
     };

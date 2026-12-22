@@ -1,9 +1,15 @@
 //! Journeys through the real binary: `migrate`, then a node that serves from
-//! what it left.
+//! what it left; and what the link of `migrate`, `bootstrap` and `operator`
+//! to the database trusts.
 
+use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
+use crypto::adapters::soft_server::SoftAuthority;
 use pgcore::APP_ROLE;
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
@@ -168,4 +174,102 @@ fn migrate_refuses_a_remote_host_without_a_tls_mode() {
         !stderr.contains("hunter2"),
         "the password is never repeated"
     );
+}
+
+/// Runs `arguments` with a CA file that holds one authority, the library told
+/// of another, against a server of each: the link to the database ends at the
+/// server of the first alone.
+fn assert_the_ca_file_alone_is_trusted(arguments: &[&str]) {
+    let [named, other] = ["named", "other"].map(SoftAuthority::make);
+    let written = |name: &str| {
+        let name = format!("saffui-{}-{name}-{}", arguments[0], std::process::id());
+        std::env::temp_dir().join(name)
+    };
+    let files = ["named.pem", "other.pem", "openssl.cnf", "capped.cnf"].map(written);
+    let [named_file, other_file, settings, capped] = &files;
+    let library = format!(
+        "openssl_conf = library\n[library]\nssl_conf = links\n[links]\n\
+         system_default = defaults\n[defaults]\nVerifyCAFile = {}\n",
+        other_file.display()
+    );
+    let capped_library = format!("{library}MaxProtocol = TLSv1.2\n");
+    let contents = [
+        named.write_pem(),
+        other.write_pem(),
+        library.into_bytes(),
+        capped_library.into_bytes(),
+    ];
+    for (path, content) in files.iter().zip(contents) {
+        fs::write(path, content).expect("a file");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("a mode");
+    }
+    let end = |variable: &str, value: &PathBuf, serving: &SoftAuthority| {
+        let (port, told) = database::answer_as_a_database(serving);
+        let link = format!("host=localhost hostaddr=127.0.0.1 port={port} user={OWNER}");
+        let ran = support::saffui_command()
+            .args(arguments)
+            .env("SAFFUI_MIGRATION_DATABASE_URL", &link)
+            .env("SAFFUI_DATABASE_URL", &link)
+            .env("SAFFUI_PUBLIC_ORIGIN", "http://localhost:8080")
+            .env("SAFFUI_DATABASE_TLS", "verify-full")
+            .env("SAFFUI_DATABASE_CA_FILE", named_file)
+            .env(variable, value)
+            .output()
+            .expect("the saffui binary starts");
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        let said = format!("{arguments:?}, nothing answers past TLS: {stderr}");
+        assert_eq!(ran.status.code(), Some(1), "{said}");
+        told.recv_timeout(Duration::from_secs(10))
+    };
+    // The other authority, as the library is told of it: a file of its own,
+    // or one its settings name. The second guards a rule of the library, and
+    // no line of saffui.
+    let told_of_other = [("SSL_CERT_FILE", other_file), ("OPENSSL_CONF", settings)];
+    let ended = told_of_other.map(|(variable, value)| {
+        (
+            variable,
+            [&named, &other].map(|serving| end(variable, value, serving)),
+        )
+    });
+    // The same settings, capped below the version the server speaks: what
+    // stops the link proves that they reach it.
+    let capped_ended = end("OPENSSL_CONF", capped, &named);
+    let _ = files.map(fs::remove_file);
+
+    for (variable, ended) in ended {
+        assert_eq!(
+            ended,
+            [Ok(true), Ok(false)],
+            "{arguments:?}, {variable}: the server of the named authority alone"
+        );
+    }
+    assert_eq!(
+        capped_ended,
+        Ok(false),
+        "{arguments:?}, OPENSSL_CONF: the settings are read"
+    );
+}
+
+#[test]
+fn migrate_trusts_the_ca_file_it_names_and_it_alone() {
+    assert_the_ca_file_alone_is_trusted(&["migrate"]);
+}
+
+#[test]
+fn bootstrap_trusts_the_ca_file_it_names_and_it_alone() {
+    assert_the_ca_file_alone_is_trusted(&["bootstrap", "--tenant", "acme", "--realm", "acme"]);
+}
+
+#[test]
+fn operator_trusts_the_ca_file_it_names_and_it_alone() {
+    assert_the_ca_file_alone_is_trusted(&[
+        "operator",
+        "grant",
+        "--realm",
+        "acme",
+        "--client",
+        "c",
+        "--capability",
+        "key:write",
+    ]);
 }

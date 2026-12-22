@@ -12,6 +12,7 @@ use crate::cli::output::neutralize;
 use crate::cli::serve::read_variable;
 use crate::config::database::{
     DATABASE_TLS, DatabaseSettingsError, MIGRATION_DATABASE_URL, resolve_connection,
+    resolve_database_authorities,
 };
 
 #[derive(Args)]
@@ -52,9 +53,11 @@ pub(crate) fn run_command(options: &MigrateOptions) -> ExitCode {
 }
 
 fn apply_embedded_migrations(options: &MigrateOptions) -> Result<String, MigrateCommandError> {
+    let authorities = resolve_database_authorities(read_variable)?;
     let connection = resolve_connection(
         MIGRATION_DATABASE_URL,
         options.database_tls.as_deref(),
+        authorities.as_ref(),
         read_variable,
     )?;
     let report = System::new().block_on(apply_pending(&connection, EMBEDDED))?;

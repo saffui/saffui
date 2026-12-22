@@ -2,11 +2,14 @@
 //! operator, never negotiated: left unsaid, a clear link is accepted only
 //! when every host is this machine.
 
+use std::fmt;
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+use openssl::x509::X509;
+use openssl::x509::store::X509StoreBuilder;
 use postgres_openssl::MakeTlsConnector;
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::{Client, Config, NoTls};
@@ -53,21 +56,52 @@ pub enum ConnectionPolicyError {
     TlsSetup,
 }
 
-/// A connection the policy has accepted: where to, and how the link is protected.
-#[derive(Clone, Debug)]
+/// A connection the policy has accepted: where to, how the link is protected,
+/// and the TLS settings every link of the plan shares.
+#[derive(Clone)]
 pub struct ConnectionPlan {
     pub(crate) config: Config,
     pub(crate) tls: LinkProtection,
+    pub(crate) connector: Option<MakeTlsConnector>,
+}
+
+impl fmt::Debug for ConnectionPlan {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConnectionPlan")
+            .field("config", &self.config)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LinkProtection {
     Clear,
     Encrypted,
-    Verified { ca_file: Option<PathBuf> },
+    Verified { authorities: Option<Authorities> },
 }
 
-/// Applies the policy to what the operator wrote.
+/// The authorities of the CA file, in DER: all that a verified link trusts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Authorities(Arc<[Vec<u8>]>);
+
+impl Authorities {
+    #[must_use]
+    pub fn new(certificates: Vec<Vec<u8>>) -> Self {
+        Self(certificates.into())
+    }
+}
+
+impl fmt::Debug for Authorities {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Authorities({})", self.0.len())
+    }
+}
+
+/// Applies the policy to what the operator wrote, and builds the TLS settings
+/// every link of the plan shares: call it when the command starts, off any
+/// thread that serves.
 ///
 /// # Errors
 ///
@@ -75,7 +109,7 @@ pub(crate) enum LinkProtection {
 pub fn plan_connection(
     connection: &str,
     tls_mode: Option<TlsMode>,
-    ca_file: Option<PathBuf>,
+    authorities: Option<Authorities>,
 ) -> Result<ConnectionPlan, ConnectionPolicyError> {
     // Two places to say the mode are two answers: the driver's own default would
     // also fall back to a clear link without a word.
@@ -91,7 +125,7 @@ pub fn plan_connection(
     let tls = match tls_mode {
         Some(TlsMode::Disable) => LinkProtection::Clear,
         Some(TlsMode::Require) => LinkProtection::Encrypted,
-        Some(TlsMode::VerifyFull) => LinkProtection::Verified { ca_file: None },
+        Some(TlsMode::VerifyFull) => LinkProtection::Verified { authorities: None },
         // The driver dials a `hostaddr` in place of its host.
         None if config.get_hosts().iter().all(is_this_machine)
             && config.get_hostaddrs().iter().all(IpAddr::is_loopback) =>
@@ -100,8 +134,8 @@ pub fn plan_connection(
         }
         None => return Err(ConnectionPolicyError::TlsModeRequired),
     };
-    let tls = match (tls, ca_file) {
-        (LinkProtection::Verified { .. }, ca_file) => LinkProtection::Verified { ca_file },
+    let tls = match (tls, authorities) {
+        (LinkProtection::Verified { .. }, authorities) => LinkProtection::Verified { authorities },
         (_, Some(_)) => return Err(ConnectionPolicyError::CaFileWithoutVerification),
         (unverified, None) => unverified,
     };
@@ -110,7 +144,12 @@ pub fn plan_connection(
     } else {
         SslMode::Require
     });
-    Ok(ConnectionPlan { config, tls })
+    let connector = ConnectionPlan::build_tls_connector(&tls)?;
+    Ok(ConnectionPlan {
+        config,
+        tls,
+        connector,
+    })
 }
 
 fn is_this_machine(host: &Host) -> bool {
@@ -146,22 +185,26 @@ impl ConnectionPlan {
         self
     }
 
-    pub(crate) fn build_tls_connector(
-        &self,
+    fn build_tls_connector(
+        tls: &LinkProtection,
     ) -> Result<Option<MakeTlsConnector>, ConnectionPolicyError> {
-        let ca_file = match &self.tls {
+        let authorities = match tls {
             LinkProtection::Clear => return Ok(None),
             LinkProtection::Encrypted => None,
-            LinkProtection::Verified { ca_file } => ca_file.as_ref(),
+            LinkProtection::Verified { authorities } => authorities.as_ref(),
         };
-        let verified = matches!(self.tls, LinkProtection::Verified { .. });
+        let verified = matches!(tls, LinkProtection::Verified { .. });
 
         let mut builder =
             SslConnector::builder(SslMethod::tls()).map_err(|_| ConnectionPolicyError::TlsSetup)?;
-        if let Some(ca_file) = ca_file {
-            builder
-                .set_ca_file(ca_file)
-                .map_err(|_| ConnectionPolicyError::TlsSetup)?;
+        if let Some(authorities) = authorities {
+            let mut store = X509StoreBuilder::new().map_err(|_| ConnectionPolicyError::TlsSetup)?;
+            for der in &*authorities.0 {
+                X509::from_der(der)
+                    .and_then(|authority| store.add_cert(authority))
+                    .map_err(|_| ConnectionPolicyError::TlsSetup)?;
+            }
+            builder.set_cert_store(store.build());
         }
         if !verified {
             builder.set_verify(SslVerifyMode::NONE);
@@ -181,16 +224,16 @@ impl ConnectionPlan {
     ///
     /// # Errors
     ///
-    /// Returns the policy error, or the driver's when the server cannot be reached.
+    /// Returns the driver's error when the server cannot be reached.
     pub async fn connect_directly(&self) -> Result<Client, DirectConnectionError> {
-        let client = match self.build_tls_connector()? {
+        let client = match &self.connector {
             None => {
                 let (client, connection) = self.config.connect(NoTls).await?;
                 tokio::spawn(connection);
                 client
             }
             Some(connector) => {
-                let (client, connection) = self.config.connect(connector).await?;
+                let (client, connection) = self.config.connect(connector.clone()).await?;
                 tokio::spawn(connection);
                 client
             }
@@ -201,17 +244,13 @@ impl ConnectionPlan {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DirectConnectionError {
-    #[error(transparent)]
-    Policy(#[from] ConnectionPolicyError),
     #[error("the database cannot be reached")]
     Unreachable(#[from] tokio_postgres::Error),
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use super::{ConnectionPolicyError, LinkProtection, TlsMode, plan_connection};
+    use super::{Authorities, ConnectionPolicyError, LinkProtection, TlsMode, plan_connection};
 
     #[test]
     fn a_loopback_host_without_a_mode_gets_a_clear_link() {
@@ -288,7 +327,7 @@ mod tests {
         let refused = plan_connection(
             "host=db.internal user=saffui_app",
             Some(TlsMode::Require),
-            Some(PathBuf::from("/etc/ssl/ca.pem")),
+            Some(Authorities::new(vec![Vec::new()])),
         );
         assert!(matches!(
             refused,

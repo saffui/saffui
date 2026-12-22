@@ -2,6 +2,7 @@ pub(crate) mod client;
 pub(crate) mod crypto;
 pub(crate) mod database;
 pub(crate) mod egress;
+pub(crate) mod files;
 pub(crate) mod hashing;
 pub(crate) mod mail;
 pub(crate) mod origin;

@@ -1,0 +1,13 @@
+{
+  "name": "saffui-js",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser client for saffui authorization code, PKCE, and token renewal",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.js",
+  "files": ["src", "LICENSE", "NOTICE"],
+  "scripts": {
+    "test": "node --test"
+  }
+}

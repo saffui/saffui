@@ -430,8 +430,18 @@ fn claims_a_request_names_travel_from_its_code_to_each_token_of_the_grant_and_to
 fn a_request_posted_is_carried_on_and_the_navigation_that_follows_gets_a_code_from_the_session() {
     let database = database::create_database(EMBEDDED);
     let node = prepare_realm(&database);
-    let signed_in = sign_in(&node, "code", "");
+    // Asked as the browser client of `packages/saffui-js` asks for a level.
+    let level = format!(
+        "&response_mode=query&acr_values=1&claims={}",
+        encode_query_value(r#"{"id_token":{"acr":{"essential":true,"values":["1"]}}}"#)
+    );
+    let signed_in = sign_in(&node, "code", &level);
     assert_eq!(signed_in.status, 303, "{}", signed_in.body);
+    let location = read_header(&signed_in, "location").expect("a location");
+    assert!(
+        read_parameter(location, '?', "code").is_some(),
+        "the request the browser client writes gets a code: {location}"
+    );
     let session = read_cookie(&signed_in, "saffui_session_acme=").expect("a session");
     let asked = write_authorize_path("code", "");
     let (endpoint, query) = asked.split_once('?').expect("a query");

@@ -14,24 +14,30 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+use saffui_core::ports::delivery::CrowdKind;
+
 use crate::link::Waits;
 
 type Lookup = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 
-/// How many questions of a realm may be unanswered at once: past them, the
-/// realm asks no other until one is answered.
-pub(crate) const MOST_IN_A_CROWD: usize = 2;
+/// How many questions of a realm may be unanswered at once, unless an egress
+/// says more: past them, it asks no other until one is answered.
+pub(crate) const MOST_LOOKUPS_OF_A_REALM: usize = 2;
+/// How many questions of a tenant may be unanswered at once.
+pub(crate) const MOST_LOOKUPS_OF_A_TENANT: usize = 8;
 
 /// Those who ask names together, and how many of their questions may be
 /// unanswered at once.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Crowd {
+    pub(crate) kind: CrowdKind,
     pub(crate) key: u128,
     pub(crate) most: usize,
 }
 
-/// How many questions of each crowd are unanswered.
-type Crowds = Arc<Mutex<HashMap<u128, usize>>>;
+/// How many questions of each crowd are unanswered, a realm and a tenant
+/// counted apart whatever their keys.
+type Crowds = Arc<Mutex<HashMap<(CrowdKind, u128), usize>>>;
 
 pub(crate) struct Lookups {
     lookup: Arc<Lookup>,
@@ -54,7 +60,7 @@ impl Drop for Asking {
 /// the thread that asks once it is answered, or before it was asked.
 pub(crate) struct InCrowd {
     crowds: Crowds,
-    crowd: u128,
+    crowd: (CrowdKind, u128),
 }
 
 impl Drop for InCrowd {
@@ -105,14 +111,15 @@ impl Lookups {
     /// unanswered as may be.
     pub(crate) fn join_crowd(&self, crowd: Crowd) -> Option<InCrowd> {
         let mut crowds = self.crowds.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = crowds.entry(crowd.key).or_default();
+        let key = (crowd.kind, crowd.key);
+        let count = crowds.entry(key).or_default();
         if *count >= crowd.most {
             return None;
         }
         *count += 1;
         Some(InCrowd {
             crowds: Arc::clone(&self.crowds),
-            crowd: crowd.key,
+            crowd: key,
         })
     }
 
@@ -186,7 +193,9 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::Lookups;
+    use saffui_core::ports::delivery::CrowdKind;
+
+    use super::{Crowd, Lookups};
     use crate::link::Waits;
 
     fn wait_for(patience: Duration) -> Waits {
@@ -237,6 +246,21 @@ mod tests {
         }
         assert_eq!(find(PATIENT), Err(ErrorKind::ResourceBusy), "one place");
         drop(release);
+    }
+
+    /// A realm and a tenant of one identifier are two crowds: the turns of the
+    /// tenant leave the realm its own.
+    #[test]
+    fn a_realm_and_a_tenant_of_one_identifier_count_their_questions_apart() {
+        let lookups = Lookups::asking(|_, _| Ok(Vec::new()), 16);
+        let crowd = |kind| Crowd {
+            kind,
+            key: 7,
+            most: 2,
+        };
+        let tenant = crowd(CrowdKind::Tenant);
+        let _turns = [(); 2].map(|()| lookups.join_crowd(tenant).expect("a turn"));
+        assert!(lookups.join_crowd(crowd(CrowdKind::Realm)).is_some());
     }
 
     #[test]

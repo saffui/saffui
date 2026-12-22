@@ -26,7 +26,7 @@ use uuid::Uuid;
 use super::pace::NoticePaces;
 use super::{
     ClaimedNotice, LogoutNotice, NoticeChoice, NoticeClaim, NoticeClaimed, NoticeClient,
-    NoticeLane, NoticeRelay,
+    NoticeCrowds, NoticeLane, NoticeRelay,
 };
 use crate::app::App;
 use crate::error::Failure;
@@ -35,8 +35,9 @@ use crate::events::relay::{Claim, ClaimedMessage, Parts, PassBounds, Settled, Se
 use crate::events::webhooks::turns::Lane;
 use crate::ids::mint_id;
 use crate::oidc::authorize::write_query_value;
-use crate::ports::delivery::{CallFailure, LogoutCaller, LogoutRequest};
+use crate::ports::delivery::{CallFailure, CrowdKind, LogoutCaller, LogoutRequest};
 use crate::secret::Secret;
+use crate::tenancy::{RealmId, TenantId};
 
 /// How long a claim may take to come back before its call starts. Past it the
 /// notice is given back uncounted: its whole call would no longer be sure to
@@ -96,11 +97,15 @@ enum GivenBack {
     Late,
     #[error("this node cannot call now: {0}")]
     NodeBusy(CallFailure),
-    /// As many names of clients of its realm that registered themselves are
-    /// unanswered as may be: those clients wait for the next pass, the others
-    /// do not.
-    #[error("this node asks names of clients of its realm already")]
-    Crowded,
+    /// As many names of clients an administrator made of its realm, or of
+    /// its tenant, are unanswered as may be: theirs wait for the next pass.
+    #[error("this node asks as many names of its realm or its tenant as it may already")]
+    Crowded(CrowdKind),
+    /// The same, of clients that registered themselves, asked apart.
+    #[error(
+        "this node asks as many names of clients that registered themselves of its realm or its tenant as it may already"
+    )]
+    SelfRegisteredCrowded(CrowdKind),
 }
 
 /// What came of one attempt.
@@ -194,11 +199,11 @@ pub async fn run_notice_pass(
         expired: remove_expired(relay, left, &find_end).await?,
         ..NoticeReport::default()
     };
-    // The realms this node does not open: for the rest of the pass, none of
-    // their notices is claimed. Those whose clients that registered themselves
-    // have names asked already: none of those notices is.
+    // The realms this node does not open, and the realms and tenants with as
+    // many names asked as may be: for the rest of the pass, none of their
+    // notices is claimed, of the sort of client those names are of.
     let mut unopened = Vec::new();
-    let mut crowded = Vec::new();
+    let mut crowded = NoticeCrowds::default();
     for _ in 0..MOST_NOTICES_PER_PASS {
         if let Some(end) = find_end() {
             report.end = end;
@@ -218,7 +223,7 @@ pub async fn run_notice_pass(
         };
         let (attempt, sending) = attempt_notice(app, caller, sender, asked, call, &claimed).await;
         settle_attempt(relay, left, &claimed, attempt, &mut report).await?;
-        let realm = claimed.message.realm;
+        let (tenant, realm) = (claimed.message.tenant, claimed.message.realm);
         match attempt {
             Attempt::GivenBack(GivenBack::NodeBusy(_) | GivenBack::Late) => {
                 report.end = NoticePassEnd::NodeBusy;
@@ -228,7 +233,16 @@ pub async fn run_notice_pass(
                 parts.spend(realm);
                 unopened.push(realm);
             }
-            Attempt::GivenBack(GivenBack::Crowded) => crowded.push(realm),
+            Attempt::GivenBack(GivenBack::Crowded(CrowdKind::Realm)) => crowded.realms.push(realm),
+            Attempt::GivenBack(GivenBack::Crowded(CrowdKind::Tenant)) => {
+                crowded.tenants.push(tenant);
+            }
+            Attempt::GivenBack(GivenBack::SelfRegisteredCrowded(CrowdKind::Realm)) => {
+                crowded.self_registered_realms.push(realm);
+            }
+            Attempt::GivenBack(GivenBack::SelfRegisteredCrowded(CrowdKind::Tenant)) => {
+                crowded.self_registered_tenants.push(tenant);
+            }
             Attempt::Taken(_)
             | Attempt::Refused(_)
             | Attempt::Delayed(..)
@@ -271,7 +285,7 @@ struct Wanted<'a> {
     left: Duration,
     held_for: Duration,
     choice: NoticeChoice<'a>,
-    crowded: &'a [Uuid],
+    crowded: &'a NoticeCrowds,
 }
 
 /// Claims the next notice `sender` takes: of any client, those an
@@ -382,13 +396,13 @@ async fn attempt_notice(
         return unposted(Attempt::Expiring);
     }
     let realm = claimed.message.realm;
-    let request = write_request(&notice, sender.lane.places(), realm);
+    let request = write_request(&notice, sender.lane.places(), &claimed.message);
     let started = app.clock.read_monotonic();
     let answered = caller.post_logout(request).await;
     let took = app.clock.read_monotonic().saturating_sub(started);
     let by_the_node = matches!(
         answered,
-        Err(CallFailure::Busy | CallFailure::Abandoned | CallFailure::Crowded)
+        Err(CallFailure::Busy | CallFailure::Abandoned | CallFailure::Crowded(_))
     );
     if !notice.public_only && !by_the_node {
         let client = NoticeClient {
@@ -397,7 +411,8 @@ async fn attempt_notice(
         };
         sender.paces.record_call(client, answered.is_ok(), took);
     }
-    (judge_answer(claimed.message.attempts, answered), took)
+    let attempt = judge_answer(claimed.message.attempts, answered, notice.public_only);
+    (attempt, took)
 }
 
 /// Reads what a claimed notice says. One that this node does not open or does
@@ -414,10 +429,9 @@ fn open_notice(app: &App, claimed: &ClaimedNotice) -> Result<LogoutNotice, Given
 }
 
 /// What a notice posts: a form with its logout token and nothing else
-/// (OpenID Connect Back-Channel Logout 1.0, section 2.5). The names of a
-/// client that registered itself count against its realm from when they are
-/// asked until they are answered.
-fn write_request(notice: &LogoutNotice, lane: Lane, realm: Uuid) -> LogoutRequest {
+/// (OpenID Connect Back-Channel Logout 1.0, section 2.5), of the tenant and
+/// the realm of `message`, whose names it counts against.
+fn write_request(notice: &LogoutNotice, lane: Lane, message: &ClaimedMessage) -> LogoutRequest {
     let mut body = String::from("logout_token=");
     write_query_value(&mut body, &notice.token);
     LogoutRequest {
@@ -427,14 +441,16 @@ fn write_request(notice: &LogoutNotice, lane: Lane, realm: Uuid) -> LogoutReques
         body: body.into_bytes(),
         public_only: notice.public_only,
         lane,
-        crowd: notice.public_only.then_some(realm),
+        tenant: TenantId::from_uuid(message.tenant),
+        realm: RealmId::from_uuid(message.realm),
     }
 }
 
-/// What an answer means for the attempt counted `attempts`: a success is
-/// final, and so is a redirection or a refusal of the request; a fault of
-/// the client or no answer at all may pass, and is tried again.
-fn judge_answer(attempts: u32, answered: Result<u16, CallFailure>) -> Attempt {
+/// What an answer means for the attempt counted `attempts`, of a client that
+/// registered itself when `public_only` says so: a success is final, and so
+/// is a redirection or a refusal of the request; a fault of the client or no
+/// answer at all may pass, and is tried again.
+fn judge_answer(attempts: u32, answered: Result<u16, CallFailure>, public_only: bool) -> Attempt {
     let fault = match answered {
         Ok(status @ 200..=299) => return Attempt::Taken(status),
         Ok(status @ 300..=499) => return Attempt::Refused(status),
@@ -442,7 +458,10 @@ fn judge_answer(attempts: u32, answered: Result<u16, CallFailure>) -> Attempt {
         Err(failure @ (CallFailure::Busy | CallFailure::Abandoned)) => {
             return Attempt::GivenBack(GivenBack::NodeBusy(failure));
         }
-        Err(CallFailure::Crowded) => return Attempt::GivenBack(GivenBack::Crowded),
+        Err(CallFailure::Crowded(kind)) if public_only => {
+            return Attempt::GivenBack(GivenBack::SelfRegisteredCrowded(kind));
+        }
+        Err(CallFailure::Crowded(kind)) => return Attempt::GivenBack(GivenBack::Crowded(kind)),
         Err(failure) => Fault::Unanswered(failure),
     };
     let wait = usize::try_from(attempts)
@@ -592,10 +611,11 @@ mod tests {
     use crate::events::{Channel, NoticeRecipient, NoticeSource, OutboxMessage};
     use crate::ids::mint_id;
     use crate::ports::clock::Clock;
-    use crate::ports::delivery::{CallFailure, LogoutCaller, LogoutRequest};
+    use crate::ports::delivery::{CallFailure, CrowdKind, LogoutCaller, LogoutRequest};
     use crate::ports::storage::StorageError;
     use crate::tenancy::RealmScope;
     use crate::testkit::clock::FixedClock;
+    use crate::testkit::contract::notices::create_realm_beside;
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::create_realm;
     use crate::testkit::memory::MemoryStorage;
@@ -783,6 +803,8 @@ mod tests {
             "the token alone, as a form writes it"
         );
         assert!(!request.public_only, "named by an administrator");
+        let whose = (request.tenant, request.realm);
+        assert_eq!(whose, (scene.scope.tenant(), scene.scope.realm()));
         drop(heard);
         assert_eq!(scene.count_waiting(), 0, "it left the outbox");
         scene.wait(60);
@@ -1101,9 +1123,9 @@ mod tests {
         assert_eq!(scene.count_waiting(), 0);
     }
 
-    /// A name of a client of its realm that registered itself is asked
-    /// already: its notice is given back uncounted, its realm waits for the
-    /// next pass, and the pass goes on to the others.
+    /// As many names of its realm are asked as may be: its notice is given
+    /// back uncounted, its realm waits for the next pass, and the pass goes on
+    /// to the others.
     #[test]
     fn a_realm_whose_names_are_asked_already_waits_for_the_next_pass_and_no_other_does() {
         let scene = Scene::start();
@@ -1113,7 +1135,10 @@ mod tests {
         scene.write(other, &[itself("elsewhere")]);
         let receiver = Scripted::answering(
             &scene.clock,
-            &[(Err(CallFailure::Crowded), QUICK), (Ok(200), QUICK)],
+            &[
+                (Err(CallFailure::Crowded(CrowdKind::Realm)), QUICK),
+                (Ok(200), QUICK),
+            ],
         );
 
         let report = scene.pass(&receiver);
@@ -1130,9 +1155,9 @@ mod tests {
         assert_eq!(scene.count_waiting(), 2, "both of its realm wait");
     }
 
-    /// Answers that a name of the realm is asked already for the first
-    /// client that registered itself, and writes meanwhile a notice of a client
-    /// an administrator made of the same realm; answers 200 to any other.
+    /// Answers that as many names of the realm are asked as may be for the
+    /// first client, and writes meanwhile a notice of a client an
+    /// administrator made of the same realm; answers 200 to any other.
     struct CrowdedOnce<'a> {
         scene: &'a Scene,
         heard: Mutex<Vec<String>>,
@@ -1152,7 +1177,7 @@ mod tests {
             if first {
                 let partner = describe_for(self.scene, "partner", false);
                 self.scene.write(self.scene.scope, &[partner]);
-                return Err(CallFailure::Crowded);
+                return Err(CallFailure::Crowded(CrowdKind::Realm));
             }
             Ok(200)
         }
@@ -1180,6 +1205,69 @@ mod tests {
             2,
             "those of the realm that registered themselves wait"
         );
+    }
+
+    /// Answers that as many names of the tenant of `scope` are asked as may
+    /// be, and 200 to any other.
+    struct CrowdedTenant(RealmScope);
+
+    #[async_trait]
+    impl LogoutCaller for CrowdedTenant {
+        fn budget(&self) -> std::time::Duration {
+            CALL
+        }
+
+        async fn post_logout(&self, request: LogoutRequest) -> Result<u16, CallFailure> {
+            if request.tenant == self.0.tenant() {
+                return Err(CallFailure::Crowded(CrowdKind::Tenant));
+            }
+            Ok(200)
+        }
+    }
+
+    /// A tenant whose names are asked already waits for the next pass at one
+    /// claim, whatever the realms of it that have notices due: one of another
+    /// tenant, written after them all, is posted in the same pass.
+    #[test]
+    fn a_crowded_tenant_waits_for_the_next_pass_at_one_claim_whatever_its_realms() {
+        let scene = Scene::start();
+        let beside = (1..=100).map(|at| {
+            let name = format!("acme-{at}");
+            complete(create_realm_beside(&scene.app, scene.scope, &name))
+        });
+        for scope in std::iter::once(scene.scope).chain(beside) {
+            scene.write(scope, &[scene.describe("rp", 120)]);
+        }
+        let globex = complete(create_realm(&scene.app, "globex"));
+        scene.write(globex, &[scene.describe("rp", 120)]);
+
+        let report = scene.pass(&CrowdedTenant(scene.scope));
+
+        assert_eq!(
+            (report.given_back, report.taken, report.end),
+            (1, 1, NoticePassEnd::NothingDue)
+        );
+        assert_eq!(scene.count_waiting(), 101, "each realm of the tenant waits");
+    }
+
+    /// A call whose names wait for others is not one of its client: a client
+    /// heard answer in time stays quick.
+    #[test]
+    fn a_quick_client_whose_names_wait_for_others_stays_quick() {
+        let scene = Scene::start();
+        let sound = NoticeClient {
+            realm: scene.scope.realm().as_uuid(),
+            client_id: "sound".to_owned(),
+        };
+        scene.paces.record_call(sound.clone(), true, QUICK);
+        for kind in [CrowdKind::Realm, CrowdKind::Tenant] {
+            scene.enqueue("sound");
+            let crowded = (Err(CallFailure::Crowded(kind)), QUICK);
+            scene.pass(&Scripted::answering(&scene.clock, &[crowded]));
+            let quick = scene.paces.list_quick();
+            assert_eq!(quick, std::slice::from_ref(&sound), "{kind:?}");
+            scene.wait(120);
+        }
     }
 
     /// A client that registered itself is posted as any other, and its node

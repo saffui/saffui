@@ -80,13 +80,23 @@ pub struct NoticeClient {
 }
 
 /// How a notice is claimed: under which claim, how much must be left of its
-/// life, of which clients, and of which realms those that registered
-/// themselves wait: as many names of theirs are unanswered as may be.
+/// life, of which clients, and whose notices wait.
 pub struct NoticeClaim<'a> {
     pub claim: &'a Claim,
     pub left: Duration,
     pub choice: NoticeChoice<'a>,
-    pub crowded: &'a [Uuid],
+    pub crowded: &'a NoticeCrowds,
+}
+
+/// The realms and the tenants that ask as many names as they may, of clients
+/// an administrator made and, apart, of clients that registered themselves:
+/// of each, the notices of that sort of client wait.
+#[derive(Debug, Default)]
+pub struct NoticeCrowds {
+    pub realms: Vec<Uuid>,
+    pub tenants: Vec<Uuid>,
+    pub self_registered_realms: Vec<Uuid>,
+    pub self_registered_tenants: Vec<Uuid>,
 }
 
 /// Of which clients a claim takes a notice.

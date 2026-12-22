@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::transport::{HandshakeFailure, is_label};
 use crate::events::webhooks::turns::Lane;
 use crate::secret::Secret;
+use crate::tenancy::{RealmId, TenantId};
 
 /// The longest local part (RFC 5321, section 4.5.3.1.1), and the longest
 /// address that fits a path.
@@ -228,6 +229,10 @@ pub struct WebhookRequest {
     /// Every header but those of the protocol itself, each once.
     pub headers: [(&'static str, String); 5],
     pub body: Vec<u8>,
+    /// Whose webhook it is: each counts its names from when they are asked
+    /// until they are answered.
+    pub tenant: TenantId,
+    pub realm: RealmId,
 }
 
 /// What the receiver of a webhook answered: nothing of its body is read.
@@ -260,10 +265,17 @@ pub enum CallFailure {
     Busy,
     #[error("this node gave the call up")]
     Abandoned,
-    /// This node asks a name of the same crowd already: for a logout token,
-    /// of a client of the realm that registered itself.
-    #[error("this node asks a name of the same crowd already")]
-    Crowded,
+    /// This node asks as many names of the realm or of the tenant as it may:
+    /// which of the two.
+    #[error("this node asks as many names of the same crowd as it may already")]
+    Crowded(CrowdKind),
+}
+
+/// Whose names a node asks together, each counted apart from the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CrowdKind {
+    Realm,
+    Tenant,
 }
 
 /// Who posts to webhooks.
@@ -291,9 +303,10 @@ pub struct LogoutRequest {
     /// The places its names are asked on: those of the quick sender are its
     /// own.
     pub lane: Lane,
-    /// The realm of a client that registered itself: a name of such clients
-    /// of one realm counts against it from when it is asked until answered.
-    pub crowd: Option<Uuid>,
+    /// Whose client it is: each counts its names from when they are asked
+    /// until they are answered.
+    pub tenant: TenantId,
+    pub realm: RealmId,
 }
 
 /// Who posts logout tokens to the clients a session served. A port apart

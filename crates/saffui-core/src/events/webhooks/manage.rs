@@ -588,6 +588,7 @@ mod tests {
         scenario.app.settings.egress = EgressRanges {
             permit: vec![AddressRange::parse("10.1.0.0/16").expect("a range")],
             refuse: vec![AddressRange::parse("8.8.8.0/24").expect("a range")],
+            nat64: Vec::new(),
         };
         let decide = |url: &str| {
             open(&scenario, &operator, url, &["person.created"]).map(|(webhook, _)| webhook.host)

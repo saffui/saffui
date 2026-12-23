@@ -27,7 +27,7 @@ use crate::config::database::{
     RelaySettingError, RetentionPlan, RetentionSettingError, resolve_connection,
     resolve_pool_settings, resolve_relay, resolve_retention,
 };
-use crate::config::egress::{describe_egress, resolve_egress};
+use crate::config::egress::{EgressError, describe_egress, resolve_egress};
 use crate::config::hashing::{PASSWORD_HASHERS, PasswordHashersError, resolve_password_hashers};
 use crate::config::mail::{MailSettingsError, SMTP_URL, describe_service, resolve_mail};
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
@@ -120,6 +120,7 @@ enum ServeError {
     Settings(ServingSettingsError),
     Origin(PublicOriginSettingError),
     Ranges(RangesError),
+    Egress(EgressError),
     Bounds(BoundError),
     Hashers(PasswordHashersError),
     Database(DatabaseSettingsError),
@@ -143,6 +144,7 @@ impl ServeError {
             Self::Settings(_)
             | Self::Origin(_)
             | Self::Ranges(_)
+            | Self::Egress(_)
             | Self::Bounds(_)
             | Self::Hashers(_)
             | Self::Database(_)
@@ -166,6 +168,7 @@ impl fmt::Display for ServeError {
             Self::Settings(error) => error.fmt(formatter),
             Self::Origin(error) => error.fmt(formatter),
             Self::Ranges(error) => error.fmt(formatter),
+            Self::Egress(error) => error.fmt(formatter),
             Self::Bounds(error) => error.fmt(formatter),
             Self::Hashers(error) => error.fmt(formatter),
             Self::Database(error) => error.fmt(formatter),
@@ -209,7 +212,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         .map_err(ServeError::Database)?;
     let root_key = resolve_root_key(read_variable).map_err(ServeError::RootKey)?;
     let trusted_proxies = resolve_trusted_proxies(read_variable).map_err(ServeError::Ranges)?;
-    let egress = resolve_egress(read_variable).map_err(ServeError::Ranges)?;
+    let egress = resolve_egress(read_variable).map_err(ServeError::Egress)?;
     let address_bounds = resolve_address_bounds(read_variable).map_err(ServeError::Bounds)?;
     let email_codes_per_realm =
         resolve_email_codes_per_realm(read_variable).map_err(ServeError::Bounds)?;

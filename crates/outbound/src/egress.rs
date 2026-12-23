@@ -60,10 +60,7 @@ pub struct Egress {
 impl Egress {
     #[must_use]
     pub fn new(ranges: EgressRanges, origin: PublicOrigin, transports: EgressTransports) -> Self {
-        let public_ranges = EgressRanges {
-            permit: Vec::new(),
-            refuse: ranges.refuse.clone(),
-        };
+        let public_ranges = ranges.restrict_to_public_network();
         Self {
             ranges,
             public_ranges,
@@ -80,19 +77,11 @@ impl Egress {
     /// as it says.
     #[cfg(test)]
     pub(crate) fn for_a_test(
-        permit: &[&str],
+        ranges: EgressRanges,
         lookup: impl Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
         transports: EgressTransports,
         judge: Judge,
     ) -> Self {
-        let read = |written: &&str| saffui_core::settings::AddressRange::parse(written);
-        let ranges = EgressRanges {
-            permit: permit
-                .iter()
-                .map(|range| read(range).expect("a range"))
-                .collect(),
-            refuse: Vec::new(),
-        };
         let origin = PublicOrigin::parse("https://id.saffui.github.io").expect("an origin");
         Self {
             lookups: Lookups::asking(lookup, MOST_LOOKUPS),
@@ -241,6 +230,20 @@ impl Egress {
     }
 }
 
+/// The ranges of a test that opens `permit`, and closes and declares none.
+#[cfg(test)]
+pub(crate) fn open_ranges(permit: &[&str]) -> EgressRanges {
+    let read = |written: &&str| saffui_core::settings::AddressRange::parse(written);
+    EgressRanges {
+        permit: permit
+            .iter()
+            .map(|range| read(range).expect("a range"))
+            .collect(),
+        refuse: Vec::new(),
+        nat64: Vec::new(),
+    }
+}
+
 /// How long each of as many addresses is waited for, at most: no link waits
 /// for one longer than it does for any.
 fn share_patience(patience: Duration, addresses: usize) -> Duration {
@@ -267,16 +270,17 @@ fn judge_handshake(failure: HandshakeFailure) -> CallFailure {
 mod tests {
     use std::io::{self, ErrorKind, Read};
     use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
-    use saffui_core::egress::{EgressRanges, Reach, judge_address};
+    use saffui_core::egress::{EgressRanges, Nat64Prefix, Reach, judge_address};
     use saffui_core::ports::delivery::CallFailure;
     use saffui_core::ports::transport::{HandshakeFailure, HostName, ServerName};
+    use saffui_core::settings::PublicOrigin;
     use tokio::net::TcpSocket;
 
-    use super::{Egress, EgressTransports, Judge, share_patience};
+    use super::{Egress, EgressTransports, Judge, open_ranges, share_patience};
     use crate::link::Waits;
     use crate::testing::{Veil, start_receiver};
 
@@ -355,8 +359,9 @@ mod tests {
             Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
         };
         let veils = Veils::default();
-        let closed = Egress::for_a_test(&[], lookup.clone(), veils.lend(), judge_address);
-        let opened = Egress::for_a_test(LOOPBACK, lookup, veils.lend(), judge_address);
+        let none = open_ranges(&[]);
+        let closed = Egress::for_a_test(none, lookup.clone(), veils.lend(), judge_address);
+        let opened = Egress::for_a_test(open_ranges(LOOPBACK), lookup, veils.lend(), judge_address);
         for (url, failure) in [
             (
                 format!("https://127.0.0.1:{port}/"),
@@ -412,6 +417,95 @@ mod tests {
         assert_eq!(veils.count_asked(), (0, 0));
     }
 
+    /// The gateways the operator declares carry the calls to the public
+    /// network alone as the others.
+    #[test]
+    fn a_call_to_the_public_network_alone_reads_what_a_declared_gateway_carries() {
+        let ranges = EgressRanges {
+            nat64: vec![Nat64Prefix::parse("2a00:1450:122::/48").expect("a prefix")],
+            ..EgressRanges::default()
+        };
+        let origin = PublicOrigin::parse("https://id.saffui.github.io").expect("an origin");
+        let egress = Egress::new(ranges, origin, Veils::default().lend());
+        // 10.1.2.3, then 8.8.8.8.
+        for (carrying, reach) in [
+            ("2a00:1450:122:a01:2:300::", None),
+            ("2a00:1450:122:808:8:800::", Some(Reach::Public)),
+        ] {
+            let address = carrying.parse().expect("an address");
+            assert_eq!(
+                judge_address(address, &egress.public_ranges),
+                reach,
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lane_apart_reads_the_same_gateways() {
+        let ranges = EgressRanges {
+            nat64: vec![Nat64Prefix::parse("2a00:1450:122::/48").expect("a prefix")],
+            ..EgressRanges::default()
+        };
+        let origin = PublicOrigin::parse("https://id.saffui.github.io").expect("an origin");
+        let egress = Egress::new(ranges, origin, Veils::default().lend());
+
+        let apart = egress.apart(1, 1);
+
+        assert_eq!(
+            (&apart.ranges, &apart.public_ranges),
+            (&egress.ranges, &egress.public_ranges),
+            "a lane apart reads the same gateways"
+        );
+    }
+
+    /// Resolved or written, an address under a declared gateway is refused by
+    /// what it carries. Undeclared, the same call goes on to connect, where its
+    /// wait, dropped already, ends it before anything is sent.
+    #[test]
+    fn a_call_under_a_declared_gateway_is_refused_by_what_it_carries_and_goes_on_without_it() {
+        // 10.1.2.3 under the gateway, public without it, in a block no registry
+        // is given: a call wrongly let through leads nowhere.
+        let carrying: IpAddr = "3ffe:1450:122:a01:2:300::".parse().expect("an address");
+        let lookup = move |_: &str, port| Ok(vec![SocketAddr::new(carrying, port)]);
+        let mut declared = open_ranges(&[]);
+        let undeclared = declared.clone();
+        declared.nat64 = vec![Nat64Prefix::parse("3ffe:1450:122::/48").expect("a prefix")];
+        let veils = Veils::default();
+        let egress = Egress::for_a_test(declared, lookup, veils.lend(), judge_address);
+        // Such a call gives up after a millisecond.
+        let egress = Egress {
+            addresses_patience: Duration::from_millis(1),
+            ..egress
+        };
+        let undeclared = Egress::for_a_test(undeclared, lookup, veils.lend(), judge_address);
+        let patient = wait_for(PATIENT);
+        let dropped = Waits {
+            dropped: Arc::new(AtomicBool::new(true)),
+            ..wait_for(PATIENT)
+        };
+        let name = "https://hooks.saffui.github.io/";
+        let literal = "https://[3ffe:1450:122:a01:2:300::]/";
+        let (refused, aborted) = (
+            CallFailure::AddressRefused,
+            CallFailure::Link(ErrorKind::ConnectionAborted),
+        );
+        for public_only in [true, false] {
+            let call = |egress: &Egress, url: &str, waits: &Waits| {
+                let opened = egress.open(url, waits, public_only, &[]);
+                opened.map(|(_, address)| address)
+            };
+            let called = [
+                call(&egress, name, &patient),
+                call(&egress, literal, &dropped),
+                call(&undeclared, literal, &dropped),
+            ];
+            let expected = [Err(refused), Err(refused), Err(aborted)];
+            assert_eq!(called, expected, "{carrying}, public only {public_only}");
+        }
+        assert_eq!(veils.count_asked(), (0, 0));
+    }
+
     /// With its last dot: the node searches it under no name of its own.
     #[test]
     fn a_name_is_asked_for_whole_once_for_each_call() {
@@ -425,7 +519,7 @@ mod tests {
             Ok(vec![address])
         };
         let veils = Veils::default();
-        let egress = Egress::for_a_test(LOOPBACK, lookup, veils.lend(), judge_address);
+        let egress = Egress::for_a_test(open_ranges(LOOPBACK), lookup, veils.lend(), judge_address);
 
         for _ in 0..2 {
             let opened = open(&egress, "https://Hooks.saffui.github.io:8443/in");
@@ -460,7 +554,7 @@ mod tests {
             }])
         };
         let veils = Veils::default();
-        let egress = Egress::for_a_test(LOOPBACK, lookup, veils.lend(), judge_address);
+        let egress = Egress::for_a_test(open_ranges(LOOPBACK), lookup, veils.lend(), judge_address);
 
         let url = "https://hooks.saffui.github.io/";
         assert_eq!(open(&egress, url), Ok(address));
@@ -486,7 +580,8 @@ mod tests {
             ] {
                 let lookup = move |_: &str, _| Ok(answer.clone());
                 let veils = Veils::default();
-                let egress = Egress::for_a_test(LOOPBACK, lookup, veils.lend(), judge_address);
+                let ranges = open_ranges(LOOPBACK);
+                let egress = Egress::for_a_test(ranges, lookup, veils.lend(), judge_address);
 
                 let opened = open(&egress, "https://hooks.saffui.github.io/");
 
@@ -509,7 +604,7 @@ mod tests {
         ] {
             let lookup = move |_: &str, _| Ok(answer.clone());
             let veils = Veils::default();
-            let egress = Egress::for_a_test(LOOPBACK, lookup, veils.lend(), judge);
+            let egress = Egress::for_a_test(open_ranges(LOOPBACK), lookup, veils.lend(), judge);
             let opened = open(&egress, "https://hooks.saffui.github.io/");
             assert_eq!(opened, Ok(address));
             assert_eq!(veils.count_asked(), asked);
@@ -530,7 +625,7 @@ mod tests {
         });
         let veils = Veils::default();
         let lookup = move |_: &str, _| Ok(vec![address]);
-        let egress = Egress::for_a_test(&[], lookup, veils.lend(), judge_public);
+        let egress = Egress::for_a_test(open_ranges(&[]), lookup, veils.lend(), judge_public);
 
         let opened = open(&egress, "https://hooks.saffui.github.io/");
 
@@ -609,8 +704,8 @@ mod tests {
             let told = format!("{answer:?}");
             let lookup = move |_: &str, _| Ok(answer.clone());
             let veils = Veils::default();
-            let egress =
-                Egress::for_a_test(&["127.0.0.0/8", "::1"], lookup, veils.lend(), judge_address);
+            let ranges = open_ranges(&["127.0.0.0/8", "::1"]);
+            let egress = Egress::for_a_test(ranges, lookup, veils.lend(), judge_address);
             // Where an address answers nothing, a second for the four.
             let egress = Egress {
                 addresses_patience: Duration::from_secs(1),
@@ -635,7 +730,8 @@ mod tests {
         let veils = Veils::default();
         let url = "https://hooks.saffui.github.io/";
         let ask = |lookup: fn(&str, u16) -> io::Result<Vec<SocketAddr>>| {
-            let egress = Egress::for_a_test(LOOPBACK, lookup, veils.lend(), judge_address);
+            let ranges = open_ranges(LOOPBACK);
+            let egress = Egress::for_a_test(ranges, lookup, veils.lend(), judge_address);
             open(&egress, url)
         };
         assert_eq!(ask(|_, _| Ok(Vec::new())), Err(CallFailure::NameUnknown));
@@ -648,7 +744,7 @@ mod tests {
             let _ = held.lock().expect("who asks").recv();
             Ok(Vec::new())
         };
-        let egress = Egress::for_a_test(LOOPBACK, mute, veils.lend(), judge_address);
+        let egress = Egress::for_a_test(open_ranges(LOOPBACK), mute, veils.lend(), judge_address);
         for _ in 0..16 {
             let opened = egress.open(url, &wait_for(Duration::from_millis(50)), false, &[]);
             let failure = opened.map(|_| ()).expect_err("no address");
@@ -674,7 +770,7 @@ mod tests {
         };
         let (address, _) = start_receiver(drop);
         let lookup = |_: &str, _| Ok(Vec::new());
-        let egress = Egress::for_a_test(LOOPBACK, lookup, transports, judge_address);
+        let egress = Egress::for_a_test(open_ranges(LOOPBACK), lookup, transports, judge_address);
         let url = format!("https://127.0.0.1:{}/", address.port());
         let failure = CallFailure::Handshake(HandshakeFailure::Untrusted);
         assert_eq!(open(&egress, &url), Err(failure));
@@ -683,7 +779,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
         let url = format!("https://{}/", listener.local_addr().expect("an address"));
         let veils = Veils::default();
-        let egress = Egress::for_a_test(LOOPBACK, lookup, veils.lend(), judge_address);
+        let egress = Egress::for_a_test(open_ranges(LOOPBACK), lookup, veils.lend(), judge_address);
         let started = Instant::now();
         let opened = egress.open(&url, &wait_for(Duration::from_millis(300)), false, &[]);
         assert_eq!(opened.map(|_| ()).err(), Some(CallFailure::TimedOut));

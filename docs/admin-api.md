@@ -400,8 +400,40 @@ others are not.
 - the other names and addresses the deployment answers at, and its other
   nodes;
 - a NAT64 prefix of the network of its own, which is not the well-known
-  `64:ff9b::/96`: the address it carries is not read out of it, and the
-  prefix is judged as any other address.
+  `64:ff9b::/96` and is not declared with `SAFFUI_EGRESS_NAT64`: the address
+  it carries is not read out of it, and the prefix is judged as any other
+  address.
+
+`SAFFUI_EGRESS_NAT64` declares the prefixes the gateways of the network carry
+IPv4 addresses under, separated by commas (`64:ff9b:1::/96`). An address in
+one is judged by the IPv4 address it carries, read where RFC 6052 places it
+for the length of the prefix, as one in `64:ff9b::/96` is: closed when the
+address or the IPv4 address is, public when the IPv4 address is, and opened
+only by a range for each. An address in one whose bits 64 to 71 or whose
+suffix are not zero is refused. Declared in a block kept for a use, a unique
+local one included, a prefix makes public an address whose IPv4 address is:
+that is what declaring it asks for.
+
+Declare a prefix with the length the gateway and its DNS64 compose addresses
+with: read at another length, an address is judged by another IPv4 address
+than the one it reaches. Declare a prefix only when a gateway carries every
+address in it: the prefix of a stateless translator also holds the machines
+of the network that IPv4 reaches through it (RFC 6052, section 3.3), and a
+call to one goes to it directly. Close their IPv4 addresses with
+`SAFFUI_EGRESS_REFUSE`: an address in a declared prefix is closed when the
+IPv4 address it carries is.
+
+No prefix is discovered, and every node is given the same prefixes, as it is
+given the same ranges. A node of an earlier version reads none: it judges an
+address in a prefix as any other address, and calls one under a prefix of the
+public network whatever IPv4 address it carries. Keep a prefix closed with
+`SAFFUI_EGRESS_REFUSE` until every node runs this version with it declared,
+and close it again before any node goes back to an earlier version. A node
+says at start which prefixes it reads, and refuses to start on one that is
+not 32, 40, 48, 56, 64 or 96 bits long, that is outside `2000::/3`,
+`fc00::/7` and `64:ff9b:1::/48`, that has bits set past its length, that is
+96 bits long with bits 64 to 71 set, that holds or is held by another or
+`64:ff9b::/96`, or on more than 16 of them.
 
 A node refuses its origin by its name and its port alone, and itself only at
 a public address of its own interface, which a node behind a load balancer

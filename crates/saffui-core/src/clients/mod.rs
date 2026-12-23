@@ -19,7 +19,7 @@ use uuid::Uuid;
 use self::subject::SubjectType;
 
 use crate::authz::capability::Capability;
-use crate::egress::{EgressRanges, admits_host};
+use crate::egress::admits_host;
 use crate::error::{ErrorCode, Failure};
 use crate::events::webhooks::target::Destination;
 use crate::oidc::response::{ResponseType, write_frame_source};
@@ -518,11 +518,9 @@ pub(crate) fn check_called_address(
 ) -> Result<(), Failure> {
     let refused = || Failure::with_detail(ErrorCode::ClientMetadataInvalid, member);
     let destination = Destination::parse(text).ok_or_else(refused)?;
-    let public = EgressRanges {
-        permit: Vec::new(),
-        refuse: settings.egress.refuse.clone(),
-    };
+    let public;
     let ranges = if public_only {
+        public = settings.egress.restrict_to_public_network();
         &public
     } else {
         &settings.egress
@@ -736,6 +734,7 @@ mod tests {
         is_loopback_host, is_on_origin, is_unshowable, neutralize_unshowable, read_redirect_host,
     };
     use crate::clients::subject::SubjectType;
+    use crate::egress::Nat64Prefix;
     use crate::error::{ErrorCode, Failure};
     use crate::oidc::response::ResponseType;
     use crate::settings::{AddressRange, PublicOrigin, Settings};
@@ -870,6 +869,29 @@ mod tests {
             refused,
             "what the operator closed stays closed"
         );
+    }
+
+    /// Where a gateway the operator declares carries a call, the public
+    /// network alone admits what it carries as any call does.
+    #[test]
+    fn a_client_that_registers_itself_names_an_address_a_gateway_carries_by_what_it_carries() {
+        let refused = Err(Failure::with_detail(
+            ErrorCode::ClientMetadataInvalid,
+            "backchannel_logout_uri",
+        ));
+        let mut declared = reach(&[], &[]);
+        let prefix = Nat64Prefix::parse("2a00:1450:122::/48").expect("a prefix");
+        declared.egress.nat64 = vec![prefix];
+        // 10.1.2.3, then 8.8.8.8.
+        for (uri, checked) in [
+            ("https://[2a00:1450:122:a01:2:300::]/out", refused),
+            ("https://[2a00:1450:122:808:8:800::]/out", Ok(())),
+        ] {
+            for public_only in [true, false] {
+                let told = check_backchannel_logout_uri(uri, &declared, public_only);
+                assert_eq!(told, checked, "{uri}, {public_only}");
+            }
+        }
     }
 
     #[test]

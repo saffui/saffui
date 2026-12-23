@@ -541,6 +541,52 @@ fn a_webhook_leads_to_no_range_the_operator_closed_and_the_node_says_which_it_cl
 }
 
 #[test]
+fn a_webhook_under_a_declared_gateway_leads_where_what_it_carries_may_and_the_node_says_so() {
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_with_administrator(&database);
+
+    let mut command = support::saffui_command();
+    command.env("SAFFUI_EGRESS_NAT64", "2a00:1450:122::/48");
+    let node = node::Node::start(command, &database);
+    let said = node.wait_for_journal_line(&["WARN", "SAFFUI_EGRESS_NAT64"], PATIENCE);
+    let said = said.expect("what is declared is said");
+    assert!(said.contains("gateways 2a00:1450:122::/48: an"), "{said}");
+    let token = get_token(&node, &made.secret);
+    for (url, expected) in [
+        ("https://[2a00:1450:122:808:8:800::]/T0KEN", opened()),
+        ("https://[2a00:1450:122:a01:2:300::]/T0KEN", refused()),
+        // 8.8.8.8, bits 64 to 71 set, then its suffix: undeclared, both are public.
+        ("https://[2a00:1450:122:808:108:800::]/T0KEN", refused()),
+        ("https://[2a00:1450:122:808:8:801::]/T0KEN", refused()),
+        ("https://[2a00:1450:123:a01:2:300::]/T0KEN", opened()),
+    ] {
+        assert_eq!(decide(&node, &token, url), expected, "{url}");
+    }
+    drop(node);
+
+    for (written, said) in [
+        (
+            "64:ff9b::/64",
+            "SAFFUI_EGRESS_NAT64: \"64:ff9b::/64\": it holds 64:ff9b::/96",
+        ),
+        (
+            "2a00:1450::/32, 2a00:1450:122::/48",
+            "SAFFUI_EGRESS_NAT64: \"2a00:1450:122::/48\" and 2a00:1450::/32: one holds",
+        ),
+        (
+            "fe80::/64",
+            "SAFFUI_EGRESS_NAT64: \"fe80::/64\": a prefix of gateways is in 2000::/3,",
+        ),
+    ] {
+        let settings = [("SAFFUI_RELAY", "off"), ("SAFFUI_EGRESS_NAT64", written)];
+        let (code, told) = refuse_to_serve(&database, &settings);
+        assert_eq!(code, Some(2), "{written}: {told}");
+        assert!(told.contains(said), "{written}: {told}");
+        assert!(!told.contains("listening"), "{written}: {told}");
+    }
+}
+
+#[test]
 fn ranges_that_cannot_be_read_are_refused_with_code_2_by_the_setting_and_what_is_wrong() {
     let database = database::create_database(EMBEDDED);
     for (written, said) in [

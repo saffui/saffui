@@ -85,3 +85,11 @@ was not used. Treat the database as one a third party has written to:
 The PostgreSQL documentation, on the usage patterns of schemas, says the same of
 `public`: take the right away, then look for objects named like those of the
 catalog. It also says no schema is safe from a role that holds `CREATEROLE`.
+
+## Poolers
+
+Point `SAFFUI_MIGRATION_DATABASE_URL`, `SAFFUI_RETENTION_DATABASE_URL` and
+`SAFFUI_RELAY_DATABASE_URL` at PostgreSQL directly, or at a pooler in session
+mode, never in transaction or statement mode: each keeps a lock or its settings
+for the whole session. saffui checks its own link to the pooler, never the
+pooler's link to PostgreSQL: protect that one as you would saffui's own.

@@ -319,7 +319,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{CALL_PATIENCE, HttpsCaller};
-    use crate::egress::{Egress, EgressTransports};
+    use crate::egress::{Egress, EgressTransports, open_ranges};
     use crate::testing::{Veil, VeiledEnd, start_receiver};
 
     const BODY: &str = r#"{"specversion":"1.0"}"#;
@@ -331,7 +331,8 @@ mod tests {
             opened: Arc::new(Veil::default()),
         };
         let lookup = move |_: &str, _| Ok(vec![address]);
-        let egress = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
+        let ranges = open_ranges(&["127.0.0.0/8"]);
+        let egress = Egress::for_a_test(ranges, lookup, transports, judge_address);
         HttpsCaller {
             patience,
             ..HttpsCaller::new(Arc::new(egress))
@@ -580,7 +581,12 @@ mod tests {
             public: Arc::new(Veil::default()),
             opened: Arc::new(Veil::default()),
         };
-        let egress = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
+        let egress = Egress::for_a_test(
+            open_ranges(&["127.0.0.0/8"]),
+            lookup,
+            transports,
+            judge_address,
+        );
         (Arc::new(egress), let_go)
     }
 
@@ -921,7 +927,7 @@ mod tests {
             opened: Arc::new(Veil::default()),
         };
         let lookup = |_: &str, _| Ok(Vec::new());
-        let egress = Egress::for_a_test(&[], lookup, transports, judge_address);
+        let egress = Egress::for_a_test(open_ranges(&[]), lookup, transports, judge_address);
         let caller = HttpsCaller::new(Arc::new(egress));
         assert_eq!(caller.budget(), Duration::from_secs(15));
         assert_eq!(caller.budget(), CALL_PATIENCE);

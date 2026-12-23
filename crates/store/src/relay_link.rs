@@ -10,7 +10,7 @@ use pgcore::probe::describe_driver_error;
 use saffui_core::ports::crypto::WrappedDataKey;
 use saffui_core::ports::storage::{StorageError, StorageUnavailable};
 use tokio::sync::{Mutex, MutexGuard};
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
@@ -72,11 +72,21 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
 /// before it is read.
 pub(crate) const WRAPPED_KEY_MAX_BYTES: i32 = 1_024;
 
-const READ_DATA_KEY: &str = "
+/// A statement of the relay, with the type of each of its values from `$1`
+/// on: it is sent whole in one exchange, unnamed, and the server keeps none.
+pub(crate) struct Statement {
+    pub(crate) text: &'static str,
+    pub(crate) types: &'static [Type],
+}
+
+const READ_DATA_KEY: Statement = Statement {
+    text: "
     SELECT generation, wrapped FROM public.realm_data_keys
     WHERE tenant_id = $1 AND realm_id = $2 AND octet_length(wrapped) <= $3
     ORDER BY generation DESC
-    LIMIT 1";
+    LIMIT 1",
+    types: &[Type::UUID, Type::UUID, Type::INT4],
+};
 
 pub(crate) struct RelayLink {
     plan: ConnectionPlan,
@@ -134,7 +144,8 @@ impl RelayLink {
         // too: what is sent does not wait on it. A claim asks again of a row
         // it locked whether it is still to take, which read committed alone
         // does. Every name is qualified: nothing is found by a path an
-        // operator set.
+        // operator set. Each holds for the session, from one transaction to
+        // the next: this link is not to go through a pooler in transaction mode.
         client
             .batch_execute(
                 "SET statement_timeout = '10s'; \
@@ -151,7 +162,7 @@ impl RelayLink {
     /// answer is dropped: the next statement opens another, and checks its role.
     pub(crate) async fn read_rows(
         &self,
-        statement: &str,
+        statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, StorageError> {
         self.read_rows_timed(statement, values)
@@ -164,13 +175,29 @@ impl RelayLink {
     /// what opening one took.
     pub(crate) async fn read_rows_timed(
         &self,
-        statement: &str,
+        statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<(Vec<Row>, Duration), StorageError> {
+        // `zip` stops at the shorter and the driver counts nothing: a value
+        // more would be dropped unseen, one fewer would cost the link.
+        if values.len() != statement.types.len() {
+            tracing::error!(
+                given = values.len(),
+                declared = statement.types.len(),
+                "a statement of the relay is given another number of values than it declares"
+            );
+            return Err(StorageError::Failed);
+        }
+        let typed: Vec<(&(dyn ToSql + Sync), Type)> = values
+            .iter()
+            .copied()
+            .zip(statement.types.iter().cloned())
+            .collect();
         let mut link = self.take_link().await?;
         let client = link.as_ref().ok_or(StorageError::Failed)?;
         let started = Instant::now();
-        match tokio::time::timeout(self.patience, client.query(statement, values)).await {
+        let answered = client.query_typed(statement.text, &typed);
+        match tokio::time::timeout(self.patience, answered).await {
             Ok(Ok(rows)) => Ok((rows, started.elapsed())),
             Ok(Err(error)) => {
                 *link = None;
@@ -190,7 +217,7 @@ impl RelayLink {
         realm: Uuid,
     ) -> Result<Option<WrappedDataKey>, StorageError> {
         let read = self
-            .read_rows(READ_DATA_KEY, &[&tenant, &realm, &WRAPPED_KEY_MAX_BYTES])
+            .read_rows(&READ_DATA_KEY, &[&tenant, &realm, &WRAPPED_KEY_MAX_BYTES])
             .await?;
         let decode = |row: &Row| -> Result<(i32, Vec<u8>), tokio_postgres::Error> {
             Ok((row.try_get(0)?, row.try_get(1)?))
@@ -224,13 +251,104 @@ pub(crate) fn report_failure(error: &tokio_postgres::Error) -> StorageError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+
     use pgcore::migrate::EMBEDDED;
     use pgcore::testkit::TestDatabase;
     use tokio_postgres::types::ToSql;
     use uuid::Uuid;
 
-    use super::{READ_DATA_KEY, RELAY_RIGHTS, RelayLink, WRAPPED_KEY_MAX_BYTES};
+    use super::{READ_DATA_KEY, RELAY_RIGHTS, RelayLink, Statement, WRAPPED_KEY_MAX_BYTES};
     use crate::fitness::{WorkRights, read_fitness};
+    use crate::{notice_relay, relay, webhook_relay};
+
+    /// Every statement written for the link, each once.
+    const RELAY_STATEMENTS: &[Statement] = &[
+        relay::CLAIM_MESSAGE,
+        relay::REMOVE_MESSAGE,
+        relay::DELAY_MESSAGE,
+        relay::RETURN_MESSAGE,
+        relay::REMOVE_EXPIRED,
+        notice_relay::CLAIM_NOTICE,
+        notice_relay::CLAIM_NOTICE_BY_AGE,
+        notice_relay::DELAY_NOTICE,
+        notice_relay::REMOVE_UNCLAIMABLE,
+        notice_relay::LIST_DEFERRING_REALMS,
+        webhook_relay::FIND_HEADS,
+        webhook_relay::EXAMINE,
+        webhook_relay::CLAIM,
+        webhook_relay::READ_EVENTS,
+        webhook_relay::TAKE_AND_HOLD,
+        webhook_relay::TAKE_AND_LET_GO,
+        webhook_relay::SKIP,
+        webhook_relay::PUT_OFF,
+        webhook_relay::RETURN,
+        READ_DATA_KEY,
+    ];
+
+    /// Each statement declares the types the server would give its values:
+    /// sent with its text, they are the types its values are read as.
+    #[tokio::test]
+    async fn every_statement_declares_the_types_the_server_gives_its_values() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let relay = database
+            .plan("saffui_relay")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        for statement in RELAY_STATEMENTS {
+            let prepared = relay.prepare(statement.text).await.expect("a statement");
+            assert_eq!(prepared.params(), statement.types, "{}", statement.text);
+        }
+    }
+
+    /// A statement left out of the list would escape the test of its types,
+    /// and a `Statement {` written in the list is refused.
+    #[test]
+    fn every_statement_written_for_the_link_is_in_the_list() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let own = std::fs::read_to_string(source.join("relay_link.rs")).expect("a source");
+        let (_, list) = own.split_once("const RELAY_STATEMENTS").expect("the list");
+        let (list, _) = list.split_once("];").expect("its end");
+        assert!(
+            !list.contains("Statement {"),
+            "a statement written in the list"
+        );
+        let texts: HashSet<&str> = RELAY_STATEMENTS.iter().map(|listed| listed.text).collect();
+        assert_eq!(
+            (count_written_statements(&source), texts.len()),
+            (RELAY_STATEMENTS.len(), RELAY_STATEMENTS.len()),
+            "the statements written, and those of the list told apart by their text"
+        );
+    }
+
+    /// How many statements the code below `directory` writes before the module
+    /// of tests of each file, which is to hold all that is for tests.
+    fn count_written_statements(directory: &Path) -> usize {
+        let mut written = 0;
+        for entry in std::fs::read_dir(directory).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                written += count_written_statements(&path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let text = std::fs::read_to_string(&path).expect("a source");
+                let code = if let Some((code, _)) = text.split_once("\n#[cfg(test)]\nmod tests {") {
+                    let place = path.display();
+                    assert!(
+                        !code.contains("cfg(test)]"),
+                        "{place}: code for tests outside its module"
+                    );
+                    code
+                } else {
+                    &text
+                };
+                written += code.matches("Statement {").count();
+                written -= code.matches("struct Statement {").count();
+            }
+        }
+        written
+    }
 
     /// A statement of the relay waits a second for a row another holds, and
     /// no longer.
@@ -239,7 +357,11 @@ mod tests {
         let database = TestDatabase::create(EMBEDDED).await;
         let plan = database.plan(pgcore::RELAY_ROLE);
         let link = RelayLink::new(plan, "saffui-test", std::time::Duration::from_secs(15));
-        let said = link.read_rows("SHOW lock_timeout", &[]).await;
+        let show = Statement {
+            text: "SHOW lock_timeout",
+            types: &[],
+        };
+        let said = link.read_rows(&show, &[]).await;
         let said: String = said.expect("an answer")[0].get(0);
         assert_eq!(said, "1s");
     }
@@ -314,13 +436,19 @@ mod tests {
             .expect("a connection");
         let values: [&(dyn ToSql + Sync); 3] = [&tenant, &realm, &WRAPPED_KEY_MAX_BYTES];
 
-        let read = relay.query(READ_DATA_KEY, &values).await.expect("a read");
+        let read = relay
+            .query(READ_DATA_KEY.text, &values)
+            .await
+            .expect("a read");
         let generations: Vec<i32> = read.iter().map(|row| row.get(0)).collect();
         assert_eq!(generations, [1], "to the byte");
 
         let told: Vec<String> = relay
             .query(
-                &format!("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) {READ_DATA_KEY}"),
+                &format!(
+                    "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) {}",
+                    READ_DATA_KEY.text
+                ),
                 &values,
             )
             .await

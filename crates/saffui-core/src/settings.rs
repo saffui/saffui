@@ -3,6 +3,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::authz::admin_brake::AdminBounds;
 use crate::egress::EgressRanges;
 use crate::login::throttle::{
     MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_PENDING_SIGN_INS_PER_ADDRESS,
@@ -243,6 +244,8 @@ pub struct Settings {
     /// Closed, a client that registers itself is judged as the defaults of
     /// its realm say. One made while open stays served.
     pub registration_parity: RegistrationParity,
+    /// What the brake of the administration plane lets through on this node.
+    pub admin_bounds: AdminBounds,
 }
 
 impl Settings {
@@ -259,6 +262,7 @@ impl Settings {
             egress: EgressRanges::default(),
             pairwise_subjects: PairwiseSubjects::Closed,
             registration_parity: RegistrationParity::Closed,
+            admin_bounds: AdminBounds::default(),
         }
     }
 }

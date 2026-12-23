@@ -4,6 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use time::OffsetDateTime;
 
+use crate::authz::admin_brake::AdminBrake;
 use crate::authz::shares::DecisionShares;
 use crate::clients::Client;
 use crate::clients::published::PublishedKeys;
@@ -58,6 +59,9 @@ pub struct App {
     /// The keys each realm checks that a client that registered itself
     /// published: one set at a time, never on the share of its tenant.
     pub self_registered_key_shares: Arc<KeyMakingShares<RealmId>>,
+    /// What the administration plane lets through, made once per node and
+    /// shared by every worker.
+    pub admin_brake: Arc<AdminBrake>,
     /// A hash nobody's password matches, made once per process. Start it empty.
     pub decoy_hash: Arc<OnceLock<String>>,
 }

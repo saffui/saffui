@@ -22,7 +22,8 @@ use saffui_core::settings::AddressRange;
 const FORWARDED_FOR: &str = "x-forwarded-for";
 
 /// Reads the address a request comes from. `None` when the connection has
-/// no address, as under a test: nothing is then counted per address.
+/// no address, as under a test: the brake of the administration plane then
+/// counts every such call as one address.
 pub(crate) fn read_caller_address(product: &Product, request: &HttpRequest) -> Option<IpAddr> {
     let peer = request.peer_addr()?.ip();
     let forwarded: Vec<&str> = request

@@ -5,7 +5,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::MemoryUnitOfWork;
+use super::{HeldReads, MemoryUnitOfWork};
 use crate::keys::store::KeyStore;
 use crate::keys::{KeyStatus, MAX_SIGNING_KEYS, SealedSigningKey, SigningKey};
 use crate::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
@@ -164,6 +164,9 @@ impl KeyStore for MemoryUnitOfWork {
     }
 
     async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey>, StorageError> {
+        HeldReads::wait_while(&self.held_reads, |reads| reads.keys).await;
+        let panic = super::lock(&self.held_reads).panic;
+        assert!(!panic, "a read of signing keys panicked");
         let held = self.held_keys();
         if held.len() > MAX_SIGNING_KEYS {
             return Err(StorageError::Failed);

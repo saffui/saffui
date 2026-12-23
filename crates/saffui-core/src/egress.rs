@@ -242,6 +242,15 @@ fn read_carried(address: Ipv6Addr, declared: &[Nat64Prefix]) -> Carried {
     }
 }
 
+/// The IPv4 address a gateway under the well-known prefix hands a call for
+/// this one to, if it does.
+pub(crate) fn read_well_known_carried(address: Ipv6Addr) -> Option<Ipv4Addr> {
+    match read_carried(address, &[]) {
+        Carried::Address(carried) => Some(carried),
+        Carried::Nothing | Carried::Unreadable => None,
+    }
+}
+
 fn is_in_any(ranges: &[AddressRange], address: IpAddr) -> bool {
     ranges.iter().any(|range| range.contains(address))
 }

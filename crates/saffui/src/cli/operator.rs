@@ -130,9 +130,10 @@ impl OperatorError {
                 }
                 ErrorKind::NotFound => ExitCode::from(5),
                 ErrorKind::Forbidden | ErrorKind::Conflict => ExitCode::from(4),
-                ErrorKind::Unauthenticated | ErrorKind::Unavailable | ErrorKind::Internal => {
-                    ExitCode::FAILURE
-                }
+                ErrorKind::Unauthenticated
+                | ErrorKind::Unavailable
+                | ErrorKind::TooFrequent
+                | ErrorKind::Internal => ExitCode::FAILURE,
             },
             Self::Wiring(_) | Self::Refused(_) => ExitCode::FAILURE,
         }

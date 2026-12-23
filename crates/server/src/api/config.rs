@@ -113,6 +113,7 @@ pub fn register_data_plane(
                     .service(admin::client::end_registration)
                     .service(admin::settings::read_settings)
                     .service(admin::settings::write_registration_settings)
+                    .service(admin::settings::write_quotas)
                     .service(admin::settings::list_initial_tokens)
                     .service(admin::settings::create_initial_token)
                     .service(admin::settings::delete_initial_token)

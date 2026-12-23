@@ -1,7 +1,6 @@
 //! The settings of a realm: what it lets happen beyond the defaults, kept as
-//! one document. They are read closed: a document that is absent, that does
-//! not read, or that says what this version does not know or does not allow
-//! reads as the defaults, and the defaults keep registration closed.
+//! one document. Discovery reads invalid settings closed. Admissions and
+//! writers refuse invalid known settings. Writers keep unknown sections.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +14,8 @@ use crate::claims::rules::check_scope_capabilities;
 use crate::clients::check_scope_token;
 use crate::error::{ErrorCode, Failure};
 use crate::oidc::response::ResponseType;
+use crate::ports::storage::UnitOfWork;
+use crate::tenancy::RealmScope;
 
 /// Who may register a client through the protocol (RFC 7591).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,8 +91,19 @@ pub const MOST_REDIRECT_URIS: u32 = 10;
 pub const DEFAULT_MAX_DAILY_REGISTRATIONS: u32 = 100;
 pub const MOST_DAILY_REGISTRATIONS: u32 = 10_000;
 
+const MAX_REALM_QUOTA: u32 = 10_000;
+const REGISTRATION_FIELDS: [&str; 7] = [
+    "registration",
+    "registrable_scopes",
+    "max_registered_clients",
+    "max_redirect_uris",
+    "max_daily_registrations",
+    "registrable_response_types",
+    "registered_clients_pkce",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RealmSettings {
     pub registration: RegistrationPolicy,
     /// The scopes a registered client may be allowed, all of them when it
@@ -112,6 +124,10 @@ pub struct RealmSettings {
     /// Unwritten at its default, for the same reason.
     #[serde(skip_serializing_if = "is_default_pkce")]
     pub registered_clients_pkce: RegisteredClientsPkce,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_persons: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_clients: Option<u32>,
 }
 
 impl Default for RealmSettings {
@@ -124,6 +140,8 @@ impl Default for RealmSettings {
             max_daily_registrations: DEFAULT_MAX_DAILY_REGISTRATIONS,
             registrable_response_types: vec![ResponseType::Code],
             registered_clients_pkce: RegisteredClientsPkce::Always,
+            max_persons: None,
+            max_clients: None,
         }
     }
 }
@@ -175,6 +193,8 @@ impl WantedSettings {
             registered_clients_pkce: self
                 .registered_clients_pkce
                 .unwrap_or(defaults.registered_clients_pkce),
+            max_persons: None,
+            max_clients: None,
         }
     }
 }
@@ -201,7 +221,8 @@ pub fn check_realm_settings(settings: &RealmSettings) -> Result<(), Failure> {
             .iter()
             .enumerate()
             .all(|(at, kind)| !types[..at].contains(kind));
-    if bounded && allowed && listed {
+    if bounded && allowed && listed && quotas_are_valid(settings.max_persons, settings.max_clients)
+    {
         Ok(())
     } else {
         Err(Failure::new(ErrorCode::RealmSettingsInvalid))
@@ -256,29 +277,117 @@ pub fn list_scopes_handed_out(before: &RealmSettings, after: &RealmSettings) -> 
         .collect()
 }
 
-/// Reads the settings document of a realm, closed.
+fn quotas_are_valid(max_persons: Option<u32>, max_clients: Option<u32>) -> bool {
+    [max_persons, max_clients]
+        .into_iter()
+        .flatten()
+        .all(|bound| (1..=MAX_REALM_QUOTA).contains(&bound))
+}
+
+/// Discovery and the changes of a registration keep registration closed if
+/// its stored settings cannot be used.
 #[must_use]
 pub fn read_settings_closed(document: Option<Value>) -> RealmSettings {
     document
+        .filter(Value::is_object)
         .and_then(|document| serde_json::from_value::<RealmSettings>(document).ok())
         .filter(|settings| check_realm_settings(settings).is_ok())
         .unwrap_or_default()
+}
+
+/// Reads the stored settings that admissions and writers act on, or names
+/// the part of the document this node cannot use. It tells the journal
+/// nothing: a request anyone can send reads them so, and a line anyone can
+/// cause would fill the journal.
+pub(crate) fn parse_stored_settings(
+    document: Option<&Value>,
+) -> Result<RealmSettings, &'static str> {
+    let Some(document) = document else {
+        return Ok(RealmSettings::default());
+    };
+    Some(document)
+        .filter(|document| document.is_object())
+        .and_then(|document| RealmSettings::deserialize(document).ok())
+        .filter(|settings| check_realm_settings(settings).is_ok())
+        .ok_or_else(|| name_unusable_settings(document))
+}
+
+/// As [`parse_stored_settings`], where only an administrator or the operator
+/// asks: a document this node cannot use refuses the request, and the journal
+/// names the realm and the part, never what the document holds.
+pub(crate) fn read_stored_settings(
+    scope: RealmScope,
+    document: Option<&Value>,
+) -> Result<RealmSettings, Failure> {
+    parse_stored_settings(document).map_err(|part| {
+        let code = ErrorCode::RealmSettingsUnreadable;
+        tracing::warn!(
+            tenant = %scope.tenant().as_uuid(),
+            realm = %scope.realm().as_uuid(),
+            category = %part,
+            code = %code.slug(),
+            "the stored settings of a realm cannot be used"
+        );
+        Failure::new(code)
+    })
+}
+
+fn name_unusable_settings(document: &Value) -> &'static str {
+    let quotas_read = ["max_persons", "max_clients"].into_iter().all(|member| {
+        document.get(member).is_none_or(|bound| {
+            bound.is_null()
+                || bound
+                    .as_u64()
+                    .is_some_and(|bound| (1..=u64::from(MAX_REALM_QUOTA)).contains(&bound))
+        })
+    });
+    if !document.is_object() {
+        "document"
+    } else if quotas_read {
+        "registration"
+    } else {
+        "quotas"
+    }
+}
+
+pub(crate) async fn admit_person(
+    work: &mut dyn UnitOfWork,
+    settings: &RealmSettings,
+) -> Result<(), Failure> {
+    if let Some(limit) = settings.max_persons
+        && work.count_persons_at_most(limit).await? >= u64::from(limit)
+    {
+        return Err(ErrorCode::RealmQuotaReached.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn admit_client(
+    work: &mut dyn UnitOfWork,
+    settings: &RealmSettings,
+) -> Result<(), Failure> {
+    if let Some(limit) = settings.max_clients
+        && work.count_clients_at_most(limit).await? >= u64::from(limit)
+    {
+        return Err(ErrorCode::RealmQuotaReached.into());
+    }
+    Ok(())
 }
 
 /// Reads the settings of the realm of the caller, as registration reads them.
 ///
 /// # Errors
 ///
-/// Returns the storage failure.
+/// Returns [`ErrorCode::RealmSettingsUnreadable`] or the storage failure.
 pub async fn read_realm_settings(
     app: &App,
     caller: &AdminCaller,
 ) -> Result<RealmSettings, Failure> {
     let mut work = app.storage.begin(caller.scope).await?;
-    Ok(read_settings_closed(work.read_realm_settings().await?))
+    read_stored_settings(caller.scope, work.read_realm_settings().await?.as_ref())
 }
 
-/// Replaces the settings of the realm of the caller, whole, a bound left
+/// Replaces registration settings for the realm of the caller, a bound left
 /// out at its default. Nobody hands out more than they have: a registrable
 /// scope the realm did not hand out yet, that makes tokens say what the
 /// caller may not read, is refused, as at the creation of a client. Closing
@@ -287,7 +396,7 @@ pub async fn read_realm_settings(
 /// # Errors
 ///
 /// Returns [`ErrorCode::RealmSettingsInvalid`], [`ErrorCode::CapabilityMissing`],
-/// or the storage failure.
+/// [`ErrorCode::RealmSettingsUnreadable`], or the storage failure.
 pub async fn change_realm_settings(
     app: &App,
     caller: &AdminCaller,
@@ -295,15 +404,30 @@ pub async fn change_realm_settings(
 ) -> Result<RealmSettings, Failure> {
     let wanted = wanted.fill_defaults();
     check_realm_settings(&wanted)?;
-    let document = serde_json::to_value(&wanted)
+    let mut registration = serde_json::to_value(&wanted)
         .map_err(|_| Failure::with_detail(ErrorCode::Internal, "settings that do not write"))?;
     let mut work = app.storage.begin(caller.scope).await?;
     // Taken: of two changes at once, the second judges what the first wrote.
-    let before = read_settings_closed(work.read_realm_settings_for_update().await?);
+    let mut document = work.lock_realm_settings().await?;
+    let before = read_stored_settings(caller.scope, Some(&document))?;
     check_scope_capabilities(
         &list_scopes_handed_out(&before, &wanted),
         &caller.client.capabilities,
     )?;
+    let members = document
+        .as_object_mut()
+        .ok_or(ErrorCode::RealmSettingsUnreadable)?;
+    for field in REGISTRATION_FIELDS {
+        if let Some(value) = registration
+            .as_object_mut()
+            .and_then(|fields| fields.remove(field))
+        {
+            members.insert(field.to_owned(), value);
+        } else {
+            members.remove(field);
+        }
+    }
+    let settings = read_stored_settings(caller.scope, Some(&document))?;
     work.write_realm_settings(&document).await?;
     let told = json!({
         "actor": describe_actor(caller),
@@ -321,7 +445,47 @@ pub async fn change_realm_settings(
     });
     record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
     work.commit().await?;
-    Ok(wanted)
+    Ok(settings)
+}
+
+/// Replaces the two creation quotas of the caller's realm.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::RealmSettingsInvalid`],
+/// [`ErrorCode::RealmSettingsUnreadable`], or the storage failure.
+pub async fn change_realm_quotas(
+    app: &App,
+    caller: &AdminCaller,
+    max_persons: Option<u32>,
+    max_clients: Option<u32>,
+) -> Result<RealmSettings, Failure> {
+    if !quotas_are_valid(max_persons, max_clients) {
+        return Err(ErrorCode::RealmSettingsInvalid.into());
+    }
+    let mut work = app.storage.begin(caller.scope).await?;
+    let mut document = work.lock_realm_settings().await?;
+    read_stored_settings(caller.scope, Some(&document))?;
+    let members = document
+        .as_object_mut()
+        .ok_or(ErrorCode::RealmSettingsUnreadable)?;
+    for (field, value) in [("max_persons", max_persons), ("max_clients", max_clients)] {
+        if let Some(bound) = value {
+            members.insert(field.to_owned(), json!(bound));
+        } else {
+            members.remove(field);
+        }
+    }
+    let settings = read_stored_settings(caller.scope, Some(&document))?;
+    work.write_realm_settings(&document).await?;
+    let told = json!({
+        "actor": describe_actor(caller),
+        "max_persons": max_persons,
+        "max_clients": max_clients,
+    });
+    record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
+    work.commit().await?;
+    Ok(settings)
 }
 
 #[cfg(test)]
@@ -332,16 +496,22 @@ mod tests {
 
     use super::{
         RealmSettings, RegisteredClientsPkce, RegistrationPolicy, WantedSettings,
-        change_realm_settings, check_realm_settings, check_registration_budget,
-        check_registration_quota, list_scopes_handed_out, read_settings_closed,
+        change_realm_quotas, change_realm_settings, check_realm_settings,
+        check_registration_budget, check_registration_quota, list_scopes_handed_out,
+        name_unusable_settings, read_settings_closed,
     };
+    use crate::app::App;
     use crate::authz::admin::authorize_admin_call;
     use crate::authz::capability::Capability;
-    use crate::error::ErrorCode;
+    use crate::clients::register::{NewServiceClient, register_service_client};
+    use crate::directory::create::{NewPerson, create_person};
+    use crate::error::{ErrorCode, Failure};
     use crate::oidc::response::ResponseType;
     use crate::oidc::scenario::Scenario;
+    use crate::tenancy::RealmScope;
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::create_administrator;
+    use crate::testkit::fixtures::{create_administrator, create_realm};
+    use crate::testkit::memory::MemoryStorage;
 
     fn open() -> RealmSettings {
         RealmSettings {
@@ -375,6 +545,92 @@ mod tests {
         max_daily_registrations: u32,
     }
 
+    /// The settings as a node of the version before quotas reads them.
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct SettingsReadBeforeQuotas {
+        registration: RegistrationPolicy,
+        registrable_scopes: Vec<String>,
+        max_registered_clients: u32,
+        max_redirect_uris: u32,
+        max_daily_registrations: u32,
+        registrable_response_types: Vec<ResponseType>,
+        registered_clients_pkce: RegisteredClientsPkce,
+    }
+
+    fn register_named_client(
+        app: &App,
+        scope: RealmScope,
+        client_id: &str,
+    ) -> Result<(), ErrorCode> {
+        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+        let wanted = NewServiceClient {
+            client_id,
+            name: client_id,
+            scopes: &[],
+            capabilities: &[],
+        };
+        complete(register_service_client(app, work.as_mut(), wanted))
+            .map_err(|failure| failure.code)?;
+        complete(work.commit()).map_err(|error| Failure::from(error).code)
+    }
+
+    #[test]
+    fn a_node_before_quotas_reads_them_closed_and_this_one_holds_them_beside_a_later_member() {
+        let read_before = |document| serde_json::from_value::<SettingsReadBeforeQuotas>(document);
+        assert_eq!(
+            read_before(json!({})).ok(),
+            Some(SettingsReadBeforeQuotas::default()),
+            "the document the first lock writes reads as none"
+        );
+        assert!(
+            read_before(json!({ "registration": "open", "max_persons": 2 })).is_err(),
+            "a node before reads a realm with a quota closed, and holds no quota"
+        );
+
+        let (app, _storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let later = json!({ "max_persons": 2, "max_clients": 2, "mail_locale": "fr" });
+        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+        complete(work.write_realm_settings(&later)).expect("settings");
+        complete(work.commit()).expect("a commit");
+        let person = |username| NewPerson {
+            username,
+            email: None,
+            display_name: None,
+            password: None,
+            created_by: None,
+        };
+        let people = ["ada", "bob", "carol"].map(|username| {
+            complete(create_person(&app, scope, person(username)))
+                .map(|_| ())
+                .map_err(|failure| failure.code)
+        });
+        let refused = Err(ErrorCode::RealmQuotaReached);
+        assert_eq!(people, [Ok(()), Ok(()), refused]);
+        let clients =
+            ["one", "two", "three"].map(|client_id| register_named_client(&app, scope, client_id));
+        assert_eq!(clients, [Ok(()), Ok(()), refused]);
+    }
+
+    #[test]
+    fn settings_a_node_cannot_use_are_named_by_the_part_that_fails() {
+        for (document, part) in [
+            (json!(["open"]), "document"),
+            (
+                json!({ "registration": "wide", "max_persons": 3 }),
+                "registration",
+            ),
+            (
+                json!({ "registration": "open", "max_clients": 0 }),
+                "quotas",
+            ),
+            (json!({ "max_persons": "many" }), "quotas"),
+        ] {
+            assert_eq!(name_unusable_settings(&document), part, "{document}");
+        }
+    }
+
     #[test]
     fn the_defaults_keep_registration_closed_and_allow_nothing_kept_offline() {
         let defaults = RealmSettings::default();
@@ -385,12 +641,13 @@ mod tests {
     }
 
     #[test]
-    fn a_document_absent_unreadable_unknown_or_out_of_bounds_reads_closed() {
+    fn an_unreadable_document_reads_closed_and_unknown_fields_are_ignored() {
         let written = serde_json::to_value(open()).expect("a document");
         assert_eq!(read_settings_closed(Some(written.clone())), open());
 
         let mut unknown = written.clone();
-        unknown["registraton"] = json!("open");
+        unknown["future"] = json!({ "enabled": true });
+        assert_eq!(read_settings_closed(Some(unknown)), open());
         let mut admin = written.clone();
         admin["registrable_scopes"] = json!(["openid", "admin"]);
         let mut unbounded = written.clone();
@@ -399,7 +656,6 @@ mod tests {
             None,
             Some(json!("open")),
             Some(json!({ "registration": "wide" })),
-            Some(unknown),
             Some(admin),
             Some(unbounded),
         ] {
@@ -726,6 +982,29 @@ mod tests {
             .map(|settings| settings.max_redirect_uris),
             Ok(2),
             "what the realm hands out already is no scope added"
+        );
+    }
+
+    #[test]
+    fn a_change_of_quotas_tells_the_chain_each_bound_under_its_name() {
+        let scenario = Scenario::start();
+        let operator = scenario.name_operator(&[Capability::RealmWrite]);
+        complete(change_realm_quotas(
+            &scenario.app,
+            &operator,
+            Some(3),
+            Some(4),
+        ))
+        .expect("the quotas");
+        let changed = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .rfind(|event| event["kind"] == "realm.settings_changed")
+            .expect("the change is in the chain");
+        assert_eq!(
+            changed["payload"],
+            json!({ "actor": { "client_id": "operator" }, "max_persons": 3, "max_clients": 4 })
         );
     }
 }

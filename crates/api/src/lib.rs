@@ -759,7 +759,7 @@ pub struct HeldRoleView {
     pub until: Option<String>,
 }
 
-/// How a realm lets clients register themselves through the protocol.
+/// The settings of a realm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RealmSettingsView {
@@ -775,6 +775,25 @@ pub struct RealmSettingsView {
     /// `always`, or `public_clients`: a client that keeps a secret and is
     /// sent back to no loopback address then binds its codes to nothing.
     pub registered_clients_pkce: String,
+    /// Null when the realm has no limit on the number of people.
+    #[cfg_attr(feature = "openapi", schema(required))]
+    pub max_persons: Option<u32>,
+    /// Null when the realm has no limit on the number of clients.
+    #[cfg_attr(feature = "openapi", schema(required))]
+    pub max_clients: Option<u32>,
+}
+
+/// Replaces both realm quotas. Omission and null remove a quota.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewRealmQuotas {
+    /// Between 1 and 10000 when set.
+    #[cfg_attr(feature = "openapi", schema(minimum = 1, maximum = 10000, default = json!(null)))]
+    pub max_persons: Option<u32>,
+    /// Between 1 and 10000 when set.
+    #[cfg_attr(feature = "openapi", schema(minimum = 1, maximum = 10000, default = json!(null)))]
+    pub max_clients: Option<u32>,
 }
 
 /// The settings of registration, written whole: a bound left out is its default.

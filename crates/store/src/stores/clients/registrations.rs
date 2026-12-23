@@ -87,6 +87,13 @@ const COUNT_REGISTRATIONS: &str = "
     SELECT count(*), count(*) FILTER (WHERE registered_at >= $3) FROM client_registrations
     WHERE tenant_id = $1 AND realm_id = $2";
 
+const COUNT_CLIENTS_FOR_REGISTRATION: &str = "
+    SELECT count(*), count(*) FILTER (WHERE registered_at >= $3),
+           (SELECT count(*) FROM (
+               SELECT 1 FROM clients WHERE tenant_id = $1 AND realm_id = $2 LIMIT $4
+           ) AS held)
+    FROM client_registrations WHERE tenant_id = $1 AND realm_id = $2";
+
 fn read_initial_token(row: &Row) -> Result<InitialAccessToken, StorageError> {
     let uses_left: i32 = row.get(1);
     Ok(InitialAccessToken {
@@ -295,6 +302,27 @@ impl RegistrationStore for PgUnitOfWork {
             registered: read_count(&rows, 0)?,
             since: read_count(&rows, 1)?,
         })
+    }
+
+    async fn count_clients_for_registration(
+        &mut self,
+        since: OffsetDateTime,
+        client_limit: u32,
+    ) -> Result<(RegistrationCounts, u64), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(
+                COUNT_CLIENTS_FOR_REGISTRATION,
+                &[&tenant, &realm, &since, &i64::from(client_limit)],
+            )
+            .await?;
+        Ok((
+            RegistrationCounts {
+                registered: read_count(&rows, 0)?,
+                since: read_count(&rows, 1)?,
+            },
+            read_count(&rows, 2)?,
+        ))
     }
 }
 

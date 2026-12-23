@@ -93,3 +93,19 @@ Point `SAFFUI_MIGRATION_DATABASE_URL`, `SAFFUI_RETENTION_DATABASE_URL` and
 mode, never in transaction or statement mode: each keeps a lock or its settings
 for the whole session. saffui checks its own link to the pooler, never the
 pooler's link to PostgreSQL: protect that one as you would saffui's own.
+
+## Realm creation quotas
+
+Upgrade every node, whatever routes it serves, before you set
+`max_persons` or `max_clients`. A node of an earlier version does not
+count: it creates people and clients past a quota. It reads a realm that
+holds a quota as closed to registration: its discovery document no longer
+names the registration endpoint, and it refuses registrations and changes
+to them. A registration settings write it serves replaces the whole
+document: the quotas and every member it does not know are lost, and the
+chain records an ordinary change. The new writers replace only the members
+of their section and preserve other members in the stored document.
+
+Before rolling back below the version that understands quotas, remove
+the quotas with the new quotas endpoint. Remove any other new settings
+using a version that understands them before bringing old writers back.

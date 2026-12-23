@@ -135,6 +135,8 @@ pub trait ClientStore {
 
     /// How many clients the realm has. Asked for, never computed by default.
     async fn count_clients(&mut self) -> Result<u64, StorageError>;
+    /// Counts at most `limit` rows of the scoped realm.
+    async fn count_clients_at_most(&mut self, limit: u32) -> Result<u64, StorageError>;
 
     /// Replaces what a client may do on the administration plane. Answers
     /// whether the realm has that client.
@@ -294,6 +296,13 @@ pub trait RegistrationStore {
         &mut self,
         since: OffsetDateTime,
     ) -> Result<RegistrationCounts, StorageError>;
+
+    /// Registration counts and the bounded total of all clients in one read.
+    async fn count_clients_for_registration(
+        &mut self,
+        since: OffsetDateTime,
+        client_limit: u32,
+    ) -> Result<(RegistrationCounts, u64), StorageError>;
 }
 
 /// The registrations of a realm, as its bounds count them.

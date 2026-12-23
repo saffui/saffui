@@ -5540,14 +5540,16 @@ pub async fn check_registration_contract(app: &App) {
         public: false,
         requires_consent: true,
     };
-    register_application(app, scope, portal).await;
-    let now = app.now();
-
-    // The settings: none at first, then written, replaced, and read back
-    // alike with or without the lock.
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     assert_eq!(work.read_realm_settings().await, Ok(None));
     assert_eq!(work.read_realm_settings_for_update().await, Ok(None));
+    work.commit().await.expect("a commit");
+    register_application(app, scope, portal).await;
+    let now = app.now();
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    assert_eq!(work.read_realm_settings().await, Ok(Some(json!({}))));
+    assert_eq!(work.lock_realm_settings().await, Ok(json!({})));
     let opened = json!({ "registration": "open" });
     let by_token = json!({ "registration": "initial_token", "max_redirect_uris": 2 });
     work.write_realm_settings(&opened).await.expect("settings");

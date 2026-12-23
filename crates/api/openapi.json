@@ -2546,7 +2546,7 @@
         "operationId": "read_settings",
         "responses": {
           "200": {
-            "description": "How the realm lets clients register themselves.",
+            "description": "The settings of the realm.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2560,6 +2560,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -2575,6 +2578,78 @@
           {
             "admin_token": [
               "realm:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/admin/v1/realms/{realm}/settings/quotas": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "write_quotas",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRealmQuotas"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings of the realm with its new quotas.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RealmSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/ContentTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "realm:write"
             ]
           }
         ]
@@ -2623,6 +2698,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "413": {
             "$ref": "#/components/responses/ContentTooLarge"
@@ -4717,6 +4795,35 @@
         },
         "additionalProperties": false
       },
+      "NewRealmQuotas": {
+        "type": "object",
+        "description": "Replaces both realm quotas. Omission and null remove a quota.",
+        "properties": {
+          "max_clients": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Between 1 and 10000 when set.",
+            "default": null,
+            "maximum": 10000,
+            "minimum": 1
+          },
+          "max_persons": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Between 1 and 10000 when set.",
+            "default": null,
+            "maximum": 10000,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
       "NewRealmSettings": {
         "type": "object",
         "description": "The settings of registration, written whole: a bound left out is its default.",
@@ -5202,7 +5309,7 @@
       },
       "RealmSettingsView": {
         "type": "object",
-        "description": "How a realm lets clients register themselves through the protocol.",
+        "description": "The settings of a realm.",
         "required": [
           "registration",
           "registrable_scopes",
@@ -5210,12 +5317,32 @@
           "max_redirect_uris",
           "max_daily_registrations",
           "registrable_response_types",
-          "registered_clients_pkce"
+          "registered_clients_pkce",
+          "max_persons",
+          "max_clients"
         ],
         "properties": {
+          "max_clients": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Null when the realm has no limit on the number of clients.",
+            "minimum": 0
+          },
           "max_daily_registrations": {
             "type": "integer",
             "format": "int32",
+            "minimum": 0
+          },
+          "max_persons": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Null when the realm has no limit on the number of people.",
             "minimum": 0
           },
           "max_redirect_uris": {
@@ -5586,7 +5713,7 @@
         }
       },
       "Conflict": {
-        "description": "The request contradicts what is kept: a name taken, a bound of the realm reached, a thing in use. `code` says which.",
+        "description": "The request contradicts what is kept: a name taken, a bound of the realm reached, a thing in use, settings stored by a version this one cannot read. `code` says which.",
         "content": {
           "application/problem+json": {
             "schema": {
@@ -5606,7 +5733,7 @@
         }
       },
       "Forbidden": {
-        "description": "The client the token was issued to does not hold the capability this route requires, or another that what it asks takes.",
+        "description": "The client lacks a required capability or the realm refuses what was asked. `code` says which.",
         "content": {
           "application/problem+json": {
             "schema": {

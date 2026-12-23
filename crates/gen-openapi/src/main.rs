@@ -104,6 +104,7 @@ the repository.";
         operations::delete_policy,
         operations::read_settings,
         operations::write_registration_settings,
+        operations::write_quotas,
         operations::list_initial_tokens,
         operations::create_initial_token,
         operations::delete_initial_token,
@@ -138,7 +139,7 @@ const REFUSALS: [(&str, &str); 10] = [
     ),
     (
         "Forbidden",
-        "The client the token was issued to does not hold the capability this route requires, or another that what it asks takes.",
+        "The client lacks a required capability or the realm refuses what was asked. `code` says which.",
     ),
     (
         "NotFound",
@@ -146,7 +147,7 @@ const REFUSALS: [(&str, &str); 10] = [
     ),
     (
         "Conflict",
-        "The request contradicts what is kept: a name taken, a bound of the realm reached, a thing in use. `code` says which.",
+        "The request contradicts what is kept: a name taken, a bound of the realm reached, a thing in use, settings stored by a version this one cannot read. `code` says which.",
     ),
     (
         "ContentTooLarge",

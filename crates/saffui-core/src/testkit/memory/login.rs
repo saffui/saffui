@@ -171,6 +171,10 @@ impl PersonStore for MemoryUnitOfWork {
             .collect())
     }
 
+    async fn count_persons_at_most(&mut self, limit: u32) -> Result<u64, StorageError> {
+        Ok(self.count_persons().await?.min(u64::from(limit)))
+    }
+
     async fn count_persons(&mut self) -> Result<u64, StorageError> {
         u64::try_from(self.persons_of_the_realm().len()).map_err(|_| StorageError::Failed)
     }

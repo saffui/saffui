@@ -9,7 +9,7 @@
 use std::net::IpAddr;
 
 use serde_json::{Value, json};
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::discovery::name_issuer;
@@ -30,7 +30,6 @@ use crate::clients::register::{
     judge_merged_client, provision_assertion_algorithm, read_sector_document, rewrite_client,
 };
 use crate::clients::registration::{draw_bearer_token, draw_client_identifier};
-use crate::clients::store::RegistrationCounts;
 use crate::clients::subject::{SubjectType, WantedSubject};
 use crate::clients::{
     AssertionAlgorithm, Client, ClientAuthMethod, check_client_identifier, read_client_keys,
@@ -47,7 +46,7 @@ use crate::settings::RegistrationParity;
 use crate::tenancy::resolve::resolve_realm;
 use crate::tenancy::settings::{
     RealmSettings, RegisteredClientsPkce, RegistrationPolicy, check_registration_budget,
-    check_registration_quota, read_settings_closed,
+    check_registration_quota, parse_stored_settings, read_settings_closed,
 };
 use crate::tenancy::{RealmName, RealmScope};
 
@@ -204,12 +203,23 @@ fn narrow_to_node(app: &App, settings: RealmSettings) -> RealmSettings {
 
 /// Checks that a realm under `settings` takes one more registration: below
 /// its bound of clients, and of registrations in a day.
-fn check_registration_room(
-    counts: RegistrationCounts,
+async fn check_registration_room(
+    work: &mut dyn UnitOfWork,
+    since: OffsetDateTime,
     settings: &RealmSettings,
 ) -> Result<(), Failure> {
+    let total_limit = settings.max_clients.map(|limit| limit.saturating_sub(1));
+    let (counts, total) = if let Some(limit) = total_limit {
+        work.count_clients_for_registration(since, limit).await?
+    } else {
+        (work.count_registrations(since).await?, 0)
+    };
     check_registration_quota(counts.registered, settings)?;
-    check_registration_budget(counts.since, settings)
+    check_registration_budget(counts.since, settings)?;
+    if total_limit.is_some_and(|limit| total >= u64::from(limit)) {
+        return Err(ErrorCode::RealmQuotaReached.into());
+    }
+    Ok(())
 }
 
 /// Lets a request to register in, or refuses it, in a first unit of work
@@ -217,9 +227,10 @@ fn check_registration_room(
 /// what its caller may register, never. A first look at the bounds of the
 /// realm follows, so that a full realm costs no key: the counts taken under
 /// the row of the settings are the ones that hold. The initial access token
-/// a request must present is spent then, a use being a use whatever the
-/// metadata say; a realm without room spends none, and only says whether
-/// the token lives. The count of the caller is kept whatever is refused.
+/// a request must present is read before that look, which a caller without
+/// one never causes, and spent after it, a use being a use whatever the
+/// metadata say; a realm without room spends none. The count of the caller
+/// is kept whatever is refused.
 /// Returns the settings that let it in, and the token it spent.
 async fn admit_registration_request(
     app: &App,
@@ -227,7 +238,12 @@ async fn admit_registration_request(
     request: &RegistrationRequest<'_>,
 ) -> Result<(RealmSettings, Option<Uuid>), Failure> {
     let mut work = app.storage.begin(scope).await?;
-    let settings = narrow_to_node(app, read_settings_closed(work.read_realm_settings().await?));
+    let document = work.read_realm_settings().await?;
+    let settings = narrow_to_node(
+        app,
+        parse_stored_settings(document.as_ref())
+            .map_err(|_| Failure::new(ErrorCode::RegistrationClosed))?,
+    );
     let asks_initial_token = match settings.registration {
         RegistrationPolicy::Closed => return Err(Failure::new(ErrorCode::RegistrationClosed)),
         RegistrationPolicy::InitialToken => true,
@@ -235,28 +251,35 @@ async fn admit_registration_request(
     };
     admit_registration(app, work.as_mut(), request.caller).await?;
     let now = app.now();
-    let room = check_registration_room(
-        work.count_registrations(now - REGISTRATION_DAY).await?,
-        &settings,
-    );
-    let initial_token = if asks_initial_token {
-        let digest = request
-            .token
-            .map(|token| app.digester.sha256(token.as_bytes()));
-        let held = match (&digest, &room) {
-            (None, _) => None,
-            (Some(digest), Ok(())) => work.spend_initial_access_token(digest, now).await?,
-            (Some(digest), Err(_)) => work.find_live_initial_access_token(digest, now).await?,
-        };
-        if held.is_none() {
-            work.commit().await?;
-            return Err(Failure::new(ErrorCode::RegistrationTokenInvalid));
-        }
-        held
-    } else {
-        None
+    let digest = request
+        .token
+        .filter(|_| asks_initial_token)
+        .map(|token| app.digester.sha256(token.as_bytes()));
+    let live = match &digest {
+        Some(digest) => work.find_live_initial_access_token(digest, now).await?,
+        None => None,
+    };
+    if asks_initial_token && live.is_none() {
+        work.commit().await?;
+        return Err(Failure::new(ErrorCode::RegistrationTokenInvalid));
+    }
+    let room = check_registration_room(work.as_mut(), now - REGISTRATION_DAY, &settings).await;
+    if let Err(failure) = &room
+        && matches!(
+            failure.code,
+            ErrorCode::StorageUnavailable | ErrorCode::Internal
+        )
+    {
+        return Err(failure.clone());
+    }
+    let initial_token = match (&digest, &room) {
+        (Some(digest), Ok(())) => work.spend_initial_access_token(digest, now).await?,
+        _ => live,
     };
     work.commit().await?;
+    if asks_initial_token && initial_token.is_none() {
+        return Err(Failure::new(ErrorCode::RegistrationTokenInvalid));
+    }
     room?;
     Ok((settings, initial_token))
 }
@@ -375,17 +398,15 @@ pub async fn register_dynamic_client(
     // count one after the other, and a change of the settings waits.
     let held = narrow_to_node(
         app,
-        read_settings_closed(work.read_realm_settings_for_update().await?),
+        parse_stored_settings(Some(&work.lock_realm_settings().await?))
+            .map_err(|_| Failure::new(ErrorCode::RegistrationClosed))?,
     );
     // Changed since the request was let in: it was let in under another rule.
     if held.registration != admitted.registration {
         return Err(ErrorCode::RegistrationClosed.into());
     }
     let now = app.now();
-    check_registration_room(
-        work.count_registrations(now - REGISTRATION_DAY).await?,
-        &held,
-    )?;
+    check_registration_room(work.as_mut(), now - REGISTRATION_DAY, &held).await?;
     let scopes = judge_wanted_metadata(&wanted, &held)?;
     judge_registered_types(&wanted, &held)?;
     let checked = checked
@@ -593,6 +614,23 @@ fn describe_changed_client(client: &Client, were: (bool, Option<AssertionAlgorit
     told
 }
 
+/// Shares the settings a change is judged by until the commit: a change of
+/// them waits, and so does every creation of the realm, while other changes
+/// do not. Returns them, with the scopes the change may hold.
+async fn judge_change_by_shared_settings(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    wanted: &WantedMetadata,
+) -> Result<(RealmSettings, Vec<String>), Failure> {
+    let held = read_settings_closed(work.read_realm_settings_for_share().await?);
+    let held = narrow_to_node(app, held);
+    if held.registration == RegistrationPolicy::Closed {
+        return Err(Failure::new(ErrorCode::RegistrationClosed));
+    }
+    let scopes = judge_wanted_metadata(wanted, &held)?;
+    Ok((held, scopes))
+}
+
 /// Replaces what a registered client says of itself (RFC 7592, section
 /// 2.2). The request names the client it changes, and a secret it presents
 /// is the one the client keeps. It is counted against its caller and its
@@ -663,14 +701,6 @@ pub async fn update_registered_client(
     {
         return Err(ErrorCode::RegistrationTokenInvalid.into());
     }
-    // Read once, and shared until the commit: a change of the settings
-    // waits, and so does a registration, while other changes do not.
-    let held = read_settings_closed(work.read_realm_settings_for_share().await?);
-    let held = narrow_to_node(app, held);
-    if held.registration == RegistrationPolicy::Closed {
-        return Err(ErrorCode::RegistrationClosed.into());
-    }
-    let scopes = judge_wanted_metadata(&wanted, &held)?;
     // Taken until the commit: what is kept of the client is read once, under
     // its lock, and whether it is enabled is never written back.
     let kept = work
@@ -694,6 +724,13 @@ pub async fn update_registered_client(
     }
     let kept_keys = read_client_keys(work.as_mut(), &kept).await?;
     let renewed = is_consent_to_renew(&kept, kept_keys.as_ref(), &wanted, checked.kept_keys());
+    let withdrawn = if renewed {
+        Some(withdraw_client_consents(app, work.as_mut(), client_id).await?)
+    } else {
+        None
+    };
+    // The client, then the settings: grants taken back hold no creation.
+    let (held, scopes) = judge_change_by_shared_settings(app, work.as_mut(), &wanted).await?;
     let moved_at = changes_posted_host(&kept, &wanted).then(|| app.now());
     let was = (kept.require_pkce, kept.request_object_signing_alg);
     let checked = checked
@@ -701,8 +738,8 @@ pub async fn update_registered_client(
         .with_scopes(&scopes)?;
     let (client, keys) = rewrite_client(app, work.as_mut(), kept, checked, moved_at).await?;
     let mut told = describe_changed_client(&client, was);
-    if renewed {
-        told["consents_renewed"] = withdraw_client_consents(app, work.as_mut(), client_id).await?;
+    if let Some(withdrawn) = withdrawn {
+        told["consents_renewed"] = withdrawn;
     }
     record_event(
         app,

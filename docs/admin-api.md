@@ -1083,3 +1083,50 @@ this rule: it is made in place, on every version served, even when it
 refuses what was accepted or removes a route, it changes no more than that
 takes, and no notice is promised. The notes of the release, and the advisory
 when there is one, say what breaks and what to do.
+
+## Realm creation quotas
+
+Read `max_persons` and `max_clients` in
+`GET /admin/v1/realms/{realm}/settings` with `realm:read`. Replace both
+quotas with `PUT /admin/v1/realms/{realm}/settings/quotas` and
+`realm:write`. A quota is an integer from 1 to 10000. Leave a field out or
+send null to remove its limit. The response shows null for an unlimited
+quota. Registration settings and other settings remain intact.
+
+A quota counts all stored people or clients, including disabled records.
+The client quota permits dynamic registrations up to one less than the
+total, leaving the last place for a client created by an administrator.
+Existing dynamic registration limits still apply. Only removal by
+retention frees a place held by an ended dynamic registration. To admit
+more people when their quota is full, increase or remove the quota.
+Lowering a bound does not remove any records.
+
+Admission costs statements to the database, in every realm. A person
+created without a password takes 2 more than in a version without quotas,
+a person with a password 6 more, a client created by an administrator 2
+more, and a dynamic registration 1 more, 2 with an initial access token.
+When a quota is set, these become 3, 8, 3, 1 and 2. A realm whose settings
+were never written takes 2 more once, at its first creation, and each
+connection of the pool prepares the new statements once.
+
+A full realm refuses creation with 403 `realm.quota_reached`, or 403
+`access_denied` at the dynamic registration endpoint. Where an initial
+access token is required, a request without a live one counts against its
+caller and is refused before the records of the realm are counted. A valid
+token keeps its use when the realm is full at the early admission check, and
+may be spent if the last place is taken between that check and the final one.
+
+Creations in one realm take its settings one after the other. Through the
+administration each waits in a place of its tenant: past those places a
+call is refused at once with 503 `auth.admin_busy`, and past the pace of
+the realm with 429, both with `Retry-After`. A wait of more than a second
+for the settings gives a 503 that may be retried. At the dynamic
+registration endpoint, the initial access token is spent before that
+wait: a token with no use left is refused at the retry.
+
+A stored settings document this version cannot read is not overwritten.
+The administration answers 409 `realm.settings_unreadable` to a creation,
+a settings read or a settings write that needs it, and the dynamic
+registration endpoint answers as for a closed realm. The journal of the
+node names the tenant, the realm and the part of the settings it cannot
+use, never what the document holds.

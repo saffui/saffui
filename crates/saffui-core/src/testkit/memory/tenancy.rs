@@ -86,6 +86,21 @@ impl RealmStore for MemoryUnitOfWork {
         self.read_realm_settings().await
     }
 
+    async fn lock_realm_settings(&mut self) -> Result<serde_json::Value, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        if self.read_realm().await?.is_none() {
+            return self.record_refusal(Err(StorageError::Failed));
+        }
+        let realm = self.scope.realm().as_uuid();
+        Ok(self
+            .working
+            .realm_settings
+            .entry(realm)
+            .or_insert_with(|| serde_json::json!({}))
+            .clone())
+    }
+
     async fn write_realm_settings(
         &mut self,
         settings: &serde_json::Value,

@@ -32,6 +32,8 @@ pub(super) fn show_realm(realm: &Realm, issuer: String) -> RealmView {
 
 pub(super) fn show_realm_settings(settings: &RealmSettings) -> RealmSettingsView {
     RealmSettingsView {
+        max_persons: settings.max_persons,
+        max_clients: settings.max_clients,
         registration: settings.registration.name().to_owned(),
         registrable_scopes: settings.registrable_scopes.clone(),
         max_registered_clients: settings.max_registered_clients,

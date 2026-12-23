@@ -13,6 +13,7 @@ use crate::ports::crypto::PasswordHashingFailure;
 use crate::ports::storage::StorageError;
 use crate::secret::Secret;
 use crate::tenancy::RealmScope;
+use crate::tenancy::settings::{admit_person, read_stored_settings};
 
 pub struct NewPerson<'a> {
     pub username: &'a str,
@@ -32,14 +33,15 @@ pub(crate) fn translate_hashing_failure(failure: PasswordHashingFailure) -> Fail
 
 /// Creates a person, with a first password when one is given.
 ///
-/// The password is hashed before the unit of work opens: a transaction is
-/// never held across work that is slow on purpose.
+/// The password is hashed before the unit of work that writes opens: a
+/// transaction is never held across work that is slow on purpose.
 ///
 /// # Errors
 ///
 /// Returns the code of what is refused, [`ErrorCode::UsernameTaken`] or
-/// [`ErrorCode::EmailTaken`], [`ErrorCode::HashingBusy`] when too many
-/// passwords are being hashed, or the storage failure.
+/// [`ErrorCode::EmailTaken`], [`ErrorCode::RealmQuotaReached`] or
+/// [`ErrorCode::RealmSettingsUnreadable`], [`ErrorCode::HashingBusy`] when
+/// too many passwords are being hashed, or the storage failure.
 pub async fn create_person(
     app: &App,
     scope: RealmScope,
@@ -59,10 +61,20 @@ pub async fn create_person(
     let hash = match wanted.password {
         Some(password) => {
             check_password_bounds(password.expose())?;
+            // Taken first: busy hashers refuse before the database is asked.
             let share = app
                 .hashing_shares
                 .take(scope.realm(), None)
                 .ok_or_else(|| Failure::new(ErrorCode::HashingBusy))?;
+            {
+                let mut work = app.storage.begin(scope).await?;
+                let settings =
+                    read_stored_settings(scope, work.read_realm_settings().await?.as_ref())?;
+                admit_person(work.as_mut(), &settings).await?;
+                // Ended, not dropped: its connection is back before the hash,
+                // and the creation does not open a second one meanwhile.
+                work.commit().await?;
+            }
             Some(
                 app.hasher
                     .hash_password(password, Box::new(share))
@@ -83,6 +95,8 @@ pub async fn create_person(
         created_at: app.now(),
     };
     let mut work = app.storage.begin(scope).await?;
+    let settings = read_stored_settings(scope, Some(&work.lock_realm_settings().await?))?;
+    admit_person(work.as_mut(), &settings).await?;
     work.insert_person(&person)
         .await
         .map_err(|error| match error {
@@ -110,15 +124,45 @@ mod tests {
     use std::future::Future;
     use std::pin::pin;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Waker};
+
+    use async_trait::async_trait;
+    use serde_json::json;
 
     use super::{NewPerson, create_person};
     use crate::error::ErrorCode;
+    use crate::ports::crypto::{HashingGuard, PasswordHasher, PasswordHashingFailure};
     use crate::secret::Secret;
-    use crate::testkit::crypto::HoldingHasher;
+    use crate::testkit::crypto::{HoldingHasher, InstantHasher};
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::create_realm;
     use crate::testkit::memory::MemoryStorage;
+
+    /// Hashes as [`InstantHasher`] does, and counts the passwords it hashed.
+    #[derive(Default)]
+    struct CountingHasher(AtomicUsize);
+
+    #[async_trait]
+    impl PasswordHasher for CountingHasher {
+        async fn hash_password(
+            &self,
+            password: Secret,
+            guard: HashingGuard,
+        ) -> Result<String, PasswordHashingFailure> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            InstantHasher.hash_password(password, guard).await
+        }
+
+        async fn verify_password(
+            &self,
+            password: Secret,
+            stored: String,
+            guard: HashingGuard,
+        ) -> Result<bool, PasswordHashingFailure> {
+            InstantHasher.verify_password(password, stored, guard).await
+        }
+    }
 
     fn ask<'a>(username: &'a str, email: Option<&'a str>, password: &[u8]) -> NewPerson<'a> {
         NewPerson {
@@ -221,7 +265,7 @@ mod tests {
 
     #[test]
     fn a_creation_given_up_while_the_password_is_hashed_keeps_the_share_of_its_realm() {
-        let (mut app, _storage) = MemoryStorage::wire();
+        let (mut app, storage) = MemoryStorage::wire();
         let scope = complete(create_realm(&app, "acme"));
         let hasher = Arc::new(HoldingHasher::default());
         app.hasher = hasher.clone();
@@ -246,13 +290,54 @@ mod tests {
                 .map_err(|failure| failure.code)
         };
 
+        let begun = storage.count_units_of_work();
         assert_eq!(
             create(),
             Err(ErrorCode::HashingBusy),
             "the share went with the work"
         );
+        assert_eq!(storage.count_units_of_work(), begun, "nor a unit of work");
         hasher.finish_held();
         assert_eq!(create(), Ok(()), "the hash done, the realm is served");
         drop(held);
+    }
+
+    #[test]
+    fn a_full_realm_or_settings_it_cannot_use_refuse_a_password_before_it_is_hashed() {
+        let (mut app, _storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let hasher = Arc::new(CountingHasher::default());
+        app.hasher = hasher.clone();
+        let write = |settings: serde_json::Value| {
+            let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+            complete(work.write_realm_settings(&settings)).expect("settings");
+            complete(work.commit()).expect("a commit");
+        };
+        let create = |wanted: NewPerson<'_>| {
+            complete(create_person(&app, scope, wanted))
+                .map(|_| ())
+                .map_err(|failure| failure.code)
+        };
+        write(json!({ "max_persons": 1 }));
+        let first = NewPerson {
+            password: None,
+            ..ask("ada", None, b"12345678")
+        };
+        assert_eq!(create(first), Ok(()));
+
+        assert_eq!(
+            create(ask("bob", None, b"12345678")),
+            Err(ErrorCode::RealmQuotaReached)
+        );
+        write(json!({ "max_persons": "many" }));
+        assert_eq!(
+            create(ask("bob", None, b"12345678")),
+            Err(ErrorCode::RealmSettingsUnreadable)
+        );
+        assert_eq!(
+            hasher.0.load(Ordering::SeqCst),
+            0,
+            "nothing refused is hashed"
+        );
     }
 }

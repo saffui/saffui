@@ -1,5 +1,43 @@
 # Upgrading
 
+## What a variable that names a file must name
+
+No command starts when a variable that names a file names one it cannot
+trust: an ordinary file, or a folder where one is named, owned by root or by
+the user the command runs as, that neither its group nor others may write,
+and within a size.
+
+- `SAFFUI_ROOT_KEY`, `SAFFUI_CLIENT_SECRET` and `SAFFUI_SMTP_PASSWORD`, when
+  they name a file (`file://`): its owner alone may read it, 64 KiB at most.
+- `SAFFUI_TRUST_ROOTS` and `SAFFUI_DATABASE_CA_FILE`: certificates and
+  nothing else, 1 MiB and 100 certificates at most.
+- `SAFFUI_DATABASE_CA_FILE`: among its certificates is the root the server's
+  chain ends at: a file that holds no root, a certificate issued by itself, is
+  refused. The link to the database trusts the CA file it names, and it alone.
+- `SSL_CERT_FILE`: 1 MiB at most. `OPENSSL_CONF` and `CTLOG_FILE`: 256 KiB.
+- `SSL_CERT_DIR`: folders separated by `:`, and no empty name among them.
+  `OPENSSL_CONF_INCLUDE`, `OPENSSL_MODULES` and `OPENSSL_ENGINES`: a folder.
+  Each entry of these folders, or what it leads to when it is a link, is a
+  file or a folder held to the same owner and mode.
+
+The commands that read a variable of saffui judge it: its name is resolved
+once, links included, and the file it leads to is judged on what is open,
+then read from it. Every command judges those of the cryptographic library
+before it reads any setting, and the library reads them by name when it needs
+them: `OPENSSL_CONF`, and what that file includes or loads, when the library
+starts; `SSL_CERT_FILE` when a command prepares its links, as it starts; the
+entries of `SSL_CERT_DIR` whenever a link that trusts them checks a
+certificate.
+
+No command starts while `SSLKEYLOGFILE` is set.
+
+When `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, a node says so when it starts,
+with the links that trust what it names: outgoing calls, and a verified link
+to the database that names no CA file.
+
+Before you upgrade, check each of these variables wherever a node or a
+command runs.
+
 ## Who may create objects
 
 `migrate`, and every node when it starts, look at who may create objects where

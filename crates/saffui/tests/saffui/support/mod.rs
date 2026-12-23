@@ -18,16 +18,33 @@ const ROOT_KEY: &str = "c2FmZnVpLWpvdXJuZXlzLXJvb3Qta2V5LTMyYnl0ZXM=";
 /// The same key, in the clear, for a product in process beside the node.
 pub const ROOT_KEY_BYTES: &[u8; 32] = b"saffui-journeys-root-key-32bytes";
 
+/// What the cryptographic library reads of the environment, which every
+/// command judges before it starts.
+pub const LIBRARY_VARIABLES: [&str; 8] = [
+    "SSLKEYLOGFILE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OPENSSL_CONF",
+    "OPENSSL_CONF_INCLUDE",
+    "OPENSSL_MODULES",
+    "OPENSSL_ENGINES",
+    "CTLOG_FILE",
+];
+
 /// The built binary, without any `SAFFUI_*` variable of the machine that runs
-/// the tests: a test must never read the configuration of its host. Three
-/// settings are given by default: the root key, by reference, and retention
-/// and the relay off, which their journeys turn back on.
+/// the tests, nor any it gives the cryptographic library: a test must never
+/// read the configuration of its host. Three settings are given by default:
+/// the root key, by reference, and retention and the relay off, which their
+/// journeys turn back on.
 pub fn saffui_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_saffui"));
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("SAFFUI_") {
             command.env_remove(name);
         }
+    }
+    for name in LIBRARY_VARIABLES {
+        command.env_remove(name);
     }
     command
         .env("SAFFUI_ROOT_KEY", format!("env://{ROOT_KEY_VARIABLE}"))

@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -34,18 +35,31 @@ enum Command {
 /// Parses the command line and returns the exit code of the process.
 pub fn run_command_line(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
     match Cli::try_parse_from(arguments) {
-        Ok(parsed) => match parsed.command {
-            Command::Serve(options) => cli::serve::run_command(&options),
-            Command::Migrate(options) => cli::migrate::run_command(&options),
-            Command::Bootstrap(options) => cli::bootstrap::run_command(&options),
-            Command::Realm(command) => cli::realm::run_command(&command),
-            Command::Operator(command) => cli::operator::run_command(&command),
-        },
+        Ok(parsed) => {
+            // Before any setting is read, and so before the library starts.
+            if let Err(refusal) =
+                config::files::check_library_variables(|name| std::env::var_os(name))
+            {
+                let _ = writeln!(io::stderr(), "error: {refusal}");
+                return ExitCode::from(2);
+            }
+            run_parsed_command(parsed.command)
+        }
         Err(error) => {
             // Help and version arrive as errors: clap prints on stdout with code 0.
             let _ = error.print();
             u8::try_from(error.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from)
         }
+    }
+}
+
+fn run_parsed_command(command: Command) -> ExitCode {
+    match command {
+        Command::Serve(options) => cli::serve::run_command(&options),
+        Command::Migrate(options) => cli::migrate::run_command(&options),
+        Command::Bootstrap(options) => cli::bootstrap::run_command(&options),
+        Command::Realm(command) => cli::realm::run_command(&command),
+        Command::Operator(command) => cli::operator::run_command(&command),
     }
 }
 

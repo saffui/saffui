@@ -2,30 +2,24 @@
 //! it reaches over TLS. They are no secret, but whoever may write one vouches
 //! for any server: the file is written by its owner alone.
 
-use std::fs::{self, File};
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use crypto::x509::{is_authority, is_self_signed, read_pem_certificates};
 
+use super::files::{CERTIFICATES, CheckedFile, FileRefusal, open_checked};
+
 pub(crate) const TRUST_ROOTS: &str = "SAFFUI_TRUST_ROOTS";
 
-const MOST_BYTES: u64 = 1024 * 1024;
-const MOST_CERTIFICATES: usize = 100;
+pub(crate) const MOST_CERTIFICATES: usize = 100;
 
-/// Why the authorities cannot be taken. What names them is not repeated.
+/// Why the authorities cannot be taken. What names them is told only once it
+/// is open.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum TrustRootsError {
     #[error("{TRUST_ROOTS}: the reference must start with file://")]
     UnknownScheme,
-    #[error("{TRUST_ROOTS}: the file it names cannot be read")]
-    Unreadable,
-    #[error("{TRUST_ROOTS}: what it names is no ordinary file")]
-    NotAFile,
-    #[error("{TRUST_ROOTS}: the file it names may be written by others than its owner")]
-    Writable,
-    #[error("{TRUST_ROOTS}: the file it names is larger than {MOST_BYTES} bytes")]
-    TooLarge,
+    #[error("{TRUST_ROOTS}: {0}")]
+    File(FileRefusal),
     #[error("{TRUST_ROOTS}: the file it names holds no certificate, or one that cannot be read")]
     NoCertificate,
     #[error("{TRUST_ROOTS}: the file it names holds something else than certificates")]
@@ -54,37 +48,24 @@ pub(crate) fn resolve_trust_roots(
     let path = reference
         .strip_prefix("file://")
         .ok_or(TrustRootsError::UnknownScheme)?;
-    let named = fs::metadata(path).map_err(|_| TrustRootsError::Unreadable)?;
-    // Opened, a pipe would hold the node until somebody writes to it.
-    if !named.is_file() {
-        return Err(TrustRootsError::NotAFile);
-    }
-    let file = File::open(path).map_err(|_| TrustRootsError::Unreadable)?;
-    // Of the file that is open, whatever its name leads to by then.
-    let metadata = file.metadata().map_err(|_| TrustRootsError::Unreadable)?;
-    if !metadata.is_file() {
-        return Err(TrustRootsError::NotAFile);
-    }
-    if metadata.permissions().mode() & 0o022 != 0 {
-        return Err(TrustRootsError::Writable);
-    }
-    let mut pem = Vec::new();
-    file.take(MOST_BYTES + 1)
-        .read_to_end(&mut pem)
-        .map_err(|_| TrustRootsError::Unreadable)?;
-    if u64::try_from(pem.len()).is_ok_and(|read| read > MOST_BYTES) {
-        return Err(TrustRootsError::TooLarge);
-    }
+    let pem = open_checked(Path::new(path), &CERTIFICATES)
+        .and_then(CheckedFile::read_bounded)
+        .map_err(TrustRootsError::File)?;
     read_authorities(&pem).map(TrustRoots)
+}
+
+/// Whether every block of `pem` is one of the `certificates` read from it:
+/// the library passes over what is none, a private key left there, say, and
+/// over what does not start its line.
+pub(crate) fn holds_certificates_alone(pem: &[u8], certificates: &[Vec<u8>]) -> bool {
+    let start = b"-----BEGIN ";
+    let blocks = pem.windows(start.len()).filter(|part| part == start);
+    blocks.count() == certificates.len()
 }
 
 fn read_authorities(pem: &[u8]) -> Result<Vec<Vec<u8>>, TrustRootsError> {
     let certificates = read_pem_certificates(pem).ok_or(TrustRootsError::NoCertificate)?;
-    // The library passes over what is none, a private key left there, say,
-    // and over what does not start its line.
-    let start = b"-----BEGIN ";
-    let blocks = pem.windows(start.len()).filter(|part| part == start);
-    if blocks.count() != certificates.len() {
+    if !holds_certificates_alone(pem, &certificates) {
         return Err(TrustRootsError::NotCertificatesAlone);
     }
     if certificates.len() > MOST_CERTIFICATES {
@@ -113,6 +94,7 @@ mod tests {
     use crypto::adapters::soft_server::{Certified, Intermediate, SoftAuthority, Speech};
 
     use super::{TRUST_ROOTS, TrustRoots, TrustRootsError, resolve_trust_roots};
+    use crate::config::files::{FileRefusal, Flaw};
 
     /// A file of a test, removed with it.
     struct Written(PathBuf);
@@ -130,6 +112,11 @@ mod tests {
 
         fn resolve(&self) -> Result<TrustRoots, TrustRootsError> {
             read(&format!("file://{}", self.0.display()))
+        }
+
+        fn refused(&self, flaw: Flaw) -> Result<TrustRoots, TrustRootsError> {
+            let told = self.0.display().to_string();
+            Err(TrustRootsError::File(FileRefusal::Judged { told, flaw }))
         }
     }
 
@@ -178,8 +165,12 @@ mod tests {
     fn a_file_others_than_its_owner_may_write_vouches_for_nobody() {
         let pem = SoftAuthority::make("an authority").write_pem();
         for mode in [0o620, 0o602, 0o660, 0o666, 0o664, 0o646] {
-            let resolved = Written::write(&pem, mode).resolve();
-            assert_eq!(resolved, Err(TrustRootsError::Writable), "{mode:o}");
+            let written = Written::write(&pem, mode);
+            assert_eq!(
+                written.resolve(),
+                written.refused(Flaw::Writable),
+                "{mode:o}"
+            );
         }
     }
 
@@ -247,13 +238,11 @@ mod tests {
             (leaf.clone(), TrustRootsError::NotAnAuthority),
             (join(&[&pem, &leaf]), TrustRootsError::NotAnAuthority),
             (pem.repeat(101), TrustRootsError::TooMany),
-            (
-                join(&[&pem, &vec![b'\n'; 1024 * 1024]]),
-                TrustRootsError::TooLarge,
-            ),
         ] {
             assert_eq!(Written::write(&content, 0o600).resolve(), Err(refusal));
         }
+        let large = Written::write(&join(&[&pem, &vec![b'\n'; 1024 * 1024]]), 0o600);
+        assert_eq!(large.resolve(), large.refused(Flaw::TooLarge(1024 * 1024)));
         let most = Written::write(&pem.repeat(100), 0o600).resolve();
         assert_eq!(most.map(|roots| roots.0.len()), Ok(100));
         let padding = vec![b'\n'; 1024 * 1024 - pem.len()];
@@ -276,7 +265,12 @@ mod tests {
 
             let resolved = told.recv_timeout(Duration::from_secs(10));
 
-            let refused = Ok(Err(TrustRootsError::NotAFile));
+            let told = path.display().to_string();
+            let flaw = Flaw::NotAFile;
+            let refused = Ok(Err(TrustRootsError::File(FileRefusal::Judged {
+                told,
+                flaw,
+            })));
             assert_eq!(resolved, refused, "{}", path.display());
         }
     }
@@ -287,8 +281,14 @@ mod tests {
             ("", TrustRootsError::UnknownScheme),
             ("/etc/hunter2.pem", TrustRootsError::UnknownScheme),
             ("env://HUNTER2", TrustRootsError::UnknownScheme),
-            ("file://", TrustRootsError::Unreadable),
-            ("file:///no/such/hunter2.pem", TrustRootsError::Unreadable),
+            (
+                "file://",
+                TrustRootsError::File(FileRefusal::Unreadable("file")),
+            ),
+            (
+                "file:///no/such/hunter2.pem",
+                TrustRootsError::File(FileRefusal::Unreadable("file")),
+            ),
         ] {
             let refused = read(reference).expect_err("nothing there");
             assert_eq!(refused, refusal, "{reference}");

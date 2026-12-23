@@ -8,6 +8,7 @@ use saffui_core::clients::check_client_identifier;
 use saffui_core::secret::Secret;
 
 use super::crypto::{Place, ReferenceFailure, follow_reference};
+use super::files::FileRefusal;
 
 pub(crate) const SERVER: &str = "SAFFUI_SERVER";
 pub(crate) const CLIENT_ID: &str = "SAFFUI_CLIENT_ID";
@@ -36,10 +37,8 @@ pub(crate) enum ClientSettingError {
     SecretScheme,
     #[error("{CLIENT_SECRET}: {0} is not set")]
     SecretVariableNotSet(Place),
-    #[error("{CLIENT_SECRET}: {0} cannot be read")]
-    SecretFileUnreadable(Place),
-    #[error("{CLIENT_SECRET}: {0} is readable by others than its owner")]
-    SecretFileExposed(Place),
+    #[error("{CLIENT_SECRET}: {0}")]
+    SecretFile(FileRefusal),
 }
 
 /// The node to talk to: a loopback address and its port. No name is kept,
@@ -96,8 +95,7 @@ pub(crate) fn resolve_credentials(
     let refuse = |failure: ReferenceFailure| match failure.keep_variable_untold() {
         ReferenceFailure::UnknownScheme => ClientSettingError::SecretScheme,
         ReferenceFailure::VariableNotSet(place) => ClientSettingError::SecretVariableNotSet(place),
-        ReferenceFailure::FileUnreadable(place) => ClientSettingError::SecretFileUnreadable(place),
-        ReferenceFailure::FileExposed(place) => ClientSettingError::SecretFileExposed(place),
+        ReferenceFailure::File(refusal) => ClientSettingError::SecretFile(refusal),
     };
     let secret = follow_reference(&reference, read_variable).map_err(refuse)?;
     Ok(ClientCredentials {

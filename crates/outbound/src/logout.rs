@@ -111,7 +111,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{HttpsLogoutCaller, LOGOUT_CALL_PATIENCE};
-    use crate::egress::{Egress, EgressTransports};
+    use crate::egress::{Egress, EgressTransports, open_ranges};
     use crate::testing::{Veil, VeiledEnd, start_receiver};
 
     const URL: &str = "https://rp.saffui.github.io:8443/backchannel?token=T0KEN";
@@ -126,7 +126,8 @@ mod tests {
             opened: Arc::new(Veil::default()),
         };
         let lookup = move |_: &str, _| Ok(vec![address]);
-        let egress = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
+        let ranges = open_ranges(&["127.0.0.0/8"]);
+        let egress = Egress::for_a_test(ranges, lookup, transports, judge_address);
         HttpsLogoutCaller::for_lanes(&egress, &LANES)
     }
 
@@ -228,7 +229,8 @@ mod tests {
             public: Arc::new(Veil::default()),
             opened: Arc::new(Veil::default()),
         };
-        let webhooks = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
+        let ranges = open_ranges(&["127.0.0.0/8"]);
+        let webhooks = Egress::for_a_test(ranges, lookup, transports, judge_address);
         let notices = Arc::new(HttpsLogoutCaller::for_lanes(&webhooks, &LANES));
         // Sixteen places, as the webhooks have.
         let webhooks = Arc::new(HttpsLogoutCaller::for_lanes(&webhooks, &[Lane::Any; 8]));
@@ -292,7 +294,8 @@ mod tests {
             public: Arc::new(Veil::default()),
             opened: Arc::new(Veil::default()),
         };
-        let egress = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
+        let ranges = open_ranges(&["127.0.0.0/8"]);
+        let egress = Egress::for_a_test(ranges, lookup, transports, judge_address);
         (
             Arc::new(HttpsLogoutCaller::for_lanes(&egress, &LANES)),
             let_go,
@@ -426,7 +429,12 @@ mod tests {
             public: Arc::new(Veil::default()),
             opened: Arc::new(Veil::default()),
         };
-        let egress = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
+        let egress = Egress::for_a_test(
+            open_ranges(&["127.0.0.0/8"]),
+            lookup,
+            transports,
+            judge_address,
+        );
         let caller = Arc::new(HttpsLogoutCaller::for_lanes(&egress, &LANES));
 
         for _ in 0..5 {

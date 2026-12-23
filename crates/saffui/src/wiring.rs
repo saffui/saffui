@@ -349,16 +349,27 @@ impl Wired {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+    use std::sync::Arc;
+
     use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
+    use outbound::webhook::HttpsCaller;
     use pgcore::connect::plan_connection;
     use pgcore::pool::PoolSettings;
+    use saffui_core::egress::{EgressRanges, Nat64Prefix, Reach, judge_address};
     use saffui_core::ids::mint_id;
+    use saffui_core::ports::delivery::{CallFailure, WebhookCaller, WebhookRequest};
+    use saffui_core::secret::Secret;
     use saffui_core::settings::{PublicOrigin, Settings};
-    use saffui_core::tenancy::RealmId;
+    use saffui_core::tenancy::{RealmId, TenantId};
+    use uuid::Uuid;
 
     use saffui_core::events::webhooks::turns::Lane;
 
-    use super::{Reading, Sealing, describe_unserved_keys, list_notice_lanes, wire_product};
+    use super::{
+        Reading, Sealing, describe_unserved_keys, list_notice_lanes, wire_egress, wire_product,
+        wire_transport,
+    };
 
     const WHO_CANNOT: &str = "a person who holds only a key cannot sign in";
 
@@ -370,6 +381,33 @@ mod tests {
 
         let count = |wanted: Lane| lanes.iter().filter(|lane| **lane == wanted).count();
         assert_eq!((count(Lane::Any), count(Lane::Quick)), (3, 1));
+    }
+
+    /// Refused before anything is asked for or connected to.
+    #[tokio::test]
+    async fn a_webhook_under_a_gateway_the_node_declares_is_refused_by_what_it_carries() {
+        let origin = PublicOrigin::parse("https://id.example.test").expect("an origin");
+        let mut settings = Settings::reached_directly(origin);
+        let prefix = Nat64Prefix::parse("3ffe:1450:122::/48").expect("a prefix");
+        settings.egress.nat64 = vec![prefix];
+        let opened = wire_transport(&[]).expect("a transport");
+        let caller = HttpsCaller::new(Arc::new(wire_egress(&settings, opened).expect("an egress")));
+        // 10.1.2.3 under the gateway, in a block no registry is given.
+        let address: IpAddr = "3ffe:1450:122:a01:2:300::".parse().expect("an address");
+        let undeclared = judge_address(address, &EgressRanges::default());
+        assert_eq!(undeclared, Some(Reach::Public), "{address} undeclared");
+        let url = format!("https://[{address}]/");
+        let request = WebhookRequest {
+            url: Secret::new(url.as_bytes().to_vec()),
+            headers: std::array::from_fn(|_| ("user-agent", String::new())),
+            body: Vec::new(),
+            tenant: TenantId::from_uuid(Uuid::from_u128(1)),
+            realm: RealmId::from_uuid(Uuid::from_u128(2)),
+        };
+
+        let posted = caller.post_webhook(request).await;
+
+        assert_eq!(posted, Err(CallFailure::AddressRefused), "{url}");
     }
 
     #[test]

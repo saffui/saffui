@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::egress::read_carried;
+use crate::egress::read_well_known_carried;
 use crate::error::ErrorCode;
 use crate::tenancy::{RealmName, RealmScope, TenantId};
 
@@ -215,7 +215,7 @@ impl CountedAddress {
         match address.map(|address| address.to_canonical()) {
             None => Self::Unknown,
             Some(IpAddr::V4(address)) => Self::Alone(address.octets()),
-            Some(IpAddr::V6(address)) => read_carried(address).map_or_else(
+            Some(IpAddr::V6(address)) => read_well_known_carried(address).map_or_else(
                 || {
                     let [a, b, c, d, ..] = address.segments();
                     Self::Prefix([a, b, c, d])

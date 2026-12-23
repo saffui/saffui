@@ -1,14 +1,19 @@
 //! The proof of an address, asked for twice at once: of two requests of one
 //! session, the second waits for the first, then is judged by what it left.
 //! Two sessions of one person wait for each other only for the counter of
-//! their person.
+//! their person. The language of a code is read in one statement, counted
+//! on the wire, and a failure to read it keeps nothing.
 
 use std::future::Future;
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use pgcore::pool::PoolSettings;
+use pgcore::connect::plan_connection;
+use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::testkit::TestDatabase;
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE, RELAY_ROLE, RETENTION_ROLE};
 use saffui_core::app::App;
@@ -20,6 +25,7 @@ use saffui_core::directory::email::{
 use saffui_core::error::ErrorCode;
 use saffui_core::login::session::{AuthenticationMethod, SessionTicket, open_session};
 use saffui_core::ports::crypto::{CryptoFailure, Digester};
+use saffui_core::ports::delivery::{MailBody, MailLanguage};
 use saffui_core::secret::Secret;
 use saffui_core::settings::MailService;
 use saffui_core::tenancy::RealmScope;
@@ -27,6 +33,8 @@ use saffui_core::testkit::clock::FixedClock;
 use saffui_core::testkit::delivery::{RecordingMailer, run_unhurried_pass};
 use saffui_core::testkit::digest::WeakDigester;
 use saffui_core::testkit::fixtures::{create_person, create_realm};
+use serde_json::json;
+use store::PgStorage;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
@@ -150,7 +158,11 @@ impl Scene {
             .expect("a pass");
         let mails = mailer.read_handed();
         assert_eq!(mails.len(), 1, "one code, one message");
-        let (_, rest) = mails[0].text.split_once("Your code is ").expect("a code");
+        let (_, rest) = mails[0]
+            .body
+            .text()
+            .split_once("Your code is ")
+            .expect("a code");
         rest.chars().take(8).collect()
     }
 
@@ -1119,4 +1131,170 @@ async fn the_statements_of_the_version_before_fail_once_the_upgrade_is_done() {
         );
         node.batch_execute("ROLLBACK").await.expect("a rollback");
     }
+}
+
+/// Counts the round trips that cross it: each simple query, and each sync of
+/// the extended protocol, that of a statement prepared on its connection too.
+struct Counted {
+    address: SocketAddr,
+    statements: Arc<AtomicUsize>,
+}
+
+/// Reads one message of a frontend, its type first unless it is the first.
+fn read_message(stream: &mut TcpStream, first: bool) -> Option<Vec<u8>> {
+    let mut head = vec![0; if first { 4 } else { 5 }];
+    stream.read_exact(&mut head).ok()?;
+    let length = u32::from_be_bytes(head[head.len() - 4..].try_into().ok()?);
+    let mut body = vec![0; usize::try_from(length).ok()?.checked_sub(4)?];
+    stream.read_exact(&mut body).ok()?;
+    head.extend(body);
+    Some(head)
+}
+
+fn start_counting(target: SocketAddr) -> Counted {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("an address");
+    let statements = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&statements);
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(target) else {
+                continue;
+            };
+            let (mut from_server, mut to_client) = (
+                server.try_clone().expect("the server"),
+                client.try_clone().expect("the client"),
+            );
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut from_server, &mut to_client);
+                let _ = to_client.shutdown(Shutdown::Both);
+            });
+            let counted = Arc::clone(&counted);
+            thread::spawn(move || {
+                let (mut client, mut server) = (client, server);
+                let mut first = true;
+                while let Some(message) = read_message(&mut client, first) {
+                    if !first && (message[0] == b'S' || message[0] == b'Q') {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    first = false;
+                    if server.write_all(&message).is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    Counted {
+        address,
+        statements,
+    }
+}
+
+/// A product on Postgres whose pool reaches it through `counted`, on a clock
+/// that moves when a test says so.
+async fn wire_counted() -> (App, TestDatabase, Counted, Arc<FixedClock>) {
+    let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let written = database.connection_string(APP_ROLE);
+    let port = written
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("port="))
+        .and_then(|port| port.parse().ok())
+        .expect("the port of the cluster");
+    let counted = start_counting(SocketAddr::from(([127, 0, 0, 1], port)));
+    let through = written.replace(
+        &format!("port={port}"),
+        &format!("port={}", counted.address.port()),
+    );
+    let plan = plan_connection(&through, None, None).expect("a plan");
+    let pool = build_pool(&plan, PoolSettings::default()).expect("a pool");
+    let window = pgcore::migrate::window::SchemaWindow::of_exactly(pgcore::migrate::EMBEDDED);
+    app.storage = Arc::new(PgStorage::new(pool, window));
+    let clock = Arc::new(FixedClock::default());
+    app.clock = clock.clone();
+    (app, database, counted, clock)
+}
+
+/// A code sent costs as many round trips in English as in the language of its
+/// person, two of them for the language on a connection that has not prepared
+/// it and one on a connection that has; one refused for the wait or for the
+/// codes of its session reads none.
+#[tokio::test]
+async fn a_code_reads_its_language_in_one_statement_and_one_refused_reads_none() {
+    let (app, database, counted, clock) = wire_counted().await;
+    let scene = Scene::start_on(app, database).await;
+    let statements = || counted.statements.load(Ordering::SeqCst);
+
+    let before = statements();
+    assert_eq!(scene.send().await, Ok(()));
+    let in_english = statements() - before;
+    let before = statements();
+    assert_eq!(scene.send().await, Err(ErrorCode::EmailCodeTooSoon));
+    let too_soon = statements() - before;
+    let mut work = scene.app.storage.begin(scene.scope).await.expect("a unit");
+    let attributes = json!({ "locale": "fr-CA" });
+    work.lock_person_attributes(scene.person)
+        .await
+        .expect("a lock");
+    let attributes = attributes.as_object().expect("an object");
+    work.write_person_attributes(scene.person, attributes)
+        .await
+        .expect("attributes");
+    work.commit().await.expect("a commit");
+    clock.advance(Duration::from_mins(1));
+    let before = statements();
+    assert_eq!(scene.send().await, Ok(()));
+    let in_french = statements() - before;
+    clock.advance(Duration::from_mins(1));
+    let before = statements();
+    assert_eq!(scene.send().await, Ok(()));
+    let prepared = statements() - before;
+    clock.advance(Duration::from_mins(1));
+    let before = statements();
+    assert_eq!(scene.send().await, Err(ErrorCode::EmailSessionCodesSpent));
+    let spent = statements() - before;
+
+    let each_sent = (in_english, in_french, prepared);
+    assert_eq!(each_sent, (25, 25, 16), "a code sent");
+    assert_eq!((too_soon, spent), (7, 9), "a code refused");
+    let relay = support::open_relay(&scene.database, RELAY_ROLE);
+    let mailer = RecordingMailer::default();
+    run_unhurried_pass(&scene.app, &relay, Some(&mailer))
+        .await
+        .expect("a pass");
+    let languages: Vec<_> = mailer
+        .read_handed()
+        .iter()
+        .map(|mail| match &mail.body {
+            MailBody::Alternative { language, .. } => Some(*language),
+            MailBody::Text(_) => None,
+        })
+        .collect();
+    let (en, fr) = (Some(MailLanguage::En), Some(MailLanguage::Fr));
+    assert_eq!(
+        languages,
+        [en, fr, fr],
+        "her locale, read where it is written"
+    );
+}
+
+/// The language of its mail cannot be read: the code is neither kept nor
+/// counted, and nothing waits to be sent.
+#[tokio::test]
+async fn a_code_whose_language_cannot_be_read_keeps_and_counts_nothing() {
+    let scene = Scene::start().await;
+    let revoke = format!("REVOKE SELECT ON realm_settings FROM {APP_ROLE}");
+    support::run_as_superuser(&scene.database, &revoke).await;
+
+    let refused = scene.send().await;
+
+    assert_eq!(refused, Err(ErrorCode::Internal));
+    assert_eq!(scene.count_messages().await, 0, "nothing to send");
+    assert_eq!(scene.count("session_email_challenges").await, 0, "no code");
+    assert_eq!(scene.count("login_failures").await, 0, "no counter");
+    let grant = format!("GRANT SELECT ON realm_settings TO {APP_ROLE}");
+    support::run_as_superuser(&scene.database, &grant).await;
+    assert_eq!(scene.send().await, Ok(()), "the same code, read");
+    assert_eq!(scene.count("login_failures WHERE failures = 1").await, 3);
 }

@@ -1,12 +1,12 @@
 //! A message as it is written on the wire (RFC 5322): a few headers, then a
-//! body of text in base64. No value reaches a header without being checked:
-//! a line break in one would write headers of its own.
+//! body of text, or a text and HTML alternative, in base64. No value reaches
+//! a header unchecked: a line break in one would write headers of its own.
 
 use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use saffui_core::ports::delivery::{DeliveryFailure, Mail, MailAddress};
+use saffui_core::ports::delivery::{DeliveryFailure, Mail, MailAddress, MailBody};
 use time::UtcOffset;
 use time::format_description::well_known::Rfc2822;
 
@@ -35,17 +35,41 @@ pub(crate) fn write_message(from: &MailAddress, mail: &Mail) -> Result<String, D
         ("Message-ID", format!("<{}@{}>", mail.id, from.domain())),
         ("Subject", write_subject(&mail.subject)?),
         ("MIME-Version", "1.0".to_owned()),
-        ("Content-Type", "text/plain; charset=utf-8".to_owned()),
-        ("Content-Transfer-Encoding", "base64".to_owned()),
     ] {
         let _ = write!(message, "{name}: {value}\r\n");
     }
-    message.push_str("\r\n");
-    for line in end_lines(&mail.text).as_bytes().chunks(BODY_LINE_BYTES) {
+    match &mail.body {
+        MailBody::Text(text) => write_body(&mut message, "text/plain", text),
+        MailBody::Alternative {
+            text,
+            html,
+            language,
+        } => {
+            let boundary = format!("saffui-{}", mail.id.simple());
+            let _ = write!(
+                message,
+                "Content-Language: {}\r\nContent-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n",
+                language.tag(),
+            );
+            let _ = write!(message, "--{boundary}\r\n");
+            write_body(&mut message, "text/plain", text);
+            let _ = write!(message, "--{boundary}\r\n");
+            write_body(&mut message, "text/html", html.as_str());
+            let _ = write!(message, "--{boundary}--\r\n");
+        }
+    }
+    Ok(message)
+}
+
+fn write_body(message: &mut String, media_type: &str, body: &str) {
+    let _ = write!(
+        message,
+        "Content-Type: {media_type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    );
+    for line in end_lines(body).as_bytes().chunks(BODY_LINE_BYTES) {
         message.push_str(&STANDARD.encode(line));
         message.push_str("\r\n");
     }
-    Ok(message)
 }
 
 /// Writes a subject as it is when it is short printable ASCII, in encoded
@@ -86,7 +110,8 @@ fn end_lines(text: &str) -> String {
 mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use saffui_core::ports::delivery::{DeliveryFailure, Mail, MailAddress};
+    use saffui_core::ports::delivery::{DeliveryFailure, Mail, MailAddress, MailBody};
+    use saffui_core::testkit::delivery::render_alternative_mail;
     use time::OffsetDateTime;
     use uuid::Uuid;
 
@@ -102,7 +127,7 @@ mod tests {
             created_at: OffsetDateTime::from_unix_timestamp(1_767_268_800).expect("an instant"),
             to: address("ada@example.org"),
             subject: subject.to_owned(),
-            text: text.to_owned(),
+            body: MailBody::Text(text.to_owned()),
         }
     }
 
@@ -138,6 +163,53 @@ mod tests {
             write(&mail("Your verification code", "Your code is 123456.\n")),
             "the same at each attempt"
         );
+    }
+
+    #[test]
+    fn a_mail_with_its_markup_is_two_parts_of_an_alternative_bounded_by_its_row() {
+        let created_at = OffsetDateTime::from_unix_timestamp(1_767_268_800).expect("an instant");
+        let to = address("ada@example.org");
+        let mail = render_alternative_mail(Uuid::from_u128(7), created_at, to);
+        let MailBody::Alternative { text, html, .. } = &mail.body else {
+            panic!("a text and its markup");
+        };
+
+        let message = write(&mail);
+
+        let boundary = "saffui-00000000000000000000000000000007";
+        let (head, body) = message.split_once("\r\n\r\n").expect("a body");
+        assert!(
+            head.ends_with(&format!(
+                "Subject: Un sujet\r\n\
+                 MIME-Version: 1.0\r\n\
+                 Content-Language: fr\r\n\
+                 Content-Type: multipart/alternative; boundary=\"{boundary}\""
+            )),
+            "{head}"
+        );
+        let parts: Vec<&str> = body.split(&format!("--{boundary}")).collect();
+        let ["", plain, markup, "--\r\n"] = parts.as_slice() else {
+            panic!("two parts between boundaries: {parts:?}");
+        };
+        for (part, media_type, written) in [
+            (plain, "text/plain", text.as_str()),
+            (markup, "text/html", html.as_str()),
+        ] {
+            let part = part.strip_prefix("\r\n").expect("a line of its own");
+            let headers = format!(
+                "Content-Type: {media_type}; charset=utf-8\r\nContent-Transfer-Encoding: base64"
+            );
+            assert_eq!(
+                part.split_once("\r\n\r\n").map(|(head, _)| head),
+                Some(headers.as_str())
+            );
+            assert_eq!(
+                decode_body(part),
+                written.replace('\n', "\r\n"),
+                "{media_type}"
+            );
+        }
+        assert_eq!(message, write(&mail), "the same at each attempt");
     }
 
     #[test]

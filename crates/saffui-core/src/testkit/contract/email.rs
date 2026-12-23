@@ -2,6 +2,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::app::App;
+use crate::claims::store::MailLocales;
 use crate::directory::email::{EmailChallenge, EmailProof};
 use crate::ids::mint_id;
 use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
@@ -159,6 +160,7 @@ pub async fn check_email_contract(app: &App) {
     check_that_a_challenge_is_spent_as_it_was_judged(app, scope, &kept, &replacing, &beside).await;
     check_that_a_challenge_is_of_its_session(app, scope, ada).await;
     check_that_an_address_is_verified_once(app, scope, ada).await;
+    check_that_the_locales_of_a_mail_are_read_as_written(app, scope, other, ada).await;
 }
 
 /// Neither counted at, read, replaced nor removed from another realm.
@@ -328,4 +330,52 @@ async fn check_that_an_address_is_verified_once(app: &App, scope: RealmScope, pe
     let session = Uuid::from_u128(9);
     let spent = snapshot.spend_email_challenge(session, person, &[6; 32], app.now());
     assert!(spent.await.is_err());
+}
+
+async fn check_that_the_locales_of_a_mail_are_read_as_written(
+    app: &App,
+    scope: RealmScope,
+    other: RealmScope,
+    person: Uuid,
+) {
+    let nothing = MailLocales {
+        locale: None,
+        mail_locale: None,
+    };
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    assert_eq!(
+        work.read_mail_locales(person).await.as_ref(),
+        Ok(&nothing),
+        "nothing written"
+    );
+    let attributes = serde_json::json!({ "locale": "fr-CA", "team": "ops" });
+    let attributes = attributes.as_object().expect("an object");
+    work.lock_person_attributes(person).await.expect("a lock");
+    work.write_person_attributes(person, attributes)
+        .await
+        .expect("attributes");
+    work.lock_realm_settings().await.expect("a lock");
+    let settings = serde_json::json!({ "mail_locale": "es", "max_persons": 3 });
+    work.write_realm_settings(&settings)
+        .await
+        .expect("settings");
+    work.commit().await.expect("a commit");
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let written = MailLocales {
+        locale: Some(serde_json::json!("fr-CA")),
+        mail_locale: Some(serde_json::json!("es")),
+    };
+    assert_eq!(
+        work.read_mail_locales(person).await.as_ref(),
+        Ok(&written),
+        "as written, whatever the catalog holds"
+    );
+    drop(work);
+    let mut work = app.storage.begin(other).await.expect("a unit of work");
+    assert_eq!(
+        work.read_mail_locales(person).await.as_ref(),
+        Ok(&nothing),
+        "none of another realm"
+    );
 }

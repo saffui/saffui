@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::MemoryUnitOfWork;
-use crate::claims::store::ClaimStore;
+use crate::claims::store::{ClaimStore, MailLocales};
 use crate::claims::{LockedClient, Mapper};
 use crate::ports::storage::StorageError;
 
@@ -100,6 +100,23 @@ impl ClaimStore for MemoryUnitOfWork {
     ) -> Result<Option<Map<String, Value>>, StorageError> {
         self.reads.attributes.fetch_add(1, Ordering::Relaxed);
         Ok(self.find_person_attributes(person))
+    }
+
+    async fn read_mail_locales(&mut self, person: Uuid) -> Result<MailLocales, StorageError> {
+        self.reads.attributes.fetch_add(1, Ordering::Relaxed);
+        let locale = self
+            .find_person_attributes(person)
+            .and_then(|mut attributes| attributes.remove("locale"));
+        let mail_locale = self
+            .working
+            .realm_settings
+            .get(&self.scope.realm().as_uuid())
+            .and_then(|settings| settings.get("mail_locale"))
+            .cloned();
+        Ok(MailLocales {
+            locale,
+            mail_locale,
+        })
     }
 
     async fn lock_person_attributes(

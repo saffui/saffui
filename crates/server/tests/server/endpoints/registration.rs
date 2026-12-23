@@ -80,6 +80,7 @@ async fn an_open_realm_registers_a_client_and_manages_it_with_a_token_that_serve
             "max_daily_registrations": 100,
             "registrable_response_types": ["code"],
             "registered_clients_pkce": "always",
+            "mail_locale": null,
         })
     );
     let widened = send(
@@ -721,4 +722,66 @@ async fn a_bad_saved_quota_refuses_a_settings_write_but_an_unknown_member_surviv
             assert_eq!(stored["registration"], "open");
         }
     }
+}
+
+#[actix_web::test]
+async fn changing_mail_language_keeps_registration_and_quotas() {
+    let (product, operator) = start(&[
+        Capability::RealmRead,
+        Capability::RealmWrite,
+        Capability::UserRead,
+    ])
+    .await;
+    let read = "/admin/v1/realms/acme/settings";
+    let mail = "/admin/v1/realms/acme/settings/mail";
+    for (path, body) in [
+        (
+            "/admin/v1/realms/acme/settings/quotas",
+            json!({"max_persons": 12}),
+        ),
+        (mail, json!({"mail_locale": "fr"})),
+        (
+            "/admin/v1/realms/acme/settings/registration",
+            json!({"registration": "open"}),
+        ),
+    ] {
+        let answer = send(&product, Method::PUT, path, Some(&operator), Some(&body)).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    }
+    let answer = send(&product, Method::GET, read, Some(&operator), None).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.body["mail_locale"], "fr");
+    assert_eq!(answer.body["registration"], "open");
+    assert_eq!(answer.body["max_persons"], 12);
+
+    let invalid = send(
+        &product,
+        Method::PUT,
+        mail,
+        Some(&operator),
+        Some(&json!({"mail_locale": "fr-CA"})),
+    )
+    .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST, "{}", invalid.body);
+    assert_eq!(invalid.body["code"], "realm.settings_invalid");
+    let removed = send(
+        &product,
+        Method::PUT,
+        mail,
+        Some(&operator),
+        Some(&json!({"mail_locale": null})),
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert_eq!(removed.body["mail_locale"], json!(null));
+    let (read_only, reader) = start(&[Capability::RealmRead]).await;
+    let refused = send(
+        &read_only,
+        Method::PUT,
+        mail,
+        Some(&reader),
+        Some(&json!({"mail_locale": "fr"})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
 }

@@ -5,11 +5,13 @@
 //! webhooks of a realm, which its administrators keep.
 
 pub mod backchannel;
+pub(crate) mod mail;
 pub mod outbox;
 pub mod relay;
 pub mod store;
 pub mod webhooks;
 
+#[cfg(feature = "testkit")]
 use serde::{Deserialize, Serialize};
 use time::Duration;
 use uuid::Uuid;
@@ -32,6 +34,7 @@ fn locate_content(tenant: Uuid, realm: Uuid, message: Uuid) -> SealPlace {
 /// What a message by mail says. It is kept sealed: it carries the address of
 /// a person, and a code that stands for them.
 // No `Debug`, for the same reason.
+#[cfg(feature = "testkit")]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MailContent {

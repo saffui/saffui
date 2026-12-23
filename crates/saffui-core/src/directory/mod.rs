@@ -3,6 +3,7 @@
 pub mod create;
 pub mod email;
 pub mod list;
+mod mail;
 pub mod store;
 
 use time::OffsetDateTime;

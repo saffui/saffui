@@ -25,7 +25,8 @@ use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{MailContent, locate_content};
+use super::locate_content;
+use super::mail::read_mail;
 use crate::app::App;
 use crate::error::Failure;
 use crate::ids::mint_id;
@@ -447,14 +448,13 @@ fn open_mail(
             &claimed.sealed_content,
         )
         .map_err(|_| GivenBack::Sealed)?;
-    let content: MailContent =
-        serde_json::from_slice(opened.expose()).map_err(|_| GivenBack::Unreadable)?;
+    let (to, subject, body) = read_mail(opened.expose()).ok_or(GivenBack::Unreadable)?;
     Ok(Mail {
         id: claimed.id,
         created_at: claimed.created_at,
-        to: MailAddress::parse(&content.to).ok_or(GivenBack::Unreadable)?,
-        subject: content.subject,
-        text: content.text,
+        to: MailAddress::parse(&to).ok_or(GivenBack::Unreadable)?,
+        subject,
+        body,
     })
 }
 
@@ -741,7 +741,7 @@ mod tests {
         let handed = scene.mailer.read_handed();
         let told: Vec<(&str, &str, &str)> = handed
             .iter()
-            .map(|mail| (mail.to.as_str(), mail.subject.as_str(), mail.text.as_str()))
+            .map(|mail| (mail.to.as_str(), mail.subject.as_str(), mail.body.text()))
             .collect();
         assert_eq!(
             told,

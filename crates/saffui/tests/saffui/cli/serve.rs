@@ -26,6 +26,8 @@ const PAUSE: Duration = Duration::from_millis(20);
 const ANY_PORT: &str = "127.0.0.1:0";
 /// The role the migrations run as, which owns every table.
 const OWNER: &str = "saffui_owner";
+/// What a node warns of when its plane has one place before the check.
+const ONE_PLACE: &str = "the callers of one network can hold the one place";
 
 /// A running `serve`. It is killed when the test ends, passed or failed.
 struct Serve {
@@ -395,6 +397,25 @@ fn a_bound_per_address_out_of_bounds_is_named_on_stderr_and_exits_with_2() {
 }
 
 #[test]
+fn a_share_of_the_administration_plane_above_half_the_pool_exits_with_2() {
+    let refused = Serve::spawn(|command| {
+        command
+            .env("SAFFUI_DATABASE_POOL_SIZE", "8")
+            .env("SAFFUI_ADMIN_CALLS", "5");
+    });
+
+    let (code, stderr) = refused.wait_for_exit();
+    assert_eq!(code, Some(2), "stderr was: {stderr}");
+    assert!(
+        stderr.contains(
+            "SAFFUI_ADMIN_CALLS is 5, at most half of the database pool and one at least, \
+             4 on this node"
+        ),
+        "the setting is not named: {stderr}"
+    );
+}
+
+#[test]
 fn a_node_says_each_bound_per_address_its_variable_set_and_a_node_at_the_defaults_says_none() {
     let database = database::create_database(EMBEDDED);
     let raised = [
@@ -427,6 +448,22 @@ fn a_node_says_each_bound_per_address_its_variable_set_and_a_node_at_the_default
         None,
         "a node at the defaults says no bound"
     );
+    let told = node.wait_for_journal_line(&[ONE_PLACE], Duration::ZERO);
+    assert_eq!(told, None, "a pool of 20 has more than one place");
+}
+
+#[test]
+fn a_node_whose_plane_has_one_place_before_the_check_says_one_network_can_hold_it() {
+    let database = database::create_database(EMBEDDED);
+    for (connections, one_place) in [("8", false), ("4", true)] {
+        let mut command = support::saffui_command();
+        command.env("SAFFUI_DATABASE_POOL_SIZE", connections);
+        let node = Node::start(command, &database);
+        let after = node.wait_for_journal_line(&["SAFFUI_RETENTION is off"], PATIENCE);
+        assert!(after.is_some(), "the line said after the bounds");
+        let told = node.wait_for_journal_line(&["WARN", ONE_PLACE], Duration::ZERO);
+        assert_eq!(told.is_some(), one_place, "a pool of {connections}");
+    }
 }
 
 #[test]

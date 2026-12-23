@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Poll, Waker};
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -38,6 +39,7 @@ use super::random::CountingRandom;
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::store::ChainedEvent;
+use crate::authz::admin_brake::{AdminBounds, AdminBrake};
 use crate::authz::grants::{Membership, RoleGrant};
 use crate::authz::policy::Policy;
 use crate::authz::relations::{AdmittedRelation, RelationTuple, StoredSchema};
@@ -232,6 +234,9 @@ pub struct MemoryStorage {
     state: Arc<Mutex<State>>,
     outage: Mutex<Option<StorageUnavailable>>,
     probes: AtomicUsize,
+    /// The reads of the directory of realm names.
+    locations: AtomicUsize,
+    held_reads: Arc<Mutex<HeldReads>>,
     units_of_work: AtomicUsize,
     /// The units of work opened as a snapshot, among them.
     snapshots: AtomicUsize,
@@ -247,6 +252,30 @@ pub struct MemoryStorage {
     clock: Arc<FixedClock>,
     /// A person of a realm given a key as a sign-in locks her.
     key_at_lock: Arc<Mutex<Option<(RealmId, Uuid)>>>,
+}
+
+/// The reads that wait until they are let go: of the location of `names`,
+/// and of the signing keys while `keys`. A read of keys panics if `panic`.
+#[derive(Default)]
+struct HeldReads {
+    names: Vec<String>,
+    keys: bool,
+    panic: bool,
+    waiting: Vec<Waker>,
+}
+
+impl HeldReads {
+    async fn wait_while(reads: &Mutex<Self>, held: impl Fn(&Self) -> bool) {
+        std::future::poll_fn(|context| {
+            let mut reads = lock(reads);
+            if held(&reads) {
+                reads.waiting.push(context.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await;
+    }
 }
 
 pub struct MemoryUnitOfWork {
@@ -266,6 +295,7 @@ pub struct MemoryUnitOfWork {
     lost_places: Arc<AtomicUsize>,
     clock: Arc<FixedClock>,
     key_at_lock: Arc<Mutex<Option<(RealmId, Uuid)>>>,
+    held_reads: Arc<Mutex<HeldReads>>,
 }
 
 impl MemoryUnitOfWork {
@@ -307,10 +337,16 @@ impl MemoryStorage {
     pub fn wire_with_clock() -> (App, Arc<Self>, Arc<FixedClock>) {
         let storage = Arc::new(Self::default());
         let clock = Arc::clone(&storage.clock);
-        let app = App {
-            settings: Settings::reached_directly(
+        // A test calls the plane as often as it likes: a test of the brake sets its own.
+        let settings = Settings {
+            admin_bounds: AdminBounds::LOOSE,
+            ..Settings::reached_directly(
                 PublicOrigin::parse("https://id.example.test").expect("a well-formed origin"),
-            ),
+            )
+        };
+        let app = App {
+            admin_brake: Arc::new(AdminBrake::new(settings.admin_bounds)),
+            settings,
             storage: storage.clone(),
             clock: clock.clone(),
             random: Arc::new(CountingRandom::default()),
@@ -393,6 +429,38 @@ impl MemoryStorage {
     #[must_use]
     pub fn count_probes(&self) -> usize {
         self.probes.load(Ordering::Relaxed)
+    }
+
+    /// How many times the directory of realm names was read.
+    #[must_use]
+    pub fn count_realm_locations(&self) -> usize {
+        self.locations.load(Ordering::Relaxed)
+    }
+
+    /// Makes every read of the location of `names` wait, counted, until
+    /// [`Self::let_reads_go`].
+    pub fn hold_locations(&self, names: &[&str]) {
+        lock(&self.held_reads).names = names.iter().map(|name| (*name).to_owned()).collect();
+    }
+
+    /// Makes every read of signing keys wait until [`Self::let_reads_go`].
+    pub fn hold_key_reads(&self) {
+        lock(&self.held_reads).keys = true;
+    }
+
+    /// Makes every read of signing keys panic, as a fault of the code would.
+    pub fn panic_on_key_reads(&self) {
+        lock(&self.held_reads).panic = true;
+    }
+
+    pub fn let_reads_go(&self) {
+        let waiting = {
+            let mut held = lock(&self.held_reads);
+            held.names.clear();
+            held.keys = false;
+            std::mem::take(&mut held.waiting)
+        };
+        waiting.into_iter().for_each(Waker::wake);
     }
 
     #[must_use]
@@ -660,6 +728,7 @@ impl MemoryStorage {
             lost_places: Arc::clone(&self.lost_places),
             clock: Arc::clone(&self.clock),
             key_at_lock: Arc::clone(&self.key_at_lock),
+            held_reads: Arc::clone(&self.held_reads),
         }))
     }
 
@@ -712,6 +781,9 @@ impl Storage for MemoryStorage {
     }
 
     async fn locate_realm(&self, name: &RealmName) -> Result<Option<RealmLocation>, StorageError> {
+        self.locations.fetch_add(1, Ordering::Relaxed);
+        let named = |reads: &HeldReads| reads.names.iter().any(|held| held == name.as_str());
+        HeldReads::wait_while(&self.held_reads, named).await;
         self.check_reachable()?;
         Ok(lock(&self.state)
             .realms
@@ -781,6 +853,9 @@ impl UnitOfWork for MemoryUnitOfWork {
         shared.deferred_pairs = pairs;
         Ok(())
     }
+
+    /// Holds no connection: dropped, it is abandoned already.
+    async fn abandon(self: Box<Self>) {}
 }
 
 impl Drop for MemoryUnitOfWork {

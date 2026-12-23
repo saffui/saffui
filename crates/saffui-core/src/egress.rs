@@ -91,7 +91,7 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
 }
 
 /// The IPv4 address a gateway hands a call for this one to, if it does.
-fn read_carried(address: Ipv6Addr) -> Option<Ipv4Addr> {
+pub(crate) fn read_carried(address: Ipv6Addr) -> Option<Ipv4Addr> {
     let [.., a, b, c, d] = address.octets();
     is_in_v6(NAT64, address).then(|| Ipv4Addr::new(a, b, c, d))
 }

@@ -1,16 +1,22 @@
 //! What only SQL can prove: a session sees nothing outside the scope its
 //! transaction set, whatever statement it sends.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pgcore::pool::PoolSettings;
+use pgcore::migrate::EMBEDDED;
+use pgcore::migrate::window::SchemaWindow;
+use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE};
 use saffui_core::app::App;
+use saffui_core::authz::admin::authorize_admin_call;
+use saffui_core::authz::capability::Capability;
 use saffui_core::clients::subject::{SubjectType, WantedSubject};
 use saffui_core::error::ErrorCode;
 use saffui_core::ports::storage::{StorageError, StorageUnavailable};
 use saffui_core::tenancy::RealmName;
 use saffui_core::tenancy::realm::{NewRealm, Provisioned, provision_first_realm};
+use store::PgStorage;
 use tokio_postgres::Client;
 use tokio_postgres::error::{DbError, SqlState};
 
@@ -458,6 +464,82 @@ async fn an_abandoned_unit_of_work_is_rolled_back_before_its_connection_is_borro
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn a_unit_of_work_abandoned_and_awaited_is_rolled_back_and_in_the_pool_when_it_returns() {
+    let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    provision(&app, "Acme", "acme").await;
+    let (_name, scope) = saffui_core::tenancy::resolve::resolve_realm(&app, "acme")
+        .await
+        .expect("the realm resolves");
+    let one_connection = PoolSettings {
+        max_size: 1,
+        ..PoolSettings::default()
+    };
+    let pool = build_pool(&database.plan(APP_ROLE), one_connection).expect("a pool");
+    app.storage = Arc::new(PgStorage::new(
+        pool.clone(),
+        SchemaWindow::of_exactly(EMBEDDED),
+    ));
+    let observer = connect(&database, APP_ROLE).await;
+
+    let work = app.storage.begin(scope).await.expect("the only connection");
+    assert_eq!(pool.status().available, 0);
+    work.abandon().await;
+    assert_eq!(
+        pool.status().available,
+        1,
+        "nothing else ran, and the connection is back"
+    );
+    assert_eq!(
+        count_open_transactions(&observer).await,
+        0,
+        "and out of its transaction"
+    );
+
+    let refused = authorize_admin_call(&app, "acme", Some("a.b.c"), Capability::RealmRead).await;
+    assert_eq!(
+        (
+            refused.err().map(|failure| failure.code),
+            pool.status().available
+        ),
+        (Some(ErrorCode::AdminAuthenticationFailed), 1),
+        "a check gives its connection back before it answers"
+    );
+}
+
+#[tokio::test]
+async fn a_unit_of_work_abandoned_on_a_dead_link_throws_its_connection_away_before_it_returns() {
+    let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    provision(&app, "Acme", "acme").await;
+    let (_name, scope) = saffui_core::tenancy::resolve::resolve_realm(&app, "acme")
+        .await
+        .expect("the realm resolves");
+    let pool = build_pool(&database.plan(APP_ROLE), PoolSettings::default()).expect("a pool");
+    app.storage = Arc::new(PgStorage::new(
+        pool.clone(),
+        SchemaWindow::of_exactly(EMBEDDED),
+    ));
+    let observer = connect(&database, APP_ROLE).await;
+
+    let work = app.storage.begin(scope).await.expect("a connection");
+    let cut: bool = observer
+        .query_one(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity \
+             WHERE datname = current_database() AND state LIKE 'idle in transaction%'",
+            &[],
+        )
+        .await
+        .expect("the one open transaction")
+        .get(0);
+    assert!(cut, "the link of the unit of work is cut");
+    work.abandon().await;
+    assert_eq!(
+        pool.status().size,
+        0,
+        "a dead link is thrown away before abandon returns, never given back to the pool"
+    );
 }
 
 #[tokio::test]

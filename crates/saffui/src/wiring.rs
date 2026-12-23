@@ -29,6 +29,7 @@ use pgcore::pool::{BuildPoolError, PoolSettings, build_pool};
 use pgcore::probe::describe_driver_error;
 use pgcore::role::{PrivilegedRole, read_role_facts, refuse_privileged_role};
 use saffui_core::app::App;
+use saffui_core::authz::admin_brake::AdminBrake;
 use saffui_core::authz::shares::DecisionShares;
 use saffui_core::events::backchannel::send::{CLAIM_MARGIN, START_GRACE};
 use saffui_core::events::backchannel::{NODE_SENDERS, NoticeLane};
@@ -170,6 +171,7 @@ pub(crate) fn wire_product(
             self_registered: SelfRegisteredDocuments::new(RefusingDocuments),
         },
     };
+    let admin_brake = Arc::new(AdminBrake::new(settings.admin_bounds));
     Ok(Wired {
         security_keys_refused,
         app: App {
@@ -188,6 +190,7 @@ pub(crate) fn wire_product(
             published_keys: Arc::default(),
             hashing_shares: Arc::new(hashing_shares),
             decision_shares: Arc::new(DecisionShares::for_pool(connections)),
+            admin_brake,
             key_shares: Arc::default(),
             registration_key_shares: Arc::default(),
             published_key_shares: Arc::default(),

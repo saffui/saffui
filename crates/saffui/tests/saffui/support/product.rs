@@ -18,6 +18,7 @@ use pgcore::migrate::window::SchemaWindow;
 use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
+use saffui_core::authz::admin_brake::{AdminBounds, AdminBrake};
 use saffui_core::login::fairness::HashingShares;
 use saffui_core::ports::documents::{RegistrationDocuments, SelfRegisteredDocuments};
 use saffui_core::ports::storage::Storage;
@@ -66,6 +67,8 @@ pub fn wire_app(database: &TestDatabase, root_key: &Secret) -> App {
         registration_key_shares: Arc::default(),
         published_key_shares: Arc::default(),
         self_registered_key_shares: Arc::default(),
+        // Its clock stands still: under the defaults a test would be paced for good.
+        admin_brake: Arc::new(AdminBrake::new(AdminBounds::LOOSE)),
         signer: Arc::new(JoseSigner::new(provider)),
         decoy_hash: Arc::new(std::sync::OnceLock::new()),
     }

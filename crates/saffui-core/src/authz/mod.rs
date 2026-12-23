@@ -2,6 +2,7 @@
 //! capability, and to nobody else.
 
 pub mod admin;
+pub mod admin_brake;
 pub mod capability;
 pub mod decide;
 pub mod grants;

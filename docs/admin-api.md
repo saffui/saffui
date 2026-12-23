@@ -75,12 +75,105 @@ The statuses:
   relations;
 - 415 for a body not sent in a JSON media type: one whose subtype is `json`
   or ends in `+json`, such as `application/json`;
+- 429 when calls come too often from the address of the caller, or for its
+  realm: [how often it may be called](#how-often-it-may-be-called);
 - 500 when the node fails: its journal says how;
-- 503 when the node cannot answer now, its database unreachable for one:
-  never a refusal that blames the client.
+- 503 when the node cannot answer now, its database unreachable or every
+  call it serves at once taken: never a refusal that blames the client.
 
 The description lists for each route the refusals its use case gives, and a
 `default` for any other: a failure of the node, or a refusal added later.
+
+## How often it may be called
+
+Each node brakes the plane on its own, in this order, before it reads
+anything for a call it does not let through:
+
+- an address calls at most 5 times a second and 4 at once, never more than
+  the places of its network nor, by default, than those of a network under
+  the defaults of its pool: 3 with the pool of 20; an IPv4 address is
+  counted as itself, written in IPv6 or carried under the well-known prefix
+  `64:ff9b::/96`, an IPv6 address by its /64, and calls whose address is
+  unknown share one pace;
+- a token that cannot be one of the realm, longer than 8 KiB, not three
+  parts in base64url, issued by another or expired, is refused with 401 as
+  any the realm does not accept, before anything is read;
+- a call holds one of a few places, a quarter of the connections of the
+  node, from the read of its realm to the end of the check of its token,
+  and one network, an IPv6 /48 or an IPv4 address, half of them at most,
+  rounded up;
+- an authenticated call holds, until it is answered, a place of its tenant,
+  a quarter of the connections, and one of the plane, half of them;
+- a realm is called at most 10 times a second, 10 at once.
+
+Past a pace a call is refused with 429, and with every place taken with
+503: both say with `Retry-After` in how many whole seconds to try again,
+one at least. A place is taken at once or refused at once, never waited
+for. A place before the check holds one connection at a time, given back
+to the pool, or thrown away when its link is dead, before the place is,
+even when the call is cut. A place of the plane holds the connection its
+operation borrows, one at a time; an operation that keeps nothing, because
+it only reads, is refused or is cut, may give it back a moment after its
+place. With a pool of 20 and the default bounds, the calls of two tenants
+can keep every place of the plane taken: the plane then answers 503 to the
+administrators of every other tenant of the node, while the other
+connections of the pool still serve the rest.
+
+Callers from two IPv6 /48 networks can keep every place before the check
+taken, and so can two IPv4 addresses while checks wait for the database;
+while checks are quick, IPv4 callers need a few hundred addresses, each
+held to its pace. Below 8 connections, by default, there is one such
+place, and the callers of one network keep it. The plane then answers 503
+to every administrator of the node, while the other connections of the
+pool still serve the rest. Behind a NAT64 translator of a prefix of its
+own, its IPv4 callers are counted as the IPv6 addresses it gives them:
+under a /96 or a /64 prefix, they all share one pace and one network.
+
+An authenticated call has 10 seconds to send its body, its places held
+meanwhile, and is refused past them with 400: a schema of relations at its
+bound needs about 40 KiB a second, and a proxy in front of the node is
+expected to read the whole body before it forwards the call. A token of
+the realm longer than 8 KiB is refused with 401: a client of many scopes
+asks for the scope `admin` alone.
+
+A deployment of N nodes admits N times as much: each counts only the
+calls that reach it. Each node must see the address of every caller.
+Behind a proxy the node does not trust, every call comes from the address
+of the proxy and shares its pace: name the proxy in
+`SAFFUI_TRUSTED_PROXIES` and have it send `X-Forwarded-For`; the node
+reads neither `Forwarded` nor the PROXY protocol. A trusted range wider
+than the proxies lets each of its peers choose the address counted. On
+Kubernetes, a Service that balances the calls keeps their addresses with
+`externalTrafficPolicy: Local`. The node keeps the paces of addresses in
+a table of 65 536 places, drawn anew as it starts, and two addresses that
+fall on one place share its pace. Its journal tells, once a minute at
+most, what each brake refused, with up to three examples.
+
+The node reads its bounds as it starts, from the size of its pool,
+`SAFFUI_DATABASE_POOL_SIZE`, unless one is set:
+
+- `SAFFUI_ADMIN_CALLS`, the authenticated calls of the plane at once: half
+  the pool and one at least, and at most that;
+- `SAFFUI_ADMIN_UNAUTHENTICATED`, the calls between the read of their realm
+  and the end of their check: a quarter of the pool, and at most
+  `SAFFUI_ADMIN_CALLS`;
+- `SAFFUI_ADMIN_CALLS_PER_TENANT`: a quarter of the pool, and at most
+  `SAFFUI_ADMIN_CALLS`;
+- `SAFFUI_ADMIN_ADDRESS_RATE` and `SAFFUI_ADMIN_ADDRESS_BURST`: 5 a second
+  and 4, the burst at most half of `SAFFUI_ADMIN_UNAUTHENTICATED`, rounded
+  up, and by default at most half of the quarter of the pool, rounded up:
+  3 with the pool of 20;
+- `SAFFUI_ADMIN_REALM_RATE` and `SAFFUI_ADMIN_REALM_BURST`: 10 a second and
+  10.
+
+Each is a whole number from 1 to 1000, one at least for a small pool.
+With a pool of 1 or 2 connections, the places of the plane, one at least
+each, leave none to the rest of the node. Above 2000 connections,
+`SAFFUI_ADMIN_CALLS` defaults to 1000; above 4000, the other two do as
+well. `SAFFUI_ADMIN_UNAUTHENTICATED` and `SAFFUI_ADMIN_CALLS`, each within
+its ceiling, can together take the whole pool: keep their sum below its
+size. A node refuses to start, with the code 2, on a value it cannot read
+or above its ceiling.
 
 ## Lists
 

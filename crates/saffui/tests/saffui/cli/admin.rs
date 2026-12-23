@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use pgcore::APP_ROLE;
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
@@ -344,6 +344,42 @@ fn the_administration_plane_answers_nobody_without_a_token_and_is_not_on_the_ope
 
     let on_ops = http::get(node.ops, "/admin/v1/realms/acme").expect("an answer");
     assert_eq!(on_ops.status, 404);
+}
+
+#[test]
+fn a_caller_past_the_pace_of_its_address_is_refused_with_429_and_the_journal_says_so() {
+    let database = database::create_database(EMBEDDED);
+    bootstrap_with_administrator(&database);
+    let mut command = support::saffui_command();
+    command
+        .env("SAFFUI_ADMIN_ADDRESS_RATE", "1")
+        .env("SAFFUI_ADMIN_ADDRESS_BURST", "1");
+    let node = node::Node::start(command, &database);
+    let issuer = format!("{}/realms/acme", node::PUBLIC_ORIGIN);
+    let claims = URL_SAFE_NO_PAD.encode(json!({ "iss": issuer, "exp": i64::MAX }).to_string());
+    let forged = format!("eyJhbGciOiJFUzI1NiJ9.{claims}.c2lnbmVk");
+
+    let checked = call(&node, "GET", "/admin/v1/realms/acme", Some(&forged), "");
+    assert_eq!(checked.status, 401, "{}", checked.body);
+    let paced = call(&node, "GET", "/admin/v1/realms/acme", Some(&forged), "");
+    assert_eq!(paced.status, 429, "{}", paced.body);
+    assert_eq!(
+        read_json(&paced.body)["code"],
+        "auth.admin_requests_too_frequent"
+    );
+    let retry_after = http::read_header(&paced, "Retry-After").expect("a Retry-After");
+    let seconds: u64 = retry_after.parse().expect("whole seconds");
+    assert!(seconds >= 1, "{retry_after}");
+
+    let told = node
+        .wait_for_journal_line(
+            &["the brake of the administration plane refused calls"],
+            Duration::from_secs(10),
+        )
+        .expect("the journal says what the brake refused");
+    for said in ["brake=Address", "count=1", "127.0.0.1"] {
+        assert!(told.contains(said), "{said} in {told}");
+    }
 }
 
 /// Creates the realm `globex` with a client `billing` that may not administer it.

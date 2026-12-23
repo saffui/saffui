@@ -579,8 +579,8 @@ fn every_refusal_is_a_problem() {
     assert!(seen >= 200, "{seen} refusals seen: the scan reads nothing");
 }
 
-/// The guard answers 401 and 403 for every route, and `default` says what
-/// any other status is.
+/// The guard answers 401 and 403 for every route, its brake 429 and 503,
+/// and `default` says what any other status is.
 #[test]
 fn every_operation_declares_the_refusals_every_route_gives() {
     let description = read_description();
@@ -594,7 +594,7 @@ fn every_operation_declares_the_refusals_every_route_gives() {
         "{} operations: the scan reads nothing",
         all.len()
     );
-    for status in ["401", "403", "default"] {
+    for status in ["401", "403", "429", "503", "default"] {
         assert_eq!(list_answering(&description, status), all, "{status}");
     }
 }
@@ -613,6 +613,8 @@ fn a_status_leads_to_the_response_of_its_name() {
         ("409", "Conflict"),
         ("413", "ContentTooLarge"),
         ("415", "UnsupportedMediaType"),
+        ("429", "TooManyRequests"),
+        ("503", "ServiceUnavailable"),
         ("default", "AnyOtherRefusal"),
     ];
     let mut seen = 0;
@@ -916,4 +918,27 @@ fn the_openapi_feature_of_api_is_turned_on_by_this_tool_alone() {
         assert!(!manifest.contains('\\'), "{}", folder.display());
     }
     assert!(seen >= 10, "{seen} manifests read: the scan reads nothing");
+}
+
+/// A refusal of the brake says when to try again, in whole seconds, and no
+/// other refusal does.
+#[test]
+fn only_a_refusal_of_the_brake_says_when_to_try_again() {
+    let description = read_description();
+    let responses = description["components"]["responses"]
+        .as_object()
+        .expect("responses");
+
+    for (name, response) in responses {
+        let retry_after = &response["headers"]["Retry-After"];
+        if ["TooManyRequests", "ServiceUnavailable"].contains(&name.as_str()) {
+            assert_eq!(
+                retry_after["schema"],
+                json!({ "type": "integer", "minimum": 1 }),
+                "{name}"
+            );
+        } else {
+            assert_eq!(retry_after, &Value::Null, "{name}");
+        }
+    }
 }

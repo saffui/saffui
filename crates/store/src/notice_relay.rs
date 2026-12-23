@@ -105,7 +105,7 @@ pub(crate) const CLAIM_NOTICE_BY_AGE: Statement = Statement {
     types: CLAIM_NOTICE_TYPES,
 };
 
-/// What both claims are given, `$1` to `$10`.
+/// What both claims are given, `$1` to `$13`.
 const CLAIM_NOTICE_TYPES: &[Type] = &[
     Type::FLOAT8,
     Type::UUID,
@@ -116,6 +116,9 @@ const CLAIM_NOTICE_TYPES: &[Type] = &[
     Type::TEXT_ARRAY,
     Type::INT4,
     Type::BOOL,
+    Type::UUID_ARRAY,
+    Type::UUID_ARRAY,
+    Type::UUID_ARRAY,
     Type::UUID_ARRAY,
 ];
 

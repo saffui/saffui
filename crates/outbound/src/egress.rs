@@ -450,7 +450,7 @@ mod tests {
         let origin = PublicOrigin::parse("https://id.saffui.github.io").expect("an origin");
         let egress = Egress::new(ranges, origin, Veils::default().lend());
 
-        let apart = egress.apart(1);
+        let apart = egress.apart(1, 1);
 
         assert_eq!(
             (&apart.ranges, &apart.public_ranges),

@@ -358,7 +358,8 @@ mod tests {
     use saffui_core::ports::delivery::{CallFailure, WebhookCaller, WebhookRequest};
     use saffui_core::secret::Secret;
     use saffui_core::settings::{PublicOrigin, Settings};
-    use saffui_core::tenancy::RealmId;
+    use saffui_core::tenancy::{RealmId, TenantId};
+    use uuid::Uuid;
 
     use saffui_core::events::webhooks::turns::Lane;
 
@@ -397,6 +398,8 @@ mod tests {
             url: Secret::new(url.as_bytes().to_vec()),
             headers: std::array::from_fn(|_| ("user-agent", String::new())),
             body: Vec::new(),
+            tenant: TenantId::from_uuid(Uuid::from_u128(1)),
+            realm: RealmId::from_uuid(Uuid::from_u128(2)),
         };
 
         let posted = caller.post_webhook(request).await;

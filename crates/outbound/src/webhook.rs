@@ -581,7 +581,12 @@ mod tests {
             public: Arc::new(Veil::default()),
             opened: Arc::new(Veil::default()),
         };
-        let egress = Egress::for_a_test(&["127.0.0.0/8"], lookup, transports, judge_address);
+        let egress = Egress::for_a_test(
+            open_ranges(&["127.0.0.0/8"]),
+            lookup,
+            transports,
+            judge_address,
+        );
         (Arc::new(egress), let_go)
     }
 

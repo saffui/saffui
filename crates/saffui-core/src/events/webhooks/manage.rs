@@ -9,8 +9,8 @@ use super::kinds::read_kinds;
 use super::request::{KEY_BYTES, SECRET_PREFIX};
 use super::target::Destination;
 use super::{
-    DeliveryProgress, DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, ProgressReach, Webhook,
-    WebhookTarget, locate_target,
+    DeliveryProgress, DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, ProgressReach,
+    RequestFound, Webhook, WebhookTarget, locate_target,
 };
 use crate::app::App;
 use crate::audit::EventKind;
@@ -197,11 +197,10 @@ pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
 
 /// Asks that a webhook be sent to again, from the event it was at: a stop
 /// does not forget a replay no claim took yet, which goes back once a replay
-/// under way is over. The next claim forgets its failures, lifts its stop
-/// and has it due at once; the settlement of the one under way counts its
-/// failure as the first, and only a 410 stops it. Nothing is lost, and all
-/// that came since goes. Nothing is written of one that nothing holds, nor
-/// of one asked already.
+/// under way is over. The next claim of a node forgets its failures, lifts
+/// its stop and has it due at once; an attempt under way is counted as it
+/// ends. Nothing is lost, and all that came since goes. Nothing is written of
+/// one that nothing holds, nor of one a request waits for already.
 ///
 /// # Errors
 ///
@@ -211,7 +210,7 @@ pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
 pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> Result<(), Failure> {
     check_capabilities_held(&caller.client.capabilities, &[Capability::AuditRead])?;
     let mut work = app.storage.begin(caller.scope).await?;
-    let host = match work.enable_webhook(webhook).await? {
+    let host = match work.read_enable(webhook).await? {
         None => return Err(Failure::new(ErrorCode::WebhookNotFound)),
         Some(Enabled::Unchanged) => return Ok(()),
         Some(Enabled::Asked(host)) => host,
@@ -221,8 +220,22 @@ pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
         "host": host,
         "webhook_id": webhook.to_string(),
     });
+    // Unlike elsewhere, the event does not come last: the storage writes the
+    // request only at the head this unit holds, its own event and no other.
+    // What the request finds then decides, and a unit that writes no request
+    // is given up whole, its event with it.
     record_event(app, work.as_mut(), EventKind::WebhookEnabled, told).await?;
-    work.commit().await?;
+    let found = work.request_resume(webhook).await?;
+    match found {
+        RequestFound {
+            written: Some(_), ..
+        } => work.commit().await?,
+        RequestFound { present: false, .. } => {
+            return Err(Failure::new(ErrorCode::WebhookNotFound));
+        }
+        // Asked meanwhile by another unit, which took the head first.
+        RequestFound { .. } => {}
+    }
     Ok(())
 }
 
@@ -232,17 +245,21 @@ pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
 /// so that what was not sent yet is sent all the same: the next one, or the
 /// first once a replay under way reached the head it read. Of two asked
 /// before a claim takes them, the one that goes back further stays, and one
-/// that moves nothing back is taken at once. It is asked to go on as an
-/// enable asks it: one that was stopped is enabled, its failures forgotten.
-/// Each replay is in the chain, which also has every node look at the realm
-/// again.
+/// that moves nothing back is taken at once. An enable is asked with it and
+/// applied by the next claim: one that was stopped is enabled, its failures
+/// forgotten. A replay after a rank no lower than one in wait is covered by
+/// it. A webhook holds at most 64 replays in wait: one more is refused until
+/// a node has taken them. Each replay is in the chain, which also has every
+/// node look at the realm again.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read the
 /// chain the webhook sends, [`ErrorCode::WebhookNotFound`],
 /// [`ErrorCode::WebhookReplayInvalid`] for a rank before where its sending
-/// started or past the last of the chain, or the storage failure.
+/// started or past the last of the chain,
+/// [`ErrorCode::WebhookReplaysWaiting`] while every place in wait is taken,
+/// or the storage failure.
 pub async fn replay_webhook(
     app: &App,
     caller: &AdminCaller,
@@ -252,24 +269,49 @@ pub async fn replay_webhook(
     check_capabilities_held(&caller.client.capabilities, &[Capability::AuditRead])?;
     let mut work = app.storage.begin(caller.scope).await?;
     let span = work
-        .read_replay_span(webhook)
+        .read_replay_span(webhook, after)
         .await?
         .ok_or_else(|| Failure::new(ErrorCode::WebhookNotFound))?;
-    if !span.contains(&after) {
+    if !span.ranks.contains(&after) {
         return Err(Failure::new(ErrorCode::WebhookReplayInvalid));
     }
-    let host = work
-        .request_replay(webhook, after)
-        .await?
-        .ok_or_else(|| Failure::new(ErrorCode::WebhookNotFound))?;
+    // Refused before its event: a refusal takes no head of the realm, which
+    // every event of it waits for.
+    if span.full {
+        return Err(Failure::new(ErrorCode::WebhookReplaysWaiting));
+    }
     let told = json!({
         "actor": describe_actor(caller),
         "after": after,
-        "host": host,
+        "host": span.host,
         "webhook_id": webhook.to_string(),
     });
+    // As for an enable: the request after its event, and given up with it.
     record_event(app, work.as_mut(), EventKind::WebhookReplayed, told).await?;
-    work.commit().await?;
+    let found = work.request_replay(webhook, after).await?;
+    match found {
+        RequestFound {
+            written: Some(_), ..
+        }
+        | RequestFound {
+            present: true,
+            covered: true,
+            ..
+        } => work.commit().await?,
+        RequestFound { present: false, .. } => {
+            return Err(Failure::new(ErrorCode::WebhookNotFound));
+        }
+        // The places were taken since they were read.
+        RequestFound { capped: true, .. } => {
+            return Err(Failure::new(ErrorCode::WebhookReplaysWaiting));
+        }
+        RequestFound { .. } => {
+            return Err(Failure::with_detail(
+                ErrorCode::Internal,
+                "a replay neither written, covered nor refused",
+            ));
+        }
+    }
     Ok(())
 }
 

@@ -7,7 +7,7 @@ mod claims;
 mod clients;
 mod consent;
 mod directory;
-mod events;
+pub(crate) mod events;
 mod keys;
 mod login;
 mod oidc;

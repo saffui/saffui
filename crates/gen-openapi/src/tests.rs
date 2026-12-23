@@ -670,8 +670,8 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         name_all(
             "add_mapper create_client create_group create_initial_token create_policy \
              create_role create_user create_webhook delete_group delete_role list_user_roles \
-             read_settings remove_key rotate_client_secret rotate_key write_quotas \
-             write_registration_settings write_schema"
+             read_settings remove_key replay_webhook rotate_client_secret rotate_key \
+             write_quotas write_registration_settings write_schema"
         )
     );
     // These read neither a body, nor a query string, nor a value that the

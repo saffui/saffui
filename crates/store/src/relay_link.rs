@@ -28,6 +28,7 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
         ("outbox_messages", "DELETE"),
         ("realm_data_keys", "SELECT"),
         ("webhook_deliveries", "SELECT"),
+        ("webhook_requests", "DELETE"),
     ],
     columns: &[
         ("outbox_messages", "attempts", "UPDATE"),
@@ -42,9 +43,14 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
         ("webhook_deliveries", "last_status", "UPDATE"),
         ("webhook_deliveries", "disabled_because", "UPDATE"),
         ("webhook_deliveries", "replay_after", "UPDATE"),
-        ("webhook_deliveries", "resume_asked", "UPDATE"),
         ("webhook_deliveries", "stepped_at", "UPDATE"),
         ("webhook_deliveries", "replay_until", "UPDATE"),
+        ("webhook_requests", "tenant_id", "SELECT"),
+        ("webhook_requests", "realm_id", "SELECT"),
+        ("webhook_requests", "webhook_id", "SELECT"),
+        ("webhook_requests", "seq", "SELECT"),
+        ("webhook_requests", "kind", "SELECT"),
+        ("webhook_requests", "rank", "SELECT"),
         ("webhooks", "tenant_id", "SELECT"),
         ("webhooks", "realm_id", "SELECT"),
         ("webhooks", "webhook_id", "SELECT"),
@@ -366,9 +372,11 @@ mod tests {
         assert_eq!(said, "1s");
     }
 
-    /// A relay that does not ask for the right to forget a resume, or to say
-    /// when a cursor moved and how far a replay goes, as one of a version
-    /// before, finds the role holds rights more, and relays nothing.
+    /// A relay of a version before finds the role holds rights it does not
+    /// ask for, or lacks one it asks for, and relays nothing: one that
+    /// forgets a resume and reads no request, one that does not say when a
+    /// cursor moved and how far a replay goes, or one that reads a column of
+    /// the requests less.
     #[tokio::test]
     async fn a_relay_of_a_version_before_finds_a_right_more_and_is_refused() {
         let database = TestDatabase::create(EMBEDDED).await;
@@ -377,21 +385,35 @@ mod tests {
             .connect_directly()
             .await
             .expect("a connection");
-        for unasked in [&["resume_asked"][..], &["stepped_at", "replay_until"]] {
-            let before: Vec<_> = RELAY_RIGHTS
-                .columns
-                .iter()
-                .copied()
-                .filter(|(_, column, _)| !unasked.contains(column))
-                .collect();
-            assert_eq!(before.len() + unasked.len(), RELAY_RIGHTS.columns.len());
-            let before = WorkRights {
-                tables: RELAY_RIGHTS.tables,
-                columns: before.leak(),
-            };
-
-            let (_, fits) = read_fitness(&mut link, &before).await.expect("a check");
-            assert!(!fits, "{unasked:?}: a right it does not ask for");
+        let without = |unasked: &dyn Fn(&str, &str) -> bool| -> Vec<_> {
+            let kept = RELAY_RIGHTS.columns.iter().copied();
+            kept.filter(|(table, column, _)| !unasked(table, column))
+                .collect()
+        };
+        let mut in_a_column = without(&|table, _| table == "webhook_requests");
+        in_a_column.push(("webhook_deliveries", "resume_asked", "UPDATE"));
+        let tables = RELAY_RIGHTS.tables.iter().copied();
+        let tables = tables.filter(|(table, _)| *table != "webhook_requests");
+        let requests_in_a_column = WorkRights {
+            tables: tables.collect::<Vec<_>>().leak(),
+            columns: in_a_column.leak(),
+        };
+        let before_progress = WorkRights {
+            tables: RELAY_RIGHTS.tables,
+            columns: without(&|_, column| ["stepped_at", "replay_until"].contains(&column)).leak(),
+        };
+        let a_column_less = WorkRights {
+            tables: RELAY_RIGHTS.tables,
+            columns: without(&|table, column| table == "webhook_requests" && column == "rank")
+                .leak(),
+        };
+        for (told, before) in [
+            ("a resume in a column", &requests_in_a_column),
+            ("before the progress", &before_progress),
+            ("a column of the requests less", &a_column_less),
+        ] {
+            let (_, fits) = read_fitness(&mut link, before).await.expect("a check");
+            assert!(!fits, "{told}");
         }
         let (_, fits) = read_fitness(&mut link, &RELAY_RIGHTS)
             .await

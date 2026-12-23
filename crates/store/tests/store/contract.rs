@@ -50,7 +50,7 @@ async fn postgres_passes_the_notices_contract() {
 
 #[tokio::test]
 async fn postgres_passes_the_deliveries_contract() {
-    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (app, database) = support::wire_on_the_clock_of_postgres().await;
     let relay = support::open_webhook_relay(&database, RELAY_ROLE);
     let ledger = support::PgLedger::open(&database).await;
 
@@ -67,7 +67,7 @@ async fn postgres_passes_the_deliveries_contract() {
 /// that holds it: a row lock and one statement at a time.
 #[tokio::test]
 async fn no_order_of_two_nodes_over_postgres_loses_or_reorders_an_event() {
-    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (app, database) = support::wire_on_the_clock_of_postgres().await;
     let relay = support::open_webhook_relay(&database, RELAY_ROLE);
     let ledger = support::PgLedger::open(&database).await;
     let deliveries = Deliveries {

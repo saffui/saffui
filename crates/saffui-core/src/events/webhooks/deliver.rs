@@ -17,8 +17,8 @@
 //! for waits for a claim, which moves the cursor back to it and never
 //! forward: the next one, or the first once a replay under way reached the
 //! head it read. The claim at hand goes on as it was. A resume waits for the
-//! next claim, or the settlement of the one at hand, and no look: when a
-//! webhook is due and whether it is stopped are the relay's.
+//! next claim, and no look: when a webhook is due and whether it is stopped
+//! are the relay's.
 //!
 //! The head a claim read is never gone past: every rank up to it is there,
 //! and one after it may not be yet.
@@ -93,6 +93,8 @@ pub enum Claimed {
     Undecodable,
     /// It is not due any more, another holds it, or it is gone.
     Nothing,
+    /// Nothing was taken, and requests that ask for nothing were removed.
+    Cancelled,
 }
 
 /// Which realm, in the order of the table its head is read from.
@@ -204,12 +206,12 @@ pub trait WebhookRelay: Send + Sync {
     /// goes on window after window. A row another holds is passed over.
     async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError>;
 
-    /// Claims a webhook that is due, or that a resume was asked of even
+    /// Claims a webhook that is due, or that a request waits for even
     /// stopped, behind the head or with a replay or a resume waiting, and
-    /// applies both: a resume forgets the failures, the stop and the wait;
-    /// the cursor goes back to the replay, never forward, unless a replay
-    /// under way has not reached the head it read. One operation: no two
-    /// claims hold one.
+    /// applies each request it removes, once: it forgets the failures, the
+    /// stop and the wait; the cursor goes back to the replay, never forward,
+    /// unless a replay under way has not reached the head it read. One
+    /// operation: no two claims hold one, and no two apply one request.
     async fn claim_webhook(&self, claim: &WebhookClaim) -> Result<Claimed, StorageError>;
 
     /// The events of its realm a claimed webhook asks for, after its cursor
@@ -222,8 +224,8 @@ pub trait WebhookRelay: Send + Sync {
     ) -> Result<Vec<ChainEvent>, StorageError>;
 
     /// Settles a claimed webhook, as long as it is held under the token it was
-    /// claimed with, and applies a resume asked since. A claim that ran out
-    /// and that nobody took since settles.
+    /// claimed with: a request asked since waits for the next claim. A claim
+    /// that ran out and that nobody took since settles.
     async fn settle_webhook(
         &self,
         claimed: &ClaimedWebhook,
@@ -505,6 +507,15 @@ impl Courier {
                 self.count(|tally| tally.missed += 1);
                 let now = self.app.clock.now();
                 self.lock_waiting().missed.record_missed_claim(due, now);
+                return Ok(Turn::Taken);
+            }
+            // Not missed: the claim did what it found to do.
+            Claimed::Cancelled => {
+                tracing::debug!(
+                    realm = %key.realm,
+                    webhook = %key.webhook,
+                    "a claim removed requests that ask for nothing"
+                );
                 return Ok(Turn::Taken);
             }
         };
@@ -1434,6 +1445,8 @@ mod tests {
         settles: Option<(usize, Result<Settled, StorageError>)>,
         claims_fail: AtomicBool,
         undecodable: AtomicUsize,
+        /// The next claims remove requests that ask for nothing, and take none.
+        cancelled: AtomicUsize,
         key_fails_for: Option<Uuid>,
         examine_fails_for: Option<Uuid>,
         long_envelopes: bool,
@@ -1458,6 +1471,7 @@ mod tests {
                 settles: None,
                 claims_fail: AtomicBool::new(false),
                 undecodable: AtomicUsize::new(0),
+                cancelled: AtomicUsize::new(0),
                 key_fails_for: None,
                 examine_fails_for: None,
                 long_envelopes: false,
@@ -1558,6 +1572,11 @@ mod tests {
             if undecodable > 0 {
                 self.undecodable.store(undecodable - 1, Ordering::Relaxed);
                 return Ok(Claimed::Undecodable);
+            }
+            let cancelled = self.cancelled.load(Ordering::Relaxed);
+            if cancelled > 0 {
+                self.cancelled.store(cancelled - 1, Ordering::Relaxed);
+                return Ok(Claimed::Cancelled);
             }
             self.storage.claim_webhook(claim).await
         }
@@ -2488,6 +2507,27 @@ mod tests {
             let tally = courier.take_tally();
             assert_eq!((tally.lost, tally.stopped), (1, 0), "{answers:?}");
         }
+    }
+
+    /// A claim that removed requests asking for nothing, and took nothing,
+    /// is not missed: nothing is sent, and no warning follows.
+    #[test]
+    fn a_claim_that_only_removes_requests_is_not_missed() {
+        let scene = Scene::start();
+        scene.open();
+        scene.write("ada");
+        let relay = Arc::new(Steered {
+            cancelled: AtomicUsize::new(1),
+            ..Steered::over(&scene)
+        });
+        let courier = scene.hand_to(relay, scene.caller.clone());
+        assert_eq!(complete(courier.look(None)), Ok(Looked::Round));
+        let turn = complete(courier.send_next(Lane::Any, &scene.stopping));
+        assert_eq!(turn, Ok(Turn::Taken));
+        assert!(scene.caller.take_posted().is_empty());
+        assert_eq!(courier.take_tally().missed, 0);
+        scene.advance(600);
+        assert_eq!(courier.count_long_missed(), 0);
     }
 
     #[test]

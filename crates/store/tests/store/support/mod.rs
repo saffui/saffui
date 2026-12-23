@@ -74,6 +74,24 @@ pub async fn wire_on_the_clock_of_postgres() -> (App, TestDatabase) {
     (app, database)
 }
 
+/// Fails unless the clock of `app` stands more than ten minutes from the one
+/// of the database, which a test that keeps the clock of its node needs.
+pub async fn assert_clock_away(app: &App, database: &TestDatabase) {
+    let away: bool = connect(database, "saffui_owner")
+        .await
+        .query_one(
+            "SELECT abs(extract(epoch FROM now() - $1)) > 600",
+            &[&app.clock.now()],
+        )
+        .await
+        .expect("the two clocks")
+        .get(0);
+    assert!(
+        away,
+        "the clock of the node stands near the one of the database"
+    );
+}
+
 /// Every instant of the outbox is moved back: what the database finds is an
 /// outbox that waited that long. The owner is bound by row security as any
 /// role, unless it lifts it, in a transaction that puts it back.
@@ -169,7 +187,12 @@ impl Ledger for PgLedger {
             .relay
             .query_opt(
                 "SELECT cursor, failures, claim_token, coalesce(claimed_until > now(), false),
-                        disabled_because, replay_after, resume_asked, replay_until, stepped_at
+                        disabled_because,
+                        LEAST(replay_after, (SELECT min(rank) FROM webhook_requests AS request
+                                             WHERE request.webhook_id = $1)),
+                        EXISTS (SELECT FROM webhook_requests AS request
+                                WHERE request.webhook_id = $1),
+                        replay_until, stepped_at
                  FROM webhook_deliveries WHERE webhook_id = $1",
                 &[&webhook],
             )
@@ -221,9 +244,10 @@ pub fn write_relay_grants(role: &str) -> String {
              ON outbox_messages TO {role};
          GRANT SELECT ON realm_data_keys TO {role};
          GRANT SELECT, UPDATE (cursor, failures, due_at, claimed_until, claim_token, last_status,
-                               disabled_because, replay_after, resume_asked, stepped_at,
-                               replay_until)
+                               disabled_because, replay_after, stepped_at, replay_until)
              ON webhook_deliveries TO {role};
+         GRANT SELECT (tenant_id, realm_id, webhook_id, seq, kind, rank), DELETE
+             ON webhook_requests TO {role};
          GRANT SELECT (tenant_id, realm_id, webhook_id, sealed_target, kinds) ON webhooks TO {role};
          GRANT SELECT (tenant_id, realm_id, seq) ON audit_chain_heads TO {role};
          GRANT SELECT (tenant_id, realm_id, seq, kind, envelope) ON audit_events TO {role};

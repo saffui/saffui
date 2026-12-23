@@ -34,6 +34,7 @@ impl MemoryUnitOfWork {
             hash: hash.clone(),
             envelope: envelope.to_vec(),
         });
+        self.last_event = Some(seq);
         Ok(ChainPosition { seq, hash })
     }
 

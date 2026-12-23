@@ -604,9 +604,9 @@ fn delete_webhook() {}
 #[utoipa::path(
     post,
     path = "/admin/v1/realms/{realm}/webhooks/{webhook}/enable",
-    description = "Asks that a webhook that was stopped, whose last attempts failed or that waits be sent to again at once, from the event it was at: nothing is lost, and a replay no node took yet still waits. The next claim of a node, or the end of the attempt under way, applies it; until then the list shows the webhook as its last attempt left it. It requires `audit:read` beside `egress:write`, as its creation does.",
+    description = "Asks that a webhook that was stopped, whose last attempts failed or that waits be sent to again at once, from the event it was at: nothing is lost, and a replay no node took yet still waits. The next claim of a node applies it; an attempt under way is counted as it ends. Until then the list shows the webhook as its last attempt left it. It requires `audit:read` beside `egress:write`, as its creation does.",
     security(("admin_token" = ["egress:write", "audit:read"])),
-    responses((status = 204, description = "The enable is asked for, unless nothing holds it or it was asked already: what applies it forgets the failures, the stop and the wait, and no attempt counts as failed but one under way, as the first."), NotFound)
+    responses((status = 204, description = "The enable is asked for, unless nothing holds it or a request of it waits: what applies it forgets the failures, the stop and the wait."), NotFound)
 )]
 fn enable_webhook() {}
 
@@ -614,8 +614,8 @@ fn enable_webhook() {}
     post,
     path = "/admin/v1/realms/{realm}/webhooks/{webhook}/replay",
     request_body = WebhookReplay,
-    description = "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on, or once a replay under way reached the head it read: never one from before its sending started, and none it was not sent yet is passed over. An enable is asked with it: a webhook that was stopped is enabled by its next claim, and no attempt counts as failed but one under way, as the first. It requires `audit:read` beside `egress:write`, as its creation does.",
+    description = "Has a webhook sent again the events it asks for after a rank of the chain, in order, from its next claim on, or once a replay under way reached the head it read: never one from before its sending started, and none it was not sent yet is passed over. An enable is asked with it and applied by the next claim. A replay after a rank no lower than one in wait is covered by it. A webhook holds at most 64 replays in wait: one more is refused with 409 until a node has taken them. It requires `audit:read` beside `egress:write`, as its creation does.",
     security(("admin_token" = ["egress:write", "audit:read"])),
-    responses((status = 204, description = "The replay is asked for: the claim that takes it starts after the rank, or from where it was if that is before. Of two that no claim took yet, the one that goes back further stays."), NotFound)
+    responses((status = 204, description = "The replay is asked for: the claim that takes it starts after the rank, or from where it was if that is before. Of two that no claim took yet, the one that goes back further stays."), NotFound, Conflict)
 )]
 fn replay_webhook() {}

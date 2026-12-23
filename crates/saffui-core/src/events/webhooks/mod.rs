@@ -14,6 +14,8 @@ pub mod target;
 pub mod turns;
 pub mod verdict;
 
+use std::ops::RangeInclusive;
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -27,6 +29,10 @@ pub const WEBHOOK_TARGET_PURPOSE: &str = "webhook-target";
 /// How many webhooks a realm holds at once, each at a place of its own: each
 /// is to be sent every event of the kinds it names.
 pub const MOST_WEBHOOKS: u64 = 20;
+
+/// How many replays wait for a claim of one webhook at most, by the rule of
+/// the table: one more is refused until a node has taken them.
+pub const MOST_REPLAYS_IN_WAIT: u8 = 64;
 
 /// Where the target of a webhook is sealed: in its realm, for its own row.
 fn locate_target(tenant: Uuid, realm: Uuid, webhook: Uuid) -> SealPlace {
@@ -185,14 +191,38 @@ impl ProgressReach {
     }
 }
 
-/// What came of asking that a webhook be sent to again.
+/// What an enable of a webhook asks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Enabled {
-    /// It failed, waits or was stopped: the next claim has it due at once; a
-    /// settlement under way counts its failure as the first. Where it leads.
+    /// It failed, waits or was stopped: the next claim of a node applies it;
+    /// an attempt under way is counted as it ends. Where it leads.
     Asked(String),
-    /// Nothing held it, or it was asked already.
+    /// Nothing kept it back, or a request waits for it already.
     Unchanged,
+}
+
+/// What the writing of a request found, read in the statement that writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestFound {
+    /// The rank of the event it was written at, when it was written.
+    pub written: Option<i64>,
+    /// Whether the webhook is there with its delivery.
+    pub present: bool,
+    /// Whether a replay that waits, after a rank no higher, covers it.
+    pub covered: bool,
+    /// Whether as many replays wait as the webhook holds.
+    pub capped: bool,
+}
+
+/// Where a replay of a webhook may start, as one read found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaySpan {
+    /// From where its sending started to the head of the chain.
+    pub ranks: RangeInclusive<i64>,
+    pub host: String,
+    /// Whether as many replays wait as the webhook holds, none of them
+    /// covering this one.
+    pub full: bool,
 }
 
 /// A webhook as it is written. Its instant is the storage's own.

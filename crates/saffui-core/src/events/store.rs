@@ -1,11 +1,9 @@
-use std::ops::RangeInclusive;
-
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::OutboxMessage;
-use super::webhooks::{Enabled, ListedWebhook, NewWebhook};
+use super::webhooks::{Enabled, ListedWebhook, NewWebhook, ReplaySpan, RequestFound};
 use crate::ports::storage::StorageError;
 
 #[async_trait]
@@ -42,26 +40,36 @@ pub trait WebhookStore {
     /// No unit commits a webhook without it.
     async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<i64, StorageError>;
 
-    /// Asks the relay, once, to forget what failed, stopped or holds back a
-    /// webhook, at the claim under way or the next one. `None` for none.
-    async fn enable_webhook(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError>;
+    /// Whether an enable of a webhook of the realm asks anything: its host
+    /// when it failed, waits or was stopped and no request waits for it.
+    /// `None` when there is none.
+    async fn read_enable(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError>;
 
-    /// Where a replay of a webhook of the realm may start: from where its
-    /// sending started to the head of the chain. `None` when there is none.
+    /// Writes an enable of a webhook at the head of the chain, which is the
+    /// event this unit of work wrote last, unless a request waits for it.
+    /// The next claim of a node applies it, once.
+    async fn request_resume(&mut self, webhook: Uuid) -> Result<RequestFound, StorageError>;
+
+    /// Where a replay of a webhook of the realm after `after` may start: from
+    /// where its sending started to the head of the chain, with its host, and
+    /// whether every place in wait is taken by replays that do not cover it.
+    /// `None` when there is none.
     async fn read_replay_span(
         &mut self,
         webhook: Uuid,
-    ) -> Result<Option<RangeInclusive<i64>>, StorageError>;
+        after: i64,
+    ) -> Result<Option<ReplaySpan>, StorageError>;
 
-    /// Moves a webhook back to `after`, never forward, with an enable's
-    /// resume; refuses a rank before its start. Of two that wait, the one that
-    /// goes back further stays. A claim takes it once a replay under way is
-    /// over, or at once if it moves nothing back. Its host or `None`.
+    /// Writes a replay of a webhook after `after` at the head of the chain,
+    /// which is the event this unit of work wrote last, unless one that waits
+    /// after a rank no higher covers it, or as many wait as it holds; refuses
+    /// a rank before its start. The next claim of a node moves it back to the
+    /// lowest rank asked, never forward, and enables it.
     async fn request_replay(
         &mut self,
         webhook: Uuid,
         after: i64,
-    ) -> Result<Option<String>, StorageError>;
+    ) -> Result<RequestFound, StorageError>;
 
     /// Every webhook of the realm, the oldest first, then by identifier, each
     /// with its progress read in the same operation.

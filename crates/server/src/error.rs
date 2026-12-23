@@ -7,12 +7,15 @@
 //! is told in their words; any other refusal of the data plane, a query
 //! string a page cannot read included, is a problem (RFC 9457).
 
-use actix_web::error::{InternalError, JsonPayloadError, QueryPayloadError};
+use std::io;
+
+use actix_web::error::{InternalError, JsonPayloadError, PayloadError, QueryPayloadError};
 use actix_web::http::StatusCode;
-use actix_web::http::header::{CACHE_CONTROL, PRAGMA, WWW_AUTHENTICATE};
+use actix_web::http::header::{CACHE_CONTROL, PRAGMA, RETRY_AFTER, WWW_AUTHENTICATE};
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, HttpResponseBuilder};
 use api::{Problem, ProblemWithFaults, SchemaFaultView};
 use saffui_core::authz::admin::AdminCaller;
+use saffui_core::authz::admin_brake::BrakeRefusal;
 use saffui_core::error::{ErrorCode, ErrorKind, Failure};
 use saffui_core::oidc::errors::{OAuthError, OAuthFailure};
 use saffui_core::oidc::registration::{RegistrationError, RegistrationFailure};
@@ -32,6 +35,7 @@ fn choose_status(kind: ErrorKind) -> StatusCode {
         ErrorKind::Conflict => StatusCode::CONFLICT,
         // A database that is down is never the caller's fault.
         ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorKind::TooFrequent => StatusCode::TOO_MANY_REQUESTS,
         ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -95,6 +99,16 @@ pub(crate) fn render_failure(failure: &Failure) -> HttpResponse {
     begin_problem(failure.code, status).json(problem)
 }
 
+/// Renders a call the brake of the administration plane refused, with how
+/// many seconds to wait before another (RFC 9110, section 10.2.3). Nothing
+/// is told per refusal: the brake tells the journal once a minute.
+pub(crate) fn render_brake_refusal(refusal: &BrakeRefusal) -> HttpResponse {
+    let (status, problem) = describe_problem(refusal.code);
+    begin_problem(refusal.code, status)
+        .insert_header((RETRY_AFTER, refusal.retry_after))
+        .json(problem)
+}
+
 /// Renders a schema of relations refused for its faults: the faults are the
 /// answer, an administrator reads them to mend the schema.
 pub(crate) fn render_schema_faults(faults: Vec<SchemaFaultView>, not_shown: usize) -> HttpResponse {
@@ -124,21 +138,29 @@ fn choose_json_refusal(error: &JsonPayloadError) -> ErrorCode {
 /// through stopped reading as JSON, under its realm and its route, never
 /// what it said: the text of the error can repeat a value sent. Nothing is
 /// told of another caller: a line anyone can cause would fill the journal.
+/// A body that did not come in time is told the same way.
 fn journal_unreadable_json(error: &JsonPayloadError, request: &HttpRequest) {
     let extensions = request.extensions();
-    let (JsonPayloadError::Deserialize(cause), Some(caller)) =
-        (error, extensions.get::<AdminCaller>())
-    else {
+    let Some(caller) = extensions.get::<AdminCaller>() else {
         return;
     };
-    tracing::info!(
-        realm = caller.realm.as_str(),
-        route = request.match_pattern(),
-        category = ?cause.classify(),
-        line = cause.line(),
-        column = cause.column(),
-        "a JSON body could not be read"
-    );
+    let (realm, route) = (caller.realm.as_str(), request.match_pattern());
+    match error {
+        JsonPayloadError::Deserialize(cause) => tracing::info!(
+            realm,
+            route,
+            category = ?cause.classify(),
+            line = cause.line(),
+            column = cause.column(),
+            "a JSON body could not be read"
+        ),
+        JsonPayloadError::Payload(PayloadError::Io(cause))
+            if cause.kind() == io::ErrorKind::TimedOut =>
+        {
+            tracing::info!(realm, route, "a body did not come in time");
+        }
+        _ => {}
+    }
 }
 
 /// Renders a JSON body that cannot be read.

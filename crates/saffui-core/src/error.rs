@@ -22,6 +22,8 @@ pub enum ErrorKind {
     NotFound,
     Conflict,
     Unavailable,
+    /// The caller asked more often than it is let: it may try again later.
+    TooFrequent,
     Internal,
 }
 
@@ -126,6 +128,8 @@ pub enum ErrorCode {
     ConsentNotFound = 412,
     ConsentPageOutdated = 413,
     SecondFactorNowRequired = 414,
+    AdminRequestsTooFrequent = 415,
+    AdminBusy = 416,
     TokenInvalid = 500,
     GrantInvalid = 501,
     TokenScopeInsufficient = 502,
@@ -156,7 +160,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 120] = [
+    pub const ALL: [Self; 122] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -277,6 +281,8 @@ impl ErrorCode {
         Self::WebhookReplayInvalid,
         Self::EmailSessionCodesSpent,
         Self::ClientDocumentsBusy,
+        Self::AdminRequestsTooFrequent,
+        Self::AdminBusy,
     ];
 
     #[must_use]
@@ -297,7 +303,9 @@ impl ErrorCode {
             | Self::RegistrationsTooFrequent
             | Self::MailUnavailable
             | Self::KeyMakingBusy
-            | Self::ClientDocumentsBusy => ErrorKind::Unavailable,
+            | Self::ClientDocumentsBusy
+            | Self::AdminBusy => ErrorKind::Unavailable,
+            Self::AdminRequestsTooFrequent => ErrorKind::TooFrequent,
             Self::Conflict
             | Self::RealmNameTaken
             | Self::ClientIdentifierTaken
@@ -505,6 +513,8 @@ impl ErrorCode {
             Self::ConsentNotFound => "auth.consent_not_found",
             Self::ConsentPageOutdated => "auth.consent_page_outdated",
             Self::SecondFactorNowRequired => "auth.second_factor_now_required",
+            Self::AdminRequestsTooFrequent => "auth.admin_requests_too_frequent",
+            Self::AdminBusy => "auth.admin_busy",
             Self::SecurityKeyNotFound => "user.security_key_not_found",
             Self::AttributesInvalid => "user.attributes_invalid",
             Self::EmailMissing => "user.email_missing",
@@ -571,8 +581,12 @@ impl ErrorCode {
             }
             Self::PasswordUnacceptable => "A password is 8 to 1024 bytes long.",
             Self::SignInFailed => "The name or the password is wrong.",
-            Self::HashingBusy | Self::KeyMakingBusy | Self::ClientDocumentsBusy => {
-                "The service is busy. Try again in a moment."
+            Self::HashingBusy
+            | Self::KeyMakingBusy
+            | Self::ClientDocumentsBusy
+            | Self::AdminBusy => "The service is busy. Try again in a moment.",
+            Self::AdminRequestsTooFrequent => {
+                "Too many requests came from here or for this realm. Try again later."
             }
             Self::AuthorizationRequestExpired => {
                 "This sign-in has expired. Start again from the application."
@@ -996,6 +1010,8 @@ mod tests {
         WebhookReplayInvalid => 117,
         EmailSessionCodesSpent => 118,
         ClientDocumentsBusy => 119,
+        AdminRequestsTooFrequent => 120,
+        AdminBusy => 121,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

@@ -2,11 +2,18 @@
 //! confine it to the realm that minted it, then check the capability. Each
 //! step refuses by default.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use time::OffsetDateTime;
+
+use super::admin_brake::AdminHold;
 use super::capability::Capability;
 use crate::app::App;
 use crate::clients::Client;
 use crate::error::{ErrorCode, Failure};
 use crate::oidc::discovery::name_issuer;
+use crate::ports::storage::UnitOfWork;
+use crate::settings::Settings;
 use crate::tenancy::resolve::resolve_realm;
 use crate::tenancy::{RealmName, RealmScope};
 use crate::tokens::verify::verify_access_token;
@@ -14,12 +21,66 @@ use crate::tokens::verify::verify_access_token;
 /// The scope a token must carry to reach the administration plane at all.
 pub const ADMIN_SCOPE: &str = "admin";
 
+/// The longest token the plane reads, in bytes.
+const MOST_TOKEN_BYTES: usize = 8 * 1024;
+
 /// Who is calling the administration plane, once the guard let it through.
 #[derive(Clone, Debug)]
 pub struct AdminCaller {
     pub realm: RealmName,
     pub scope: RealmScope,
     pub client: Client,
+    /// The places the call holds on the brake of the plane.
+    pub hold: AdminHold,
+}
+
+/// Refuses, without reading anything, a token that cannot be an access
+/// token of the realm `realm` at `now`: none, one longer than the plane
+/// reads, one that is not three parts in base64url, or whose claims do not
+/// name the issuer of that realm and an expiry still to come. Its signature
+/// is not checked: what passes is checked whole by [`authorize_admin_call`].
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::AdminAuthenticationFailed`], as that check does.
+pub fn screen_admin_token(
+    settings: &Settings,
+    realm: &str,
+    bearer_token: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<(), Failure> {
+    let refused = || Failure::new(ErrorCode::AdminAuthenticationFailed);
+    let token = bearer_token
+        .filter(|token| token.len() <= MOST_TOKEN_BYTES)
+        .ok_or_else(refused)?;
+    let realm = RealmName::parse(realm).map_err(|_| refused())?;
+    let mut parts = token.split('.');
+    let (Some(header), Some(claims), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(refused());
+    };
+    let encoded = |part: &str| {
+        part.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    };
+    if !encoded(header) || !encoded(signature) {
+        return Err(refused());
+    }
+    let claims: serde_json::Value = URL_SAFE_NO_PAD
+        .decode(claims)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(refused)?;
+    let issued_here = claims["iss"].as_str() == Some(name_issuer(settings, &realm).as_str());
+    let unexpired = claims["exp"]
+        .as_i64()
+        .is_some_and(|expires_at| expires_at > now.unix_timestamp());
+    if issued_here && unexpired {
+        Ok(())
+    } else {
+        Err(refused())
+    }
 }
 
 /// Lets a call through, or refuses it.
@@ -52,8 +113,31 @@ pub async fn authorize_admin_call(
             })?;
 
     let mut work = app.storage.begin(scope).await?;
-    let issuer = name_issuer(&app.settings, &realm_name);
-    let claims = verify_access_token(app, work.as_mut(), &issuer, token)
+    let checked = check_admin_client(app, work.as_mut(), &realm_name, token, required).await;
+    // The check writes nothing. Its connection is back in the pool, or
+    // thrown away, before the call goes on or is refused: the place the
+    // brake gave the check holds that connection to its end.
+    work.abandon().await;
+    Ok(AdminCaller {
+        realm: realm_name,
+        scope,
+        client: checked?,
+        hold: AdminHold::NONE,
+    })
+}
+
+/// Checks that `token` is an access token of `realm` for the plane, and
+/// reads the client it was issued to, which must hold `required`.
+async fn check_admin_client(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    realm: &RealmName,
+    token: &str,
+    required: Capability,
+) -> Result<Client, Failure> {
+    let unauthenticated = || Failure::new(ErrorCode::AdminAuthenticationFailed);
+    let issuer = name_issuer(&app.settings, realm);
+    let claims = verify_access_token(app, work, &issuer, token)
         .await
         .map_err(|failure| match failure.code {
             ErrorCode::TokenInvalid => unauthenticated(),
@@ -80,18 +164,14 @@ pub async fn authorize_admin_call(
     if !client.capabilities.contains(&required) {
         return Err(Failure::new(ErrorCode::CapabilityMissing));
     }
-    Ok(AdminCaller {
-        realm: realm_name,
-        scope,
-        client,
-    })
+    Ok(client)
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::authorize_admin_call;
+    use super::{authorize_admin_call, screen_admin_token};
     use crate::app::App;
     use crate::authz::capability::Capability;
     use crate::clients::authenticate::PresentedSecret;
@@ -430,6 +510,82 @@ mod tests {
                 Capability::RealmRead
             ),
             Ok("operator".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_one_of_the_realm_is_refused_unread_and_one_that_may_be_passes() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use serde_json::json;
+
+        let (app, _storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let secret = register(&app, scope, "operator", &["admin"], &Capability::ALL);
+        let token = get_token(&app, "acme", "operator", &secret);
+        let now = app.now();
+        let screen = |realm: &str, token: Option<&str>| {
+            screen_admin_token(&app.settings, realm, token, now).map_err(|failure| failure.code)
+        };
+        let forge = |claims: serde_json::Value| {
+            let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+            format!("eyJhbGciOiJFUzI1NiJ9.{claims}.c2lnbmVk")
+        };
+        let issuer = "https://id.example.test/realms/acme";
+        let later = now.unix_timestamp() + 300;
+        let well_formed = forge(json!({ "iss": issuer, "exp": later }));
+        let pad =
+            |token: &str, length: usize| format!("{token}{}", "A".repeat(length - token.len()));
+
+        assert_eq!(
+            screen("acme", Some(&token)),
+            Ok(()),
+            "a token the check accepts"
+        );
+        assert_eq!(
+            screen("acme", Some(&well_formed)),
+            Ok(()),
+            "left to the check"
+        );
+        assert_eq!(
+            screen("acme", Some(&pad(&well_formed, 8 * 1024))),
+            Ok(()),
+            "8 KiB, no more"
+        );
+        for (why, written) in [
+            (
+                "another issuer",
+                forge(json!({ "iss": "https://id.example.test/realms/globex", "exp": later })),
+            ),
+            (
+                "expired",
+                forge(json!({ "iss": issuer, "exp": now.unix_timestamp() })),
+            ),
+            ("no expiry", forge(json!({ "iss": issuer }))),
+            ("two parts", "eyJhbGciOiJFUzI1NiJ9.e30".to_owned()),
+            ("four parts", format!("{well_formed}.e30")),
+            ("not base64url", well_formed.replace("c2lnbmVk", "c2ln+mVk")),
+            (
+                "header not base64url",
+                well_formed.replacen("eyJ", "ey+J", 1),
+            ),
+            ("claims not JSON", "e30.bm90IGpzb24.c2lnbmVk".to_owned()),
+            ("too long", pad(&well_formed, 8 * 1024 + 1)),
+        ] {
+            assert_eq!(
+                screen("acme", Some(&written)),
+                Err(ErrorCode::AdminAuthenticationFailed),
+                "{why}"
+            );
+        }
+        assert_eq!(
+            screen("acme", None),
+            Err(ErrorCode::AdminAuthenticationFailed)
+        );
+        assert_eq!(
+            screen("Not A Name", Some(&token)),
+            Err(ErrorCode::AdminAuthenticationFailed),
+            "a name no realm can have"
         );
     }
 }

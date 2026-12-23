@@ -72,6 +72,9 @@ pub trait UnitOfWork:
 
     /// Keeps everything written since the unit of work was opened.
     async fn commit(self: Box<Self>) -> Result<(), StorageError>;
+    /// Throws away everything written since the unit of work was opened, and
+    /// returns once its connection is back in the pool, or thrown away.
+    async fn abandon(self: Box<Self>);
 }
 
 /// Why the database cannot serve a request right now.

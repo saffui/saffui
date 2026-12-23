@@ -2,6 +2,7 @@
 //! on real listeners, and the scans of the sources that the compiler does
 //! not make.
 
+mod brake;
 mod capabilities;
 mod description;
 mod endpoints;

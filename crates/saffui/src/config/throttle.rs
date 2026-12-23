@@ -1,8 +1,11 @@
-//! What one address may do in a realm in the window of the brake, and how
-//! many codes a realm may be sent in a day. Read from the process alone,
-//! never from an option nor from a realm: the bound holds for every realm of
-//! the node, and the node pays for each hash it lets in and each message.
+//! What one address may do in a realm in the window of the brake, how many
+//! codes a realm may be sent in a day, and what the brake of the
+//! administration plane lets through. Read from the process alone, never
+//! from an option nor from a realm: the bound holds for every realm of the
+//! node, and the node pays for each hash it lets in, each message and each
+//! connection.
 
+use saffui_core::authz::admin_brake::{AdminBounds, Pace};
 use saffui_core::login::throttle::MAX_DAILY_EMAIL_CODES_PER_REALM;
 use saffui_core::settings::AddressBounds;
 
@@ -10,6 +13,17 @@ pub(crate) const SIGN_IN_ATTEMPTS_PER_ADDRESS: &str = "SAFFUI_SIGN_IN_ATTEMPTS_P
 pub(crate) const PENDING_SIGN_INS_PER_ADDRESS: &str = "SAFFUI_PENDING_SIGN_INS_PER_ADDRESS";
 pub(crate) const REGISTRATIONS_PER_ADDRESS: &str = "SAFFUI_REGISTRATIONS_PER_ADDRESS";
 pub(crate) const EMAIL_CODES_PER_REALM: &str = "SAFFUI_EMAIL_CODES_PER_REALM";
+
+pub(crate) const ADMIN_CALLS: &str = "SAFFUI_ADMIN_CALLS";
+pub(crate) const ADMIN_UNAUTHENTICATED: &str = "SAFFUI_ADMIN_UNAUTHENTICATED";
+pub(crate) const ADMIN_CALLS_PER_TENANT: &str = "SAFFUI_ADMIN_CALLS_PER_TENANT";
+pub(crate) const ADMIN_ADDRESS_RATE: &str = "SAFFUI_ADMIN_ADDRESS_RATE";
+pub(crate) const ADMIN_ADDRESS_BURST: &str = "SAFFUI_ADMIN_ADDRESS_BURST";
+pub(crate) const ADMIN_REALM_RATE: &str = "SAFFUI_ADMIN_REALM_RATE";
+pub(crate) const ADMIN_REALM_BURST: &str = "SAFFUI_ADMIN_REALM_BURST";
+
+/// The highest bound of the brake of the plane, a share, a rate or a burst.
+const MOST_ADMIN_BOUND: u32 = 1_000;
 
 /// The highest bound: a run of the conformance suite from one address needs
 /// a few hundred, and past it the brake no longer holds the hashing back.
@@ -25,6 +39,19 @@ pub(crate) struct BoundError {
     variable: &'static str,
     written: String,
     most: u32,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum AdminBoundsError {
+    #[error(transparent)]
+    Unreadable(#[from] BoundError),
+    #[error("{variable} is {bound}, at most {ceiling}, {most} on this node")]
+    AboveCeiling {
+        variable: &'static str,
+        bound: u32,
+        ceiling: &'static str,
+        most: u32,
+    },
 }
 
 /// Reads a bound, its default when its variable is unset.
@@ -62,6 +89,75 @@ pub(crate) fn resolve_address_bounds(
         sign_in_attempts: read(SIGN_IN_ATTEMPTS_PER_ADDRESS, defaults.sign_in_attempts)?,
         pending_sign_ins: read(PENDING_SIGN_INS_PER_ADDRESS, defaults.pending_sign_ins)?,
         registrations: read(REGISTRATIONS_PER_ADDRESS, defaults.registrations)?,
+    })
+}
+
+/// Reads what the brake of the administration plane lets through, its
+/// defaults those of a pool of `connections`, none above the highest bound.
+/// A share above what holds it is refused: the plane above half the pool,
+/// the calls not yet authenticated or those of one tenant above the plane,
+/// the burst of an address above what its network may hold. A default above
+/// what an operator set is lowered to it.
+pub(crate) fn resolve_admin_bounds(
+    read_variable: impl Fn(&str) -> Option<String>,
+    connections: usize,
+) -> Result<AdminBounds, AdminBoundsError> {
+    let defaults = AdminBounds::for_pool(connections);
+    let read_paced =
+        |variable, default| resolve_bound(&read_variable, variable, default, MOST_ADMIN_BOUND);
+    let read_share =
+        |variable, default: u32, ceiling, most: u32| -> Result<u32, AdminBoundsError> {
+            let bound = read_paced(variable, default.min(most))?;
+            if bound > most {
+                return Err(AdminBoundsError::AboveCeiling {
+                    variable,
+                    bound,
+                    ceiling,
+                    most,
+                });
+            }
+            Ok(bound)
+        };
+    let calls = read_share(
+        ADMIN_CALLS,
+        defaults.calls,
+        "half of the database pool and one at least",
+        defaults.calls.min(MOST_ADMIN_BOUND),
+    )?;
+    let unauthenticated = read_share(
+        ADMIN_UNAUTHENTICATED,
+        defaults.unauthenticated,
+        ADMIN_CALLS,
+        calls,
+    )?;
+    let calls_per_tenant = read_share(
+        ADMIN_CALLS_PER_TENANT,
+        defaults.calls_per_tenant,
+        ADMIN_CALLS,
+        calls,
+    )?;
+    let shares = AdminBounds {
+        unauthenticated,
+        calls,
+        calls_per_tenant,
+        ..defaults
+    };
+    let address_burst = read_share(
+        ADMIN_ADDRESS_BURST,
+        defaults.address.burst,
+        "half of SAFFUI_ADMIN_UNAUTHENTICATED rounded up",
+        shares.places_per_network(),
+    )?;
+    Ok(AdminBounds {
+        address: Pace {
+            per_second: read_paced(ADMIN_ADDRESS_RATE, defaults.address.per_second)?,
+            burst: address_burst,
+        },
+        realm: Pace {
+            per_second: read_paced(ADMIN_REALM_RATE, defaults.realm.per_second)?,
+            burst: read_paced(ADMIN_REALM_BURST, defaults.realm.burst)?,
+        },
+        ..shares
     })
 }
 
@@ -113,13 +209,30 @@ pub(crate) fn list_changed_bounds(
 
 #[cfg(test)]
 mod tests {
+    use saffui_core::authz::admin_brake::{AdminBounds, Pace};
     use saffui_core::settings::AddressBounds;
 
     use super::{
-        EMAIL_CODES_PER_REALM, PENDING_SIGN_INS_PER_ADDRESS, REGISTRATIONS_PER_ADDRESS,
-        SIGN_IN_ATTEMPTS_PER_ADDRESS, list_changed_bounds, resolve_address_bounds,
+        ADMIN_ADDRESS_BURST, ADMIN_ADDRESS_RATE, ADMIN_CALLS, ADMIN_CALLS_PER_TENANT,
+        ADMIN_REALM_BURST, ADMIN_REALM_RATE, ADMIN_UNAUTHENTICATED, EMAIL_CODES_PER_REALM,
+        PENDING_SIGN_INS_PER_ADDRESS, REGISTRATIONS_PER_ADDRESS, SIGN_IN_ATTEMPTS_PER_ADDRESS,
+        list_changed_bounds, resolve_address_bounds, resolve_admin_bounds,
         resolve_email_codes_per_realm,
     };
+
+    fn read_admin_bounds(
+        connections: usize,
+        set: &[(&'static str, &'static str)],
+    ) -> Result<AdminBounds, super::AdminBoundsError> {
+        resolve_admin_bounds(
+            |name| {
+                set.iter()
+                    .find(|(variable, _)| *variable == name)
+                    .map(|(_, written)| (*written).to_owned())
+            },
+            connections,
+        )
+    }
 
     #[test]
     fn each_bound_is_its_default_unless_its_variable_says_a_number_from_1_to_1000() {
@@ -211,6 +324,104 @@ mod tests {
             let told = read(Some(refused)).expect_err("a refusal").to_string();
             assert!(told.starts_with("SAFFUI_EMAIL_CODES_PER_REALM:"), "{told}");
             assert!(told.ends_with("from 1 to 100000"), "{told}");
+        }
+    }
+
+    #[test]
+    fn the_brake_of_the_plane_follows_the_pool_unless_a_variable_says_otherwise() {
+        assert_eq!(read_admin_bounds(20, &[]), Ok(AdminBounds::for_pool(20)));
+        assert_eq!(read_admin_bounds(1, &[]), Ok(AdminBounds::for_pool(1)));
+        let large = read_admin_bounds(5_000, &[]).expect("the defaults of a large pool");
+        assert_eq!(
+            (large.calls, large.unauthenticated, large.calls_per_tenant),
+            (1_000, 1_000, 1_000),
+            "no default above the highest bound"
+        );
+        assert_eq!(
+            read_admin_bounds(
+                20,
+                &[
+                    (ADMIN_CALLS, "6"),
+                    (ADMIN_UNAUTHENTICATED, "2"),
+                    (ADMIN_CALLS_PER_TENANT, "3"),
+                    (ADMIN_ADDRESS_RATE, "1000"),
+                    (ADMIN_ADDRESS_BURST, "1"),
+                    (ADMIN_REALM_RATE, "1"),
+                    (ADMIN_REALM_BURST, "1000"),
+                ]
+            ),
+            Ok(AdminBounds {
+                address: Pace {
+                    per_second: 1_000,
+                    burst: 1,
+                },
+                unauthenticated: 2,
+                calls: 6,
+                calls_per_tenant: 3,
+                realm: Pace {
+                    per_second: 1,
+                    burst: 1_000,
+                },
+                ..AdminBounds::for_pool(20)
+            })
+        );
+        let lowered =
+            read_admin_bounds(20, &[(ADMIN_CALLS, "2")]).expect("a share below the defaults");
+        assert_eq!(
+            (
+                lowered.unauthenticated,
+                lowered.calls_per_tenant,
+                lowered.address.burst
+            ),
+            (2, 2, 1),
+            "a default above what holds it is lowered to it"
+        );
+    }
+
+    #[test]
+    fn a_share_of_the_plane_above_what_holds_it_stops_the_node() {
+        let refuse = |connections, set: &[(&'static str, &'static str)]| {
+            read_admin_bounds(connections, set)
+                .expect_err("a refusal")
+                .to_string()
+        };
+
+        assert_eq!(
+            refuse(20, &[(ADMIN_CALLS, "11")]),
+            "SAFFUI_ADMIN_CALLS is 11, at most half of the database pool and one at least, \
+             10 on this node"
+        );
+        assert_eq!(
+            refuse(20, &[(ADMIN_CALLS, "4"), (ADMIN_UNAUTHENTICATED, "5")]),
+            "SAFFUI_ADMIN_UNAUTHENTICATED is 5, at most SAFFUI_ADMIN_CALLS, 4 on this node"
+        );
+        assert_eq!(
+            refuse(20, &[(ADMIN_CALLS_PER_TENANT, "11")]),
+            "SAFFUI_ADMIN_CALLS_PER_TENANT is 11, at most SAFFUI_ADMIN_CALLS, 10 on this node"
+        );
+        assert_eq!(
+            refuse(
+                20,
+                &[(ADMIN_UNAUTHENTICATED, "3"), (ADMIN_ADDRESS_BURST, "3")]
+            ),
+            "SAFFUI_ADMIN_ADDRESS_BURST is 3, at most half of SAFFUI_ADMIN_UNAUTHENTICATED \
+             rounded up, 2 on this node"
+        );
+        assert_eq!(
+            refuse(1, &[(ADMIN_CALLS, "2")]),
+            "SAFFUI_ADMIN_CALLS is 2, at most half of the database pool and one at least, \
+             1 on this node"
+        );
+        for variable in [
+            ADMIN_ADDRESS_RATE,
+            ADMIN_REALM_RATE,
+            ADMIN_REALM_BURST,
+            ADMIN_CALLS,
+        ] {
+            for written in ["0", "1001", "many", ""] {
+                let told = refuse(20, &[(variable, written)]);
+                assert!(told.starts_with(&format!("{variable}:")), "{told}");
+            }
         }
     }
 }

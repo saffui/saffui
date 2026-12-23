@@ -106,7 +106,9 @@ impl From<Failure> for RegistrationFailure {
             other => match other.kind() {
                 ErrorKind::Unauthenticated => RegistrationError::InvalidToken,
                 ErrorKind::Forbidden => RegistrationError::AccessDenied,
-                ErrorKind::Unavailable => RegistrationError::TemporarilyUnavailable,
+                ErrorKind::Unavailable | ErrorKind::TooFrequent => {
+                    RegistrationError::TemporarilyUnavailable
+                }
                 ErrorKind::Internal | ErrorKind::Conflict => RegistrationError::ServerError,
                 ErrorKind::Invalid
                 | ErrorKind::TooLarge

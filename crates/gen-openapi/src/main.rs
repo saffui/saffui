@@ -14,6 +14,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use utoipa::openapi::header::HeaderBuilder;
 use utoipa::openapi::path::{Operation, ParameterBuilder, ParameterIn, PathItem};
 use utoipa::openapi::response::ResponseBuilder;
 use utoipa::openapi::schema::{ArrayItems, ObjectBuilder, Schema, Type};
@@ -126,7 +127,7 @@ struct AdminApi;
 
 /// Every refusal the description names, under the phrase RFC 9110 gives its
 /// status without its spaces, and what it says. All are problems.
-const REFUSALS: [(&str, &str); 8] = [
+const REFUSALS: [(&str, &str); 10] = [
     (
         "BadRequest",
         "The request is refused: a parameter, a body or a value it names is not one this route takes. `code` says which.",
@@ -156,16 +157,36 @@ const REFUSALS: [(&str, &str); 8] = [
         "The body is not sent in a JSON media type: one whose subtype is `json` or ends in `+json`, such as `application/json`.",
     ),
     (
+        "TooManyRequests",
+        "Too many calls came from the address of the caller, or for its realm, on this node. `Retry-After` says in how many seconds to try again.",
+    ),
+    (
+        "ServiceUnavailable",
+        "The node cannot answer now: the calls it serves at once are all taken, or what it needs is out of reach. `Retry-After`, when present, says in how many seconds to try again.",
+    ),
+    (
         "AnyOtherRefusal",
         "Any other refusal, a failure of the node included.",
     ),
 ];
 
-/// The refusals of every operation: the guard answers the first two, and
-/// the last says what any other status is.
-const ALWAYS_REFUSED: [(&str, &str); 3] = [
+/// The refusals that say when to try again.
+const PACED: [&str; 2] = ["TooManyRequests", "ServiceUnavailable"];
+
+/// Whether a refusal says when to try again.
+#[derive(Clone, Copy)]
+enum RetryAfter {
+    Sent,
+    Absent,
+}
+
+/// The refusals of every operation: the guard and its brake answer all but
+/// the last, which says what any other status is.
+const ALWAYS_REFUSED: [(&str, &str); 5] = [
     ("401", "Unauthorized"),
     ("403", "Forbidden"),
+    ("429", "TooManyRequests"),
+    ("503", "ServiceUnavailable"),
     ("default", "AnyOtherRefusal"),
 ];
 
@@ -184,9 +205,14 @@ impl Modify for PlaneRules {
         let components = openapi.components.get_or_insert_with(Default::default);
         components.add_security_scheme(TOKEN_SCHEME, describe_token_scheme());
         for (name, description) in REFUSALS {
+            let retry_after = if PACED.contains(&name) {
+                RetryAfter::Sent
+            } else {
+                RetryAfter::Absent
+            };
             components
                 .responses
-                .insert(name.to_owned(), describe_refusal(description));
+                .insert(name.to_owned(), describe_refusal(description, retry_after));
         }
         refer_items_to_components(components);
         for (path, item) in &mut openapi.paths.paths {
@@ -246,15 +272,31 @@ fn describe_token_scheme() -> SecurityScheme {
     )
 }
 
-fn describe_refusal(description: &str) -> RefOr<utoipa::openapi::Response> {
+fn describe_refusal(
+    description: &str,
+    retry_after: RetryAfter,
+) -> RefOr<utoipa::openapi::Response> {
     let problem = ContentBuilder::new()
         .schema(Some(Ref::from_schema_name("Problem")))
         .build();
-    ResponseBuilder::new()
+    let refusal = ResponseBuilder::new()
         .description(description)
-        .content(PROBLEM_MEDIA_TYPE, problem)
-        .build()
-        .into()
+        .content(PROBLEM_MEDIA_TYPE, problem);
+    let refusal = match retry_after {
+        RetryAfter::Sent => {
+            // RFC 9110, section 10.2.3: a date is allowed, a node sends seconds.
+            let seconds = ObjectBuilder::new()
+                .schema_type(Type::Integer)
+                .minimum(Some(1));
+            let header = HeaderBuilder::new()
+                .schema(Some(seconds))
+                .description(Some("Whole seconds to wait before another call."))
+                .build();
+            refusal.header("Retry-After", header)
+        }
+        RetryAfter::Absent => refusal,
+    };
+    refusal.build().into()
 }
 
 /// The names a path is templated with, in their order.

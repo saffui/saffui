@@ -52,6 +52,13 @@ impl Node {
             .env("SAFFUI_PUBLIC_ORIGIN", PUBLIC_ORIGIN)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        // A journey calls the plane faster than an operator would, unless it
+        // sets the pace: the brake has tests of its own.
+        for variable in ["SAFFUI_ADMIN_ADDRESS_RATE", "SAFFUI_ADMIN_REALM_RATE"] {
+            if !command.get_envs().any(|(set, _)| set == variable) {
+                command.env(variable, "1000");
+            }
+        }
         let mut process = command.spawn().expect("the saffui binary starts");
         let mut journal = BufReader::new(process.stderr.take().expect("standard error is piped"));
 

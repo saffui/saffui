@@ -231,6 +231,20 @@ impl UnitOfWork for PgUnitOfWork {
             StorageError::Failed
         })
     }
+
+    /// Rolls back, and gives the connection back to the pool once the
+    /// database answered: whoever counts it as taken until then is right.
+    /// A link that fails to roll back is thrown away before it returns. Cut
+    /// while it waits, the unit of work is dropped, and dropping rolls back.
+    async fn abandon(mut self: Box<Self>) {
+        if let Some(client) = &self.client
+            && client.batch_execute("ROLLBACK").await.is_ok()
+        {
+            self.client = None;
+        } else if let Some(dead) = self.client.take() {
+            drop(Object::take(dead));
+        }
+    }
 }
 
 impl Drop for PgUnitOfWork {

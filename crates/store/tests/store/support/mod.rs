@@ -60,6 +60,7 @@ pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
         registration_key_shares: Arc::default(),
         published_key_shares: Arc::default(),
         self_registered_key_shares: Arc::default(),
+        admin_brake: Arc::default(),
         decoy_hash: Arc::new(OnceLock::new()),
     };
     (app, database)

@@ -1,6 +1,7 @@
 //! The `serve` command: read the settings, bind both planes, serve until a
 //! signal asks to stop.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io::{self, Write};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use actix_rt::System;
 use actix_rt::signal::unix::{SignalKind, signal};
 use clap::Args;
+use pgcore::connect::{Authorities, ConnectionPlan};
 use saffui_core::events::webhooks::deliver::Courier;
 use saffui_core::settings::{MailService, RegistrationParity, Settings};
 use server::serve::{
@@ -24,10 +26,11 @@ use crate::cli::output::neutralize;
 use crate::config::crypto::{RootKeyError, resolve_root_key};
 use crate::config::database::{
     DATABASE_POOL_SIZE, DATABASE_TLS, DATABASE_URL, DatabaseSettingsError, RELAY, RETENTION,
-    RelaySettingError, RetentionPlan, RetentionSettingError, resolve_connection,
-    resolve_pool_settings, resolve_relay, resolve_retention,
+    RelayPlan, RelaySettingError, RetentionPlan, RetentionSettingError, resolve_connection,
+    resolve_database_authorities, resolve_pool_settings, resolve_relay, resolve_retention,
 };
 use crate::config::egress::{EgressError, describe_egress, resolve_egress};
+use crate::config::files::describe_library_roots;
 use crate::config::hashing::{PASSWORD_HASHERS, PasswordHashersError, resolve_password_hashers};
 use crate::config::mail::{MailSettingsError, SMTP_URL, describe_service, resolve_mail};
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
@@ -210,8 +213,6 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     .map_err(ServeError::Settings)?;
     let public_origin = resolve_public_origin(options.public_origin.as_deref(), read_variable)
         .map_err(ServeError::Origin)?;
-    let database = resolve_connection(DATABASE_URL, options.database_tls.as_deref(), read_variable)
-        .map_err(ServeError::Database)?;
     let pool = resolve_pool_settings(options.database_pool_size.as_deref(), read_variable)
         .map_err(ServeError::Database)?;
     let root_key = resolve_root_key(read_variable).map_err(ServeError::RootKey)?;
@@ -225,22 +226,22 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     let password_hashers =
         resolve_password_hashers(options.password_hashers.as_deref(), read_variable)
             .map_err(ServeError::Hashers)?;
-    // Retention needs a role of its own, never the one that serves. A node
-    // purges unless told off in so many words.
-    let retention = match resolve_retention(options.database_tls.as_deref(), read_variable)
-        .map_err(ServeError::Retention)?
-    {
-        RetentionPlan::Purge(plan) => Some(PgRetention::new(*plan)),
-        RetentionPlan::Off => None,
-    };
     // Mail is served as soon as a relay is named, by whichever node relays.
     let mail = resolve_mail(read_variable).map_err(ServeError::Mail)?;
     let mail_service = describe_service(mail.as_ref());
     let mail_described = mail.as_ref().map(|mail| mail.described.clone());
     let trust_roots = resolve_trust_roots(read_variable).map_err(ServeError::TrustRoots)?;
-    // The relay too needs a role of its own, and a node relays unless told off.
-    let relay =
-        resolve_relay(options.database_tls.as_deref(), read_variable).map_err(ServeError::Relay)?;
+    let tls = options.database_tls.as_deref();
+    let DatabaseLinks {
+        database,
+        retention,
+        relay,
+        library_roots,
+    } = resolve_database_links(tls, read_variable, |name| std::env::var_os(name))?;
+    let retention = match retention {
+        RetentionPlan::Purge(plan) => Some(PgRetention::new(*plan)),
+        RetentionPlan::Off => None,
+    };
     let pairwise = resolve_pairwise_subjects(read_variable).map_err(ServeError::Pairwise)?;
     let parity = resolve_registration_parity(read_variable).map_err(ServeError::Parity)?;
     telemetry::start_journal();
@@ -297,7 +298,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
                 "listening"
             );
             // After the node said it listens: its first line is where it serves.
-            say_changed_settings(&wired.app.settings);
+            say_changed_settings(&wired.app.settings, &library_roots);
             let stopping = Arc::new(AtomicBool::new(false));
             let mail = mail_described.as_deref();
             let relaying = start_works(&wired, retention, relay, mail, &stopping);
@@ -319,9 +320,56 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     Ok(())
 }
 
+/// The link a node serves under, those of retention and of the relay, and
+/// the lines `resolve_database_trust` gives the journal.
+struct DatabaseLinks {
+    database: ConnectionPlan,
+    retention: RetentionPlan,
+    relay: RelayPlan,
+    library_roots: Vec<String>,
+}
+
+/// Resolves every link of a node to its database, under one TLS mode and one
+/// CA file.
+fn resolve_database_links(
+    tls: Option<&str>,
+    read_variable: impl Fn(&str) -> Option<String>,
+    read_library: impl Fn(&str) -> Option<OsString>,
+) -> Result<DatabaseLinks, ServeError> {
+    let (authorities, library_roots) =
+        resolve_database_trust(&read_variable, read_library).map_err(ServeError::Database)?;
+    let authorities = authorities.as_ref();
+    let database = resolve_connection(DATABASE_URL, tls, authorities, &read_variable)
+        .map_err(ServeError::Database)?;
+    // Retention needs a role of its own, never the one that serves. A node
+    // purges unless told off in so many words.
+    let retention =
+        resolve_retention(tls, authorities, &read_variable).map_err(ServeError::Retention)?;
+    // The relay too needs a role of its own, and a node relays unless told off.
+    let relay = resolve_relay(tls, authorities, &read_variable).map_err(ServeError::Relay)?;
+    Ok(DatabaseLinks {
+        database,
+        retention,
+        relay,
+        library_roots,
+    })
+}
+
+/// The authorities of the CA file, and the lines that tell the journal which
+/// links trust the authorities a variable of the library names.
+fn resolve_database_trust(
+    read_variable: impl Fn(&str) -> Option<String>,
+    read_library: impl Fn(&str) -> Option<OsString>,
+) -> Result<(Option<Authorities>, Vec<String>), DatabaseSettingsError> {
+    let authorities = resolve_database_authorities(read_variable)?;
+    let library_roots = describe_library_roots(read_library, authorities.as_ref());
+    Ok((authorities, library_roots))
+}
+
 /// Says what every realm of this node is held to that is not the default,
-/// and that its plane has one place before the check.
-fn say_changed_settings(settings: &Settings) {
+/// that its plane has one place before the check, and the authorities a
+/// variable of the cryptographic library names.
+fn say_changed_settings(settings: &Settings, library_roots: &[String]) {
     let (bounds, codes) = (settings.address_bounds, settings.email_codes_per_realm);
     for (variable, bound, default) in list_changed_bounds(bounds, codes) {
         warn!("{variable} is {bound} in every realm of this node, where the default is {default}");
@@ -338,6 +386,9 @@ fn say_changed_settings(settings: &Settings) {
         warn!(
             "{REGISTRATION_PARITY} is open: a client that registers itself is judged by its realm"
         );
+    }
+    for said in library_roots {
+        warn!("{said}");
     }
 }
 
@@ -462,4 +513,80 @@ fn listen_for_shutdown_signals() -> io::Result<impl Future<Output = ()>> {
         .await;
         info!(signal = received, "shutdown requested");
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use crypto::adapters::soft_server::SoftAuthority;
+
+    use super::{DatabaseLinks, resolve_database_links, resolve_database_trust};
+    use crate::config::database::tests::{CaFile, PATIENCE, answer_as_a_database};
+    use crate::config::database::{
+        DATABASE_CA_FILE, DATABASE_URL, RELAY_DATABASE_URL, RETENTION_DATABASE_URL, RelayPlan,
+        RetentionPlan,
+    };
+
+    #[tokio::test]
+    async fn the_links_of_a_node_trust_the_authorities_of_the_ca_file() {
+        let named = SoftAuthority::make("named");
+        let ca_file = CaFile::write(&named.write_pem(), 0o644);
+        let (port, told) = answer_as_a_database(&named, 3);
+        let link = format!("host=localhost hostaddr=127.0.0.1 port={port} user=saffui");
+        let read = |name: &str| match name {
+            DATABASE_CA_FILE => Some(ca_file.0.display().to_string()),
+            DATABASE_URL | RETENTION_DATABASE_URL | RELAY_DATABASE_URL => Some(link.clone()),
+            _ => None,
+        };
+
+        let DatabaseLinks {
+            database,
+            retention,
+            relay,
+            ..
+        } = resolve_database_links(Some("verify-full"), read, |_| None)
+            .unwrap_or_else(|error| panic!("{error}"));
+
+        let (RetentionPlan::Purge(retention), RelayPlan::Relay(relay)) = (retention, relay) else {
+            panic!("a link to purge under and one to relay under");
+        };
+        for (plan, what) in [
+            (database, "served"),
+            (*retention, "retention"),
+            (*relay, "relay"),
+        ] {
+            let _ = plan.connect_directly().await;
+            assert_eq!(told.recv_timeout(PATIENCE), Ok(true), "{what}");
+        }
+    }
+
+    #[test]
+    fn the_line_of_a_variable_of_the_library_tells_whether_the_database_link_trusts_it() {
+        let name = format!("saffui-serve-ca-{}.pem", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        fs::write(&path, SoftAuthority::make("named").write_pem()).expect("a file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("a mode");
+        let named = path.display().to_string();
+        let ca_file = |asked: &str| (asked == DATABASE_CA_FILE).then(|| named.clone());
+        let library =
+            |asked: &str| (asked == "SSL_CERT_FILE").then(|| OsString::from("/etc/roots.pem"));
+
+        let with_a_ca_file = resolve_database_trust(ca_file, library);
+        let without = resolve_database_trust(|_| None, library);
+        let _ = fs::remove_file(&path);
+
+        let calls =
+            "SSL_CERT_FILE is /etc/roots.pem: outgoing calls trust the authorities it names";
+        let (authorities, said) = with_a_ca_file.expect("a CA file");
+        assert!(authorities.is_some());
+        assert_eq!(said, [calls]);
+        let database = ", and so does a verified link to the database, which names no CA file";
+        assert_eq!(
+            without.expect("no CA file").1,
+            [format!("{calls}{database}")]
+        );
+    }
 }

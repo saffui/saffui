@@ -3,13 +3,14 @@
 //! is fatal: nothing falls back to another one.
 
 use std::fmt;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use saffui_core::secret::Secret;
 use zeroize::Zeroizing;
+
+use super::files::{CheckedFile, FileRefusal, SECRET, open_checked};
 
 /// Where the root key is: the key every realm's data key is wrapped under.
 /// It never reaches the database.
@@ -25,10 +26,8 @@ pub(crate) enum RootKeyError {
     UnknownScheme,
     #[error("{ROOT_KEY}: {0} is not set")]
     VariableNotSet(Place),
-    #[error("{ROOT_KEY}: {0} cannot be read")]
-    FileUnreadable(Place),
-    #[error("{ROOT_KEY}: {0} is readable by others than its owner")]
-    FileExposed(Place),
+    #[error("{ROOT_KEY}: {0}")]
+    File(FileRefusal),
     #[error("{ROOT_KEY}: the root key must be 32 bytes, written in base64")]
     NotARootKey,
 }
@@ -55,23 +54,6 @@ impl Place {
             told: reads_as_a_name.then(|| name.to_owned()),
         }
     }
-
-    /// A file that exists, told by its path.
-    fn found_file(path: &str) -> Self {
-        Self {
-            kind: "file",
-            told: Some(path.to_owned()),
-        }
-    }
-
-    /// A file that does not exist, never told: `file://$KEY` names none, and
-    /// a key in base64 may start with `/`.
-    fn missing_file() -> Self {
-        Self {
-            kind: "file",
-            told: None,
-        }
-    }
 }
 
 impl fmt::Display for Place {
@@ -90,10 +72,8 @@ pub(crate) enum ReferenceFailure {
     UnknownScheme,
     #[error("{0} is not set")]
     VariableNotSet(Place),
-    #[error("{0} cannot be read")]
-    FileUnreadable(Place),
-    #[error("{0} is readable by others than its owner")]
-    FileExposed(Place),
+    #[error(transparent)]
+    File(FileRefusal),
 }
 
 impl ReferenceFailure {
@@ -105,7 +85,7 @@ impl ReferenceFailure {
                 told: None,
                 ..place
             }),
-            Self::UnknownScheme | Self::FileUnreadable(_) | Self::FileExposed(_) => self,
+            Self::UnknownScheme | Self::File(_) => self,
         }
     }
 }
@@ -121,7 +101,9 @@ pub(crate) fn follow_reference(
             .map(Zeroizing::new)
             .ok_or_else(|| ReferenceFailure::VariableNotSet(Place::variable(name)))
     } else if let Some(path) = reference.strip_prefix("file://") {
-        read_private_file(path)
+        open_checked(Path::new(path), &SECRET)
+            .and_then(CheckedFile::read_text)
+            .map_err(ReferenceFailure::File)
     } else {
         Err(ReferenceFailure::UnknownScheme)
     }
@@ -135,27 +117,12 @@ pub(crate) fn resolve_root_key(
     let written = follow_reference(&reference, read_variable).map_err(|failure| match failure {
         ReferenceFailure::UnknownScheme => RootKeyError::UnknownScheme,
         ReferenceFailure::VariableNotSet(place) => RootKeyError::VariableNotSet(place),
-        ReferenceFailure::FileUnreadable(place) => RootKeyError::FileUnreadable(place),
-        ReferenceFailure::FileExposed(place) => RootKeyError::FileExposed(place),
+        ReferenceFailure::File(refusal) => RootKeyError::File(refusal),
     })?;
     match STANDARD.decode(written.trim()) {
         Ok(key) if key.len() == ROOT_KEY_BYTES => Ok(Secret::new(key)),
         _ => Err(RootKeyError::NotARootKey),
     }
-}
-
-fn read_private_file(path: &str) -> Result<Zeroizing<String>, ReferenceFailure> {
-    let mode = fs::metadata(path)
-        .map_err(|_| ReferenceFailure::FileUnreadable(Place::missing_file()))?
-        .permissions()
-        .mode();
-    // Group and others: a key anyone on the machine can read protects nothing.
-    if mode & 0o077 != 0 {
-        return Err(ReferenceFailure::FileExposed(Place::found_file(path)));
-    }
-    fs::read_to_string(path)
-        .map(Zeroizing::new)
-        .map_err(|_| ReferenceFailure::FileUnreadable(Place::found_file(path)))
 }
 
 #[cfg(test)]
@@ -164,6 +131,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
 
     use super::{Place, ROOT_KEY, RootKeyError, resolve_root_key};
+    use crate::config::files::{FileRefusal, Flaw};
 
     fn read_from(
         pairs: &'static [(&'static str, &'static str)],
@@ -202,7 +170,7 @@ mod tests {
         );
         assert_eq!(
             resolve_root_key(read_from(&[(ROOT_KEY, "file:///no/such/file")])).map(|_| ()),
-            Err(RootKeyError::FileUnreadable(Place::missing_file()))
+            Err(RootKeyError::File(FileRefusal::Unreadable("file")))
         );
         assert_eq!(
             resolve_root_key(read_from(&[(ROOT_KEY, "c2VjcmV0")])).map(|_| ()),
@@ -239,11 +207,11 @@ mod tests {
         let private = resolve_root_key(read).map(|key| key.expose().to_vec());
         let _ = fs::remove_file(&path);
 
+        let told = path.display().to_string();
+        let flaw = Flaw::Readable;
         assert_eq!(
             exposed,
-            Err(RootKeyError::FileExposed(Place::found_file(
-                &path.display().to_string()
-            )))
+            Err(RootKeyError::File(FileRefusal::Judged { told, flaw }))
         );
         assert_eq!(private, Ok(vec![5_u8; 32]));
     }

@@ -1,15 +1,18 @@
 //! Journeys through the real binary: `serve`, from its settings to its exit.
 
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use crypto::adapters::soft_server::SoftAuthority;
 use pgcore::migrate::{EMBEDDED, Migration};
 use pgcore::testkit::TestDatabase;
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE};
@@ -464,6 +467,39 @@ fn a_node_whose_plane_has_one_place_before_the_check_says_one_network_can_hold_i
         let told = node.wait_for_journal_line(&["WARN", ONE_PLACE], Duration::ZERO);
         assert_eq!(told.is_some(), one_place, "a pool of {connections}");
     }
+}
+
+#[test]
+fn a_node_says_once_which_links_trust_the_authorities_the_library_is_told_of() {
+    let database = database::create_database(EMBEDDED);
+    let written = |name: &str| {
+        let name = format!("saffui-roots-{name}-{}", std::process::id());
+        std::env::temp_dir().join(name)
+    };
+    let (file, folder) = (written("file.pem"), written("folder"));
+    fs::write(&file, SoftAuthority::make("roots").write_pem()).expect("authorities");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("a mode");
+    fs::create_dir(&folder).expect("a folder");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).expect("a mode");
+    let mut command = support::saffui_command();
+    command
+        .env("SSL_CERT_FILE", &file)
+        .env("SSL_CERT_DIR", &folder);
+
+    let node = Node::start(command, &database);
+    node.ask_to_stop();
+    let stopped = node.wait_for_journal_line(&["shutdown complete"], PATIENCE);
+
+    let links = "outgoing calls trust the authorities it names, \
+                 and so does a verified link to the database, which names no CA file";
+    let said = [("SSL_CERT_FILE", &file), ("SSL_CERT_DIR", &folder)].map(|(variable, path)| {
+        let said = format!("{variable} is {}: {links}", path.display());
+        node.count_journal_lines(&["WARN", &said])
+    });
+    drop(node);
+    let _ = (fs::remove_file(&file), fs::remove_dir(&folder));
+    assert!(stopped.is_some(), "the node stopped");
+    assert_eq!(said, [1, 1], "each said once");
 }
 
 #[test]

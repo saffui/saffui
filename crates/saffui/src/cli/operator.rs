@@ -21,6 +21,7 @@ use crate::cli::serve::read_variable;
 use crate::config::crypto::{ROOT_KEY, RootKeyError, resolve_root_key};
 use crate::config::database::{
     DATABASE_TLS, DATABASE_URL, DatabaseSettingsError, resolve_connection,
+    resolve_database_authorities,
 };
 use crate::config::hashing::PASSWORD_HASHERS;
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
@@ -166,8 +167,9 @@ fn wire_deployment(
     sealing: Sealing<'_>,
 ) -> Result<Wired, OperatorError> {
     let public_origin = resolve_public_origin(options.public_origin.as_deref(), read_variable)?;
-    let database =
-        resolve_connection(DATABASE_URL, options.database_tls.as_deref(), read_variable)?;
+    let authorities = resolve_database_authorities(read_variable)?;
+    let tls = options.database_tls.as_deref();
+    let database = resolve_connection(DATABASE_URL, tls, authorities.as_ref(), read_variable)?;
     telemetry::start_journal();
     let one_connection = PoolSettings {
         max_size: 1,

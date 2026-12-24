@@ -12,6 +12,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use pgcore::APP_ROLE;
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
+use saffui_core::authz::relations::schema::SCHEMA_MAX_BYTES;
 use serde_json::json;
 
 use crate::support::{self, database, http, node, read_json};
@@ -225,6 +226,62 @@ fn an_operator_reads_a_list_in_the_order_it_asks_and_one_that_grows_page_after_p
     );
     assert_eq!(refused.status, 400, "{}", refused.body);
     assert_eq!(read_json(&refused.body)["code"], "platform.request_invalid");
+}
+
+/// A schema of as many types as its source holds, each named as short as a
+/// type may be, is judged against the policies of the realm: refused while a
+/// policy guards the last of them, written once none does.
+#[test]
+fn a_schema_of_every_type_its_bound_allows_is_judged_against_the_policies() {
+    let database = database::create_database(EMBEDDED);
+    let secret = bootstrap_with_administrator(&database);
+    let node = node::Node::start(support::saffui_command(), &database);
+    let token = get_token(&node, "operator", &secret);
+    let tails: Vec<char> = ('a'..='z').chain('0'..='9').chain(['_']).collect();
+    let mut level: Vec<String> = ('a'..='z').map(String::from).collect();
+    let mut names = level.clone();
+    for _ in 0..2 {
+        level = level
+            .iter()
+            .flat_map(|name| tails.iter().map(move |tail| format!("{name}{tail}")))
+            .collect();
+        names.extend(level.iter().cloned());
+    }
+    let (mut source, mut last) = (String::new(), String::new());
+    for name in names {
+        let definition = format!("definition {name}{{}}");
+        if source.len() + definition.len() > SCHEMA_MAX_BYTES {
+            break;
+        }
+        source.push_str(&definition);
+        last = name;
+    }
+
+    let (roles, role) = ("/admin/v1/realms/acme/roles", json!({ "name": "approver" }));
+    let role = call(&node, "POST", roles, Some(&token), &role.to_string());
+    assert_eq!(role.status, 201, "{}", role.body);
+    let guard = json!({
+        "name": "guard",
+        "resource_type": last,
+        "action": "approve",
+        "effect": "deny",
+        "conditions": [{ "role": read_json(&role.body)["id"] }],
+    });
+    let policies = "/admin/v1/realms/acme/clients/operator/policies";
+    let policy = call(&node, "POST", policies, Some(&token), &guard.to_string());
+    assert_eq!(policy.status, 201, "{}", policy.body);
+    let path = "/admin/v1/realms/acme/relations/schema";
+    let schema = json!({ "source": source }).to_string();
+    let refused = call(&node, "PUT", path, Some(&token), &schema);
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let code = read_json(&refused.body)["code"].clone();
+    assert_eq!(code, "authz.resource_type_taken");
+    let policy = read_json(&policy.body)["id"].as_str().map(str::to_owned);
+    let policy = format!("{policies}/{}", policy.expect("an identifier"));
+    let removed = call(&node, "DELETE", &policy, Some(&token), "");
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    let written = call(&node, "PUT", path, Some(&token), &schema);
+    assert_eq!(written.status, 200, "{}", written.body);
 }
 
 #[test]

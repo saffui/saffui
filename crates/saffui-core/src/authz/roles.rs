@@ -158,6 +158,10 @@ pub async fn list_roles(
 /// storage failure.
 pub async fn delete_role(app: &App, caller: &AdminCaller, role: Uuid) -> Result<(), Failure> {
     let mut work = app.storage.begin(caller.scope).await?;
+    // A role the realm does not have waits for no writer of definitions.
+    if work.read_role(role).await?.is_none() {
+        return Err(Failure::new(ErrorCode::RoleNotFound));
+    }
     // A policy that names it would stop applying in silence, a refusal too:
     // looked for under the lock a policy is written under.
     work.lock_definitions().await?;
@@ -247,6 +251,9 @@ pub async fn list_groups(
 /// storage failure.
 pub async fn delete_group(app: &App, caller: &AdminCaller, group: Uuid) -> Result<(), Failure> {
     let mut work = app.storage.begin(caller.scope).await?;
+    if work.read_group(group).await?.is_none() {
+        return Err(Failure::new(ErrorCode::GroupNotFound));
+    }
     work.lock_definitions().await?;
     if work.is_named_by_policy("group", group).await? {
         return Err(Failure::new(ErrorCode::NamedByPolicy));

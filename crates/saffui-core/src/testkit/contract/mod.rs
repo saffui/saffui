@@ -4815,6 +4815,15 @@ pub async fn check_policies_contract(app: &App) {
         Ok(false)
     );
     assert_eq!(
+        work.has_policy_for_types(&types(&["invoic"])).await,
+        Ok(false)
+    );
+    assert_eq!(work.has_policy_for_types(&[]).await, Ok(false));
+    let mut many: Vec<String> = (0..300).map(|kind| format!("kind{kind}")).collect();
+    assert_eq!(work.has_policy_for_types(&many).await, Ok(false));
+    many.push("invoice".to_owned());
+    assert_eq!(work.has_policy_for_types(&many).await, Ok(true));
+    assert_eq!(
         work.is_named_by_policy("role", Uuid::from_u128(1)).await,
         Ok(true)
     );

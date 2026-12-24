@@ -138,3 +138,24 @@ realm of 100 000 events once they are in memory. It took 3.8 s at most for
 10 000 000 events in all with 2 000 webhooks to carry over, after a restart of
 PostgreSQL that left the cache of the system as it was; read from a disk, it
 takes longer.
+
+## A migration that keeps writes of policies waiting
+
+0106 builds one index on authorization policies, read when a schema of
+relations is written. It runs in a transaction. Reads go on. Writes of policies
+wait for it to commit. Each lock a write of a policy waits for is waited for
+five seconds at most, then the write is refused with 503 and can be tried
+again. While a creation of a policy waits, writes of relations in its realm
+wait a second at most for each lock, and writes of its schema of relations and
+removals of its roles and groups five seconds at most, then all are refused the
+same way. The purge of clients whose registration ended waits for the commit
+too, ten seconds at most. The migration waits five seconds at most for its
+lock, then builds the index: on a test machine, about 50 to 150 ms for each
+100,000 policies, more when the table is not in memory. A binary before it is
+not ready on this schema.
+
+To know how many policies a database keeps without reading them, ask PostgreSQL
+for its estimate:
+`SELECT reltuples FROM pg_class WHERE oid = 'public.authz_policies'::regclass`.
+If it answers -1, the table has not been analyzed yet: run
+`ANALYZE public.authz_policies` first.

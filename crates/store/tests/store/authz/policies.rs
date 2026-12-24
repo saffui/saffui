@@ -27,8 +27,9 @@ use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::fixtures::{create_administrator, create_realm};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
-use crate::support::locks::{ON_A_ROW, race_two_writers, wait_for_waiter};
+use crate::support::locks::{ON_A_ROW, count_waiters, race_two_writers, wait_for_waiter};
 use crate::support::{self, connect};
 
 const READERS: &str = "definition user {}\ndefinition document {\n  relation reader: user\n}";
@@ -679,6 +680,83 @@ async fn only_a_relation_to_keep_waits_behind_a_holder_of_the_row() {
         "gave way after {waited:?}"
     );
     holder.commit().await.expect("a commit");
+}
+
+/// Runs a removal in a task of its own, on its own handles of the
+/// application and the caller, and says what it answered.
+fn spawn_removal<F>(
+    app: &App,
+    caller: &AdminCaller,
+    remove: impl FnOnce(App, AdminCaller) -> F,
+) -> JoinHandle<Result<(), ErrorCode>>
+where
+    F: Future<Output = Result<(), Failure>> + Send + 'static,
+{
+    let removal = remove(app.clone(), caller.clone());
+    tokio::spawn(async move { removal.await.map_err(|failure| failure.code) })
+}
+
+/// Behind a holder of the row, the removal of a role or a group the realm
+/// does not have is answered while it still holds the row. Two removals of
+/// one role, and two of one group, wait for it, and the second of each to
+/// take the row finds it gone.
+#[tokio::test]
+async fn a_removal_waits_for_the_definitions_only_for_what_the_realm_has_and_removes_it_once() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let observer = connect(&database, APP_ROLE).await;
+    let scope = create_realm(&app, "acme").await;
+    let caller = name_operator(&app, scope).await;
+    let wanted = NewRole {
+        name: "approver",
+        client_id: None,
+        description: None,
+    };
+    let approver = create_role(&app, &caller, wanted).await.expect("a role").id;
+    let wanted = NewGroup {
+        name: "auditors",
+        description: None,
+    };
+    let auditors = create_group(&app, &caller, wanted).await.expect("a group");
+    let mut holder = app.storage.begin(scope).await.expect("a unit of work");
+    holder.lock_definitions().await.expect("the lock");
+
+    let unknown = Uuid::from_u128(7);
+    let role = delete_role(&app, &caller, unknown).await;
+    assert_eq!(role, Err(Failure::new(ErrorCode::RoleNotFound)));
+    let group = delete_group(&app, &caller, unknown).await;
+    assert_eq!(group, Err(Failure::new(ErrorCode::GroupNotFound)));
+
+    let role = move |app: App, caller: AdminCaller| async move {
+        delete_role(&app, &caller, approver).await
+    };
+    let group = move |app: App, caller: AdminCaller| async move {
+        delete_group(&app, &caller, auditors.id).await
+    };
+    let removals = [
+        spawn_removal(&app, &caller, role),
+        spawn_removal(&app, &caller, role),
+        spawn_removal(&app, &caller, group),
+        spawn_removal(&app, &caller, group),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while count_waiters(&observer, ON_A_ROW).await < 4 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(count_waiters(&observer, ON_A_ROW).await, 4, "all four wait");
+    holder.commit().await.expect("a commit");
+    let mut answers = Vec::new();
+    for removal in removals {
+        answers.push(removal.await.expect("a removal"));
+    }
+    let (roles, groups) = answers.split_at(2);
+    assert!(
+        roles.contains(&Ok(())) && roles.contains(&Err(ErrorCode::RoleNotFound)),
+        "{answers:?}"
+    );
+    assert!(
+        groups.contains(&Ok(())) && groups.contains(&Err(ErrorCode::GroupNotFound)),
+        "{answers:?}"
+    );
 }
 
 /// Behind a writer of definitions, a writer of relations gives up within

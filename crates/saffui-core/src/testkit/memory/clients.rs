@@ -416,6 +416,10 @@ impl ClientStore for MemoryUnitOfWork {
             .collect())
     }
 
+    async fn count_clients_at_most(&mut self, limit: u32) -> Result<u64, StorageError> {
+        Ok(self.count_clients().await?.min(u64::from(limit)))
+    }
+
     async fn count_clients(&mut self) -> Result<u64, StorageError> {
         let held = self
             .working
@@ -724,5 +728,16 @@ impl RegistrationStore for MemoryUnitOfWork {
             registered: u64::try_from(of_realm.len()).map_err(|_| StorageError::Failed)?,
             since: u64::try_from(recent).map_err(|_| StorageError::Failed)?,
         })
+    }
+
+    async fn count_clients_for_registration(
+        &mut self,
+        since: OffsetDateTime,
+        client_limit: u32,
+    ) -> Result<(RegistrationCounts, u64), StorageError> {
+        Ok((
+            self.count_registrations(since).await?,
+            self.count_clients_at_most(client_limit).await?,
+        ))
     }
 }

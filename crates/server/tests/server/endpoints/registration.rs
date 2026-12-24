@@ -72,6 +72,8 @@ async fn an_open_realm_registers_a_client_and_manages_it_with_a_token_that_serve
         opened.body,
         json!({
             "registration": "open",
+            "max_persons": null,
+            "max_clients": null,
             "registrable_scopes": ["openid", "profile", "email"],
             "max_registered_clients": 100,
             "max_redirect_uris": 5,
@@ -554,4 +556,169 @@ async fn an_administrator_ends_the_registration_of_a_client_that_registered_itse
         StatusCode::UNAUTHORIZED,
         "its token ended with it"
     );
+}
+
+#[actix_web::test]
+async fn writing_quotas_and_registration_preserves_each_sections_values() {
+    let (product, operator) = start(&[
+        Capability::RealmRead,
+        Capability::RealmWrite,
+        Capability::UserRead,
+    ])
+    .await;
+    let quotas = "/admin/v1/realms/acme/settings/quotas";
+    let registration = "/admin/v1/realms/acme/settings/registration";
+    let changed = send(
+        &product,
+        Method::PUT,
+        quotas,
+        Some(&operator),
+        Some(&json!({ "max_persons": 3, "max_clients": 1 })),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    let changed = send(
+        &product,
+        Method::PUT,
+        registration,
+        Some(&operator),
+        Some(&json!({ "registration": "open" })),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.body["max_persons"], 3);
+    assert_eq!(changed.body["max_clients"], 1);
+    let request = json!({ "redirect_uris": ["https://app.example.org/cb"] });
+    let refused = send(&product, Method::POST, REGISTER, None, Some(&request)).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.body["error"], "access_denied");
+
+    let invalid = send(
+        &product,
+        Method::PUT,
+        quotas,
+        Some(&operator),
+        Some(&json!({ "max_clients": 10001 })),
+    )
+    .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.body["code"], "realm.settings_invalid");
+    let changed = send(
+        &product,
+        Method::PUT,
+        quotas,
+        Some(&operator),
+        Some(&json!({ "max_clients": null })),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert!(changed.body["max_persons"].is_null());
+    assert!(changed.body["max_clients"].is_null());
+    assert_eq!(changed.body["registration"], "open");
+    assert_eq!(
+        send(&product, Method::POST, REGISTER, None, Some(&request))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+}
+
+#[actix_web::test]
+async fn a_realm_reader_does_not_change_its_quotas() {
+    let (product, reader) = start(&[Capability::RealmRead]).await;
+    let refused = send(
+        &product,
+        Method::PUT,
+        "/admin/v1/realms/acme/settings/quotas",
+        Some(&reader),
+        Some(&json!({ "max_persons": 1 })),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.body["code"], "auth.capability_missing");
+}
+
+#[actix_web::test]
+async fn a_bad_saved_quota_refuses_a_settings_write_but_an_unknown_member_survives() {
+    use saffui_core::testkit::fixtures::{create_administrator, create_realm};
+    use saffui_core::testkit::memory::MemoryStorage;
+
+    let (product, storage) = MemoryStorage::wire();
+    let scope = create_realm(&product, "acme").await;
+    let capabilities = [
+        Capability::RealmRead,
+        Capability::RealmWrite,
+        Capability::UserRead,
+    ];
+    let operator = create_administrator(&product, "acme", scope, "operator", &capabilities).await;
+    let count_changes = || {
+        let chain = storage.read_audit_envelopes(scope.realm());
+        let changes = chain
+            .iter()
+            .filter(|event| event["kind"] == "realm.settings_changed");
+        changes.count()
+    };
+    let quotas = "/admin/v1/realms/acme/settings/quotas";
+    let register = "/admin/v1/realms/acme/settings/registration";
+    for max_clients in [json!("invalid"), json!(7)] {
+        let original = json!({ "max_clients": max_clients, "future": {"version": 1} });
+        let mut work = product.storage.begin(scope).await.expect("settings");
+        work.write_realm_settings(&original)
+            .await
+            .expect("a stored document");
+        work.commit().await.expect("committed");
+        let changed = send(
+            &product,
+            Method::PUT,
+            register,
+            Some(&operator),
+            Some(&json!({ "registration": "open" })),
+        )
+        .await;
+        let mut work = product.storage.begin(scope).await.expect("settings");
+        let stored = work
+            .read_realm_settings()
+            .await
+            .expect("a read")
+            .expect("stored");
+        drop(work);
+        if max_clients.is_string() {
+            assert_eq!(changed.status, StatusCode::CONFLICT);
+            assert_eq!(changed.body["code"], "realm.settings_unreadable");
+            let capped = json!({ "max_clients": 8 });
+            for (method, path, body) in [
+                (Method::GET, SETTINGS, None),
+                (Method::PUT, quotas, Some(&capped)),
+            ] {
+                let refused = send(&product, method, path, Some(&operator), body).await;
+                assert_eq!(refused.status, StatusCode::CONFLICT, "{path}");
+                assert_eq!(refused.body["code"], "realm.settings_unreadable", "{path}");
+            }
+            let mut work = product.storage.begin(scope).await.expect("settings");
+            let kept = work.read_realm_settings().await.expect("a read");
+            assert_eq!((stored, kept), (original.clone(), Some(original)));
+            assert_eq!(count_changes(), 0, "a refused write is not recorded");
+        } else {
+            assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+            assert_eq!(stored["future"], original["future"]);
+            assert_eq!(stored["max_clients"], 7);
+            let changed = send(
+                &product,
+                Method::PUT,
+                quotas,
+                Some(&operator),
+                Some(&json!({ "max_clients": 8 })),
+            )
+            .await;
+            assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+            let mut work = product.storage.begin(scope).await.expect("settings");
+            let stored = work
+                .read_realm_settings()
+                .await
+                .expect("a read")
+                .expect("stored");
+            assert_eq!(stored["future"], original["future"]);
+            assert_eq!(stored["registration"], "open");
+        }
+    }
 }

@@ -417,6 +417,21 @@ impl ClientStore for PgUnitOfWork {
             .collect()
     }
 
+    async fn count_clients_at_most(&mut self, limit: u32) -> Result<u64, StorageError> {
+        const COUNT_BOUNDED: &str = "
+            SELECT count(*) FROM (
+                SELECT 1 FROM clients WHERE tenant_id = $1 AND realm_id = $2 LIMIT $3
+            ) AS held";
+        let (tenant, realm) = self.scope_keys();
+        let counted: i64 = self
+            .read_raw(COUNT_BOUNDED, &[&tenant, &realm, &i64::from(limit)])
+            .await?
+            .first()
+            .ok_or(StorageError::Failed)?
+            .get(0);
+        u64::try_from(counted).map_err(|_| StorageError::Failed)
+    }
+
     async fn count_clients(&mut self) -> Result<u64, StorageError> {
         let total = ListQuery::count(clients::TABLE);
         let counted: i64 = self

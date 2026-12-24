@@ -33,6 +33,11 @@ pub trait RealmStore {
         &mut self,
     ) -> Result<Option<serde_json::Value>, StorageError>;
 
+    /// Ensures a settings document exists for this scope, locks it exclusively
+    /// until commit, and returns it without interpreting its members.
+    /// Contention may return a retryable storage error.
+    async fn lock_realm_settings(&mut self) -> Result<serde_json::Value, StorageError>;
+
     /// Replaces the settings document of the realm, or writes the first.
     async fn write_realm_settings(
         &mut self,

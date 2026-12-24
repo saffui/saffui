@@ -36,6 +36,7 @@ use crate::ports::transport::ServerName;
 use crate::secret::Secret;
 use crate::settings::{PairwiseSubjects, RegistrationParity};
 use crate::tenancy::settings::RegisteredClientsPkce;
+use crate::tenancy::settings::{admit_client, read_stored_settings};
 use crate::tenancy::{RealmId, RealmScope, TenantId};
 
 /// Who asks for a client to be checked, and so on whose share its keys are.
@@ -828,19 +829,22 @@ async fn check_id_token_algorithm(
 /// Returns [`ErrorCode::KeyAlgorithmUnavailable`] for an algorithm of
 /// identity tokens the realm cannot sign in,
 /// [`ErrorCode::ClientIdentifierTaken`] when the realm has that client
-/// already, or the storage failure.
+/// already, [`ErrorCode::RealmQuotaReached`] or
+/// [`ErrorCode::RealmSettingsUnreadable`], or the storage failure.
 pub async fn register_client(
     app: &App,
     work: &mut dyn UnitOfWork,
     checked: CheckedClient<'_>,
 ) -> Result<(Client, Option<Secret>), Failure> {
+    let settings = read_stored_settings(work.scope(), Some(&work.lock_realm_settings().await?))?;
+    admit_client(work, &settings).await?;
     let (client, secret, created) = insert_checked_client(app, work, checked).await?;
     record_event(app, work, EventKind::ClientCreated, created).await?;
     Ok((client, secret))
 }
 
-/// As [`register_client`], and records no event: returns what the event of
-/// the creation says, for the caller to say it in its own.
+/// Inserts a client after the caller has admitted it under the realm lock.
+/// Returns what the caller can record in its own creation event.
 pub(crate) async fn insert_checked_client(
     app: &App,
     work: &mut dyn UnitOfWork,

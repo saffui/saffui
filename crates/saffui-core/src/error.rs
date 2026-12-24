@@ -59,6 +59,8 @@ pub enum ErrorCode {
     WebhookLimitReached = 136,
     WebhookNotFound = 137,
     WebhookReplayInvalid = 138,
+    RealmQuotaReached = 139,
+    RealmSettingsUnreadable = 140,
     UsernameInvalid = 200,
     UsernameTaken = 201,
     EmailInvalid = 202,
@@ -160,7 +162,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 122] = [
+    pub const ALL: [Self; 124] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -283,6 +285,8 @@ impl ErrorCode {
         Self::ClientDocumentsBusy,
         Self::AdminRequestsTooFrequent,
         Self::AdminBusy,
+        Self::RealmQuotaReached,
+        Self::RealmSettingsUnreadable,
     ];
 
     #[must_use]
@@ -308,6 +312,7 @@ impl ErrorCode {
             Self::AdminRequestsTooFrequent => ErrorKind::TooFrequent,
             Self::Conflict
             | Self::RealmNameTaken
+            | Self::RealmSettingsUnreadable
             | Self::ClientIdentifierTaken
             | Self::UsernameTaken
             | Self::EmailTaken
@@ -369,6 +374,7 @@ impl ErrorCode {
             | Self::SecondFactorProofRequired
             | Self::RegistrationClosed
             | Self::RegistrationQuotaReached
+            | Self::RealmQuotaReached
             | Self::RegistrationBudgetSpent
             | Self::RegistrationChangesSpent
             | Self::SecurityKeysNotServed => ErrorKind::Forbidden,
@@ -445,6 +451,8 @@ impl ErrorCode {
             Self::SigningKeyLimitReached => "realm.signing_key_limit_reached",
             Self::KeyMakingBusy => "realm.key_making_busy",
             Self::RealmSettingsInvalid => "realm.settings_invalid",
+            Self::RealmQuotaReached => "realm.quota_reached",
+            Self::RealmSettingsUnreadable => "realm.settings_unreadable",
             Self::WebhookInvalid => "realm.webhook_invalid",
             Self::WebhookAddressRefused => "realm.webhook_address_refused",
             Self::WebhookLimitReached => "realm.webhook_limit_reached",
@@ -705,6 +713,8 @@ impl ErrorCode {
                 "This way of proving the client, or the algorithm it signs in, does not fit it."
             }
             Self::ClientHasNoSecret => "This client keeps no secret to replace.",
+            Self::RealmQuotaReached => "This realm has reached its quota for this kind of record.",
+            Self::RealmSettingsUnreadable => "The stored settings of this realm cannot be read.",
             Self::RealmSettingsInvalid => {
                 "Registration is closed, open, or by initial access token. A registered client may be allowed at most 32 scopes, never admin; a realm holds 1 to 10000 of them, each with 1 to 10 addresses of each kind, and takes 1 to 10000 a day."
             }
@@ -1012,6 +1022,8 @@ mod tests {
         ClientDocumentsBusy => 119,
         AdminRequestsTooFrequent => 120,
         AdminBusy => 121,
+        RealmQuotaReached => 122,
+        RealmSettingsUnreadable => 123,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

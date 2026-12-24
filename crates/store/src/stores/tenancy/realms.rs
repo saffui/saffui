@@ -3,7 +3,7 @@ use saffui_core::ports::storage::StorageError;
 use saffui_core::tenancy::store::RealmStore;
 use saffui_core::tenancy::{Realm, RealmId, RealmName, Tenant, TenantId};
 
-use crate::query::bind::col;
+use crate::query::bind::{Value, col};
 use crate::query::ident::Column;
 use crate::query::insert::Insert;
 use crate::query::select::Select;
@@ -27,6 +27,26 @@ const READ_SETTINGS_FOR_SHARE: &str = "
     SELECT settings FROM realm_settings
     WHERE tenant_id = $1 AND realm_id = $2
     FOR SHARE";
+
+// PostgreSQL reports this setting in milliseconds in pg_settings.
+const SHORTEN_SETTINGS_LOCK_TIMEOUT: &str = "
+    SELECT setting, pg_catalog.set_config(
+        'lock_timeout', CASE WHEN setting::integer BETWEEN 1 AND 1000 THEN setting ELSE '1000' END, true
+    ) FROM pg_catalog.pg_settings WHERE name = 'lock_timeout'";
+
+/// Constant SQL: takes the row as `READ_SETTINGS_FOR_UPDATE` does, then gives
+/// the unit of work back the bound `$3`. The outer select runs once the row
+/// is held, and not at all when the realm has no settings.
+const TAKE_SETTINGS_RESTORING_TIMEOUT: &str = "
+    SELECT held.settings, pg_catalog.set_config('lock_timeout', $3, true) FROM (
+        SELECT settings FROM realm_settings
+        WHERE tenant_id = $1 AND realm_id = $2
+        FOR NO KEY UPDATE
+    ) AS held";
+
+const ENSURE_REALM_SETTINGS: &str = "
+    INSERT INTO realm_settings (tenant_id, realm_id, settings) VALUES ($1, $2, '{}'::jsonb)
+    ON CONFLICT (tenant_id, realm_id) DO NOTHING";
 
 /// Constant SQL: one statement writes the first settings of a realm, or
 /// replaces those it has.
@@ -115,6 +135,32 @@ impl RealmStore for PgUnitOfWork {
             .map(|row| row.get(0)))
     }
 
+    async fn lock_realm_settings(&mut self) -> Result<serde_json::Value, StorageError> {
+        let previous: String = self
+            .read_raw(SHORTEN_SETTINGS_LOCK_TIMEOUT, &[])
+            .await?
+            .first()
+            .ok_or(StorageError::Failed)?
+            .get(0);
+        let (tenant, realm) = self.scope_keys();
+        let taken: [Value<'_>; 3] = [&tenant, &realm, &previous];
+        if let Some(held) = self
+            .read_raw(TAKE_SETTINGS_RESTORING_TIMEOUT, &taken)
+            .await?
+            .first()
+        {
+            return Ok(held.get(0));
+        }
+        self.execute_raw(ENSURE_REALM_SETTINGS, &[&tenant, &realm])
+            .await?;
+        // A competing first insert may have committed during the last statement.
+        self.read_raw(TAKE_SETTINGS_RESTORING_TIMEOUT, &taken)
+            .await?
+            .first()
+            .map(|held| held.get(0))
+            .ok_or(StorageError::Failed)
+    }
+
     async fn write_realm_settings(
         &mut self,
         settings: &serde_json::Value,
@@ -128,7 +174,9 @@ impl RealmStore for PgUnitOfWork {
 
 #[cfg(test)]
 mod tests {
-    use super::{READ_SETTINGS_FOR_SHARE, READ_SETTINGS_FOR_UPDATE};
+    use super::{
+        READ_SETTINGS_FOR_SHARE, READ_SETTINGS_FOR_UPDATE, TAKE_SETTINGS_RESTORING_TIMEOUT,
+    };
 
     #[test]
     fn the_settings_are_read_and_taken_by_one_statement_inside_the_scope() {
@@ -146,5 +194,12 @@ mod tests {
                 )
             );
         }
+        let taking = TAKE_SETTINGS_RESTORING_TIMEOUT
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let reading = READ_SETTINGS_FOR_UPDATE
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert!(taking.join(" ").contains(&reading.join(" ")), "{taking:?}");
     }
 }

@@ -13,9 +13,9 @@ use api::{
     CreatedInitialToken, CreatedWebhook, GrantTerms, GrantView, GroupSortKey, GroupView,
     HeldRoleView, InitialTokenSortKey, InitialTokenView, Items, KeyView, ListParameters,
     MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey,
-    NewMapper, NewPolicy, NewRealmSettings, NewRelationSchema, NewRole, NewUser, NewWebhook, Page,
-    PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView,
-    RotatedSecret, SortKey, UserSortKey, UserView, WebhookReplay, WebhookView,
+    NewMapper, NewPolicy, NewRealmQuotas, NewRealmSettings, NewRelationSchema, NewRole, NewUser,
+    NewWebhook, Page, PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey,
+    RoleView, RotatedSecret, SortKey, UserSortKey, UserView, WebhookReplay, WebhookView,
     WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
@@ -469,7 +469,7 @@ fn delete_policy() {}
     get,
     path = "/admin/v1/realms/{realm}/settings",
     security(("admin_token" = ["realm:read"])),
-    responses((status = 200, description = "How the realm lets clients register themselves.", body = RealmSettingsView))
+    responses((status = 200, description = "The settings of the realm.", body = RealmSettingsView), Conflict)
 )]
 fn read_settings() {}
 
@@ -478,9 +478,18 @@ fn read_settings() {}
     path = "/admin/v1/realms/{realm}/settings/registration",
     request_body = NewRealmSettings,
     security(("admin_token" = ["realm:write"])),
-    responses((status = 200, description = "The settings as they now are: a bound left out took its default.", body = RealmSettingsView))
+    responses((status = 200, description = "The settings as they now are: a bound left out took its default.", body = RealmSettingsView), Conflict)
 )]
 fn write_registration_settings() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/settings/quotas",
+    request_body = NewRealmQuotas,
+    security(("admin_token" = ["realm:write"])),
+    responses((status = 200, description = "The settings of the realm with its new quotas.", body = RealmSettingsView), Conflict)
+)]
+fn write_quotas() {}
 
 #[utoipa::path(
     get,

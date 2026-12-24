@@ -2,13 +2,14 @@
 //! node then answers for it.
 
 use std::process::Output;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE};
 
 use crate::support::{self, database, http, jwk, node};
+use crate::webhooks::{bootstrap_realm, get_token_of};
 
 /// The role the migrations run as, which owns every table.
 const OWNER: &str = "saffui_owner";
@@ -477,4 +478,170 @@ fn a_node_reads_the_realm_directory_of_the_product_whatever_schema_bears_its_nam
         "the directory found no realm: {}",
         answer.body
     );
+}
+
+/// A full realm refuses one more person. Settings the node cannot use refuse
+/// it too, and the journal names the realm and the part of the settings,
+/// never what the document holds, for an administrator and not for anyone.
+#[test]
+fn a_full_realm_refuses_a_person_and_settings_it_cannot_use_are_named_in_the_journal_only() {
+    let database = database::create_database(EMBEDDED);
+    let (node, operator) =
+        crate::login::prepare_realm_with_operator(&database, support::saffui_command());
+    let bearer = crate::login::ask_operator_token(&node, &operator);
+    let head = [
+        ("Content-Type", "application/json"),
+        ("Authorization", bearer.as_str()),
+    ];
+    let send = |method, path, body: &str| {
+        http::send_request(node.data, method, path, &head, body).expect("an answer")
+    };
+    let quotas = send(
+        "PUT",
+        "/admin/v1/realms/acme/settings/quotas",
+        r#"{"max_persons":1}"#,
+    );
+    assert_eq!(quotas.status, 200, "{}", quotas.body);
+    let person = r#"{"username":"bob"}"#;
+    let refused = send("POST", "/admin/v1/realms/acme/users", person);
+    assert_eq!(refused.status, 403, "ada fills the realm: {}", refused.body);
+    assert_eq!(
+        support::read_json(&refused.body)["code"],
+        "realm.quota_reached"
+    );
+
+    run_as(
+        &database,
+        "postgres",
+        r#"UPDATE realm_settings SET settings = '{"max_persons": "only-the-owner-knows"}'"#,
+    );
+    let refused = send("POST", "/admin/v1/realms/acme/users", person);
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        support::read_json(&refused.body)["code"],
+        "realm.settings_unreadable"
+    );
+    let scope = read_as(
+        &database,
+        "postgres",
+        "SELECT 'tenant=' || tenant_id || ' realm=' || realm_id FROM realm_settings",
+    );
+    let line = node
+        .wait_for_journal_line(
+            &[
+                &scope[0],
+                "category=quotas",
+                "code=realm.settings_unreadable",
+            ],
+            Duration::from_secs(5),
+        )
+        .expect("the journal names the realm and the part of its settings");
+    assert!(!line.contains("only-the-owner-knows"), "{line}");
+
+    let named = ["code=realm.settings_unreadable"];
+    let before = node.count_journal_lines(&named);
+    let anyone = [("Content-Type", "application/json")];
+    for _ in 0..20 {
+        let refused = http::send_request(
+            node.data,
+            "POST",
+            "/realms/acme/oauth2/register",
+            &anyone,
+            "{}",
+        )
+        .expect("an answer");
+        assert_eq!(refused.status, 403, "as a closed realm: {}", refused.body);
+    }
+    let refused = send("POST", "/admin/v1/realms/acme/users", person);
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while node.count_journal_lines(&named) == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        node.count_journal_lines(&named),
+        before + 1,
+        "the administrator is named, the twenty requests anyone can send are not"
+    );
+}
+
+/// Fifty calls at once of one tenant, while the settings of its realm are
+/// held, take the places of a tenant and no more: each is served, refused
+/// at once or paced within two seconds, and another tenant is served.
+#[test]
+fn a_flood_of_one_tenant_takes_its_places_only_and_another_tenant_is_served() {
+    const FILL: &str = "INSERT INTO clients SELECT (jsonb_populate_record(c, jsonb_build_object(
+        'client_row_id', gen_random_uuid(), 'client_id', 'copy-' || n))).* FROM clients c,
+        generate_series(2, 10000) n, realms r WHERE r.name = 'acme' AND c.realm_id = r.realm_id;
+        UPDATE realm_settings s SET settings = '{\"max_clients\": 10000}' FROM realms r
+        WHERE r.name = 'acme' AND s.realm_id = r.realm_id";
+    const HOLD: &str = "BEGIN; SELECT 1 FROM realm_settings JOIN realms USING (tenant_id, realm_id)
+        WHERE name = 'acme' FOR UPDATE OF realm_settings; SELECT pg_sleep(0.8); COMMIT";
+    const HELD: &str = "SELECT count(*)::text FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+    const WAITING: &str = "SELECT count(*)::text FROM pg_stat_activity WHERE wait_event_type =
+        'Lock' AND usename = 'saffui_app' AND datname = current_database()";
+    let database = database::create_database(EMBEDDED);
+    let secrets = ["acme", "globex"].map(|name| (name, bootstrap_realm(&database, name).secret));
+    run_as(&database, "postgres", FILL);
+    let read_count = |sql| read_as(&database, "postgres", sql)[0].parse::<u32>().ok();
+    for (method, path, body, served) in [
+        ("POST", "users", r#"{"username":"flood-#"}"#, 201),
+        ("PUT", "settings/quotas", r#"{"max_clients":10000}"#, 200),
+        ("POST", "clients", r#"{"client_id":"flood-#"}"#, 403),
+    ] {
+        let pace = if served == 403 { "1000" } else { "10" };
+        let acme = format!("acme/{path}");
+        let mut command = support::saffui_command();
+        command.env("SAFFUI_TRUSTED_PROXIES", "127.0.0.0/8");
+        command.env("SAFFUI_ADMIN_ADDRESS_RATE", "5");
+        command.env("SAFFUI_ADMIN_REALM_RATE", pace);
+        command.env("SAFFUI_ADMIN_REALM_BURST", pace);
+        let node = node::Node::start(command, &database);
+        let [flooding, other] = secrets
+            .each_ref()
+            .map(|(name, secret)| format!("Bearer {}", get_token_of(&node, name, secret)));
+        let send = |method, path: &str, bearer: &str, address: &str, body: &str| {
+            let head = [("Authorization", bearer), ("X-Forwarded-For", address)];
+            let head = [head.as_slice(), &[("Content-Type", "application/json")]].concat();
+            let path = format!("/admin/v1/realms/{path}");
+            let started = Instant::now();
+            let answer = http::send_request(node.data, method, &path, &head, body);
+            (answer.expect("an answer, none lost"), started.elapsed())
+        };
+        std::thread::scope(|threads| {
+            let holding = threads.spawn(|| run_as(&database, "postgres", HOLD));
+            while read_count(HELD) == Some(0) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let sampler = threads.spawn(move || {
+                let mut most = None;
+                while !holding.is_finished() {
+                    most = most.max(read_count(WAITING));
+                }
+                most
+            });
+            let (send, flooding, acme) = (&send, &flooding, acme.as_str());
+            let calls: Vec<_> = (0..50)
+                .map(|i| (format!("198.51.100.{i}"), body.replace('#', &i.to_string())))
+                .map(|(from, body)| {
+                    threads.spawn(move || send(method, acme, flooding, &from, &body))
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(200));
+            let witness = format!(r#"{{"username":"witness-{served}"}}"#);
+            let (witness, _) = send("POST", "globex/users", &other, "203.0.113.9", &witness);
+            for (answer, took) in calls.into_iter().map(|call| call.join().expect("a call")) {
+                let paced = answer.head.to_lowercase().contains("retry-after:");
+                let code = support::read_json(&answer.body)["code"].clone();
+                let kept = match answer.status {
+                    503 => paced && code == "auth.admin_busy",
+                    429 => paced,
+                    status => status == served,
+                };
+                assert!(kept && took.as_secs() < 2, "{took:?} {}", answer.body);
+            }
+            assert_eq!(witness.status, 201, "{path}: {}", witness.body);
+            assert_eq!(sampler.join().expect("a sampler"), Some(5), "{path}");
+        });
+    }
 }

@@ -39,6 +39,8 @@ pub trait PersonStore {
     ) -> Result<Vec<Person>, StorageError>;
 
     async fn count_persons(&mut self) -> Result<u64, StorageError>;
+    /// Counts at most `limit` rows of the scoped realm.
+    async fn count_persons_at_most(&mut self, limit: u32) -> Result<u64, StorageError>;
 
     /// Keeps the first password of a person. Nothing replaces it yet.
     async fn insert_password(

@@ -59,16 +59,23 @@ const COLUMNS: [&str; 15] = [
     "replay_until",
 ];
 
-/// What the role that serves changes of a delivery: it asks for a replay or
-/// a resume, which the relay applies. When one is due and whether it is
-/// stopped are the relay's alone.
-const CHANGED_BY_THE_APP: [&str; 2] = ["replay_after", "resume_asked"];
+/// The columns of a request, each of which the role that serves writes once
+/// and reads, and the relay reads.
+const REQUEST_COLUMNS: [&str; 6] = ["tenant_id", "realm_id", "webhook_id", "seq", "kind", "rank"];
 
 /// What the role that serves never reads of a delivery.
 const OF_THE_RELAY: [&str; 2] = ["claimed_until", "claim_token"];
 
 async fn prepare() -> (App, TestDatabase, AdminCaller) {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let caller = name_operator(&app, "acme").await;
+    (app, database, caller)
+}
+
+/// As [`prepare`], on the clock of the database: the events that ask for a
+/// request are dated by it.
+async fn prepare_on_the_clock() -> (App, TestDatabase, AdminCaller) {
+    let (app, database) = support::wire_on_the_clock_of_postgres().await;
     let caller = name_operator(&app, "acme").await;
     (app, database, caller)
 }
@@ -165,51 +172,61 @@ fn find_state_migration() -> usize {
         .expect("the migration that keeps the state to the relay")
 }
 
-/// What each role holds on the table, column by column, and no more.
+/// What each role holds on the deliveries and the requests, column by column,
+/// and no more.
 async fn assert_held_by_each_role(owner: &Client) {
     for role in [APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE, RELAY_ROLE] {
-        for column in COLUMNS {
-            let key = ["tenant_id", "realm_id", "webhook_id"].contains(&column);
-            let of_the_relay = OF_THE_RELAY.contains(&column);
-            for privilege in ["SELECT", "INSERT", "UPDATE", "REFERENCES"] {
+        for (table, columns) in [
+            ("webhook_deliveries", &COLUMNS[..]),
+            ("webhook_requests", &REQUEST_COLUMNS),
+        ] {
+            let of_requests = table == "webhook_requests";
+            for column in columns {
+                let key = ["tenant_id", "realm_id", "webhook_id"].contains(column);
+                let of_the_relay = OF_THE_RELAY.contains(column);
+                for privilege in ["SELECT", "INSERT", "UPDATE", "REFERENCES"] {
+                    let held: bool = owner
+                        .query_one(
+                            "SELECT has_column_privilege($1, $2, $3, $4)",
+                            &[&role, &table, column, &privilege],
+                        )
+                        .await
+                        .expect("a privilege")
+                        .get(0);
+                    let granted = match (role, privilege) {
+                        (APP_ROLE, "SELECT" | "INSERT") if of_requests => true,
+                        (APP_ROLE, "SELECT") => !of_the_relay,
+                        (APP_ROLE, "INSERT") => key || ["cursor", "start_rank"].contains(column),
+                        (RELAY_ROLE, "SELECT") => true,
+                        (RELAY_ROLE, "UPDATE") => {
+                            !of_requests && !key && !["start_rank", "resume_asked"].contains(column)
+                        }
+                        _ => false,
+                    };
+                    assert_eq!(held, granted, "{role}: {privilege} ({table}.{column})");
+                }
+            }
+            for privilege in [
+                "SELECT",
+                "INSERT",
+                "UPDATE",
+                "DELETE",
+                "TRUNCATE",
+                "REFERENCES",
+                "TRIGGER",
+            ] {
                 let held: bool = owner
                     .query_one(
-                        "SELECT has_column_privilege($1, 'webhook_deliveries', $2, $3)",
-                        &[&role, &column, &privilege],
+                        "SELECT has_table_privilege($1, $2, $3)",
+                        &[&role, &table, &privilege],
                     )
                     .await
                     .expect("a privilege")
                     .get(0);
-                let granted = match (role, privilege) {
-                    (APP_ROLE, "SELECT") => !of_the_relay,
-                    (APP_ROLE, "INSERT") => key || ["cursor", "start_rank"].contains(&column),
-                    (APP_ROLE, "UPDATE") => CHANGED_BY_THE_APP.contains(&column),
-                    (RELAY_ROLE, "SELECT") => true,
-                    (RELAY_ROLE, "UPDATE") => !key && column != "start_rank",
-                    _ => false,
-                };
-                assert_eq!(held, granted, "{role}: {privilege} ({column})");
+                let relayed = if of_requests { "DELETE" } else { "SELECT" };
+                let granted = role == RELAY_ROLE && privilege == relayed;
+                assert_eq!(held, granted, "{role}: {privilege} ({table})");
             }
-        }
-        for privilege in [
-            "SELECT",
-            "INSERT",
-            "UPDATE",
-            "DELETE",
-            "TRUNCATE",
-            "REFERENCES",
-            "TRIGGER",
-        ] {
-            let held: bool = owner
-                .query_one(
-                    "SELECT has_table_privilege($1, 'webhook_deliveries', $2)",
-                    &[&role, &privilege],
-                )
-                .await
-                .expect("a privilege")
-                .get(0);
-            let granted = role == RELAY_ROLE && privilege == "SELECT";
-            assert_eq!(held, granted, "{role}: {privilege}");
         }
     }
 }
@@ -262,15 +279,15 @@ async fn what_an_operator_granted_by_default_is_held_by_no_role_on_the_deliverie
 }
 
 /// An operator may have granted the role that serves, or every role, every
-/// change of the deliveries, on the table whole: what the relay alone writes
-/// is taken back all the same.
+/// change of the deliveries, on the table whole: each is taken back all the
+/// same.
 #[tokio::test]
 async fn a_change_an_operator_granted_on_the_whole_table_is_taken_back_from_the_role_that_serves() {
     let database = TestDatabase::create(&EMBEDDED[..find_state_migration()]).await;
     let owner = connect(&database, OWNER).await;
     owner
         .batch_execute(&format!(
-            "GRANT UPDATE ON webhook_deliveries TO PUBLIC, {APP_ROLE}"
+            "GRANT UPDATE, DELETE, TRUNCATE ON webhook_deliveries TO PUBLIC, {APP_ROLE}"
         ))
         .await
         .expect("every change granted");
@@ -285,6 +302,7 @@ async fn a_change_an_operator_granted_on_the_whole_table_is_taken_back_from_the_
 /// Each statement as a role would send it: what the catalog says is what
 /// holds, whatever the role bypasses.
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one statement after another")]
 async fn a_statement_on_a_delivery_beyond_what_its_role_holds_is_refused() {
     let (app, database, caller) = prepare().await;
     open(&app, &caller).await;
@@ -300,14 +318,32 @@ async fn a_statement_on_a_delivery_beyond_what_its_role_holds_is_refused() {
         "UPDATE webhook_deliveries SET due_at = claimed_until".to_owned(),
         "DELETE FROM webhook_deliveries".to_owned(),
         "TRUNCATE webhook_deliveries".to_owned(),
+        "UPDATE webhook_requests SET rank = rank".to_owned(),
+        "DELETE FROM webhook_requests".to_owned(),
+        "TRUNCATE webhook_requests".to_owned(),
     ];
+    for table in ["webhook_deliveries", "webhook_requests"] {
+        for clause in ["UPDATE", "NO KEY UPDATE", "SHARE", "KEY SHARE"] {
+            statements.push(format!("SELECT tenant_id FROM {table} FOR {clause}"));
+        }
+        for mode in [
+            "ACCESS SHARE",
+            "ROW SHARE",
+            "ROW EXCLUSIVE",
+            "SHARE UPDATE EXCLUSIVE",
+            "SHARE",
+            "SHARE ROW EXCLUSIVE",
+            "EXCLUSIVE",
+            "ACCESS EXCLUSIVE",
+        ] {
+            statements.push(format!("LOCK TABLE {table} IN {mode} MODE"));
+        }
+    }
     for column in OF_THE_RELAY {
         statements.push(format!("SELECT {column} FROM webhook_deliveries"));
     }
     for column in COLUMNS {
-        if !CHANGED_BY_THE_APP.contains(&column) {
-            statements.push(format!("UPDATE webhook_deliveries SET {column} = DEFAULT"));
-        }
+        statements.push(format!("UPDATE webhook_deliveries SET {column} = DEFAULT"));
         if ![
             "tenant_id",
             "realm_id",
@@ -332,8 +368,6 @@ async fn a_statement_on_a_delivery_beyond_what_its_role_holds_is_refused() {
         "SELECT tenant_id, realm_id, webhook_id, cursor, failures, due_at, last_status,
              disabled_because, start_rank, replay_after, resume_asked, stepped_at, replay_until
          FROM webhook_deliveries",
-        "UPDATE webhook_deliveries SET resume_asked = NOT resume_asked",
-        "UPDATE webhook_deliveries SET replay_after = start_rank",
         // A webhook that goes takes it along, whoever may remove no delivery.
         "DELETE FROM webhooks",
     ] {
@@ -354,6 +388,9 @@ async fn a_statement_on_a_delivery_beyond_what_its_role_holds_is_refused() {
         "UPDATE audit_chain_heads SET seq = 0",
         "UPDATE realms SET enabled = true",
         "UPDATE webhooks SET kinds = kinds",
+        "INSERT INTO webhook_requests SELECT * FROM webhook_requests",
+        "UPDATE webhook_requests SET rank = rank",
+        "TRUNCATE webhook_requests",
     ] {
         let outcome = run(&relay, caller.scope, statement).await;
         assert_eq!(outcome, refused, "{statement}");
@@ -419,14 +456,15 @@ async fn a_statement_under_one_scope_reaches_no_delivery_of_another_realm() {
 
     for role in [APP_ROLE, OWNER] {
         let session = connect(&database, role).await;
+        // The role that serves changes no delivery, and reads them.
+        let change = if role == OWNER {
+            "UPDATE webhook_deliveries SET resume_asked = true"
+        } else {
+            "SELECT webhook_id FROM webhook_deliveries"
+        };
         for statement in [
-            "SELECT webhook_id FROM webhook_deliveries".to_owned(),
-            "UPDATE webhook_deliveries SET resume_asked = true".to_owned(),
-            format!(
-                "UPDATE webhook_deliveries SET resume_asked = true WHERE webhook_id = '{}' OR true",
-                theirs.webhook
-            ),
-            "UPDATE webhook_deliveries SET replay_after = start_rank".to_owned(),
+            change.to_owned(),
+            format!("{change} WHERE webhook_id = '{}' OR true", theirs.webhook),
         ] {
             let reached = run(&session, acme.scope, &statement).await;
             assert_eq!(reached, Ok(1), "{role}: {statement}");
@@ -447,7 +485,7 @@ async fn a_statement_under_one_scope_reaches_no_delivery_of_another_realm() {
             );
         }
         let without = session
-            .execute("UPDATE webhook_deliveries SET resume_asked = true", &[])
+            .execute(change, &[])
             .await
             .expect("a change without a scope");
         assert_eq!(without, 0, "{role}");
@@ -461,10 +499,7 @@ async fn a_statement_under_one_scope_reaches_no_delivery_of_another_realm() {
                 ))
                 .await
                 .expect("a transaction of two keys");
-            let reached = session
-                .execute("UPDATE webhook_deliveries SET resume_asked = true", &[])
-                .await
-                .expect("a change");
+            let reached = session.execute(change, &[]).await.expect("a change");
             session.batch_execute("ROLLBACK").await.expect("a rollback");
             assert_eq!(reached, 0, "{role}: {tenant} {realm}");
         }
@@ -813,7 +848,7 @@ async fn a_webhook_opened_before_replays_starts_where_its_cursor_was_at_the_upgr
         .expect("the table")
         .get(0);
     assert!(forced, "what was lifted for it is back");
-    let session = connect(&database, APP_ROLE).await;
+    let session = &owner;
     for (statement, reached) in [
         (
             "UPDATE webhook_deliveries SET replay_after = start_rank",
@@ -1397,7 +1432,7 @@ async fn a_link_under_another_role_claims_nothing() {
 /// Of two administrators who enable a webhook at once, one does.
 #[tokio::test]
 async fn of_two_who_enable_one_webhook_at_once_one_does_and_the_chain_says_it_once() {
-    let (app, database, caller) = prepare().await;
+    let (app, database, caller) = prepare_on_the_clock().await;
     let key = open(&app, &caller).await;
     write_event(&app, caller.scope).await;
     let relay = support::open_webhook_relay(&database, RELAY_ROLE);
@@ -1417,16 +1452,16 @@ async fn of_two_who_enable_one_webhook_at_once_one_does_and_the_chain_says_it_on
         }
     };
 
-    // The chain held lets a row change, and no event in.
+    // A lock on the chain lets the head change, and no event in.
     let (waited, first, second) = race_two_writers(
         &database,
-        "LOCK TABLE audit_chain_heads IN SHARE MODE",
+        "LOCK TABLE audit_events IN SHARE MODE",
         enable(),
         enable(),
     )
     .await;
 
-    assert!(waited, "the second waits for the row");
+    assert!(waited, "the second waits for the head");
     assert_eq!((first, second), (Ok(()), Ok(())));
     let owner = connect(&database, OWNER).await;
     let written = run(
@@ -1441,7 +1476,7 @@ async fn of_two_who_enable_one_webhook_at_once_one_does_and_the_chain_says_it_on
 /// Closed while it is being enabled, it is not there for either.
 #[tokio::test]
 async fn a_webhook_closed_while_another_enables_it_is_not_found() {
-    let (app, database, caller) = prepare().await;
+    let (app, database, caller) = prepare_on_the_clock().await;
     let key = open(&app, &caller).await;
     write_event(&app, caller.scope).await;
     let relay = support::open_webhook_relay(&database, RELAY_ROLE);
@@ -1470,25 +1505,28 @@ async fn a_webhook_closed_while_another_enables_it_is_not_found() {
 
     let (waited, closed, enabled) = race_two_writers(
         &database,
-        "LOCK TABLE audit_chain_heads IN SHARE MODE",
+        "LOCK TABLE audit_events IN SHARE MODE",
         close,
         enable,
     )
     .await;
 
-    assert!(waited, "it waits for the row that goes");
+    assert!(waited, "it waits for the head");
     assert_eq!(closed, Ok(()));
     assert_eq!(enabled, Err(ErrorCode::WebhookNotFound));
+    assert_eq!(count_requests(&database, caller.scope).await, 0);
 }
 
 /// Closed while it is being replayed, it is not there for the replay, which
-/// waited for its row.
+/// waited for the head, whatever replay that waits would cover it.
 #[tokio::test]
 async fn a_webhook_closed_while_another_replays_it_is_not_found() {
-    let (app, database, caller) = prepare().await;
+    let (app, database, caller) = prepare_on_the_clock().await;
     let key = open(&app, &caller).await;
     let start = read_cursor(&database, key.webhook).await;
     write_event(&app, caller.scope).await;
+    let covering = replay_webhook(&app, &caller, key.webhook, start).await;
+    assert_eq!(covering, Ok(()));
     let close = {
         let (app, caller) = (app.clone(), caller.clone());
         async move { delete_webhook(&app, &caller, key.webhook).await }
@@ -1496,7 +1534,7 @@ async fn a_webhook_closed_while_another_replays_it_is_not_found() {
     let replay = {
         let (app, caller) = (app.clone(), caller.clone());
         async move {
-            replay_webhook(&app, &caller, key.webhook, start)
+            replay_webhook(&app, &caller, key.webhook, start + 1)
                 .await
                 .map_err(|failure| failure.code)
         }
@@ -1504,22 +1542,30 @@ async fn a_webhook_closed_while_another_replays_it_is_not_found() {
 
     let (waited, closed, replayed) = race_two_writers(
         &database,
-        "LOCK TABLE audit_chain_heads IN SHARE MODE",
+        "LOCK TABLE audit_events IN SHARE MODE",
         close,
         replay,
     )
     .await;
 
-    assert!(waited, "it waits for the row that goes");
+    assert!(waited, "it waits for the head");
     assert_eq!(closed, Ok(()));
     assert_eq!(replayed, Err(ErrorCode::WebhookNotFound));
+    assert_eq!(count_requests(&database, caller.scope).await, 0);
 }
 
-/// Of two replays asked at once, the second waits for the first, and the one
-/// that goes back further stays.
+/// How many requests wait in the realm of `scope`.
+async fn count_requests(database: &TestDatabase, scope: RealmScope) -> u64 {
+    let owner = connect(database, OWNER).await;
+    let counted = run(&owner, scope, "SELECT FROM webhook_requests").await;
+    counted.expect("a count")
+}
+
+/// Of two replays asked at once, the second waits for the first, and is
+/// covered by it: one request waits.
 #[tokio::test]
 async fn of_two_who_replay_one_webhook_at_once_the_wider_replay_stays() {
-    let (app, database, caller) = prepare().await;
+    let (app, database, caller) = prepare_on_the_clock().await;
     let key = open(&app, &caller).await;
     let start = read_cursor(&database, key.webhook).await;
     for _ in 0..3 {
@@ -1532,24 +1578,25 @@ async fn of_two_who_replay_one_webhook_at_once_the_wider_replay_stays() {
 
     let (waited, first, second) = race_two_writers(
         &database,
-        "LOCK TABLE audit_chain_heads IN SHARE MODE",
+        "LOCK TABLE audit_events IN SHARE MODE",
         replay(start + 1),
         replay(start + 2),
     )
     .await;
 
-    assert!(waited, "the second waits for the row");
+    assert!(waited, "the second waits for the head");
     assert_eq!((first, second), (Ok(()), Ok(())));
     let row = support::PgLedger::open(&database).await;
     let row = row.read_row(key.webhook).await.expect("a delivery");
     assert_eq!(row.replay_after, Some(start + 1));
+    assert_eq!(count_requests(&database, caller.scope).await, 1);
 }
 
 /// A claim ran out, a replay waits, and two nodes claim at once: one applies
 /// it, bound by the head it read, and the node that came late writes nothing.
 #[tokio::test]
 async fn of_two_nodes_that_claim_after_one_that_ran_out_one_applies_the_replay() {
-    let (app, database, caller) = prepare().await;
+    let (app, database, caller) = prepare_on_the_clock().await;
     let key = open(&app, &caller).await;
     let start = read_cursor(&database, key.webhook).await;
     let sent = write_event(&app, caller.scope).await;
@@ -1593,60 +1640,16 @@ async fn of_two_nodes_that_claim_after_one_that_ran_out_one_applies_the_replay()
     assert_eq!(left, (start, None, Some(head)));
 }
 
-/// A replay or an enable, once asked, stays until a relay applies it: the
-/// role that asks widens a replay, and neither narrows it nor takes one back,
-/// whatever operators the schema has. Each statement of the relay goes
-/// through with both waiting.
+/// A replay, once asked, stays until a claim applies it: each statement of
+/// the relay goes through with one waiting, and no settlement takes it.
 #[tokio::test]
-async fn a_request_stays_until_a_relay_applies_it() {
-    let (app, database, caller) = prepare().await;
+async fn a_request_stays_until_a_claim_applies_it() {
+    let (app, database, caller) = prepare_on_the_clock().await;
     let key = open(&app, &caller).await;
     let start = read_cursor(&database, key.webhook).await;
     for _ in 0..3 {
         write_event(&app, caller.scope).await;
     }
-    let session = connect(&database, APP_ROLE).await;
-    open_scope(&session, caller.scope).await;
-    session
-        .batch_execute(
-            "UPDATE webhook_deliveries SET replay_after = start_rank + 2, resume_asked = true;
-             COMMIT",
-        )
-        .await
-        .expect("both asked for");
-    let owner = connect(&database, OWNER).await;
-    for made in [
-        "",
-        "CREATE FUNCTION public.disagree(bigint, bigint) RETURNS boolean LANGUAGE sql IMMUTABLE
-             AS 'SELECT false';
-         CREATE OPERATOR public.> (LEFTARG = bigint, RIGHTARG = bigint,
-                                   FUNCTION = public.disagree);",
-    ] {
-        owner.batch_execute(made).await.expect("an operator");
-        let path = "SET search_path = public, pg_catalog";
-        session.batch_execute(path).await.expect("found first");
-        for (set, kept) in [
-            ("replay_after = NULL", true),
-            ("replay_after = replay_after + 1", true),
-            ("resume_asked = false", true),
-            (
-                "replay_after = replay_after - 1, resume_asked = false",
-                true,
-            ),
-            ("replay_after = replay_after, resume_asked = true", false),
-            ("replay_after = replay_after - 1", false),
-        ] {
-            let statement = format!("UPDATE webhook_deliveries SET {set}");
-            let expected = if kept {
-                Err(Some(SqlState::CHECK_VIOLATION))
-            } else {
-                Ok(1)
-            };
-            let outcome = run(&session, caller.scope, &statement).await;
-            assert_eq!(outcome, expected, "{set}");
-        }
-    }
-
     let relay = support::open_webhook_relay(&database, RELAY_ROLE);
     let put_off = Settlement::PutOff {
         status: Some(500),
@@ -1666,7 +1669,7 @@ async fn a_request_stays_until_a_relay_applies_it() {
         &[put_off],
         &[Settlement::Returned],
     ] {
-        // The claim applies what waits, and a settlement what is asked since.
+        // The claim applies what waits, and leaves what is asked since.
         let claimed = claim(&app, &relay, key).await;
         for settlement in settlements {
             let replayed = replay_webhook(&app, &caller, key.webhook, start).await;
@@ -1674,6 +1677,7 @@ async fn a_request_stays_until_a_relay_applies_it() {
             let settled = relay.settle_webhook(&claimed, *settlement).await;
             let written = matches!(settled, Ok(Settled::Written { .. }));
             assert!(written, "{settlement:?}: {settled:?}");
+            assert_eq!(count_requests(&database, caller.scope).await, 1);
         }
     }
 }
@@ -1682,6 +1686,7 @@ async fn a_request_stays_until_a_relay_applies_it() {
 #[tokio::test]
 async fn a_claim_is_held_by_the_clock_of_the_database_whatever_hour_a_node_reads() {
     let (app, database, caller) = prepare().await;
+    support::assert_clock_away(&app, &database).await;
     let key = open(&app, &caller).await;
     write_event(&app, caller.scope).await;
     // The clock of this node stands at noon on the first day of 2026.
@@ -1773,37 +1778,38 @@ async fn a_row_another_transaction_holds_keeps_no_other_webhook_of_its_realm_wai
     assert_eq!(read_cursor(&database, kept.webhook).await, head);
 }
 
-/// A replay holds the row of its webhook until it commits, after the head of
-/// the chain it waits for: a look still finds the webhook due, a claim passes
-/// the row over at once, and the link of the node, which every realm shares,
-/// waits for nothing. The webhook is taken at the next pass.
+/// A replay holds no row of its delivery, only the head of its chain until it
+/// commits: a claim meanwhile takes the webhook as it is, and the link of the
+/// node, which every realm shares, waits for nothing. The replay is taken by
+/// the claim after it commits.
 #[tokio::test]
-async fn a_row_held_by_a_replay_is_passed_over_and_keeps_no_other_realm_waiting() {
-    let (app, database, acme) = prepare().await;
-    let held = open(&app, &acme).await;
-    let start = read_cursor(&database, held.webhook).await;
-    write_event(&app, acme.scope).await;
+async fn a_claim_while_a_replay_commits_waits_for_nothing() {
+    let (app, database) = support::wire_on_the_clock_of_postgres().await;
+    let acme = name_operator(&app, "acme").await;
+    let replayed = open(&app, &acme).await;
+    let start = read_cursor(&database, replayed.webhook).await;
+    let head = write_event(&app, acme.scope).await;
     let globex = name_operator(&app, "globex").await;
     let other = open(&app, &globex).await;
     write_event(&app, globex.scope).await;
     let mut replaying = app.storage.begin(acme.scope).await.expect("a unit of work");
-    let asked = replaying.request_replay(held.webhook, start).await;
-    assert!(matches!(asked, Ok(Some(_))), "{asked:?}");
+    let told = serde_json::json!({ "after": start, "webhook_id": replayed.webhook.to_string() });
+    record_event(&app, replaying.as_mut(), EventKind::WebhookReplayed, told)
+        .await
+        .expect("its event");
+    let asked = replaying.request_replay(replayed.webhook, start).await;
+    assert!(asked.is_ok_and(|found| found.written.is_some()));
     let relay = support::open_webhook_relay(&database, RELAY_ROLE);
     assert_eq!(relay.verify_role().await, Ok(()));
     let taking = WebhookClaim {
-        key: held,
+        key: replayed,
         token: mint_id(&app).expect("an identifier"),
         held_for: time::Duration::seconds(75),
     };
-    let realm_of = |key: WebhookKey| RealmKey {
-        tenant: key.tenant,
-        realm: key.realm,
+    let realm = RealmKey {
+        tenant: other.tenant,
+        realm: other.realm,
     };
-    let looked = relay.examine_realm(realm_of(held)).await.expect("a look");
-    let found: Vec<WebhookKey> = looked.due.iter().map(|due| due.key).collect();
-    assert_eq!(found, [held], "due, whoever holds its row");
-    let realm = realm_of(other);
 
     let started = Instant::now();
     let (claimed, (examined, waited)) = tokio::join!(relay.claim_webhook(&taking), async {
@@ -1812,14 +1818,24 @@ async fn a_row_held_by_a_replay_is_passed_over_and_keeps_no_other_realm_waiting(
     });
 
     let told = format!("the other realm looked at after {waited:?}");
-    assert_eq!(claimed, Ok(Claimed::Nothing), "{told}");
+    let Ok(Claimed::Webhook(claimed)) = claimed else {
+        panic!("{told}: {claimed:?}");
+    };
+    assert_eq!((claimed.cursor, claimed.head), (start, head), "{told}");
     assert!(waited < Duration::from_secs(1), "{told}");
     let examined = examined.expect("a look");
     let due: Vec<Uuid> = examined.due.iter().map(|due| due.key.webhook).collect();
     assert_eq!(due, [other.webhook]);
     replaying.commit().await.expect("the replay");
-    let taken = claim(&app, &relay, held).await;
-    assert_eq!(taken.cursor, start, "at the next pass");
+    let skipped = Settlement::Skipped { cursor: head };
+    let skipped = relay.settle_webhook(&claimed, skipped).await;
+    assert!(matches!(skipped, Ok(Settled::Written { .. })));
+    let taken = claim(&app, &relay, replayed).await;
+    assert_eq!(
+        (taken.cursor, taken.head),
+        (start, head + 1),
+        "after it commits"
+    );
 }
 
 async fn read_cursor(database: &TestDatabase, webhook: Uuid) -> i64 {
@@ -1927,4 +1943,618 @@ async fn a_look_tells_how_long_its_statements_took() {
     assert!(heads.spent > Duration::ZERO, "{:?}", heads.spent);
     assert!(examined.spent > Duration::ZERO, "{:?}", examined.spent);
     assert!(heads.spent + examined.spent < took, "{took:?}");
+}
+
+/// Plants requests as the owner, each of `select` as (webhook, seq, kind,
+/// rank), with the rule of their event left out for the transaction alone.
+async fn plant_requests(database: &TestDatabase, scope: RealmScope, select: &str) {
+    let owner = connect(database, OWNER).await;
+    open_scope(&owner, scope).await;
+    owner
+        .batch_execute(&format!(
+            "ALTER TABLE webhook_requests DISABLE TRIGGER webhook_requests_written_with_their_event;
+             INSERT INTO webhook_requests (tenant_id, realm_id, webhook_id, seq, kind, rank)
+                 SELECT saffui_current_tenant(), saffui_current_realm(), planted.*
+                 FROM ({select}) AS planted;
+             ALTER TABLE webhook_requests ENABLE TRIGGER webhook_requests_written_with_their_event;
+             COMMIT"
+        ))
+        .await
+        .expect("requests a hand wrote");
+}
+
+/// An event of `kind`, `minutes` from the clock of the database, as the role
+/// that serves records one.
+fn record(kind: &str, minutes: i32, payload: &str) -> String {
+    format!(
+        "SELECT public.saffui_append_audit_event(convert_to(json_build_object(
+             'id', gen_random_uuid(), 'kind', '{kind}',
+             'ts', clock_timestamp() + make_interval(mins => {minutes}),
+             'tenant_id', saffui_current_tenant(), 'realm_id', saffui_current_realm(),
+             'payload', '{payload}'::json)::text, 'UTF8'));"
+    )
+}
+
+fn enabled(minutes: i32, webhook: Uuid) -> String {
+    let payload = format!("{{\"webhook_id\": \"{webhook}\"}}");
+    record("webhook.enabled", minutes, &payload)
+}
+
+fn replayed(after: &str, webhook: Uuid) -> String {
+    let payload = format!("{{\"after\": {after}, \"webhook_id\": \"{webhook}\"}}");
+    record("webhook.replayed", 0, &payload)
+}
+
+/// A request of `kind` for `webhook`, `back` ranks behind the head.
+fn request(webhook: Uuid, back: i64, kind: &str, rank: &str) -> String {
+    format!(
+        "INSERT INTO webhook_requests (tenant_id, realm_id, webhook_id, seq, kind, rank)
+         SELECT tenant_id, realm_id, '{webhook}', seq - {back}, '{kind}', {rank}
+         FROM audit_chain_heads;"
+    )
+}
+
+/// What `statements` were refused with, in one unit that keeps nothing.
+async fn ask(session: &Client, scope: RealmScope, statements: &str) -> Result<(), String> {
+    open_scope(session, scope).await;
+    let outcome = session.batch_execute(statements).await;
+    session.batch_execute("ROLLBACK").await.expect("a rollback");
+    outcome.map_err(|error| {
+        let told = error.as_db_error().expect("an error of the database");
+        assert_eq!(told.code(), &SqlState::CHECK_VIOLATION, "{told:?}");
+        told.message().to_owned()
+    })
+}
+
+const OF_ITS_EVENT: &str = "a request is written in the unit of the event that asks for it";
+const OF_THE_CLOCK: &str =
+    "the event of a request is dated more than ten minutes away from the clock of the database";
+
+/// A webhook of a realm with a chain past its start, and another that holds
+/// as many replays in wait as a webhook may.
+async fn prepare_requests() -> (TestDatabase, RealmScope, [Uuid; 2], i64) {
+    let (app, database, caller) = prepare().await;
+    let key = open(&app, &caller).await;
+    let full = open(&app, &caller).await;
+    let start = read_cursor(&database, key.webhook).await;
+    for _ in 0..3 {
+        write_event(&app, caller.scope).await;
+    }
+    let planted = format!(
+        "SELECT '{}'::uuid, n, 'replay', {start}::bigint FROM generate_series(1, 64) AS n",
+        full.webhook
+    );
+    plant_requests(&database, caller.scope, &planted).await;
+    (database, caller.scope, [key.webhook, full.webhook], start)
+}
+
+#[tokio::test]
+async fn a_request_is_written_in_the_unit_of_its_event() {
+    let (database, scope, [webhook, full], start) = prepare_requests().await;
+    let gone = Uuid::from_u128(7);
+    let resume = request(webhook, 0, "resume", "NULL");
+    let replay = |rank: i64| request(webhook, 0, "replay", &rank.to_string());
+    let long = format!(
+        "{{\"webhook_id\": \"{webhook}\", \"more\": \"{}\"}}",
+        "x".repeat(4096)
+    );
+    let full_start = read_cursor(&database, full).await;
+    let session = connect(&database, APP_ROLE).await;
+    for (statements, refused) in [
+        (resume.clone(), Some(OF_ITS_EVENT)),
+        (
+            replayed(&start.to_string(), webhook) + &resume,
+            Some(OF_ITS_EVENT),
+        ),
+        (
+            enabled(0, webhook) + &enabled(0, webhook) + &request(webhook, 1, "resume", "NULL"),
+            Some(OF_ITS_EVENT),
+        ),
+        (
+            record("webhook.enabled", 0, &long) + &resume,
+            Some(OF_ITS_EVENT),
+        ),
+        (
+            enabled(0, gone) + &request(gone, 0, "resume", "NULL"),
+            Some(OF_ITS_EVENT),
+        ),
+        (enabled(0, full) + &resume, Some(OF_ITS_EVENT)),
+        (
+            replayed(&(start - 1).to_string(), webhook) + &replay(start - 1),
+            Some(OF_ITS_EVENT),
+        ),
+        (
+            replayed(&(start + 1).to_string(), webhook) + &replay(start),
+            Some(OF_ITS_EVENT),
+        ),
+        (
+            replayed(&format!("\"{start}\""), webhook) + &replay(start),
+            Some(OF_ITS_EVENT),
+        ),
+        // One more replay than a webhook holds, by a hand that skips the
+        // condition of the route.
+        (
+            replayed(&full_start.to_string(), full)
+                + &request(full, 0, "replay", &full_start.to_string()),
+            Some("a webhook holds at most 64 replays in wait"),
+        ),
+        (enabled(0, webhook) + &resume, None),
+        (replayed(&start.to_string(), webhook) + &replay(start), None),
+    ] {
+        let outcome = ask(&session, scope, &statements).await;
+        assert_eq!(
+            outcome,
+            refused.map(str::to_owned).map_or(Ok(()), Err),
+            "{statements}"
+        );
+    }
+
+    // Under a savepoint open as the event is written, the event is of
+    // another transaction; one released before, or opened after, is not.
+    let owner = connect(&database, OWNER).await;
+    let under = format!("SAVEPOINT a; {}{resume}", enabled(0, webhook));
+    assert_eq!(
+        ask(&owner, scope, &under).await,
+        Err(OF_ITS_EVENT.to_owned())
+    );
+    let after = format!("{}SAVEPOINT a; {resume}", enabled(0, webhook));
+    assert_eq!(ask(&owner, scope, &after).await, Ok(()));
+    open_scope(&owner, scope).await;
+    let released = format!(
+        "SAVEPOINT a; {}RELEASE a; {}{resume}",
+        record("person.created", 0, "{}"),
+        enabled(0, webhook)
+    );
+    owner.batch_execute(&released).await.expect("written");
+    let apart: bool = owner
+        .query_one(
+            "SELECT xmin <> xid(pg_current_xact_id()) FROM audit_events
+             WHERE kind = 'person.created' ORDER BY seq DESC LIMIT 1",
+            &[],
+        )
+        .await
+        .expect("the event under the savepoint")
+        .get(0);
+    owner.batch_execute("ROLLBACK").await.expect("a rollback");
+    assert!(apart, "written by the savepoint");
+}
+
+#[tokio::test]
+async fn a_request_is_recorded_only_near_the_clock_of_the_database() {
+    let (database, scope, [webhook, _], _) = prepare_requests().await;
+    let resume = request(webhook, 0, "resume", "NULL");
+    let session = connect(&database, APP_ROLE).await;
+    for (minutes, refused) in [(-11, true), (11, true), (-9, false), (9, false)] {
+        let outcome = ask(&session, scope, &(enabled(minutes, webhook) + &resume)).await;
+        let says = refused.then(|| OF_THE_CLOCK.to_owned());
+        assert_eq!(outcome.err(), says, "{minutes}");
+    }
+    let owner = connect(&database, OWNER).await;
+    let body: String = owner
+        .query_one(
+            "SELECT lower(pg_get_functiondef(
+                 'saffui_refuse_requests_without_their_event()'::regprocedure))",
+            &[],
+        )
+        .await
+        .expect("the rule")
+        .get(0);
+    assert_eq!(body.matches("clock_timestamp()").count(), 2, "{body}");
+    for instant in [
+        "now()",
+        "statement_",
+        "transaction_",
+        "current_timestamp",
+        "localtime",
+    ] {
+        assert!(!body.contains(instant), "{instant}: {body}");
+    }
+}
+
+/// Of an event that fails on more than its clock, the request is refused for
+/// the event.
+#[tokio::test]
+async fn a_request_naming_another_webhook_is_refused_for_its_event() {
+    let (database, scope, [webhook, full], _) = prepare_requests().await;
+    let session = connect(&database, APP_ROLE).await;
+    let named = enabled(-11, full) + &request(webhook, 0, "resume", "NULL");
+    assert_eq!(
+        ask(&session, scope, &named).await,
+        Err(OF_ITS_EVENT.to_owned())
+    );
+}
+
+/// A request no event asks for, as a hand may write it, is removed by the
+/// claim and changes nothing, which the claim says: at an event of another
+/// kind, of another webhook, of another rank, below the start, or at no event.
+#[tokio::test]
+async fn a_request_its_event_does_not_ask_for_is_removed_and_applies_nothing() {
+    let (app, database, caller) = prepare().await;
+    let key = open(&app, &caller).await;
+    let start = read_cursor(&database, key.webhook).await;
+    let person = write_event(&app, caller.scope).await;
+    let owner = connect(&database, OWNER).await;
+    open_scope(&owner, caller.scope).await;
+    let (above, below) = ((start + 2).to_string(), (start - 1).to_string());
+    let asked = enabled(0, Uuid::from_u128(1))
+        + &replayed(&above, key.webhook)
+        + &replayed(&below, key.webhook)
+        + &replayed(&above, key.webhook).replace("replayed", "enabled");
+    owner
+        .batch_execute(&(asked + "COMMIT"))
+        .await
+        .expect("events");
+    let head = person + 4;
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+    let claimed = claim(&app, &relay, key).await;
+    let taken = Settlement::Taken {
+        cursor: head,
+        status: 204,
+        held_for: None,
+    };
+    let settled = relay.settle_webhook(&claimed, taken).await;
+    assert!(matches!(settled, Ok(Settled::Written { .. })));
+    let planted = format!(
+        "VALUES ('{0}'::uuid, {person}::bigint, 'replay', {start}::bigint),
+                ('{0}', {person} + 1, 'resume', NULL), ('{0}', {person} + 2, 'replay', {start} + 1),
+                ('{0}', {person} + 3, 'replay', {start} - 1), ('{0}', {start}, 'replay', {start}),
+                ('{0}', {person} + 4, 'replay', {start} + 2), ('{0}', {person} + 5, 'replay', {start})",
+        key.webhook
+    );
+    plant_requests(&database, caller.scope, &planted).await;
+    let observer = connect(&database, RELAY_ROLE).await;
+    let read = async || -> String {
+        let row = observer.query_one("SELECT d::text FROM webhook_deliveries AS d", &[]);
+        row.await.expect("the delivery").get(0)
+    };
+    let before = read().await;
+
+    assert_eq!(try_claim(&app, &relay, key).await, Claimed::Cancelled);
+
+    assert_eq!(read().await, before);
+    assert_eq!(count_requests(&database, caller.scope).await, 0);
+}
+
+/// Of two replays asked at once after 63 wait, neither covered, the second
+/// finds every place taken once it holds the head: refused, its event with
+/// it. Then one more is refused before its event, which leaves the head as
+/// it was, after a rank before the start is refused for it.
+#[tokio::test]
+async fn a_webhook_holds_at_most_sixty_four_replays_in_wait() {
+    let (app, database, caller) = prepare_on_the_clock().await;
+    let key = open(&app, &caller).await;
+    let start = read_cursor(&database, key.webhook).await;
+    for _ in 0..=64 {
+        write_event(&app, caller.scope).await;
+    }
+    for after in (start + 2..=start + 64).rev() {
+        let replayed = replay_webhook(&app, &caller, key.webhook, after).await;
+        assert_eq!(replayed, Ok(()));
+    }
+    let replay = |after| {
+        let (app, caller) = (app.clone(), caller.clone());
+        async move {
+            let replayed = replay_webhook(&app, &caller, key.webhook, after).await;
+            replayed.map_err(|failure| failure.code)
+        }
+    };
+    let (waited, first, second) = race_two_writers(
+        &database,
+        "LOCK TABLE audit_events IN SHARE MODE",
+        replay(start + 1),
+        replay(start),
+    )
+    .await;
+    assert!(waited, "the second waits for the head");
+    assert_eq!(
+        (first, second),
+        (Ok(()), Err(ErrorCode::WebhookReplaysWaiting))
+    );
+    let owner = connect(&database, OWNER).await;
+    let read = async || -> (i64, String, i64) {
+        open_scope(&owner, caller.scope).await;
+        let row = owner.query_one(
+            "SELECT seq, xmax::text, (SELECT count(*) FROM audit_events) FROM audit_chain_heads",
+            &[],
+        );
+        let row = row.await.expect("the head");
+        owner.batch_execute("ROLLBACK").await.expect("a rollback");
+        (row.get(0), row.get(1), row.get(2))
+    };
+    let replays = "SELECT seq FROM audit_events WHERE kind = 'webhook.replayed'";
+    assert_eq!(run(&owner, caller.scope, replays).await, Ok(64));
+    // A frozen head has no xmax a vacuum may clear; a write refused leaves one.
+    let frozen = owner.batch_execute("VACUUM (FREEZE) audit_chain_heads");
+    frozen.await.expect("the head frozen");
+    let before = read().await;
+    assert_eq!(before.1, "0", "a frozen head");
+
+    assert_eq!(
+        replay(start - 1).await,
+        Err(ErrorCode::WebhookReplayInvalid)
+    );
+    assert_eq!(replay(start).await, Err(ErrorCode::WebhookReplaysWaiting));
+
+    assert_eq!(read().await, before, "the head as it was");
+    assert_eq!(replay(start + 1).await, Ok(()), "covered");
+}
+
+/// A webhook removed by its route takes its requests along: a resume and
+/// three replays.
+#[tokio::test]
+async fn the_requests_of_a_delivery_go_with_it() {
+    let (app, database, caller) = prepare_on_the_clock().await;
+    let key = open(&app, &caller).await;
+    let start = read_cursor(&database, key.webhook).await;
+    for _ in 0..3 {
+        write_event(&app, caller.scope).await;
+    }
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+    let claimed = claim(&app, &relay, key).await;
+    let failed = Settlement::PutOff {
+        status: Some(500),
+        waits: [time::Duration::ZERO; 9],
+        gone: false,
+    };
+    relay
+        .settle_webhook(&claimed, failed)
+        .await
+        .expect("a failure");
+    assert_eq!(enable_webhook(&app, &caller, key.webhook).await, Ok(()));
+    for after in [start + 2, start + 1, start] {
+        let replayed = replay_webhook(&app, &caller, key.webhook, after).await;
+        assert_eq!(replayed, Ok(()));
+    }
+    assert_eq!(count_requests(&database, caller.scope).await, 4);
+
+    assert_eq!(delete_webhook(&app, &caller, key.webhook).await, Ok(()));
+
+    assert_eq!(count_requests(&database, caller.scope).await, 0);
+}
+
+/// The requests of the other webhooks of its realm stay, and so do those of
+/// a webhook of another realm known by the same identifier.
+#[tokio::test]
+async fn a_deletion_takes_only_the_requests_of_its_webhook() {
+    let (app, database, acme) = prepare().await;
+    let globex = name_operator(&app, "globex").await;
+    let gone = open(&app, &acme).await;
+    let kept = [open(&app, &acme).await, open(&app, &acme).await];
+    for (scope, webhooks) in [
+        (
+            acme.scope,
+            vec![gone.webhook, kept[0].webhook, kept[1].webhook],
+        ),
+        (globex.scope, vec![gone.webhook]),
+    ] {
+        let rows: Vec<String> = webhooks
+            .iter()
+            .map(|webhook| format!("('{webhook}'::uuid, 9::bigint, 'resume', NULL::bigint)"))
+            .collect();
+        plant_requests(&database, scope, &format!("VALUES {}", rows.join(", "))).await;
+    }
+
+    assert_eq!(delete_webhook(&app, &acme, gone.webhook).await, Ok(()));
+
+    assert_eq!(count_requests(&database, acme.scope).await, 2);
+    assert_eq!(count_requests(&database, globex.scope).await, 1);
+}
+
+/// A webhook of the realm the version before left, by its place.
+fn name_planted(place: i32) -> String {
+    format!("00000000-0000-0000-0000-0000000001{place:02}")
+}
+
+/// The realms nodes of the version before left, by the columns: one of a
+/// hundred thousand events and nine deliveries, each asked to go on and some
+/// to replay; one of an event and a delivery asked to go on, and to replay
+/// past its head.
+async fn plant_the_version_before(owner: &Client) {
+    let event = |kind: &str, payload: &str| {
+        format!(
+            "convert_to('{{\"id\": \"00000000-0000-0000-0000-000000000000\", \"kind\": \"{kind}\", \
+             \"ts\": \"2026-12-01T00:00:00Z\", \"payload\": {payload}}}', 'UTF8')"
+        )
+    };
+    let asked = |place: i32, after: &str| {
+        let (kind, after) = if after.is_empty() {
+            ("webhook.enabled", String::new())
+        } else {
+            ("webhook.replayed", format!("\"after\": {after}, "))
+        };
+        let webhook = name_planted(place);
+        event(kind, &format!("{{{after}\"webhook_id\": \"{webhook}\"}}"))
+    };
+    // The two first events lie at 100 001 and 100 000 from the last.
+    let events = [
+        (1, asked(7, "")),
+        (2, asked(8, "")),
+        (99_995, asked(2, "3")),
+        (99_996, asked(2, "")),
+        (99_997, asked(4, "4")),
+        (99_998, asked(1, "")),
+        (99_999, asked(3, "5")),
+        (100_000, asked(5, "\"3\"")),
+        (100_001, asked(6, "1e30")),
+    ];
+    let written: Vec<String> = events
+        .iter()
+        .map(|(seq, envelope)| format!("({seq}, {envelope})"))
+        .collect();
+    // Place, failures, start, replay asked.
+    let deliveries = "(1, 3, 0, NULL), (2, 0, 0, NULL), (3, 0, 0, 5), (4, 0, 0, 7), (5, 0, 0, 3),
+                      (6, 0, 0, NULL), (7, 0, 0, NULL), (8, 0, 0, NULL), (9, 0, -5, -3)";
+    owner
+        .batch_execute(&format!(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '00000000-0000-0000-0000-000000000001', true),
+                    set_config('saffui.realm', '00000000-0000-0000-0000-000000000101', true);
+             INSERT INTO tenants VALUES (saffui_current_tenant(), 'Tenant 1', now());
+             INSERT INTO realms VALUES (saffui_current_tenant(), saffui_current_realm(),
+                                        'realm-1', true, now());
+             INSERT INTO audit_chain_heads
+                 VALUES (saffui_current_tenant(), saffui_current_realm(), 100001, sha256(''));
+             INSERT INTO audit_events (tenant_id, realm_id, seq, prev_hash, hash, envelope)
+                 SELECT saffui_current_tenant(), saffui_current_realm(), seq, '', '', envelope
+                 FROM (VALUES {}) AS asked (seq, envelope)
+                 UNION ALL
+                 SELECT saffui_current_tenant(), saffui_current_realm(), n, ''::bytea, ''::bytea, {}
+                 FROM generate_series(3, 99994) AS n;
+             INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target,
+                                   kinds, created_by)
+                 SELECT saffui_current_tenant(), saffui_current_realm(),
+                        ('00000000-0000-0000-0000-0000000001' || lpad(n::text, 2, '0'))::uuid,
+                        n, 'h', '', '{{a.b}}', 'operator'
+                 FROM generate_series(1, 9) AS n;
+             INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank,
+                                             failures, replay_after, resume_asked)
+                 SELECT tenant_id, realm_id, webhook_id, 100001, start, failures, replay, true
+                 FROM webhooks JOIN (VALUES {deliveries}) AS planted (place, failures, start, replay)
+                     USING (place);
+             SELECT set_config('saffui.realm', '00000000-0000-0000-0000-000000000102', true);
+             INSERT INTO realms VALUES (saffui_current_tenant(), saffui_current_realm(),
+                                        'realm-2', true, now());
+             INSERT INTO audit_chain_heads
+                 VALUES (saffui_current_tenant(), saffui_current_realm(), 1, sha256(''));
+             INSERT INTO audit_events (tenant_id, realm_id, seq, prev_hash, hash, envelope)
+                 VALUES (saffui_current_tenant(), saffui_current_realm(), 1, '', '', {});
+             INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target,
+                                   kinds, created_by)
+                 VALUES (saffui_current_tenant(), saffui_current_realm(), '{last}', 1, 'h', '',
+                         '{{a.b}}', 'operator');
+             INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank,
+                                             replay_after, resume_asked)
+                 VALUES (saffui_current_tenant(), saffui_current_realm(), '{last}', 1, 0, 2, true);
+             COMMIT",
+            written.join(", "),
+            event("person.created", "{}"),
+            asked(10, ""),
+            last = name_planted(10),
+        ))
+        .await
+        .expect("what nodes of the version before left");
+}
+
+/// A claim of the webhook planted at that place, in the realm of a hundred
+/// thousand events.
+fn claim_planted(place: i32, token: u128) -> WebhookClaim {
+    WebhookClaim {
+        key: WebhookKey {
+            tenant: Uuid::from_u128(1),
+            realm: Uuid::from_u128(0x101),
+            webhook: name_planted(place).parse().expect("a webhook"),
+        },
+        token: Uuid::from_u128(token),
+        held_for: time::Duration::seconds(75),
+    }
+}
+
+/// What waited at the upgrade, as nodes of the version before left it: the
+/// owner reads the chain of each realm in its scope, and a request carried
+/// over is the row of the last event that asks for it, among the last
+/// 100 000 of its realm.
+#[tokio::test]
+async fn the_migration_reads_the_chain_of_each_realm_in_its_scope() {
+    let before = EMBEDDED.partition_point(|migration| migration.version < 103);
+    let database = TestDatabase::create(&EMBEDDED[..before]).await;
+    let owner = connect(&database, OWNER).await;
+    plant_the_version_before(&owner).await;
+
+    apply_pending(&database.plan(OWNER), EMBEDDED)
+        .await
+        .expect("the migrations that carry it over");
+
+    let without_scope = owner
+        .query_one("SELECT count(*) FROM audit_events", &[])
+        .await;
+    assert_eq!(
+        without_scope.expect("a count").get::<_, i64>(0),
+        0,
+        "no scope, no chain"
+    );
+    owner
+        .batch_execute(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '00000000-0000-0000-0000-000000000001', true),
+                    set_config('saffui.realm', '00000000-0000-0000-0000-000000000101', true)",
+        )
+        .await
+        .expect("the scope of the realm");
+    let scoped = owner
+        .query_one("SELECT count(*) FROM audit_events", &[])
+        .await;
+    owner.batch_execute("ROLLBACK").await.expect("a rollback");
+    assert_eq!(scoped.expect("a count").get::<_, i64>(0), 100_001);
+    let relay = connect(&database, RELAY_ROLE).await;
+    let rows: Vec<(String, i64, String, Option<i64>)> = relay
+        .query(
+            "SELECT webhook_id::text, seq, kind, rank FROM webhook_requests ORDER BY webhook_id",
+            &[],
+        )
+        .await
+        .expect("the requests")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect();
+    let expected = [
+        (1, 99_998, "resume", None),
+        (2, 99_996, "resume", None),
+        (3, 99_999, "replay", Some(5)),
+        (4, 99_997, "replay", Some(4)),
+        (8, 2, "resume", None),
+        (10, 1, "resume", None),
+    ]
+    .map(|(place, seq, kind, rank)| (name_planted(place), seq, kind.to_owned(), rank));
+    assert_eq!(rows, expected);
+    let columns: Vec<(Option<i64>, bool)> = relay
+        .query(
+            "SELECT replay_after, resume_asked FROM webhook_deliveries ORDER BY webhook_id",
+            &[],
+        )
+        .await
+        .expect("the deliveries")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let replays = [
+        None,
+        None,
+        Some(5),
+        Some(7),
+        Some(3),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ];
+    assert_eq!(columns, replays.map(|replay| (replay, false)));
+
+    // The first claim applies what was carried over, and the next finds
+    // nothing to do.
+    let nodes = support::open_webhook_relay(&database, RELAY_ROLE);
+    for (place, token) in [(1, 1), (8, 3)] {
+        let first = nodes.claim_webhook(&claim_planted(place, token)).await;
+        assert!(
+            matches!(first, Ok(Claimed::Webhook(_))),
+            "{place}: {first:?}"
+        );
+        support::AgedDeliveries(&database)
+            .let_pass(time::Duration::seconds(80))
+            .await;
+        let next = nodes.claim_webhook(&claim_planted(place, token + 1)).await;
+        assert_eq!(next, Ok(Claimed::Nothing), "{place}");
+    }
+    let failures = "SELECT failures FROM webhook_deliveries ORDER BY webhook_id LIMIT 1";
+    let failures = relay.query_one(failures, &[]).await.expect("the first");
+    assert_eq!(failures.get::<_, i16>(0), 0, "enabled");
+    let replayed = claim_planted(4, 5);
+    let taken = nodes.claim_webhook(&replayed).await;
+    let Ok(Claimed::Webhook(taken)) = taken else {
+        panic!("the replay carried over: {taken:?}");
+    };
+    assert_eq!(taken.cursor, 4, "below the column");
+    let requests = "SELECT FROM webhook_requests WHERE webhook_id = $1";
+    let left = relay.query(requests, &[&replayed.key.webhook]).await;
+    assert_eq!(left.expect("the requests").len(), 0);
 }

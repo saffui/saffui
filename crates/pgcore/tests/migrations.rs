@@ -1930,3 +1930,87 @@ async fn a_pooled_session_comes_back_without_the_transaction_or_the_settings_of_
         "the transaction of the previous borrower was rolled back"
     );
 }
+
+/// A statement timeout an operator set on the database is not the one of the
+/// migrations: theirs is none, set as the link opens.
+#[tokio::test]
+async fn the_migrations_run_whatever_statement_timeout_is_set() {
+    const TIMEOUT_CHECK: Migration = Migration {
+        version: 1,
+        name: "0001_timeout_check",
+        sql: "DO $$ BEGIN
+                  IF current_setting('statement_timeout') <> '0' OR (SELECT source FROM pg_settings
+                         WHERE name = 'statement_timeout') <> 'client' THEN
+                      RAISE EXCEPTION 'a statement timeout of % ms from %',
+                          (SELECT setting FROM pg_settings WHERE name = 'statement_timeout'),
+                          (SELECT source FROM pg_settings WHERE name = 'statement_timeout');
+                  END IF;
+              END $$",
+    };
+    let database = TestDatabase::create(&[]).await;
+    let superuser = database
+        .plan("postgres")
+        .connect_directly()
+        .await
+        .expect("a connection");
+    superuser
+        .batch_execute(&format!(
+            "ALTER DATABASE {} SET statement_timeout = '5min'",
+            database.name()
+        ))
+        .await
+        .expect("a timeout on the database");
+    drop(superuser);
+    wait_for_superuser_sessions_to_end(&database).await;
+
+    let report = apply_pending(&database.plan(OWNER), &[TIMEOUT_CHECK]).await;
+
+    assert_eq!(report.expect("the migration").applied, vec![1]);
+}
+
+/// Under rights an operator gives by default on every function made, the
+/// function that removes the requests of a delivery is granted to no role, and
+/// the role that serves passes its check.
+#[tokio::test]
+async fn no_role_may_run_the_function_that_removes_requests_whatever_is_granted_by_default() {
+    let before = EMBEDDED.partition_point(|migration| migration.version < 105);
+    let database = TestDatabase::create(&EMBEDDED[..before]).await;
+    let owner = database
+        .plan(OWNER)
+        .connect_directly()
+        .await
+        .expect("a connection");
+    let roles = "saffui_app, saffui_maintenance, saffui_retention, saffui_relay";
+    owner
+        .batch_execute(&format!(
+            "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO PUBLIC, {roles};
+             ALTER DEFAULT PRIVILEGES IN SCHEMA public
+                 GRANT EXECUTE ON FUNCTIONS TO PUBLIC, {roles}"
+        ))
+        .await
+        .expect("rights given by default");
+
+    apply_pending(&database.plan(OWNER), EMBEDDED)
+        .await
+        .expect("the migrations that follow");
+
+    assert_eq!(read_privilege(&database, APP_ROLE).await, None);
+    for role in [
+        "public",
+        "saffui_app",
+        "saffui_maintenance",
+        "saffui_retention",
+        "saffui_relay",
+    ] {
+        let granted: bool = owner
+            .query_one(
+                "SELECT has_function_privilege($1,
+                     'saffui_remove_requests_of_a_delivery()', 'EXECUTE')",
+                &[&role],
+            )
+            .await
+            .expect("a privilege")
+            .get(0);
+        assert!(!granted, "{role}");
+    }
+}

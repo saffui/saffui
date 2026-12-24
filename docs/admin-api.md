@@ -407,19 +407,18 @@ creation say how far each went: `progress`, by ranks of the chain.
 `start_rank` is where its sending started. Each event it asks for up to
 `reached_rank` was sent, or let go, and `head_rank` is the last of the chain.
 `stepped_at` is when `reached_rank` last changed since the upgrade that shows it.
-`replay_after` is a replay no node took yet, `resume_asked` tells an enable
-none took, and `replaying_until`, there while a replay is under way, is the
-rank it goes to. The journal of a node warns, hourly at most, of webhooks it
-finds due and cannot claim for ten minutes.
+`replay_after` is the lowest replay no node took yet, `resume_asked` tells
+that a request waits for the next claim, and `replaying_until`, there while
+a replay is under way, is the rank it goes to. The journal of a node warns,
+hourly at most, of webhooks it finds due and cannot claim for ten minutes.
 
 `POST /admin/v1/realms/{realm}/webhooks/{webhook}/enable` asks that a
 webhook that was stopped, whose last attempts failed or that waits be sent
 to again at once: it goes on from the event it was at, and all that came
-since is sent. A node applies it at its next claim of the webhook, or at the
-end of the attempt under way: that attempt, if it fails, counts as the
-first, and stops the webhook only on a 410. Until then the list shows the
-webhook as its last attempt left it. An enable asked again before a node
-applied the first writes nothing. A replay that no attempt took yet waits
+since is sent. The next claim of a node applies it; an attempt under way is
+counted as it ends. Until then the list shows the webhook as its last
+attempt left it. An enable asked while a request of the webhook waits
+writes nothing. A replay that no attempt took yet waits
 through a stop, and is then taken as it would have been.
 
 `POST /admin/v1/realms/{realm}/webhooks/{webhook}/replay`, with
@@ -439,18 +438,19 @@ over a `chainseq` it already took.
 What a node is sending when a replay is asked goes on, and may
 come before the replay or, from a node that lost its claim, during it or
 after, out of its order. That attempt settles as it would: one that fails
-puts the next off, and a 410 stops the webhook again, the replay waiting
-until it is enabled. Each event comes under the `id` it had the first time,
+puts the next off, and a 410 stops the webhook until the next claim, which
+takes the replay. Each event comes under the `id` it had the first time,
 with a signature of the attempt, and with the same body as long as the
 public origin of the deployment did not change: a receiver that drops an
 `id` it has seen forgets first the ones it wants again. The rank is at least
 where the sending to the webhook started, the event that created it or, for
 a webhook created before saffui could replay, the rank its sending had
 reached at the upgrade, and at most the last of the chain; another is
-refused with `realm.webhook_replay_invalid`. An enable is asked with it: a
-webhook that was stopped is enabled by its next claim, and no attempt counts
-as failed but one under way, as the first. Each replay is written in the audit
-chain, with the rank.
+refused with `realm.webhook_replay_invalid`. An enable is asked with it and
+applied by the next claim. A replay after a rank no lower than one in wait is
+covered by it. A webhook holds at most 64 replays in wait: one more is refused
+with 409 (`realm.webhook_replays_waiting`) until a node has taken them. Each
+replay is written in the audit chain, with the rank.
 
 To upgrade from a version that shows no `progress`, have no node relay any
 more (`SAFFUI_RELAY=off`), migrate, then start the nodes of the new version.
@@ -462,6 +462,15 @@ new version lists no webhook and replays none. Once it is, a node of the
 version before fails a replay that goes back less far than one that waits,
 and writes nothing. A migration that gives up waiting for a lock has changed
 nothing: end the other sessions, and run it again.
+
+Requests to the relay are rows the serving role may only insert, in the unit
+that records the event asking for them. A node applies each request once, in
+the claim that removes it. The migration takes back every right to update a
+delivery that the owner granted to the serving role, by its name or to
+PUBLIC. An enable is applied by the next claim of a node. A webhook holds at
+most 64 replays in wait; one more is refused until a node has taken them. A
+replay or an enable asked before the upgrade, and found among the last
+100 000 events of its realm, is kept.
 
 ### What is never sent
 

@@ -123,7 +123,7 @@ async fn the_role_that_serves_writes_the_outbox_of_its_realm_and_reads_none_of_i
 }
 
 /// What the relay role reads, and all it reads: what its work takes.
-const READ_BY_THE_RELAY: [(&str, &[&str]); 6] = [
+const READ_BY_THE_RELAY: [(&str, &[&str]); 7] = [
     ("audit_chain_heads", &["tenant_id", "realm_id", "seq"]),
     (
         "audit_events",
@@ -141,6 +141,10 @@ const READ_BY_THE_RELAY: [(&str, &[&str]); 6] = [
             "sealed_target",
             "kinds",
         ],
+    ),
+    (
+        "webhook_requests",
+        &["tenant_id", "realm_id", "webhook_id", "seq", "kind", "rank"],
     ),
     // Whole.
     ("outbox_messages realm_data_keys webhook_deliveries", &[]),

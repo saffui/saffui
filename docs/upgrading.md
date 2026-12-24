@@ -109,3 +109,32 @@ of their section and preserve other members in the stored document.
 Before rolling back below the version that understands quotas, remove
 the quotas with the new quotas endpoint. Remove any other new settings
 using a version that understands them before bringing old writers back.
+
+## The database, the clocks and the relay
+
+saffui needs PostgreSQL 14 or later. Keep the clocks of the nodes and of the
+database within ten minutes of each other: beyond that, the administration of
+webhooks refuses to record a request. Turn the relay off just before you run
+the migrations, not long before, and start the new nodes as soon as they end.
+A webhook still stopped after the upgrade is enabled by asking once more. The
+migrations run with no statement timeout, whatever the database or the role
+sets.
+
+While the migration that carries over the enables and replays asked before runs,
+the administration of webhooks waits for it: listing, creating, removing,
+enabling or replaying one. A call that waits longer than its node waits for a
+connection to the database is told that the node is busy (503), and can be asked
+again of a node of this version. An enable or a replay asked of a node of the
+version before fails, and writes nothing, once the first migrations are applied.
+Create no webhook meanwhile: on a node of the version before, a creation waits
+while it holds the chain of its realm, and every event of that realm waits
+behind it, each on a connection of its node: once they hold every one of a node,
+the calls of every realm on that node are told 503 as well. Stop the nodes of
+the version before just before you migrate: none of them is ready once the first
+migration is applied. The migration reads, in each realm where a webhook waits
+for an enable or a replay, its last 100 000 events at most: 24 to 51 ms for a
+realm of 100 000 events once they are in memory. It took 3.8 s at most for
+100 000 realms with 20 000 webhooks to carry over, and 18.5 s for 100 realms of
+10 000 000 events in all with 2 000 webhooks to carry over, after a restart of
+PostgreSQL that left the cache of the system as it was; read from a disk, it
+takes longer.

@@ -1325,6 +1325,26 @@ pub(crate) mod webhook_deliveries {
     ];
 }
 
+pub(crate) mod webhook_requests {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "webhook_requests",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const WEBHOOK_ID: Column = Column("webhook_id");
+    /// bigint
+    pub(crate) const SEQ: Column = Column("seq");
+    /// text
+    pub(crate) const KIND: Column = Column("kind");
+    /// bigint, nullable
+    pub(crate) const RANK: Column = Column("rank");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[WEBHOOK_ID, SEQ, KIND, RANK];
+}
+
 pub(crate) mod webhooks {
     use super::{Column, ScopeKeys, Table};
 
@@ -1409,6 +1429,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (totp_authenticators::TABLE, totp_authenticators::ALL),
     (totp_enrollments::TABLE, totp_enrollments::ALL),
     (webhook_deliveries::TABLE, webhook_deliveries::ALL),
+    (webhook_requests::TABLE, webhook_requests::ALL),
     (webhooks::TABLE, webhooks::ALL),
 ];
 

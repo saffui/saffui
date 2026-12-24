@@ -156,6 +156,8 @@ pub(crate) struct State {
     pub(crate) webhooks: HashMap<Uuid, BTreeMap<u64, (Webhook, Vec<u8>)>>,
     /// How the sending to each webhook goes, by realm then webhook.
     pub(crate) webhook_deliveries: HashMap<(Uuid, Uuid), deliveries::KeptDelivery>,
+    /// The requests that wait for a claim, of every realm.
+    pub(crate) webhook_requests: Vec<deliveries::KeptRequest>,
     /// The settings document of each realm, by realm.
     pub(crate) realm_settings: HashMap<Uuid, serde_json::Value>,
     /// The initial access tokens of each realm, with their digests, by realm.
@@ -281,8 +283,14 @@ impl HeldReads {
 pub struct MemoryUnitOfWork {
     scope: RealmScope,
     working: State,
-    /// The outbox and the pairs kept as the unit found them.
-    began: (Vec<outbox::KeptMessage>, HashMap<Uuid, Vec<KeptPair>>),
+    /// The outbox, the pairs and the requests kept as the unit found them.
+    began: (
+        Vec<outbox::KeptMessage>,
+        HashMap<Uuid, Vec<KeptPair>>,
+        Vec<deliveries::KeptRequest>,
+    ),
+    /// The rank of the last event this unit wrote.
+    last_event: Option<i64>,
     shared: Arc<Mutex<State>>,
     reads: Arc<CountedReads>,
     /// As on a database, a refused statement ends the transaction: nothing
@@ -717,7 +725,12 @@ impl MemoryStorage {
         let working = lock(&self.state).clone();
         Ok(Box::new(MemoryUnitOfWork {
             scope,
-            began: (working.outbox.clone(), working.deferred_pairs.clone()),
+            began: (
+                working.outbox.clone(),
+                working.deferred_pairs.clone(),
+                working.webhook_requests.clone(),
+            ),
+            last_event: None,
             working,
             shared: Arc::clone(&self.state),
             reads: Arc::clone(&self.reads),
@@ -848,9 +861,17 @@ impl UnitOfWork for MemoryUnitOfWork {
                 (realm, carried)
             })
             .collect();
+        // A claim removes what it applies: none comes back with the unit.
+        let requests = carry_rows(
+            &self.began.2,
+            &self.working.webhook_requests,
+            &shared.webhook_requests,
+            |kept| (kept.realm, kept.webhook, kept.seq),
+        );
         *shared = std::mem::take(&mut self.working);
         shared.outbox = outbox;
         shared.deferred_pairs = pairs;
+        shared.webhook_requests = requests;
         Ok(())
     }
 

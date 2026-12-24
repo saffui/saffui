@@ -125,6 +125,9 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(100, "0100_webhook_progress"),
     embed!(101, "0101_webhook_progress_valid"),
     embed!(102, "0102_webhook_requests_kept"),
+    embed!(103, "0103_webhook_requests"),
+    embed!(104, "0104_webhook_deliveries_read_only"),
+    embed!(105, "0105_webhook_requests_written"),
 ];
 
 /// One numbered step of the schema, as SQL text.
@@ -188,7 +191,13 @@ pub async fn apply_pending(
     connection: &ConnectionPlan,
     migrations: &[Migration],
 ) -> Result<MigrationReport, MigrateError> {
-    let client = connection.connect_directly().await?;
+    // A statement timeout set on the database or on the role does not apply:
+    // a setting sent as the session starts overrides both.
+    let client = connection
+        .clone()
+        .with_session_setting("statement_timeout", "0")
+        .connect_directly()
+        .await?;
     let lock = SessionLock::try_acquire(client, MIGRATION_LOCK).await?;
     let outcome = apply_under_lock(lock.client(), migrations).await;
     // The connection closes either way, which releases the lock: an unlock

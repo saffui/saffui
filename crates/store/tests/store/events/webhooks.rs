@@ -1007,6 +1007,7 @@ async fn of_two_who_close_one_webhook_at_once_one_does_and_the_chain_says_it_onc
 #[tokio::test]
 async fn the_instant_of_a_webhook_is_the_one_of_the_database() {
     let (app, database, caller) = prepare().await;
+    support::assert_clock_away(&app, &database).await;
 
     let (webhook, _) = create_webhook(&app, &caller, URL, &["person.created".to_owned()])
         .await

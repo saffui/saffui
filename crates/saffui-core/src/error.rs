@@ -61,6 +61,7 @@ pub enum ErrorCode {
     WebhookReplayInvalid = 138,
     RealmQuotaReached = 139,
     RealmSettingsUnreadable = 140,
+    WebhookReplaysWaiting = 141,
     UsernameInvalid = 200,
     UsernameTaken = 201,
     EmailInvalid = 202,
@@ -162,7 +163,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 124] = [
+    pub const ALL: [Self; 125] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -287,6 +288,7 @@ impl ErrorCode {
         Self::AdminBusy,
         Self::RealmQuotaReached,
         Self::RealmSettingsUnreadable,
+        Self::WebhookReplaysWaiting,
     ];
 
     #[must_use]
@@ -337,6 +339,7 @@ impl ErrorCode {
             | Self::SigningKeyLimitReached
             | Self::InitialTokenLimitReached
             | Self::WebhookLimitReached
+            | Self::WebhookReplaysWaiting
             | Self::ConsentPageOutdated
             | Self::ClientHasNoSecret => ErrorKind::Conflict,
             Self::RealmNotFound
@@ -458,6 +461,7 @@ impl ErrorCode {
             Self::WebhookLimitReached => "realm.webhook_limit_reached",
             Self::WebhookNotFound => "realm.webhook_not_found",
             Self::WebhookReplayInvalid => "realm.webhook_replay_invalid",
+            Self::WebhookReplaysWaiting => "realm.webhook_replays_waiting",
             Self::UsernameInvalid => "user.username_invalid",
             Self::UsernameTaken => "user.username_taken",
             Self::EmailInvalid => "user.email_invalid",
@@ -789,6 +793,9 @@ impl ErrorCode {
             Self::WebhookReplayInvalid => {
                 "A replay starts no earlier than where the sending to the webhook started, and no later than the last event of the chain."
             }
+            Self::WebhookReplaysWaiting => {
+                "This webhook has 64 replays waiting; ask again once a node has taken them."
+            }
         }
     }
 }
@@ -1024,6 +1031,7 @@ mod tests {
         AdminBusy => 121,
         RealmQuotaReached => 122,
         RealmSettingsUnreadable => 123,
+        WebhookReplaysWaiting => 124,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

@@ -1,13 +1,11 @@
 //! The webhooks of a realm, as the role that serves keeps them: what is
 //! sealed of one is written, and no statement here reads it back.
 
-use std::ops::RangeInclusive;
-
 use async_trait::async_trait;
 use saffui_core::events::store::WebhookStore;
 use saffui_core::events::webhooks::{
-    DeliveryProgress, DeliveryState, Enabled, ListedWebhook, MOST_WEBHOOKS, NewWebhook, StopReason,
-    Webhook,
+    DeliveryProgress, DeliveryState, Enabled, ListedWebhook, MOST_WEBHOOKS, NewWebhook, ReplaySpan,
+    RequestFound, StopReason, Webhook,
 };
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
@@ -45,59 +43,128 @@ const START_DELIVERY: &str = "
     WHERE head.tenant_id = $1 AND head.realm_id = $2
     RETURNING cursor";
 
-/// Constant SQL: what failed, waits or was stopped is asked once, and the
-/// relay applies it. Of two that ask at once, the second waits for the first,
-/// then finds it asked.
-const REQUEST_RESUME: &str = "
-    UPDATE webhook_deliveries AS delivery
-    SET resume_asked = true
-    FROM webhooks AS webhook
+/// Constant SQL: its host, whether it failed, waits or was stopped, and
+/// whether a request waits for it, in one read.
+pub(crate) const READ_ENABLE: &str = "
+    SELECT webhook.host,
+        delivery.failures > 0 OR delivery.disabled_because IS NOT NULL OR delivery.due_at > now(),
+        EXISTS (SELECT FROM public.webhook_requests AS waiting
+                WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3
+                  AND waiting.kind IN ('resume', 'replay'))
+    FROM public.webhook_deliveries AS delivery, public.webhooks AS webhook
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
-      AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
-      AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL
-           OR delivery.due_at > now())
-      AND NOT delivery.resume_asked
-    RETURNING webhook.host";
+      AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3";
 
-/// Constant SQL: from where the sending started to the head, in one read.
-const READ_REPLAY_SPAN: &str = "
-    SELECT delivery.start_rank, head.seq
-    FROM webhook_deliveries AS delivery, audit_chain_heads AS head
+/// Constant SQL: written at the head, which this unit of work holds, unless
+/// a request waits; what decides the answer is read with it, on the same
+/// snapshot. Of two that ask at once, the second waits for the head the
+/// first holds, then finds the request of the first.
+pub(crate) const REQUEST_RESUME: &str = "
+    WITH ins AS (
+        INSERT INTO public.webhook_requests (tenant_id, realm_id, webhook_id, seq, kind)
+        SELECT $1, $2, $3, head.seq, 'resume' FROM public.audit_chain_heads AS head
+        WHERE head.tenant_id = $1 AND head.realm_id = $2
+          AND EXISTS (SELECT FROM public.webhook_deliveries AS delivery
+                      WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2
+                        AND delivery.webhook_id = $3)
+          AND NOT EXISTS (SELECT FROM public.webhook_requests AS waiting
+                          WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2
+                            AND waiting.webhook_id = $3 AND waiting.kind IN ('resume', 'replay'))
+        ON CONFLICT (tenant_id, realm_id, webhook_id) WHERE kind = 'resume' DO NOTHING
+        RETURNING seq
+    )
+    SELECT (SELECT ins.seq FROM ins) AS written,
+        EXISTS (SELECT FROM public.webhook_deliveries AS delivery
+                WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2
+                  AND delivery.webhook_id = $3) AS present";
+
+/// Constant SQL: from where the sending started to the head, with the host,
+/// in one read; and whether every place in wait is taken by replays that do
+/// not cover this one, read without a lock.
+pub(crate) const READ_REPLAY_SPAN: &str = "
+    SELECT delivery.start_rank, head.seq, webhook.host,
+        (SELECT pg_catalog.count(*) FROM (
+             SELECT FROM public.webhook_requests AS waiting
+             WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3
+               AND waiting.kind = 'replay'
+             LIMIT 64) AS kept) >= 64
+        AND NOT EXISTS (SELECT FROM public.webhook_requests AS covering
+                        WHERE covering.tenant_id = $1 AND covering.realm_id = $2
+                          AND covering.webhook_id = $3
+                          AND covering.kind = 'replay' AND covering.rank <= $4) AS full
+    FROM public.webhook_deliveries AS delivery, public.audit_chain_heads AS head,
+        public.webhooks AS webhook
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
-      AND head.tenant_id = $1 AND head.realm_id = $2";
+      AND head.tenant_id = $1 AND head.realm_id = $2
+      AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3";
 
-/// Constant SQL: a rank before its start breaks the rule of the table. Of two
-/// that wait, the one that goes back further stays: `least` passes over none.
-/// The cursor, the claim and what the attempts left are the relay's: a claim
-/// takes the replay; the resume, the claim under way or the next one.
-const REQUEST_REPLAY: &str = "
-    UPDATE webhook_deliveries AS delivery
-    SET replay_after = least(delivery.replay_after, $4), resume_asked = true
-    FROM webhooks AS webhook
-    WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
-      AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
-    RETURNING webhook.host";
-
-/// Constant SQL: asked after the other, so that one closed meanwhile is not
-/// there for either.
-const FIND_WEBHOOK: &str = "
-    SELECT FROM webhooks WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3";
+/// Constant SQL: written at the head, which this unit of work holds, unless
+/// a replay that waits after a rank no higher covers it, or every place in
+/// wait is taken; what decides the answer is read with it, on the same
+/// snapshot. A rank before its start breaks the rule of the table.
+pub(crate) const REQUEST_REPLAY: &str = "
+    WITH ins AS (
+        INSERT INTO public.webhook_requests (tenant_id, realm_id, webhook_id, seq, kind, rank)
+        SELECT $1, $2, $3, head.seq, 'replay', $4 FROM public.audit_chain_heads AS head
+        WHERE head.tenant_id = $1 AND head.realm_id = $2
+          AND EXISTS (SELECT FROM public.webhook_deliveries AS delivery
+                      WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2
+                        AND delivery.webhook_id = $3)
+          AND NOT EXISTS (SELECT FROM public.webhook_requests AS waiting
+                          WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2
+                            AND waiting.webhook_id = $3
+                            AND waiting.kind = 'replay' AND waiting.rank <= $4)
+          AND (SELECT pg_catalog.count(*) FROM (
+                  SELECT FROM public.webhook_requests AS waiting
+                  WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2
+                    AND waiting.webhook_id = $3 AND waiting.kind = 'replay'
+                  LIMIT 64) AS kept) < 64
+        RETURNING seq
+    )
+    SELECT (SELECT ins.seq FROM ins) AS written,
+        EXISTS (SELECT FROM public.webhook_deliveries AS delivery
+                WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2
+                  AND delivery.webhook_id = $3) AS present,
+        EXISTS (SELECT FROM public.webhook_requests AS waiting
+                WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2
+                  AND waiting.webhook_id = $3
+                  AND waiting.kind = 'replay' AND waiting.rank <= $4) AS covered,
+        (SELECT pg_catalog.count(*) FROM (
+            SELECT FROM public.webhook_requests AS waiting
+            WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2
+              AND waiting.webhook_id = $3 AND waiting.kind = 'replay'
+            LIMIT 64) AS kept) >= 64 AS capped";
 
 /// Constant SQL: a realm holds twenty at most, by the rules of the table, and
 /// each has its delivery, by a rule as well. Whether one is due is judged by
 /// the instant of the snapshot. The head is read once, by its key: a realm
-/// without one is at 0, and none of its webhooks is left out.
-const LIST_WEBHOOKS: &str = "
+/// without one is at 0, and none of its webhooks is left out. The requests
+/// that wait for each are read by its key, one row at a time: the lowest
+/// replay, and whether any waits.
+pub(crate) const LIST_WEBHOOKS: &str = "
     SELECT webhook.webhook_id, webhook.host, webhook.kinds, webhook.created_by,
         webhook.created_at, delivery.failures, delivery.due_at, delivery.due_at > now(),
         delivery.last_status, delivery.disabled_because, delivery.start_rank, delivery.cursor,
         coalesce((SELECT head.seq FROM audit_chain_heads AS head
                   WHERE head.tenant_id = $1 AND head.realm_id = $2), 0),
-        delivery.stepped_at, delivery.replay_after, delivery.replay_until, delivery.resume_asked
+        delivery.stepped_at, LEAST(delivery.replay_after, lowest.lowest), delivery.replay_until,
+        coalesce(asked.waiting, false)
     FROM webhooks AS webhook
     JOIN webhook_deliveries AS delivery
         ON delivery.tenant_id = $1 AND delivery.realm_id = $2
         AND delivery.webhook_id = webhook.webhook_id
+    LEFT JOIN LATERAL (
+        SELECT replay.rank AS lowest FROM public.webhook_requests AS replay
+        WHERE replay.tenant_id = $1 AND replay.realm_id = $2
+          AND replay.webhook_id = webhook.webhook_id AND replay.kind = 'replay'
+        ORDER BY replay.rank, replay.seq LIMIT 1
+    ) AS lowest ON true
+    LEFT JOIN LATERAL (
+        SELECT true AS waiting FROM public.webhook_requests AS request
+        WHERE request.tenant_id = $1 AND request.realm_id = $2
+          AND request.webhook_id = webhook.webhook_id AND request.kind IN ('resume', 'replay')
+        ORDER BY request.seq LIMIT 1
+    ) AS asked ON true
     WHERE webhook.tenant_id = $1 AND webhook.realm_id = $2
     ORDER BY webhook.created_at, webhook.webhook_id";
 
@@ -187,30 +254,54 @@ impl WebhookStore for PgUnitOfWork {
         }
     }
 
-    async fn enable_webhook(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError> {
+    async fn read_enable(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        let asked = self
+        let read = |row: &Row| -> Result<(String, bool, bool), tokio_postgres::Error> {
+            Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+        };
+        let found = self
+            .read_raw(READ_ENABLE, &[&tenant, &realm, &webhook])
+            .await?;
+        let Some(row) = found.first() else {
+            return Ok(None);
+        };
+        Ok(Some(match read(row).map_err(|_| StorageError::Failed)? {
+            (host, true, false) => Enabled::Asked(host),
+            (_, false, _) | (_, true, true) => Enabled::Unchanged,
+        }))
+    }
+
+    async fn request_resume(&mut self, webhook: Uuid) -> Result<RequestFound, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let found = self
             .read_raw(REQUEST_RESUME, &[&tenant, &realm, &webhook])
             .await?;
-        if let Some(row) = asked.first() {
-            let host = row.try_get(0).map_err(|_| StorageError::Failed)?;
-            return Ok(Some(Enabled::Asked(host)));
-        }
-        let there = self
-            .read_raw(FIND_WEBHOOK, &[&tenant, &realm, &webhook])
-            .await?;
-        Ok((!there.is_empty()).then_some(Enabled::Unchanged))
+        let read = |row: &Row| -> Result<RequestFound, tokio_postgres::Error> {
+            Ok(RequestFound {
+                written: row.try_get(0)?,
+                present: row.try_get(1)?,
+                covered: false,
+                capped: false,
+            })
+        };
+        let row = found.first().ok_or(StorageError::Failed)?;
+        read(row).map_err(|_| StorageError::Failed)
     }
 
     async fn read_replay_span(
         &mut self,
         webhook: Uuid,
-    ) -> Result<Option<RangeInclusive<i64>>, StorageError> {
+        after: i64,
+    ) -> Result<Option<ReplaySpan>, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        let read = |row: &Row| -> Result<RangeInclusive<i64>, tokio_postgres::Error> {
-            Ok(row.try_get(0)?..=row.try_get(1)?)
+        let read = |row: &Row| -> Result<ReplaySpan, tokio_postgres::Error> {
+            Ok(ReplaySpan {
+                ranks: row.try_get(0)?..=row.try_get(1)?,
+                host: row.try_get(2)?,
+                full: row.try_get(3)?,
+            })
         };
-        self.read_raw(READ_REPLAY_SPAN, &[&tenant, &realm, &webhook])
+        self.read_raw(READ_REPLAY_SPAN, &[&tenant, &realm, &webhook, &after])
             .await?
             .first()
             .map(|row| read(row).map_err(|_| StorageError::Failed))
@@ -221,13 +312,21 @@ impl WebhookStore for PgUnitOfWork {
         &mut self,
         webhook: Uuid,
         after: i64,
-    ) -> Result<Option<String>, StorageError> {
+    ) -> Result<RequestFound, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        self.read_raw(REQUEST_REPLAY, &[&tenant, &realm, &webhook, &after])
-            .await?
-            .first()
-            .map(|row| row.try_get(0).map_err(|_| StorageError::Failed))
-            .transpose()
+        let found = self
+            .read_raw(REQUEST_REPLAY, &[&tenant, &realm, &webhook, &after])
+            .await?;
+        let read = |row: &Row| -> Result<RequestFound, tokio_postgres::Error> {
+            Ok(RequestFound {
+                written: row.try_get(0)?,
+                present: row.try_get(1)?,
+                covered: row.try_get(2)?,
+                capped: row.try_get(3)?,
+            })
+        };
+        let row = found.first().ok_or(StorageError::Failed)?;
+        read(row).map_err(|_| StorageError::Failed)
     }
 
     async fn list_webhooks(&mut self) -> Result<Vec<ListedWebhook>, StorageError> {
@@ -256,7 +355,7 @@ impl WebhookStore for PgUnitOfWork {
 #[cfg(test)]
 mod tests {
     use super::{
-        DELETE_WEBHOOK, FIND_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS, READ_REPLAY_SPAN,
+        DELETE_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS, READ_ENABLE, READ_REPLAY_SPAN,
         REQUEST_REPLAY, REQUEST_RESUME, START_DELIVERY,
     };
 
@@ -266,6 +365,7 @@ mod tests {
 
     /// Whole: the security of rows would hide a scope left out.
     #[test]
+    #[expect(clippy::too_many_lines, reason = "each statement, as it is sent")]
     fn a_webhook_is_written_started_listed_resumed_replayed_and_removed_inside_the_scope() {
         assert_eq!(
             read(INSERT_WEBHOOK),
@@ -282,17 +382,23 @@ mod tests {
         assert_eq!(
             read(LIST_WEBHOOKS),
             "SELECT webhook.webhook_id, webhook.host, webhook.kinds, webhook.created_by, \
-             webhook.created_at, delivery.failures, delivery.due_at, delivery.due_at > now(), \
-             delivery.last_status, delivery.disabled_because, delivery.start_rank, \
+             webhook.created_at, delivery.failures, delivery.due_at, delivery.due_at > \
+             now(), delivery.last_status, delivery.disabled_because, delivery.start_rank, \
              delivery.cursor, coalesce((SELECT head.seq FROM audit_chain_heads AS head \
              WHERE head.tenant_id = $1 AND head.realm_id = $2), 0), delivery.stepped_at, \
-             delivery.replay_after, delivery.replay_until, delivery.resume_asked \
-             FROM webhooks AS webhook \
-             JOIN webhook_deliveries AS delivery \
-             ON delivery.tenant_id = $1 AND delivery.realm_id = $2 \
-             AND delivery.webhook_id = webhook.webhook_id \
-             WHERE webhook.tenant_id = $1 AND webhook.realm_id = $2 \
-             ORDER BY webhook.created_at, webhook.webhook_id"
+             LEAST(delivery.replay_after, lowest.lowest), delivery.replay_until, \
+             coalesce(asked.waiting, false) FROM webhooks AS webhook JOIN \
+             webhook_deliveries AS delivery ON delivery.tenant_id = $1 AND \
+             delivery.realm_id = $2 AND delivery.webhook_id = webhook.webhook_id LEFT JOIN \
+             LATERAL ( SELECT replay.rank AS lowest FROM public.webhook_requests AS replay \
+             WHERE replay.tenant_id = $1 AND replay.realm_id = $2 AND replay.webhook_id = \
+             webhook.webhook_id AND replay.kind = 'replay' ORDER BY replay.rank, replay.seq \
+             LIMIT 1 ) AS lowest ON true LEFT JOIN LATERAL ( SELECT true AS waiting FROM \
+             public.webhook_requests AS request WHERE request.tenant_id = $1 AND \
+             request.realm_id = $2 AND request.webhook_id = webhook.webhook_id AND \
+             request.kind IN ('resume', 'replay') ORDER BY request.seq LIMIT 1 ) AS asked \
+             ON true WHERE webhook.tenant_id = $1 AND webhook.realm_id = $2 ORDER BY \
+             webhook.created_at, webhook.webhook_id"
         );
         assert_eq!(
             read(START_DELIVERY),
@@ -302,34 +408,66 @@ mod tests {
         );
         assert_eq!(
             read(REQUEST_RESUME),
-            "UPDATE webhook_deliveries AS delivery \
-             SET resume_asked = true FROM webhooks AS webhook \
-             WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
-             AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3 \
-             AND (delivery.failures > 0 OR delivery.disabled_because IS NOT NULL \
-             OR delivery.due_at > now()) \
-             AND NOT delivery.resume_asked \
-             RETURNING webhook.host"
+            "WITH ins AS ( INSERT INTO public.webhook_requests (tenant_id, realm_id, \
+             webhook_id, seq, kind) SELECT $1, $2, $3, head.seq, 'resume' FROM \
+             public.audit_chain_heads AS head WHERE head.tenant_id = $1 AND head.realm_id = \
+             $2 AND EXISTS (SELECT FROM public.webhook_deliveries AS delivery WHERE \
+             delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = \
+             $3) AND NOT EXISTS (SELECT FROM public.webhook_requests AS waiting WHERE \
+             waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3 \
+             AND waiting.kind IN ('resume', 'replay')) ON CONFLICT (tenant_id, realm_id, \
+             webhook_id) WHERE kind = 'resume' DO NOTHING RETURNING seq ) SELECT (SELECT \
+             ins.seq FROM ins) AS written, EXISTS (SELECT FROM public.webhook_deliveries AS \
+             delivery WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND \
+             delivery.webhook_id = $3) AS present"
         );
         assert_eq!(
             read(READ_REPLAY_SPAN),
-            "SELECT delivery.start_rank, head.seq \
-             FROM webhook_deliveries AS delivery, audit_chain_heads AS head \
-             WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
-             AND head.tenant_id = $1 AND head.realm_id = $2"
+            "SELECT delivery.start_rank, head.seq, webhook.host, (SELECT \
+             pg_catalog.count(*) FROM ( SELECT FROM public.webhook_requests AS waiting \
+             WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id \
+             = $3 AND waiting.kind = 'replay' LIMIT 64) AS kept) >= 64 AND NOT EXISTS \
+             (SELECT FROM public.webhook_requests AS covering WHERE covering.tenant_id = $1 \
+             AND covering.realm_id = $2 AND covering.webhook_id = $3 AND covering.kind = \
+             'replay' AND covering.rank <= $4) AS full FROM public.webhook_deliveries AS \
+             delivery, public.audit_chain_heads AS head, public.webhooks AS webhook WHERE \
+             delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = \
+             $3 AND head.tenant_id = $1 AND head.realm_id = $2 AND webhook.tenant_id = $1 \
+             AND webhook.realm_id = $2 AND webhook.webhook_id = $3"
         );
         assert_eq!(
             read(REQUEST_REPLAY),
-            "UPDATE webhook_deliveries AS delivery \
-             SET replay_after = least(delivery.replay_after, $4), resume_asked = true \
-             FROM webhooks AS webhook \
-             WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
-             AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3 \
-             RETURNING webhook.host"
+            "WITH ins AS ( INSERT INTO public.webhook_requests (tenant_id, realm_id, \
+             webhook_id, seq, kind, rank) SELECT $1, $2, $3, head.seq, 'replay', $4 FROM \
+             public.audit_chain_heads AS head WHERE head.tenant_id = $1 AND head.realm_id = \
+             $2 AND EXISTS (SELECT FROM public.webhook_deliveries AS delivery WHERE \
+             delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = \
+             $3) AND NOT EXISTS (SELECT FROM public.webhook_requests AS waiting WHERE \
+             waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3 \
+             AND waiting.kind = 'replay' AND waiting.rank <= $4) AND (SELECT \
+             pg_catalog.count(*) FROM ( SELECT FROM public.webhook_requests AS waiting \
+             WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id \
+             = $3 AND waiting.kind = 'replay' LIMIT 64) AS kept) < 64 RETURNING seq ) \
+             SELECT (SELECT ins.seq FROM ins) AS written, EXISTS (SELECT FROM \
+             public.webhook_deliveries AS delivery WHERE delivery.tenant_id = $1 AND \
+             delivery.realm_id = $2 AND delivery.webhook_id = $3) AS present, EXISTS \
+             (SELECT FROM public.webhook_requests AS waiting WHERE waiting.tenant_id = $1 \
+             AND waiting.realm_id = $2 AND waiting.webhook_id = $3 AND waiting.kind = \
+             'replay' AND waiting.rank <= $4) AS covered, (SELECT pg_catalog.count(*) FROM \
+             ( SELECT FROM public.webhook_requests AS waiting WHERE waiting.tenant_id = $1 \
+             AND waiting.realm_id = $2 AND waiting.webhook_id = $3 AND waiting.kind = \
+             'replay' LIMIT 64) AS kept) >= 64 AS capped"
         );
         assert_eq!(
-            read(FIND_WEBHOOK),
-            "SELECT FROM webhooks WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3"
+            read(READ_ENABLE),
+            "SELECT webhook.host, delivery.failures > 0 OR delivery.disabled_because IS NOT \
+             NULL OR delivery.due_at > now(), EXISTS (SELECT FROM public.webhook_requests \
+             AS waiting WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND \
+             waiting.webhook_id = $3 AND waiting.kind IN ('resume', 'replay')) FROM \
+             public.webhook_deliveries AS delivery, public.webhooks AS webhook WHERE \
+             delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = \
+             $3 AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id \
+             = $3"
         );
         assert_eq!(
             read(DELETE_WEBHOOK),

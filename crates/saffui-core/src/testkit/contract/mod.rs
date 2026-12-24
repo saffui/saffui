@@ -439,6 +439,11 @@ pub async fn check_keys_contract(app: &App) {
         .await
         .expect("a second generation");
     assert_eq!(work.read_data_key().await, Ok(Some(newer.clone())));
+    // Those asked that the realm holds, one each.
+    let mut held = work.read_data_keys(&[3, 2, 1, 2]).await.expect("a read");
+    held.sort_by_key(|key| key.generation);
+    assert_eq!(held, [data_key.clone(), newer.clone()]);
+    assert_eq!(work.read_data_keys(&[3, 1_001]).await, Ok(Vec::new()));
     assert_eq!(work.lock_signing_keys().await, Ok(Some(newer)));
     drop(work);
 

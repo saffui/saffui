@@ -321,7 +321,7 @@ pub async fn check_deliveries_contract(storage: &Deliveries<'_>) {
     check_that_a_disabled_realm_counts_in_its_window_of_heads(storage).await;
     check_that_a_look_moves_past_what_none_asks_for(storage).await;
     check_that_a_look_tells_what_is_due_and_moves_no_claim(storage).await;
-    check_that_a_realm_is_sent_to_with_its_latest_key(storage).await;
+    check_that_a_realm_is_sent_to_with_the_key_of_a_generation(storage).await;
 }
 
 async fn check_that_a_webhook_is_there_with_its_delivery(storage: &Deliveries<'_>) {
@@ -1611,16 +1611,18 @@ async fn check_that_a_look_tells_what_is_due_and_moves_no_claim(storage: &Delive
     }
 }
 
-async fn check_that_a_realm_is_sent_to_with_its_latest_key(storage: &Deliveries<'_>) {
+async fn check_that_a_realm_is_sent_to_with_the_key_of_a_generation(storage: &Deliveries<'_>) {
     let scope = create_realm(storage.app, "contract-delivery-keys").await;
     let mut work = storage.app.storage.begin(scope).await.expect("a unit");
     let key = work.read_data_key().await.expect("an answer");
     drop(work);
     let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
     assert!(key.is_some());
-    assert_eq!(storage.relay.read_data_key(tenant, realm).await, Ok(key));
-    let none = storage.relay.read_data_key(tenant, Uuid::nil()).await;
-    assert_eq!(none, Ok::<_, StorageError>(None));
+    assert_eq!(storage.relay.read_data_key(tenant, realm, 1).await, Ok(key));
+    for (realm, generation) in [(realm, 2), (Uuid::nil(), 1)] {
+        let none = storage.relay.read_data_key(tenant, realm, generation).await;
+        assert_eq!(none, Ok::<_, StorageError>(None));
+    }
 }
 
 /// The same numbers at each run.

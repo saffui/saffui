@@ -11,6 +11,7 @@ use super::published::prove_with_published_key;
 use super::{AssertionAlgorithm, Client, ClientAuthMethod, KeptProof, check_client_identifier};
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
+use crate::keys::generations::read_sealing_key;
 use crate::ports::crypto::SealPlace;
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
@@ -106,10 +107,9 @@ async fn open_client_secret(
 ) -> Result<Secret, Failure> {
     let unavailable = |detail| Failure::with_detail(ErrorCode::CryptoUnavailable, detail);
     let scope = work.scope();
-    let data_key = work
-        .read_data_key()
+    let data_key = read_sealing_key(app, work, sealed)
         .await?
-        .ok_or_else(|| unavailable("the realm has no data key"))?;
+        .ok_or_else(|| unavailable("the realm holds no data key a client secret names"))?;
     let place = SealPlace {
         tenant: scope.tenant().as_uuid(),
         realm: scope.realm().as_uuid(),
@@ -333,7 +333,7 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::{Value, json};
 
-    use super::PresentedSecret;
+    use super::{ClientProof, PresentedSecret, authenticate_client};
     use crate::clients::assertion::ASSERTION_TYPE;
     use crate::clients::register::NewClient;
     use crate::clients::subject::WantedSubject;
@@ -347,7 +347,7 @@ mod tests {
     use crate::secret::Secret;
     use crate::testkit::documents::PublishingClients;
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::check_and_register_client;
+    use crate::testkit::fixtures::{check_and_register_client, hold_data_key};
 
     const ISSUER: &str = "https://id.example.test/realms/acme";
     const TOKEN_ENDPOINT: &str = "https://id.example.test/realms/acme/oauth2/token";
@@ -515,6 +515,41 @@ mod tests {
             &claims(&scenario, "signer", "a-2", &json!(ISSUER), 60),
         );
         assert_eq!(present(&scenario, &forged), Err(OAuthError::InvalidClient));
+    }
+
+    /// A secret opens under the generation it was sealed under, one before the
+    /// latest too, in one statement, and no longer once the realm does not
+    /// hold it.
+    #[test]
+    fn a_secret_sealed_before_the_latest_data_key_proves_its_client_while_its_key_is_held() {
+        let scenario = Scenario::start();
+        let method = ClientAuthMethod::ClientSecretJwt;
+        let early = register(&scenario, "early", method, None, &[]).expect("a client");
+        // The client alone, before a token: the realm signs with a key that
+        // was sealed under the first generation too.
+        let prove = |client_id, secret: &Option<Secret>, jti| {
+            let claims = claims(&scenario, client_id, jti, &json!(ISSUER), 60);
+            let secret = secret.as_ref().expect("a secret, shown once");
+            let assertion = sign_with_secret(&scenario, secret, &claims);
+            let proof = ClientProof::Assertion(&assertion);
+            let proved = authenticate_client(&scenario.app, scenario.scope, None, proof, ISSUER);
+            let reads = scenario.storage.count_data_key_reads();
+            let proved = complete(proved).map(|(client, _)| client.client_id);
+            assert_eq!(scenario.storage.count_data_key_reads(), reads + 1, "{jti}");
+            proved.map_err(|failure| failure.code)
+        };
+
+        assert_eq!(prove("early", &early, "g-0"), Ok("early".to_owned()));
+        complete(hold_data_key(&scenario.app, scenario.scope, 2));
+        let late = register(&scenario, "late", method, None, &[]).expect("a client");
+        assert_eq!(prove("early", &early, "g-1"), Ok("early".to_owned()));
+        assert_eq!(prove("late", &late, "g-2"), Ok("late".to_owned()));
+        scenario
+            .storage
+            .remove_data_key(scenario.scope.realm().as_uuid(), 1);
+        let unavailable = Err(ErrorCode::CryptoUnavailable);
+        assert_eq!(prove("early", &early, "g-3"), unavailable);
+        assert_eq!(prove("late", &late, "g-4"), Ok("late".to_owned()));
     }
 
     /// Each assertion is signed with the real secret or the real key: only

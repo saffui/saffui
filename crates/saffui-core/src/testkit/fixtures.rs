@@ -10,6 +10,7 @@ use crate::clients::register::{
 use crate::clients::subject::WantedSubject;
 use crate::error::Failure;
 use crate::oidc::response::ResponseType;
+use crate::ports::crypto::WrappedDataKey;
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
 use crate::tenancy::RealmScope;
@@ -35,6 +36,35 @@ pub async fn create_realm(app: &App, name: &str) -> RealmScope {
         .await
         .expect("the realm resolves")
         .1
+}
+
+/// Gives the realm the data key of `generation`, as a rotation of its data
+/// key would: what is sealed from then on is sealed under it.
+///
+/// # Panics
+///
+/// Panics when the key cannot be made or written.
+pub async fn hold_data_key(app: &App, scope: RealmScope, generation: u32) -> WrappedDataKey {
+    let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
+    let made = app.sealer.make_data_key(tenant, realm, generation);
+    let data_key = made.expect("a data key");
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.insert_data_key(&data_key).await.expect("a generation");
+    work.commit().await.expect("a commit");
+    data_key
+}
+
+/// `sealed` with a header that names `generation`, as a hand in the database
+/// may write it: the four bytes after the mark of the envelope.
+///
+/// # Panics
+///
+/// Panics when `sealed` is shorter than a header.
+#[must_use]
+pub fn forge_generation(sealed: &[u8], generation: u32) -> Vec<u8> {
+    let mut forged = sealed.to_vec();
+    forged[4..8].copy_from_slice(&generation.to_be_bytes());
+    forged
 }
 
 /// An assertion of `client_id` to the realm of `issuer`, signed with its

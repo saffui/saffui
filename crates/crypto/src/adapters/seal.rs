@@ -166,6 +166,10 @@ impl Sealer for EnvelopeSealer {
         Ok(Secret::new(opened.expose_secret().clone()))
     }
 
+    fn read_generation(&self, sealed: &[u8]) -> Option<u32> {
+        crate::envelope::dek_version(sealed)
+    }
+
     fn digest_typed_name(
         &self,
         tenant: Uuid,
@@ -271,6 +275,22 @@ mod tests {
         let last = altered.len() - 1;
         altered[last] ^= 1;
         assert!(sealer.open(&data_key, &place, &altered).is_err());
+    }
+
+    #[test]
+    fn the_generation_of_a_value_is_read_from_its_header_under_no_key() {
+        let place = name_place(1, 2, 3);
+        let data_key = open_sealer(1)
+            .make_data_key(place.tenant, place.realm, 3)
+            .expect("a data key");
+        let stored = open_sealer(1)
+            .seal(&data_key, &place, &Secret::new(b"a private key".to_vec()))
+            .expect("a sealed value");
+
+        assert_eq!(open_sealer(2).read_generation(&stored), Some(3));
+        for unsealed in [&b""[..], b"SAF1", b"a private key"] {
+            assert_eq!(open_sealer(1).read_generation(unsealed), None);
+        }
     }
 
     #[test]

@@ -6,9 +6,10 @@
 
 use zeroize::Zeroizing;
 
+use super::generations::{DataKeyRing, read_data_key_ring};
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
-use crate::ports::crypto::{SealPlace, WrappedDataKey};
+use crate::ports::crypto::SealPlace;
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
 use crate::tenancy::RealmScope;
@@ -62,19 +63,19 @@ pub(crate) async fn keep_subject_secret(
     Ok(())
 }
 
-/// Opens the secret of the realm, sealed as `sealed`, with `data_key`, read
-/// together. None when either is missing or the secret does not open where
-/// it is stored: no pairwise subject is named then.
+/// Opens the secret of the realm, sealed as `sealed`, with the key of `ring`
+/// its header names. None when the realm has no secret, or it does not open
+/// where it is stored: no pairwise subject is named then.
 pub(crate) fn open_subject_secret(
     app: &App,
     scope: RealmScope,
-    data_key: Option<&WrappedDataKey>,
+    ring: &DataKeyRing,
     sealed: Option<&[u8]>,
 ) -> Option<Secret> {
-    let opened = app
-        .sealer
-        .open(data_key?, &place_secret(scope), sealed?)
-        .ok();
+    let sealed = sealed?;
+    let opened = ring
+        .find_sealing_key(app, sealed)
+        .and_then(|data_key| app.sealer.open(data_key, &place_secret(scope), sealed).ok());
     if opened.is_none() {
         tracing::error!(
             realm = %scope.realm().as_uuid(),
@@ -85,7 +86,8 @@ pub(crate) fn open_subject_secret(
 }
 
 /// Reads and opens the secret of the realm, with its data key, in one
-/// statement: for what names a pairwise subject and signs nothing.
+/// statement, and one more when it was sealed before the latest: for what
+/// names a pairwise subject and signs nothing.
 ///
 /// # Errors
 ///
@@ -95,12 +97,9 @@ pub(crate) async fn read_subject_secret(
     work: &mut dyn UnitOfWork,
 ) -> Result<Option<Secret>, Failure> {
     let (data_key, sealed) = work.read_data_key_and_subject_secret().await?;
-    Ok(open_subject_secret(
-        app,
-        work.scope(),
-        data_key.as_ref(),
-        sealed.as_deref(),
-    ))
+    let sealed = sealed.as_deref();
+    let ring = read_data_key_ring(app, work, data_key, sealed.as_slice()).await?;
+    Ok(open_subject_secret(app, work.scope(), &ring, sealed))
 }
 
 #[cfg(test)]

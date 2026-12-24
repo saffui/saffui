@@ -292,6 +292,10 @@ mod tests {
             TransparentSealer.open(data_key, place, sealed)
         }
 
+        fn read_generation(&self, sealed: &[u8]) -> Option<u32> {
+            TransparentSealer.read_generation(sealed)
+        }
+
         fn digest_typed_name(
             &self,
             tenant: Uuid,

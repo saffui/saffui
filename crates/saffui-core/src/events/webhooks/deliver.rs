@@ -40,6 +40,7 @@ use super::{MOST_FAILURES, StopReason, WebhookTarget, locate_target};
 use crate::app::App;
 use crate::error::Failure;
 use crate::ids::mint_id;
+use crate::keys::generations::read_sealed_generation;
 use crate::oidc::discovery::name_issuer;
 use crate::ports::crypto::WrappedDataKey;
 use crate::ports::delivery::{CallFailure, CrowdKind, WebhookCaller};
@@ -232,11 +233,12 @@ pub trait WebhookRelay: Send + Sync {
         settlement: Settlement,
     ) -> Result<Settled, StorageError>;
 
-    /// The data key of a realm, at its latest generation.
+    /// The data key of a realm at `generation`, when it holds it.
     async fn read_data_key(
         &self,
         tenant: Uuid,
         realm: Uuid,
+        generation: u32,
     ) -> Result<Option<WrappedDataKey>, StorageError>;
 }
 
@@ -614,9 +616,11 @@ impl Courier {
             realm,
             webhook,
         } = claimed.key;
+        let generation =
+            read_sealed_generation(&self.app, &claimed.sealed_target).ok_or(GivenBack::Sealed)?;
         let key = self
             .relay
-            .read_data_key(tenant, realm)
+            .read_data_key(tenant, realm, generation)
             .await
             // Of this realm alone, whatever it holds. A database that is lost
             // says so where the webhook is settled.
@@ -851,7 +855,7 @@ mod tests {
     use crate::testkit::delivery::{CALL_BUDGET, RecordingCaller};
     use crate::testkit::digest::WeakDigester;
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::create_realm;
+    use crate::testkit::fixtures::{create_realm, forge_generation, hold_data_key};
     use crate::testkit::memory::MemoryStorage;
 
     const URL: &str = "https://hooks.saffui.github.io/in?key=T0KEN";
@@ -917,6 +921,7 @@ mod tests {
                 self.storage.as_ref(),
                 tenant,
                 realm,
+                1,
             ));
             let key = key.expect("an answer").expect("a data key");
             let place = locate_target(tenant, realm, row);
@@ -1362,6 +1367,56 @@ mod tests {
         }
     }
 
+    /// A target opens under the generation its header names, read alone. One
+    /// sealed under a generation the realm does not hold does not open; a
+    /// header that names no generation a realm may hold reads no key.
+    #[test]
+    fn a_target_opens_under_the_generation_its_header_names() {
+        let target = WebhookTarget {
+            url: URL,
+            secret: SECRET,
+        };
+        let target = serde_json::to_vec(&target).expect("a target");
+        // Sealed under, named by the header, keys read.
+        let cases = [
+            (1, 1, 1),
+            (2, 2, 1),
+            (3, 3, 1),
+            (1, 0, 0),
+            (1, 1_001, 0),
+            (1, 4_000_000_000, 0),
+        ];
+        for (sealed_under, named, reads) in cases {
+            let scene = Scene::start();
+            let (tenant, realm) = (
+                scene.scope.tenant().as_uuid(),
+                scene.scope.realm().as_uuid(),
+            );
+            complete(hold_data_key(&scene.app, scene.scope, 2));
+            scene.open_sealed(scene.scope, |id| {
+                let key = scene.app.sealer.make_data_key(tenant, realm, sealed_under);
+                let place = locate_target(tenant, realm, id);
+                let written = Secret::new(target.clone());
+                let sealed = scene
+                    .app
+                    .sealer
+                    .seal(&key.expect("a key"), &place, &written);
+                forge_generation(&sealed.expect("a seal"), named)
+            });
+            scene.write("ada");
+            scene.advance(1);
+            let before = scene.storage.count_data_key_reads();
+
+            let turns = scene.go_round();
+
+            let read = scene.storage.count_data_key_reads() - before;
+            assert_eq!(read, reads, "{sealed_under} named {named}");
+            let opens = sealed_under == named && named < 3;
+            assert_eq!(turns.contains(&Turn::GaveBack), !opens, "{named}");
+            assert_eq!(scene.read_told().len(), usize::from(opens), "{named}");
+        }
+    }
+
     /// A target no node reads is sealed as it was written: it fails as a
     /// receiver that does not answer does, and its realm goes on.
     #[test]
@@ -1618,11 +1673,12 @@ mod tests {
             &self,
             tenant: Uuid,
             realm: Uuid,
+            generation: u32,
         ) -> Result<Option<WrappedDataKey>, StorageError> {
             if self.key_fails_for == Some(realm) {
                 return Err(StorageError::Failed);
             }
-            WebhookRelay::read_data_key(self.storage.as_ref(), tenant, realm).await
+            WebhookRelay::read_data_key(self.storage.as_ref(), tenant, realm, generation).await
         }
     }
 

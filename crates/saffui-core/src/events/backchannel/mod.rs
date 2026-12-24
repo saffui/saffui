@@ -113,9 +113,9 @@ pub enum NoticeChoice<'a> {
     NoneOfThese(&'a [NoticeClient]),
 }
 
-/// A notice claimed, with the client it is for and the data key of its realm,
-/// read by the claim itself: nothing is waited for between the claim and
-/// the call.
+/// A notice claimed, with the client it is for and the latest data key of its
+/// realm, read by the claim itself: nothing more is read between the claim
+/// and the call of a notice sealed under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimedNotice {
     pub message: ClaimedMessage,
@@ -206,6 +206,19 @@ pub trait NoticeRelay: Send + Sync {
         most: u32,
         left: Duration,
     ) -> Result<Vec<ExpiredMessage>, StorageError>;
+
+    /// The data key of a realm at `generation`, when it holds it: that of a
+    /// notice sealed under another generation than its claim read. A relay
+    /// that does not read it fails, and says so: it never gives a key.
+    async fn read_data_key(
+        &self,
+        _tenant: Uuid,
+        _realm: Uuid,
+        _generation: u32,
+    ) -> Result<Option<WrappedDataKey>, StorageError> {
+        tracing::error!("this relay reads no data key of a generation");
+        Err(StorageError::Failed)
+    }
 
     /// The enabled realms that keep pairs of a session and its client to be
     /// signed later, `most` at most, each with what the catch-up of its

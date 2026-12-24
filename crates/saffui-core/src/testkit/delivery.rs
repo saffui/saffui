@@ -1,5 +1,5 @@
-//! A mailer and a caller of webhooks that send nothing, and a pass that nothing
-//! hurries.
+//! A mailer and a caller of webhooks that send nothing, a pass that nothing
+//! hurries, and what a test holds the markup of a mail to.
 
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
@@ -7,12 +7,16 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::app::App;
 use crate::error::Failure;
+use crate::events::mail::render_mail;
 use crate::events::relay::{Parts, PassBounds, Relay, RelayReport, run_relay_pass};
 use crate::ports::delivery::{
-    CallFailure, DeliveryFailure, Mail, Mailer, WebhookAnswer, WebhookCaller, WebhookRequest,
+    CallFailure, DeliveryFailure, Mail, MailAddress, MailLanguage, Mailer, WebhookAnswer,
+    WebhookCaller, WebhookRequest,
 };
 
 /// What the double says a message may take: that of a message by default.
@@ -138,4 +142,57 @@ pub async fn run_unhurried_pass(
         stopping: &AtomicBool::new(false),
     };
     run_relay_pass(app, relay, mailer, bounds, &mut Parts::default()).await
+}
+
+/// Every tag the layout of a mail writes, whole: no other element, and no
+/// other attribute or value.
+const LISTED_TAGS: [&str; 15] = [
+    "!DOCTYPE html",
+    "html lang=\"en\"",
+    "html lang=\"fr\"",
+    "/html",
+    "head",
+    "/head",
+    "meta charset=\"utf-8\"",
+    "title",
+    "/title",
+    "body",
+    "/body",
+    "h1",
+    "/h1",
+    "p",
+    "/p",
+];
+
+/// The first tag of `html` that the layout of a mail does not write, or a
+/// bracket outside any tag. A test holds rendered markup to what is listed,
+/// and not to a list of what it must not hold.
+#[must_use]
+pub fn find_unlisted_markup(html: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(start) = rest.find(['<', '>']) {
+        let from = &rest[start..];
+        let Some((tag, after)) = from.strip_prefix('<').and_then(|tag| tag.split_once('>')) else {
+            return Some(from.to_owned());
+        };
+        if !LISTED_TAGS.contains(&tag) {
+            return Some(format!("<{tag}>"));
+        }
+        rest = after;
+    }
+    None
+}
+
+/// A mail in French with its markup, as a relay hands one over.
+#[must_use]
+pub fn render_alternative_mail(id: Uuid, created_at: OffsetDateTime, to: MailAddress) -> Mail {
+    let paragraphs = ["Un".to_owned(), "Deux".to_owned(), "Trois".to_owned()];
+    let (subject, body) = render_mail(MailLanguage::Fr, "Un sujet", paragraphs).into_parts();
+    Mail {
+        id,
+        created_at,
+        to,
+        subject: subject.to_owned(),
+        body,
+    }
 }

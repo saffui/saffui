@@ -34,6 +34,9 @@ pub(super) fn show_realm_settings(settings: &RealmSettings) -> RealmSettingsView
     RealmSettingsView {
         max_persons: settings.max_persons,
         max_clients: settings.max_clients,
+        mail_locale: settings
+            .mail_locale
+            .map(|language| language.tag().to_owned()),
         registration: settings.registration.name().to_owned(),
         registrable_scopes: settings.registrable_scopes.clone(),
         max_registered_clients: settings.max_registered_clients,

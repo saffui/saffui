@@ -781,6 +781,19 @@ pub struct RealmSettingsView {
     /// Null when the realm has no limit on the number of clients.
     #[cfg_attr(feature = "openapi", schema(required))]
     pub max_clients: Option<u32>,
+    /// The preferred mail language, or null for the default.
+    #[cfg_attr(feature = "openapi", schema(required))]
+    pub mail_locale: Option<String>,
+}
+
+/// Replaces the realm's preferred language of mail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewRealmMail {
+    /// `en`, `fr`, or null to remove the preference.
+    #[cfg_attr(feature = "openapi", schema(default = json!(null)))]
+    pub mail_locale: Option<String>,
 }
 
 /// Replaces both realm quotas. Omission and null remove a quota.

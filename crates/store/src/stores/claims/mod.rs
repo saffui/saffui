@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use saffui_core::authz::capability::Capability;
 use saffui_core::claims::request::{ClaimsRequest, read_claims_document};
-use saffui_core::claims::store::ClaimStore;
+use saffui_core::claims::store::{ClaimStore, MailLocales};
 use saffui_core::claims::{ClaimTarget, LockedClient, Mapper, MapperKind};
 use saffui_core::ports::storage::StorageError;
 use serde_json::{Map, Value};
@@ -42,6 +42,14 @@ const DELETE_MAPPER: &str = "
 const READ_ATTRIBUTES: &str = "
     SELECT attributes FROM persons
     WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3";
+
+/// Constant SQL: one row, of a NULL where nothing is written.
+const READ_MAIL_LOCALES: &str = "
+    SELECT
+        (SELECT attributes -> 'locale' FROM persons
+         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3),
+        (SELECT settings -> 'mail_locale' FROM realm_settings
+         WHERE tenant_id = $1 AND realm_id = $2)";
 
 /// Constant SQL: as `READ_ATTRIBUTES`, and the row stays locked until the
 /// commit. The key of a person never changes.
@@ -167,6 +175,20 @@ impl ClaimStore for PgUnitOfWork {
             .read_raw(READ_ATTRIBUTES, &[&tenant, &realm, &person])
             .await?;
         read_attributes_row(&rows)
+    }
+
+    async fn read_mail_locales(&mut self, person: Uuid) -> Result<MailLocales, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(READ_MAIL_LOCALES, &[&tenant, &realm, &person])
+            .await?;
+        let [row] = rows.as_slice() else {
+            return Err(StorageError::Failed);
+        };
+        Ok(MailLocales {
+            locale: row.try_get(0).map_err(|_| StorageError::Failed)?,
+            mail_locale: row.try_get(1).map_err(|_| StorageError::Failed)?,
+        })
     }
 
     async fn lock_person_attributes(

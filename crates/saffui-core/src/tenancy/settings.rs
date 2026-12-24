@@ -14,6 +14,7 @@ use crate::claims::rules::check_scope_capabilities;
 use crate::clients::check_scope_token;
 use crate::error::{ErrorCode, Failure};
 use crate::oidc::response::ResponseType;
+use crate::ports::delivery::MailLanguage;
 use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
 
@@ -128,6 +129,24 @@ pub struct RealmSettings {
     pub max_persons: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_clients: Option<u32>,
+    /// The language of the mail of a person the catalog has none of hers
+    /// for. One it does not know reads as none: a later version wrote it.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_mail_locale"
+    )]
+    pub mail_locale: Option<MailLanguage>,
+}
+
+fn read_mail_locale<'de, D>(reader: D) -> Result<Option<MailLanguage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let written = Option::<Value>::deserialize(reader)?;
+    Ok(written
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(MailLanguage::read))
 }
 
 impl Default for RealmSettings {
@@ -142,6 +161,7 @@ impl Default for RealmSettings {
             registered_clients_pkce: RegisteredClientsPkce::Always,
             max_persons: None,
             max_clients: None,
+            mail_locale: None,
         }
     }
 }
@@ -195,6 +215,7 @@ impl WantedSettings {
                 .unwrap_or(defaults.registered_clients_pkce),
             max_persons: None,
             max_clients: None,
+            mail_locale: None,
         }
     }
 }
@@ -488,6 +509,41 @@ pub async fn change_realm_quotas(
     Ok(settings)
 }
 
+/// Replaces only the realm's preferred language of mail.
+///
+/// # Errors
+///
+/// Returns a refusal for an invalid or unreadable setting, or a storage failure.
+pub async fn change_mail_locale(
+    app: &App,
+    caller: &AdminCaller,
+    wanted: Option<&str>,
+) -> Result<RealmSettings, Failure> {
+    let language = wanted
+        .map(|tag| MailLanguage::read(tag).ok_or(ErrorCode::RealmSettingsInvalid))
+        .transpose()?;
+    let mut work = app.storage.begin(caller.scope).await?;
+    let mut document = work.lock_realm_settings().await?;
+    read_stored_settings(caller.scope, Some(&document))?;
+    let fields = document
+        .as_object_mut()
+        .ok_or(ErrorCode::RealmSettingsUnreadable)?;
+    if let Some(language) = language {
+        fields.insert("mail_locale".into(), json!(language.tag()));
+    } else {
+        fields.remove("mail_locale");
+    }
+    let settings = read_stored_settings(caller.scope, Some(&document))?;
+    work.write_realm_settings(&document).await?;
+    let told = json!({
+        "actor": describe_actor(caller),
+        "mail_locale": language.map(MailLanguage::tag),
+    });
+    record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
+    work.commit().await?;
+    Ok(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -496,9 +552,9 @@ mod tests {
 
     use super::{
         RealmSettings, RegisteredClientsPkce, RegistrationPolicy, WantedSettings,
-        change_realm_quotas, change_realm_settings, check_realm_settings,
+        change_mail_locale, change_realm_quotas, change_realm_settings, check_realm_settings,
         check_registration_budget, check_registration_quota, list_scopes_handed_out,
-        name_unusable_settings, read_settings_closed,
+        name_unusable_settings, read_realm_settings, read_settings_closed,
     };
     use crate::app::App;
     use crate::authz::admin::authorize_admin_call;
@@ -508,6 +564,7 @@ mod tests {
     use crate::error::{ErrorCode, Failure};
     use crate::oidc::response::ResponseType;
     use crate::oidc::scenario::Scenario;
+    use crate::ports::delivery::MailLanguage;
     use crate::tenancy::RealmScope;
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::{create_administrator, create_realm};
@@ -590,7 +647,7 @@ mod tests {
 
         let (app, _storage) = MemoryStorage::wire();
         let scope = complete(create_realm(&app, "acme"));
-        let later = json!({ "max_persons": 2, "max_clients": 2, "mail_locale": "fr" });
+        let later = json!({ "max_persons": 2, "max_clients": 2, "member_of_no_version": 1 });
         let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
         complete(work.write_realm_settings(&later)).expect("settings");
         complete(work.commit()).expect("a commit");
@@ -1005,6 +1062,65 @@ mod tests {
         assert_eq!(
             changed["payload"],
             json!({ "actor": { "client_id": "operator" }, "max_persons": 3, "max_clients": 4 })
+        );
+    }
+
+    #[test]
+    fn a_change_of_the_mail_language_tells_the_chain_who_made_it_and_a_refused_one_nothing() {
+        let scenario = Scenario::start();
+        let operator = scenario.name_operator(&[Capability::RealmWrite]);
+        let change = |wanted| {
+            complete(change_mail_locale(&scenario.app, &operator, wanted))
+                .map(|settings| settings.mail_locale)
+                .map_err(|failure| failure.code)
+        };
+
+        assert_eq!(change(Some("fr")), Ok(Some(MailLanguage::Fr)));
+        assert_eq!(change(None), Ok(None));
+        assert_eq!(change(Some("fr-CA")), Err(ErrorCode::RealmSettingsInvalid));
+
+        let told: Vec<_> = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm())
+            .into_iter()
+            .filter(|event| event["kind"] == "realm.settings_changed")
+            .map(|event| event["payload"].clone())
+            .collect();
+        let actor = json!({ "client_id": "operator" });
+        assert_eq!(
+            told,
+            [
+                json!({ "actor": actor, "mail_locale": "fr" }),
+                json!({ "actor": actor, "mail_locale": null }),
+            ],
+            "each change, and nothing of the refused one"
+        );
+    }
+
+    #[test]
+    fn a_mail_language_of_no_catalog_reads_as_none_and_refuses_nothing_else() {
+        let scenario = Scenario::start();
+        let operator = scenario.name_operator(&[Capability::RealmWrite]);
+        let later = json!({ "max_persons": 3, "mail_locale": "es" });
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        complete(work.write_realm_settings(&later)).expect("settings");
+        complete(work.commit()).expect("a commit");
+
+        let read = complete(read_realm_settings(&scenario.app, &operator)).expect("readable");
+        assert_eq!((read.max_persons, read.mail_locale), (Some(3), None));
+        let wanted = NewPerson {
+            username: "bob",
+            email: None,
+            display_name: None,
+            password: None,
+            created_by: None,
+        };
+        let created = complete(create_person(&scenario.app, scenario.scope, wanted));
+        assert!(created.is_ok(), "a person is created as the quota lets her");
+        let changed = complete(change_mail_locale(&scenario.app, &operator, Some("fr")));
+        assert_eq!(
+            changed.map(|settings| settings.mail_locale).ok(),
+            Some(Some(MailLanguage::Fr))
         );
     }
 }

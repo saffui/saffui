@@ -5,6 +5,16 @@ use uuid::Uuid;
 use super::{LockedClient, Mapper};
 use crate::ports::storage::StorageError;
 
+/// What the language of a mail to a person is chosen from, each value as it
+/// is written. None where nothing is.
+#[derive(Debug, PartialEq)]
+pub struct MailLocales {
+    /// The attribute `locale` of the person.
+    pub locale: Option<Value>,
+    /// The member `mail_locale` of the settings of the realm.
+    pub mail_locale: Option<Value>,
+}
+
 #[async_trait]
 pub trait ClaimStore {
     /// Takes the row of a client until the commit: two writers of its
@@ -26,6 +36,9 @@ pub trait ClaimStore {
         &mut self,
         person: Uuid,
     ) -> Result<Option<Map<String, Value>>, StorageError>;
+
+    /// The locales a mail to a person is written by, in one read.
+    async fn read_mail_locales(&mut self, person: Uuid) -> Result<MailLocales, StorageError>;
 
     /// As `read_person_attributes`, and the person stays taken until the
     /// commit: a second writer waits, then reads what the first kept.

@@ -110,7 +110,7 @@ impl Scene {
         let handed = self.mailer.read_handed();
         handed[known..]
             .iter()
-            .map(|mail| mail.text.clone())
+            .map(|mail| mail.body.text().to_owned())
             .collect()
     }
 

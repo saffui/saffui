@@ -3,7 +3,10 @@
 
 use actix_web::http::header::{CACHE_CONTROL, PRAGMA};
 use actix_web::{HttpResponse, delete, get, post, put, web};
-use api::{CreatedInitialToken, ListParameters, NewInitialToken, NewRealmQuotas, NewRealmSettings};
+use api::{
+    CreatedInitialToken, ListParameters, NewInitialToken, NewRealmMail, NewRealmQuotas,
+    NewRealmSettings,
+};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::clients::registration::{
@@ -12,8 +15,8 @@ use saffui_core::clients::registration::{
 use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::oidc::response::ResponseType;
 use saffui_core::tenancy::settings::{
-    RegisteredClientsPkce, RegistrationPolicy, WantedSettings, change_realm_quotas,
-    change_realm_settings, read_realm_settings,
+    RegisteredClientsPkce, RegistrationPolicy, WantedSettings, change_mail_locale,
+    change_realm_quotas, change_realm_settings, read_realm_settings,
 };
 use uuid::Uuid;
 
@@ -91,6 +94,21 @@ pub async fn write_quotas(
     wanted: web::Json<NewRealmQuotas>,
 ) -> HttpResponse {
     match change_realm_quotas(&product, &caller, wanted.max_persons, wanted.max_clients).await {
+        Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings)),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+#[put(
+    "/admin/v1/realms/{realm}/settings/mail",
+    wrap = "RequireCapability(Capability::RealmWrite)"
+)]
+pub async fn write_mail_settings(
+    caller: Caller,
+    product: web::Data<Product>,
+    wanted: web::Json<NewRealmMail>,
+) -> HttpResponse {
+    match change_mail_locale(&product, &caller, wanted.mail_locale.as_deref()).await {
         Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings)),
         Err(failure) => render_failure(&failure),
     }

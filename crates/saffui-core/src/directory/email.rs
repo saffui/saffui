@@ -3,21 +3,21 @@
 //! verified in what the realm issues.
 
 use serde_json::json;
-use time::{Duration, OffsetDateTime, UtcOffset};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::Person;
+use super::mail::{choose_mail_language, render_verification};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::error::{ErrorCode, Failure};
-use crate::events::MailContent;
-use crate::events::outbox::enqueue_mail;
+use crate::events::outbox::enqueue_rendered_mail;
 use crate::login::session::{SessionTicket, find_answering_session};
 use crate::login::throttle::{RealmEmailCodes, admit_email_code, admit_realm_email_code};
 use crate::ports::delivery::MailAddress;
 use crate::ports::storage::UnitOfWork;
-use crate::settings::{MailService, PublicOrigin};
+use crate::settings::MailService;
 use crate::tenancy::RealmScope;
 use crate::tenancy::resolve::resolve_realm;
 
@@ -115,8 +115,17 @@ fn digest_code(
     digest_proof(app, scope, Digested::Code, &[person, session], code)
 }
 
+/// A code drawn to be sent: eight digits, and nothing else.
+pub(super) struct VerificationCode(String);
+
+impl VerificationCode {
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Eight digits, each code as likely as the others.
-fn draw_code(app: &App) -> Result<String, Failure> {
+fn draw_code(app: &App) -> Result<VerificationCode, Failure> {
     const CODES: u32 = 100_000_000;
     // The draws past the last whole range of codes are drawn again: kept,
     // they would make the first codes likelier.
@@ -128,7 +137,7 @@ fn draw_code(app: &App) -> Result<String, Failure> {
             .map_err(|_| Failure::new(ErrorCode::RandomUnavailable))?;
         let drawn = u32::from_be_bytes(drawn);
         if drawn < WHOLE_RANGES {
-            return Ok(format!("{:08}", drawn % CODES));
+            return Ok(VerificationCode(format!("{:08}", drawn % CODES)));
         }
     }
 }
@@ -265,7 +274,7 @@ pub async fn send_email_code(
         person,
     } = require_signed_in_person(app, realm, ticket).await?;
     let address = require_unproven_address(&person)?;
-    find_mailbox(app, address)?;
+    let mailbox = find_mailbox(app, address)?;
     let now = app.now();
     let sent_until = now - EMAIL_CODE_WAIT;
     // Read before anything is counted, so that who hammers locks nothing and
@@ -281,19 +290,16 @@ pub async fn send_email_code(
         session,
         person: person.id,
         address_digest: digest_address(app, scope, person.id, address)?,
-        code_digest: digest_code(app, scope, person.id, session, &code)?,
+        code_digest: digest_code(app, scope, person.id, session, code.as_str())?,
         sent_at: now,
         expires_at,
     };
     if !work.replace_email_challenge(&challenge, sent_until).await? {
         return Err(Failure::new(ErrorCode::EmailCodeTooSoon));
     }
-    let content = MailContent {
-        to: address.to_owned(),
-        subject: "Your verification code".to_owned(),
-        text: write_message(&app.settings.public_origin, &code, now),
-    };
-    enqueue_mail(app, work.as_mut(), &content, expires_at - now).await?;
+    let language = choose_mail_language(&work.read_mail_locales(person.id).await?);
+    let mail = render_verification(language, &app.settings.public_origin, &code, now);
+    enqueue_rendered_mail(app, work.as_mut(), &mailbox, &mail, expires_at - now).await?;
     work.commit().await?;
     if codes_of_realm == RealmEmailCodes::LastSpent {
         tracing::warn!(
@@ -303,25 +309,6 @@ pub async fn send_email_code(
         );
     }
     Ok(())
-}
-
-/// What the message says: when the code was asked for, so that a person who
-/// asked in two places tells the codes apart; where it serves, for what, and
-/// that nobody is to be read it. Neither the realm nor the person is named:
-/// a tenant chooses both names, and would write its own text with them.
-fn write_message(origin: &PublicOrigin, code: &str, asked_at: OffsetDateTime) -> String {
-    let asked_at = asked_at.to_offset(UtcOffset::UTC);
-    let (day, time) = (asked_at.date(), asked_at.time());
-    let (year, month, date) = (day.year(), u8::from(day.month()), day.day());
-    let (hour, minute, second) = (time.hour(), time.minute(), time.second());
-    format!(
-        "Your code is {code}. It was asked for on {year:04}-{month:02}-{date:02} at \
-         {hour:02}:{minute:02}:{second:02} UTC, and expires ten minutes later at the latest.\n\n\
-         It proves that this address belongs to an account at {origin}. Type it on the page where \
-         you asked for it, which takes the last code asked for there and no other, and never read \
-         it to anyone: nobody needs it but you.\n\n\
-         If you did not ask for a code, you can ignore this message.\n"
-    )
 }
 
 /// Takes the code a person typed, judged against the one their session asked
@@ -403,6 +390,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use serde_json::{Value, json};
     use uuid::Uuid;
 
     use super::{
@@ -414,11 +402,11 @@ mod tests {
     use crate::login::session::{AuthenticationMethod, SessionTicket, open_session};
     use crate::oidc::scenario::Scenario;
     use crate::ports::crypto::{CryptoFailure, Digester};
-    use crate::ports::delivery::Mail;
+    use crate::ports::delivery::{Mail, MailBody, MailLanguage};
     use crate::ports::random::{Random, RandomUnavailable};
     use crate::secret::Secret;
     use crate::settings::MailService;
-    use crate::testkit::delivery::{RecordingMailer, run_unhurried_pass};
+    use crate::testkit::delivery::{RecordingMailer, find_unlisted_markup, run_unhurried_pass};
     use crate::testkit::digest::WeakDigester;
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::{create_person, create_realm};
@@ -513,6 +501,20 @@ mod tests {
             matches!(self.describe(), Ok(EmailState::Verified { .. }))
         }
 
+        /// Writes the settings of the realm, in place of those it had.
+        fn write_realm_settings(&self, settings: &Value) {
+            let scenario = &self.scenario;
+            let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+            complete(work.lock_realm_settings()).expect("a lock");
+            complete(work.write_realm_settings(settings)).expect("settings");
+            complete(work.commit()).expect("a commit");
+        }
+
+        /// How many statements read the attributes of a person.
+        fn count_attribute_reads(&self) -> usize {
+            self.scenario.storage.count_attribute_reads()
+        }
+
         /// How many events of that kind the chain of the realm holds.
         fn count_events(&self, kind: EventKind) -> usize {
             let kinds = self.scenario.read_event_kinds();
@@ -521,7 +523,11 @@ mod tests {
     }
 
     fn read_code(mail: &Mail) -> String {
-        let (_, rest) = mail.text.split_once("Your code is ").expect("a code");
+        let (_, rest) = mail
+            .body
+            .text()
+            .split_once("Your code is ")
+            .expect("a code");
         let (code, _) = rest.split_once('.').expect("the end of the code");
         assert_eq!(code.len(), 8, "{code}");
         assert!(code.bytes().all(|byte| byte.is_ascii_digit()), "{code}");
@@ -556,7 +562,7 @@ mod tests {
         assert_eq!(mail.subject, "Your verification code");
         let code = read_code(mail);
         assert_eq!(
-            mail.text,
+            mail.body.text(),
             format!(
                 "Your code is {code}. It was asked for on 2026-01-01 at 12:00:00 UTC, and \
                  expires ten minutes later at the latest.\n\n\
@@ -567,7 +573,11 @@ mod tests {
             )
         );
         for named in ["ada", "acme"] {
-            assert!(!mail.text.contains(named), "{named}: {}", mail.text);
+            assert!(
+                !mail.body.text().contains(named),
+                "{named}: {}",
+                mail.body.text()
+            );
         }
 
         assert_eq!(
@@ -607,6 +617,85 @@ mod tests {
         assert!(payload["person_id"].is_string(), "{event}");
         let session = ticket.session.to_string();
         assert_eq!(payload["session_id"], session.as_str(), "{event}");
+    }
+
+    #[test]
+    fn a_code_is_sent_in_the_language_of_its_person_else_of_its_realm_read_at_once() {
+        let (fr, en) = (MailLanguage::Fr, MailLanguage::En);
+        for (case, locale, mail_locale, language) in [
+            ("hers", Some(json!("fr-CA")), Some(json!("en")), fr),
+            (
+                "no catalog for hers",
+                Some(json!("de")),
+                Some(json!("fr")),
+                fr,
+            ),
+            ("no tag of hers", Some(json!(7)), Some(json!("fr")), fr),
+            ("that of the realm", None, Some(json!("fr")), fr),
+            ("nothing written", None, None, en),
+        ] {
+            let scene = Scene::start();
+            if let Some(locale) = locale {
+                scene
+                    .scenario
+                    .write_ada_attributes(&json!({ "locale": locale }));
+            }
+            if let Some(mail_locale) = mail_locale {
+                scene.write_realm_settings(&json!({ "mail_locale": mail_locale }));
+            }
+            let reads = scene.count_attribute_reads();
+
+            assert_eq!(scene.send(), Ok(()), "{case}");
+
+            assert_eq!(scene.count_attribute_reads(), reads + 1, "{case}: one read");
+            let mails = scene.relay();
+            let [mail] = mails.as_slice() else {
+                panic!("{case}: one message");
+            };
+            let MailBody::Alternative {
+                text,
+                html,
+                language: written,
+            } = &mail.body
+            else {
+                panic!("{case}: a text and its markup");
+            };
+            assert_eq!(*written, language, "{case}");
+            let (opening, warning) = match language {
+                MailLanguage::Fr => ("Votre code est ", "Ne le communiquez \u{e0} personne"),
+                MailLanguage::En => ("Your code is ", "never read it to anyone"),
+            };
+            assert!(text.starts_with(opening), "{case}: {text}");
+            for body in [text.as_str(), html.as_str()] {
+                assert!(body.contains(warning), "{case}: no warning in {body}");
+            }
+            assert_eq!(find_unlisted_markup(html.as_str()), None, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_code_refused_reads_no_language() {
+        let mut scene = Scene::start();
+        scene.scenario.app.settings.email_codes_per_realm = 3;
+        scene
+            .scenario
+            .write_ada_attributes(&json!({ "locale": "fr" }));
+        let reads = scene.count_attribute_reads();
+        for sent in 1..=3 {
+            assert_eq!(scene.send(), Ok(()), "{sent}");
+            assert_eq!(scene.send(), Err(ErrorCode::EmailCodeTooSoon), "{sent}");
+            scene.advance(60);
+        }
+        assert_eq!(scene.send(), Err(ErrorCode::EmailSessionCodesSpent));
+        let elsewhere = scene.sign_in_again();
+        let refused = scene.send_as(&elsewhere);
+        assert_eq!(refused, Err(ErrorCode::EmailRealmCodesSpent));
+
+        assert_eq!(
+            scene.count_attribute_reads(),
+            reads + 3,
+            "one read a code sent"
+        );
     }
 
     #[test]
@@ -1423,7 +1512,9 @@ mod tests {
             let mut scene = Scene::start();
             let draws = draws.iter().rev().copied().collect();
             scene.scenario.app.random = Arc::new(Scripted(Mutex::new(draws)));
-            draw_code(&scene.scenario.app).map_err(|failure| failure.code)
+            draw_code(&scene.scenario.app)
+                .map(|code| code.as_str().to_owned())
+                .map_err(|failure| failure.code)
         };
 
         assert_eq!(draw(&[0]), Ok("00000000".to_owned()));

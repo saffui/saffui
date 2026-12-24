@@ -274,7 +274,7 @@ mod tests {
             created_at: OffsetDateTime::UNIX_EPOCH,
             to: MailAddress::parse("ada@example.org").expect("an address"),
             subject: subject.to_owned(),
-            text: "Your code is 123456.\n".to_owned(),
+            body: saffui_core::ports::delivery::MailBody::Text("Your code is 123456.\n".to_owned()),
         }
     }
 

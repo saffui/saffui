@@ -105,6 +105,7 @@ the repository.";
         operations::read_settings,
         operations::write_registration_settings,
         operations::write_quotas,
+        operations::write_mail_settings,
         operations::list_initial_tokens,
         operations::create_initial_token,
         operations::delete_initial_token,

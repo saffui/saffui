@@ -25,6 +25,7 @@ pub struct TakenMail {
     pub body: Vec<String>,
     /// Its text, decoded.
     pub text: String,
+    pub html: Option<String>,
 }
 
 impl TakenMail {
@@ -306,13 +307,60 @@ impl Served {
 
 fn read_mail(commands: Vec<String>, content: &str) -> TakenMail {
     let (head, body) = content.split_once("\r\n\r\n").expect("a head and a body");
-    let body: Vec<String> = body.lines().map(str::to_owned).collect();
-    let text = STANDARD.decode(body.concat()).expect("a body in base64");
+    let decode = |lines: &[String]| {
+        let bytes = STANDARD.decode(lines.concat()).expect("a body in base64");
+        String::from_utf8(bytes).expect("a UTF-8 part")
+    };
+    let mut html = None;
+    let mut base64 = Vec::new();
+    let text = if let Some(boundary) = head.lines().find_map(|line| {
+        line.strip_prefix("Content-Type: multipart/alternative; boundary=\"")
+            .and_then(|written| written.strip_suffix('"'))
+    }) {
+        let separator = format!("--{boundary}\r\n");
+        let closing = format!("--{boundary}--\r\n");
+        assert!(body.starts_with(&separator), "{body:?}");
+        let parts: Vec<_> = body
+            .strip_suffix(&closing)
+            .expect("a closing boundary")
+            .strip_prefix(&separator)
+            .expect("an opening boundary")
+            .split(&separator)
+            .collect();
+        let [plain, rich] = parts.as_slice() else {
+            panic!("exactly two parts")
+        };
+        let mut decode_part = |part: &str, media_type: &str| {
+            let (headers, lines) = part.split_once("\r\n\r\n").expect("part headers");
+            assert_eq!(
+                headers,
+                format!(
+                    "Content-Type: {media_type}; charset=utf-8\r\nContent-Transfer-Encoding: base64"
+                )
+            );
+            let lines: Vec<_> = lines.lines().map(str::to_owned).collect();
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !line.is_empty() && line.len() <= 76)
+            );
+            let text = decode(&lines);
+            base64.extend(lines);
+            text
+        };
+        let text = decode_part(plain, "text/plain");
+        html = Some(decode_part(rich, "text/html"));
+        text
+    } else {
+        base64.extend(body.lines().map(str::to_owned));
+        decode(&base64)
+    };
     TakenMail {
         commands,
         head: head.to_owned(),
-        body,
-        text: String::from_utf8(text).expect("text"),
+        body: base64,
+        text,
+        html,
     }
 }
 

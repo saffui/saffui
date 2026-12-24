@@ -13,10 +13,10 @@ use api::{
     CreatedInitialToken, CreatedWebhook, GrantTerms, GrantView, GroupSortKey, GroupView,
     HeldRoleView, InitialTokenSortKey, InitialTokenView, Items, KeyView, ListParameters,
     MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey,
-    NewMapper, NewPolicy, NewRealmQuotas, NewRealmSettings, NewRelationSchema, NewRole, NewUser,
-    NewWebhook, Page, PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey,
-    RoleView, RotatedSecret, SortKey, UserSortKey, UserView, WebhookReplay, WebhookView,
-    WrittenRelationSchema,
+    NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings, NewRelationSchema,
+    NewRole, NewUser, NewWebhook, Page, PolicyView, RealmSettingsView, RealmView,
+    RelationSchemaView, RoleSortKey, RoleView, RotatedSecret, SortKey, UserSortKey, UserView,
+    WebhookReplay, WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -490,6 +490,15 @@ fn write_registration_settings() {}
     responses((status = 200, description = "The settings of the realm with its new quotas.", body = RealmSettingsView), Conflict)
 )]
 fn write_quotas() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/settings/mail",
+    request_body = NewRealmMail,
+    security(("admin_token" = ["realm:write"])),
+    responses((status = 200, description = "The settings of the realm with its new mail preference.", body = RealmSettingsView), Conflict)
+)]
+fn write_mail_settings() {}
 
 #[utoipa::path(
     get,

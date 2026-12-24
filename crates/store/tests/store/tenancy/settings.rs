@@ -4,6 +4,7 @@
 //! the other judge without it, two sections written at once both stay, a
 //! creation that holds the row waits for a table as long as any other, and
 //! a count stops at its bound and holds what is disabled.
+//! The language of mail and the quotas, written at once, both stay too.
 
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,8 @@ use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::ids::mint_id;
 use saffui_core::tenancy::RealmScope;
 use saffui_core::tenancy::settings::{
-    RegistrationPolicy, WantedSettings, change_realm_quotas, change_realm_settings,
+    RegistrationPolicy, WantedSettings, change_mail_locale, change_realm_quotas,
+    change_realm_settings,
 };
 use saffui_core::testkit::fixtures::{create_administrator, create_realm};
 use serde_json::{Value, json};
@@ -43,6 +45,12 @@ enum First {
 #[derive(Clone, Copy, Debug)]
 enum Section {
     Registration,
+    Quotas,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Written {
+    Language,
     Quotas,
 }
 
@@ -259,6 +267,37 @@ async fn two_sections_written_at_once_both_stay_beside_a_member_this_version_doe
             expected.as_object_mut().expect("an object").extend(members);
         }
         assert_eq!(read_document(&app, scope).await, expected, "{first:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_language_of_mail_and_the_quotas_written_at_once_both_stay_and_are_both_told() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    for (at, first) in [(0, Written::Language), (1, Written::Quotas)] {
+        let name = format!("realm-{at}");
+        let (scope, caller) = prepare_realm(&app, &name, None).await;
+        let told = count_changes(&database, scope).await;
+        let (speaking, capping) = ((app.clone(), caller.clone()), (app.clone(), caller));
+        let language = async move {
+            let written = change_mail_locale(&speaking.0, &speaking.1, Some("fr")).await;
+            written.map(|_| ()).map_err(|failure| failure.code)
+        };
+        let quotas = async move {
+            let written = change_realm_quotas(&capping.0, &capping.1, Some(3), Some(4)).await;
+            written.map(|_| ()).map_err(|failure| failure.code)
+        };
+        let (waited, one, other) = match first {
+            Written::Language => race_two_writers(&database, CHAIN_HELD, language, quotas).await,
+            Written::Quotas => race_two_writers(&database, CHAIN_HELD, quotas, language).await,
+        };
+        assert!(waited, "{first:?}: the second waits for the first");
+        assert_eq!((one, other), (Ok(()), Ok(())), "{first:?}");
+        assert_eq!(
+            read_document(&app, scope).await,
+            json!({ "max_persons": 3, "max_clients": 4, "mail_locale": "fr" }),
+            "{first:?}"
+        );
+        assert_eq!(count_changes(&database, scope).await, told + 2, "{first:?}");
     }
 }
 

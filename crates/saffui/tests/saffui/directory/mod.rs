@@ -10,6 +10,7 @@ use crypto::adapters::soft_server::{Certified, SoftAuthority, Speech};
 use pgcore::RELAY_ROLE;
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
+use saffui_core::testkit::delivery::find_unlisted_markup;
 
 use crate::login::{
     PASSWORD, VERIFIER, ask_operator_token, exchange_code, prepare_realm_with_operator,
@@ -201,6 +202,11 @@ fn prove_an_address(
     assert_eq!(mail.read_header("To"), Some("<ada@example.org>"));
     assert_eq!(mail.read_header("Subject"), Some("Your verification code"));
     let code = read_code(&mail);
+    assert_eq!(mail.read_header("Content-Language"), Some("en"));
+    let html = mail.html.as_ref().expect("an HTML alternative");
+    assert!(html.contains("<html lang=\"en\">") && html.contains(&code));
+    assert!(html.contains(node::PUBLIC_ORIGIN));
+    assert_eq!(find_unlisted_markup(html), None);
     assert!(mail.text.contains(node::PUBLIC_ORIGIN), "{}", mail.text);
     assert!(mail.text.contains("It was asked for on "), "{}", mail.text);
     assert!(
@@ -271,6 +277,59 @@ fn prove_an_address(
         "4 999 are left"
     );
     (node, mail)
+}
+
+#[test]
+fn a_realm_preference_sends_a_french_alternative_that_proves_the_address() {
+    use base64::Engine as _;
+
+    let database = database::create_database(EMBEDDED);
+    let (relay, mails) = start_mail_relay(Recipients::Taken);
+    let command = write_relaying_command(&database, relay);
+    let (node, operator) = prepare_realm_with_operator(&database, command);
+    let bearer = ask_operator_token(&node, &operator);
+    let changed = http::send_request(
+        node.data,
+        "PUT",
+        "/admin/v1/realms/acme/settings/mail",
+        &[
+            ("Authorization", &bearer),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"mail_locale":"fr"}"#,
+    )
+    .expect("an answer");
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let (session, _) = sign_in_and_read_identity(&node);
+    assert_eq!(post(&node, SEND, &session, "").status, 200);
+    let mail = mails
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the mail");
+    assert_eq!(mail.read_header("Content-Language"), Some("fr"));
+    let subject = mail.read_header("Subject").expect("a subject");
+    let encoded = subject
+        .strip_prefix("=?utf-8?B?")
+        .and_then(|word| word.strip_suffix("?="))
+        .expect("an RFC 2047 word");
+    let subject = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("base64");
+    assert_eq!(
+        String::from_utf8(subject).expect("UTF-8"),
+        "Votre code de v\u{e9}rification"
+    );
+    let (code, _) = mail
+        .text
+        .strip_prefix("Votre code est ")
+        .and_then(|text| text.split_once('.'))
+        .expect("the code is in the text part");
+    let html = mail.html.as_ref().expect("an HTML part");
+    assert!(html.contains("<html lang=\"fr\">") && html.contains(code));
+    assert_eq!(find_unlisted_markup(html), None);
+    assert_eq!(
+        post(&node, CONFIRM, &session, &format!("code={code}")).status,
+        200
+    );
 }
 
 /// Two sign-ins of `ada`: each is sent a code of its own, and the code of the

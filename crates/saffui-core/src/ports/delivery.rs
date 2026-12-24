@@ -71,6 +71,57 @@ fn is_atom_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"#$&'*+-/=?^_`{|}~".contains(&byte)
 }
 
+/// A language in the compiled mail catalog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MailLanguage {
+    #[default]
+    En,
+    Fr,
+}
+
+impl MailLanguage {
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Fr => "fr",
+        }
+    }
+
+    #[must_use]
+    pub fn read(tag: &str) -> Option<Self> {
+        match tag {
+            "en" => Some(Self::En),
+            "fr" => Some(Self::Fr),
+            _ => None,
+        }
+    }
+}
+
+/// The markup of a mail: the compiled layout writes it, and a relay reads it
+/// back from the outbox.
+pub use crate::events::mail::MailHtml;
+
+#[derive(Clone)]
+pub enum MailBody {
+    Text(String),
+    Alternative {
+        text: String,
+        html: MailHtml,
+        language: MailLanguage,
+    },
+}
+
+impl MailBody {
+    #[must_use]
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::Alternative { text, .. } => text,
+        }
+    }
+}
+
 /// A message to one person, the same at each attempt: its identifier and its
 /// date are those of its row.
 #[derive(Clone)]
@@ -79,7 +130,7 @@ pub struct Mail {
     pub created_at: OffsetDateTime,
     pub to: MailAddress,
     pub subject: String,
-    pub text: String,
+    pub body: MailBody,
 }
 
 // Written by hand: the text carries a code, and the address is a person's.
@@ -327,7 +378,7 @@ mod tests {
     use time::OffsetDateTime;
     use uuid::Uuid;
 
-    use super::{DeliveryFailure, DeliveryStep, DeliveryVerdict, Mail, MailAddress};
+    use super::{DeliveryFailure, DeliveryStep, DeliveryVerdict, Mail, MailAddress, MailBody};
     use crate::ports::transport::HandshakeFailure;
 
     #[test]
@@ -418,7 +469,7 @@ mod tests {
             created_at: OffsetDateTime::UNIX_EPOCH,
             to: MailAddress::parse("ada@example.org").expect("an address"),
             subject: "Your code".to_owned(),
-            text: "123456".to_owned(),
+            body: MailBody::Text("123456".to_owned()),
         };
 
         let told = format!("{mail:?} {:?}", mail.to);

@@ -2583,6 +2583,78 @@
         ]
       }
     },
+    "/admin/v1/realms/{realm}/settings/mail": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "write_mail_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRealmMail"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings of the realm with its new mail preference.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RealmSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/ContentTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "realm:write"
+            ]
+          }
+        ]
+      }
+    },
     "/admin/v1/realms/{realm}/settings/quotas": {
       "parameters": [
         {
@@ -4798,6 +4870,21 @@
         },
         "additionalProperties": false
       },
+      "NewRealmMail": {
+        "type": "object",
+        "description": "Replaces the realm's preferred language of mail.",
+        "properties": {
+          "mail_locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`en`, `fr`, or null to remove the preference.",
+            "default": null
+          }
+        },
+        "additionalProperties": false
+      },
       "NewRealmQuotas": {
         "type": "object",
         "description": "Replaces both realm quotas. Omission and null remove a quota.",
@@ -5322,9 +5409,17 @@
           "registrable_response_types",
           "registered_clients_pkce",
           "max_persons",
-          "max_clients"
+          "max_clients",
+          "mail_locale"
         ],
         "properties": {
+          "mail_locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The preferred mail language, or null for the default."
+          },
           "max_clients": {
             "type": [
               "integer",

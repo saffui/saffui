@@ -112,7 +112,8 @@ using a version that understands them before bringing old writers back.
 
 ## The database, the clocks and the relay
 
-saffui needs PostgreSQL 14 or later. Keep the clocks of the nodes and of the
+saffui needs PostgreSQL 15 or later: a node refuses to start on an earlier one.
+Upgrade the server before you migrate. Keep the clocks of the nodes and of the
 database within ten minutes of each other: beyond that, the administration of
 webhooks refuses to record a request. Turn the relay off just before you run
 the migrations, not long before, and start the new nodes as soon as they end.
@@ -159,3 +160,27 @@ for its estimate:
 `SELECT reltuples FROM pg_class WHERE oid = 'public.authz_policies'::regclass`.
 If it answers -1, the table has not been analyzed yet: run
 `ANALYZE public.authz_policies` first.
+
+## Retention passes over held sessions, refresh tokens and counters
+
+From this version, retention passes over a session, a refresh token or a
+counter of the brake another transaction holds, and removes it at a later
+pass; what goes with a session it removes, it waits for. To lock what it may
+remove, the retention role may update the tenant of the sessions, the refresh
+tokens and the counters of the brake, a column that can take no other value,
+and it reads which sessions keep notices for their clients, and until when.
+
+A node of the version before is not ready once the schema is migrated, and its
+retention passes fail until it stops. Stop those nodes as you migrate, then
+start the nodes of the new version.
+
+No node of the version before serves on the migrated schema. To go back to it,
+restore a copy of the database taken with the nodes stopped, just before the
+migration: the copy loses nothing only as long as no node of the new version
+has served. Once one has, it brings back what was ended or changed since,
+sessions, refresh tokens, passwords, client secrets and keys among them, and
+drops the events written since: go forward instead. A later version that
+undoes this change keeps the migration, and so these rights: unless it checks
+them as rights of its own, or takes them back in a migration of its own, its
+nodes refuse to start while their retention is on, and run with
+`SAFFUI_RETENTION=off` until then.

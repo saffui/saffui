@@ -761,3 +761,39 @@ async fn the_role_that_serves_alone_holds_the_secrets_shown_to_sessions() {
         }
     }
 }
+
+/// A unit a session reaches with nothing more, the start of a setup and the
+/// end of the session, never takes the person: both answer while another
+/// holds her.
+#[tokio::test]
+async fn a_bare_session_takes_no_person() {
+    use saffui_core::oidc::logout::confirm_logout;
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, _, _) = prepare(&app).await;
+    let owner = sign_in(&app).await;
+    let take = "SELECT 1 FROM persons FOR NO KEY UPDATE";
+    let holding = support::begin_as_owner(&database, scope).await;
+    let held = holding.query(take, &[]).await;
+    assert_eq!(held.map(|rows| rows.len()).ok(), Some(1));
+    let probe = support::begin_as_owner(&database, scope).await;
+    let refused = probe.query(&format!("{take} NOWAIT"), &[]).await;
+    assert_eq!(
+        refused.err().and_then(|refused| refused.code().cloned()),
+        Some(tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+        "another holds her"
+    );
+
+    let bound = std::time::Duration::from_secs(2);
+    let begun =
+        tokio::time::timeout(bound, begin_totp_enrollment(&app, "acme", Some(&owner))).await;
+    let ended = tokio::time::timeout(bound, confirm_logout(&app, "acme", &owner)).await;
+    holding.batch_execute("ROLLBACK").await.expect("a rollback");
+
+    assert!(begun.is_ok_and(|begun| begun.is_ok()), "the setup begins");
+    assert!(ended.is_ok_and(|ended| ended.is_ok()), "the session ends");
+    assert_eq!(
+        read_state(&app, scope, owner.session).await,
+        Some(SessionState::Ended)
+    );
+}

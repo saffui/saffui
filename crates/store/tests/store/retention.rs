@@ -23,6 +23,8 @@ use saffui_core::tokens::store::RefreshToken;
 use store::retention::{PgRetention, RETENTION_LOCK};
 use time::{Duration, OffsetDateTime};
 use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
+use uuid::Uuid;
 
 use crate::clients::open_pairwise;
 use crate::support;
@@ -369,9 +371,10 @@ async fn a_retention_role_with_any_right_beyond_purging_is_refused() {
         .connect_directly()
         .await
         .expect("a connection");
-    let purged = support::PURGED_TABLES;
-    // Each bypasses row security as retention does, and holds one thing more.
+    // Each bypasses row security as retention does, and holds one thing more,
+    // but the first, which holds nothing more.
     for role in [
+        "saffui_test_retention_holds_nothing",
         "saffui_test_retention_reads_all",
         "saffui_test_retention_creates_roles",
         "saffui_test_retention_replicates",
@@ -380,17 +383,15 @@ async fn a_retention_role_with_any_right_beyond_purging_is_refused() {
         "saffui_test_retention_creates_databases",
     ] {
         owner
-            .batch_execute(&format!(
-                "GRANT SELECT, DELETE ON {purged} TO {role};
-                 GRANT DELETE, SELECT (ctid, expires_at) ON outbox_messages TO {role};"
-            ))
+            .batch_execute(&support::write_retention_grants(role))
             .await
             .expect("the rights of retention");
-        assert_eq!(
-            PgRetention::new(database.plan(role)).verify_role().await,
-            Err(StorageError::Failed),
-            "{role}"
-        );
+        let verified = PgRetention::new(database.plan(role)).verify_role().await;
+        if role == "saffui_test_retention_holds_nothing" {
+            assert_eq!(verified, Ok(()), "{role}");
+        } else {
+            assert_eq!(verified, Err(StorageError::Failed), "{role}");
+        }
     }
     // The retention role itself, given one right more, then none.
     let retention = PgRetention::new(database.plan(RETENTION_ROLE));
@@ -451,6 +452,20 @@ async fn a_retention_role_with_any_right_beyond_purging_is_refused() {
         (
             "GRANT UPDATE (used_at) ON refresh_tokens TO saffui_retention",
             "REVOKE UPDATE (used_at) ON refresh_tokens FROM saffui_retention",
+        ),
+        (
+            "GRANT UPDATE (state) ON sessions TO saffui_retention",
+            "REVOKE UPDATE (state) ON sessions FROM saffui_retention",
+        ),
+        // Taken back from the table, it is from each column too.
+        (
+            "GRANT UPDATE ON login_failures TO saffui_retention",
+            "REVOKE UPDATE ON login_failures FROM saffui_retention;
+             GRANT UPDATE (tenant_id) ON login_failures TO saffui_retention",
+        ),
+        (
+            "GRANT SELECT (client_id) ON backchannel_deferred TO saffui_retention",
+            "REVOKE SELECT (client_id) ON backchannel_deferred FROM saffui_retention",
         ),
         (
             "GRANT CREATE ON SCHEMA public TO saffui_retention",
@@ -543,6 +558,27 @@ async fn a_retention_role_that_may_not_read_and_remove_every_purged_table_is_ref
             .batch_execute(given)
             .await
             .expect("the right given back");
+        assert_eq!(retention.verify_role().await, Ok(()), "{given}");
+    }
+    // What locks a row it removes, and what reads which sessions keep notices.
+    for (right, table) in [
+        ("UPDATE (tenant_id)", "sessions"),
+        ("UPDATE (tenant_id)", "refresh_tokens"),
+        ("UPDATE (tenant_id)", "login_failures"),
+        ("SELECT (tenant_id)", "backchannel_deferred"),
+        ("SELECT (realm_id)", "backchannel_deferred"),
+        ("SELECT (session_id)", "backchannel_deferred"),
+        ("SELECT (expires_at)", "backchannel_deferred"),
+    ] {
+        let taken = format!("REVOKE {right} ON {table} FROM saffui_retention");
+        owner.batch_execute(&taken).await.expect("a right taken");
+        assert_eq!(
+            retention.verify_role().await,
+            Err(StorageError::Failed),
+            "{taken}"
+        );
+        let given = format!("GRANT {right} ON {table} TO saffui_retention");
+        owner.batch_execute(&given).await.expect("the right given");
         assert_eq!(retention.verify_role().await, Ok(()), "{given}");
     }
 }
@@ -652,6 +688,39 @@ async fn a_table_of_a_schema_named_after_the_role_stands_in_for_no_purged_table(
         Ok(Some((1, DONE))),
         "the counters of the product are purged"
     );
+    let other = support::connect(&database, APP_ROLE).await;
+    other
+        .batch_execute(
+            "CREATE TEMP TABLE login_failures (x int);
+             GRANT SELECT ON login_failures TO saffui_retention;
+             GRANT SELECT (x) ON login_failures TO saffui_retention;
+             CREATE FUNCTION pg_temp.x() RETURNS int LANGUAGE sql SECURITY DEFINER RETURN 1;
+             GRANT EXECUTE ON FUNCTION pg_temp.x() TO saffui_retention;
+             CREATE DOMAIN pg_temp.d AS int;
+             GRANT USAGE ON DOMAIN pg_temp.d TO saffui_retention;
+             SELECT lo_create(4243);
+             GRANT SELECT ON LARGE OBJECT 4243 TO saffui_retention;
+             ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO saffui_retention;",
+        )
+        .await
+        .expect("objects in the way");
+    let owner = support::connect(&database, "saffui_owner").await;
+    owner
+        .batch_execute(
+            "CREATE FUNCTION pg_temp.y() RETURNS int LANGUAGE sql RETURN 1;
+             GRANT EXECUTE ON FUNCTION pg_temp.y() TO saffui_retention;
+             CREATE DOMAIN pg_temp.e AS int;
+             GRANT USAGE ON DOMAIN pg_temp.e TO saffui_retention;",
+        )
+        .await
+        .expect("more objects in the way");
+    assert_eq!(retention.verify_role().await, Ok(()), "the role fits");
+    owner
+        .batch_execute("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO saffui_retention")
+        .await
+        .expect("a right more");
+    let verified = retention.verify_role().await;
+    assert_eq!(verified, Err(StorageError::Failed), "a right more");
 }
 
 #[tokio::test]
@@ -2036,4 +2105,225 @@ async fn a_secret_shown_and_a_code_sent_go_with_their_session_and_a_key_challeng
         [expired.id],
         "a challenge not expired yet, whatever its session"
     );
+}
+
+/// Holds the first row of `table` in a transaction of its own, as a reader of
+/// its key does: a pass removes the other row past its keeping without
+/// waiting, and the next one removes the first once it is let go.
+async fn pass_over_a_held_row(app: &App, database: &TestDatabase, scope: RealmScope, table: &str) {
+    let slot = TABLES.iter().position(|name| *name == table);
+    let slot = slot.expect("a purged table");
+    let holding = support::begin_as_owner(database, scope).await;
+    let first_row = format!("SELECT 1 FROM {table} ORDER BY ctid LIMIT 1 FOR KEY SHARE");
+    let held = holding.query(&first_row, &[]).await;
+    assert_eq!(held.map(|rows| rows.len()).ok(), Some(1), "{table}");
+    let retention = PgRetention::new(database.plan(RETENTION_ROLE));
+    let removed = |report| summarize(report).map(|report| report.map(|tables| tables[slot]));
+
+    let bound = std::time::Duration::from_secs(8);
+    let first = run_retention_pass(&retention, app.now(), TIME_ENOUGH);
+    let first = tokio::time::timeout(bound, first).await.map(removed);
+    holding.batch_execute("ROLLBACK").await.expect("a rollback");
+    let next = run_retention_pass(&retention, app.now(), TIME_ENOUGH).await;
+
+    assert_eq!(first, Ok(Ok(Some((1, DONE)))), "{table}: the other row");
+    assert_eq!(
+        removed(next),
+        Ok(Some((1, DONE))),
+        "{table}: the row let go"
+    );
+}
+
+#[tokio::test]
+async fn a_pass_passes_over_a_session_another_transaction_holds_and_removes_it_next() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scope = create_realm(&app, "retention-held-session").await;
+    plant_expired_sessions(&app, scope, app.now(), 0).await;
+    pass_over_a_held_row(&app, &database, scope, "sessions").await;
+}
+
+#[tokio::test]
+async fn a_pass_passes_over_a_counter_another_transaction_holds_and_removes_it_next() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scope = create_realm(&app, "retention-held-counter").await;
+    plant_counters(&database, scope, 2, app.now() - Duration::days(3)).await;
+    pass_over_a_held_row(&app, &database, scope, "login_failures").await;
+}
+
+#[tokio::test]
+async fn a_pass_passes_over_a_refresh_token_another_transaction_holds_and_removes_it_next() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scope = create_realm(&app, "retention-held-token").await;
+    plant_expired_sessions(&app, scope, app.now(), 1).await;
+    pass_over_a_held_row(&app, &database, scope, "refresh_tokens").await;
+}
+
+/// What retention may update to lock a row is its tenant, which takes no
+/// other value: each row refers to its realm, a realm belongs to one tenant
+/// alone, and nothing runs on an update or rewrites it.
+#[tokio::test]
+async fn the_column_retention_may_update_takes_no_other_value() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let now = app.now();
+    let scope = create_realm(&app, "retention-tenant").await;
+    let other = create_realm(&app, "retention-tenant-other").await;
+    plant_expired_sessions(&app, scope, now, 0).await;
+    plant_counters(&database, scope, 1, now).await;
+    let retention = database.plan(RETENTION_ROLE).connect_directly().await;
+    let retention = retention.expect("a connection");
+    let refused = |written: Result<u64, tokio_postgres::Error>| {
+        written.map_err(|refused| refused.code().cloned())
+    };
+
+    for table in ["sessions", "refresh_tokens", "login_failures"] {
+        let moved = retention
+            .execute(
+                &format!(
+                    "UPDATE public.{table} SET tenant_id = $1
+                     WHERE ctid = (SELECT ctid FROM public.{table} LIMIT 1)"
+                ),
+                &[&other.tenant().as_uuid()],
+            )
+            .await;
+        let elsewhere = Err(Some(SqlState::FOREIGN_KEY_VIOLATION));
+        assert_eq!(refused(moved), elsewhere, "{table}");
+        let written = retention
+            .execute(
+                &format!("UPDATE public.{table} SET realm_id = realm_id WHERE false"),
+                &[],
+            )
+            .await;
+        let denied = Err(Some(SqlState::INSUFFICIENT_PRIVILEGE));
+        assert_eq!(refused(written), denied, "{table}");
+    }
+    let catalog = retention
+        .query_one(
+            "SELECT (SELECT count(*) FROM pg_trigger
+                     WHERE tgrelid = ANY (held.tables) AND NOT tgisinternal),
+                    (SELECT count(*) FROM pg_constraint
+                     WHERE conrelid = ANY (held.tables) AND contype = 'f'
+                       AND (condeferrable OR NOT convalidated)),
+                    (SELECT count(*) FROM pg_rewrite WHERE ev_class = ANY (held.tables)),
+                    (SELECT count(*) FROM pg_constraint
+                     WHERE conrelid = 'public.realms'::regclass AND contype IN ('p', 'u')
+                       AND conkey = ARRAY[(SELECT attnum FROM pg_attribute
+                                           WHERE attrelid = 'public.realms'::regclass
+                                             AND attname = 'realm_id')])
+             FROM (SELECT '{public.sessions,public.refresh_tokens,public.login_failures}'
+                          ::regclass[] AS tables) AS held",
+            &[],
+        )
+        .await
+        .expect("the catalog");
+    let counted: [i64; 4] = [0, 1, 2, 3].map(|column| catalog.get(column));
+    assert_eq!(
+        counted,
+        [0, 0, 0, 1],
+        "triggers, keys checked late, rules, a realm alone"
+    );
+}
+
+/// Writes in `scope` the ended session `id` of a person of its own, expired
+/// at `expires_at`, and, with `told_until`, a pair that tells `portal` of its
+/// end until then.
+async fn plant_told_session(
+    app: &App,
+    database: &TestDatabase,
+    scope: RealmScope,
+    id: Uuid,
+    (expires_at, told_until): (OffsetDateTime, Option<OffsetDateTime>),
+) {
+    let person = Person {
+        id: mint_id(app).expect("an identifier"),
+        username: format!("ada-{}", id.as_u128()),
+        email: None,
+        email_verified: false,
+        display_name: None,
+        enabled: true,
+        created_at: expires_at - Duration::days(1),
+    };
+    let session = Session {
+        id,
+        person: person.id,
+        secret_digest: vec![1; 32],
+        state: SessionState::Ended,
+        kind: SessionKind::Browser,
+        methods: vec![AuthenticationMethod::Password],
+        authenticated_at: expires_at - Duration::hours(12),
+        expires_at,
+    };
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.insert_person(&person).await.expect("a person");
+    work.insert_session(&session).await.expect("a session");
+    work.commit().await.expect("a commit");
+    let Some(told_until) = told_until else {
+        return;
+    };
+    let owner = database.plan("saffui_owner").connect_directly().await;
+    let mut owner = owner.expect("a connection");
+    let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
+    let planting = owner.transaction().await.expect("a transaction");
+    planting
+        .execute(
+            "SELECT set_config('saffui.tenant', $1, true), set_config('saffui.realm', $2, true)",
+            &[&tenant.to_string(), &realm.to_string()],
+        )
+        .await
+        .expect("the scope");
+    planting
+        .execute(
+            "INSERT INTO backchannel_deferred (tenant_id, realm_id, session_id, client_id,
+                 person_id, self_registered, ended_at, expires_at)
+             VALUES ($1, $2, $3, 'portal', $4, false, $5, $6)",
+            &[
+                &tenant,
+                &realm,
+                &id,
+                &person.id,
+                &(told_until - Duration::minutes(10)),
+                &told_until,
+            ],
+        )
+        .await
+        .expect("a pair");
+    planting.commit().await.expect("a commit");
+}
+
+/// Expired an hour ago, a session stays while a pair of it is live or expired
+/// less than an hour ago, and its pair with it. A session of the same
+/// identifier in another realm keeps none of this one.
+#[tokio::test]
+async fn a_pass_keeps_a_session_whose_clients_may_still_be_told() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let now = app.now();
+    let scope = create_realm(&app, "retention-told").await;
+    let elsewhere = create_realm(&app, "retention-told-elsewhere").await;
+    let ids = [1, 2, 3].map(Uuid::from_u128);
+    let expired = now - Duration::hours(1);
+    plant_told_session(&app, &database, scope, ids[0], (expired, None)).await;
+    let told = Some(now - Duration::minutes(59));
+    plant_told_session(&app, &database, scope, ids[1], (expired, told)).await;
+    let told = Some(now - Duration::minutes(61));
+    plant_told_session(&app, &database, scope, ids[2], (expired, told)).await;
+    let live = (now + Duration::hours(1), Some(now + Duration::minutes(10)));
+    plant_told_session(&app, &database, elsewhere, ids[0], live).await;
+    let retention = PgRetention::new(database.plan(RETENTION_ROLE));
+
+    let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
+
+    let sessions = summarize(report).map(|report| report.map(|tables| tables[4]));
+    assert_eq!(sessions, Ok(Some((2, DONE))));
+    let reader = database.plan(RETENTION_ROLE).connect_directly().await;
+    let reader = reader.expect("a connection");
+    for table in ["sessions", "backchannel_deferred"] {
+        let left = reader
+            .query(
+                &format!("SELECT session_id FROM {table} ORDER BY session_id"),
+                &[],
+            )
+            .await
+            .expect("a read");
+        let left: Vec<Uuid> = left.iter().map(|row| row.get(0)).collect();
+        assert_eq!(left, [ids[0], ids[1]], "{table}");
+    }
 }

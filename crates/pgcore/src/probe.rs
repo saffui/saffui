@@ -1,11 +1,13 @@
 //! The readiness probe: one connection under a short patience, and the schema
-//! version read against the window of the binary.
+//! version read against the window of the binary. Apart from it, the version
+//! of the server, which a node reads once as it starts.
 
 use std::error::Error;
 use std::io;
 use std::time::Duration;
 
 use deadpool_postgres::{Object, Pool, PoolError, TimeoutType, Timeouts};
+use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
 use crate::migrate::history::read_schema_version;
@@ -82,6 +84,45 @@ pub async fn probe_database(
     }
 }
 
+/// The oldest server a node starts on, as `server_version_num` writes it.
+const OLDEST_SERVER_VERSION: i32 = 150_000;
+
+/// The server of the database is older than a node starts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the database runs PostgreSQL {major}: a node starts on PostgreSQL 15 or later")]
+pub struct ServerTooOld {
+    pub major: i32,
+}
+
+/// Reads the version of the server, as `server_version_num` writes it.
+///
+/// # Errors
+///
+/// Returns the driver's error when the setting cannot be read.
+pub async fn read_server_version(client: &Client) -> Result<i32, tokio_postgres::Error> {
+    let row = client
+        .query_one(
+            "SELECT pg_catalog.current_setting('server_version_num')::pg_catalog.int4",
+            &[],
+        )
+        .await?;
+    row.try_get(0)
+}
+
+/// Refuses a server older than a node starts on.
+///
+/// # Errors
+///
+/// Returns the major version of a server that is older.
+pub fn refuse_old_server(version: i32) -> Result<(), ServerTooOld> {
+    if version < OLDEST_SERVER_VERSION {
+        return Err(ServerTooOld {
+            major: version / 10_000,
+        });
+    }
+    Ok(())
+}
+
 /// Tells why the pool gave no connection.
 #[must_use]
 pub fn classify_pool_error(error: &PoolError) -> ProbeFailure {
@@ -136,5 +177,21 @@ pub fn classify_driver_error(error: &tokio_postgres::Error) -> ProbeFailure {
         ProbeFailure::TlsFailed
     } else {
         ProbeFailure::Unreachable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ServerTooOld, refuse_old_server};
+
+    #[test]
+    fn a_node_starts_on_postgresql_15_and_on_no_earlier_one() {
+        let refused = refuse_old_server(149_999).expect_err("a refusal");
+        assert_eq!(refused, ServerTooOld { major: 14 });
+        assert_eq!(
+            refused.to_string(),
+            "the database runs PostgreSQL 14: a node starts on PostgreSQL 15 or later"
+        );
+        assert_eq!(refuse_old_server(150_000), Ok(()));
     }
 }

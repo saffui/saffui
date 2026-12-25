@@ -2799,6 +2799,112 @@
         ]
       }
     },
+    "/admin/v1/realms/{realm}/settings/sign-in": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "read_sign_in_settings",
+        "responses": {
+          "200": {
+            "description": "What the realm asks of every sign-in, and whether this node writes a requirement.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInPolicyView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "realm:read"
+            ]
+          }
+        ]
+      },
+      "put": {
+        "operationId": "write_sign_in_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSignInPolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The policy as it is now written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInPolicyView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/ContentTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "realm:write"
+            ]
+          }
+        ]
+      }
+    },
     "/admin/v1/realms/{realm}/users": {
       "parameters": [
         {
@@ -5025,6 +5131,30 @@
         },
         "additionalProperties": false
       },
+      "NewSignInPolicy": {
+        "type": "object",
+        "description": "What a realm asks of every sign-in, both fields sent: a field left out\nis refused, never read as its default.",
+        "required": [
+          "second_factor",
+          "max_authentication_age"
+        ],
+        "properties": {
+          "max_authentication_age": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seconds, from 300 to 43200, or null for no bound.",
+            "minimum": 0
+          },
+          "second_factor": {
+            "type": "string",
+            "description": "`optional` or `required`."
+          }
+        },
+        "additionalProperties": false
+      },
       "NewUser": {
         "type": "object",
         "description": "A person to create. The password, when given, is a first password the\nadministrator hands over: it is hashed on arrival and kept nowhere else.",
@@ -5612,6 +5742,34 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "SignInPolicyView": {
+        "type": "object",
+        "description": "What a realm asks of every sign-in, as an administrator reads it.",
+        "required": [
+          "second_factor",
+          "max_authentication_age",
+          "accepts_requirements"
+        ],
+        "properties": {
+          "accepts_requirements": {
+            "type": "boolean",
+            "description": "Whether this node writes a requirement. A policy already written is\nserved either way."
+          },
+          "max_authentication_age": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Seconds, or null for no bound.",
+            "minimum": 0
+          },
+          "second_factor": {
+            "type": "string",
+            "description": "`optional` or `required`."
           }
         }
       },

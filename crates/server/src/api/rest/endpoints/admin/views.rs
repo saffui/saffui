@@ -2,8 +2,8 @@
 
 use api::{
     ClientView, ConsentView, GrantView, GroupView, HeldRoleView, InitialTokenView, KeyView,
-    MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, UserView, WebhookProgress,
-    WebhookView,
+    MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, SignInPolicyView, UserView,
+    WebhookProgress, WebhookView,
 };
 use saffui_core::authz::grants::{Grant, HeldRole};
 use saffui_core::authz::policy::Policy;
@@ -16,6 +16,8 @@ use saffui_core::directory::Person;
 use saffui_core::events::webhooks::{DeliveryProgress, Webhook};
 use saffui_core::instant::write_instant;
 use saffui_core::keys::SigningKey;
+use saffui_core::login::policy::SignInPolicy;
+use saffui_core::settings::SignInPolicySwitch;
 use saffui_core::tenancy::Realm;
 use saffui_core::tenancy::settings::RealmSettings;
 
@@ -52,6 +54,20 @@ pub(super) fn show_realm_settings(
             .map(|kind| kind.name().to_owned())
             .collect(),
         registered_clients_pkce: settings.registered_clients_pkce.name().to_owned(),
+    }
+}
+
+pub(super) fn show_sign_in_policy(
+    policy: &SignInPolicy,
+    node: SignInPolicySwitch,
+) -> SignInPolicyView {
+    SignInPolicyView {
+        second_factor: policy.second_factor.name().to_owned(),
+        // Within its bounds, the age is a count of seconds a `u32` holds.
+        max_authentication_age: policy
+            .max_authentication_age
+            .and_then(|age| u32::try_from(age.whole_seconds()).ok()),
+        accepts_requirements: node == SignInPolicySwitch::Open,
     }
 }
 

@@ -6,6 +6,7 @@ pub mod device;
 pub mod enroll;
 pub mod fairness;
 pub mod flow;
+pub mod policy;
 pub mod session;
 pub mod steps;
 pub mod store;

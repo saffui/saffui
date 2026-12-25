@@ -1162,6 +1162,22 @@ pub(crate) mod sessions {
     ];
 }
 
+pub(crate) mod sign_in_policies {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "sign_in_policies",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// boolean
+    pub(crate) const SECOND_FACTOR_REQUIRED: Column = Column("second_factor_required");
+    /// integer, nullable
+    pub(crate) const MAX_AUTHENTICATION_AGE: Column = Column("max_authentication_age");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[SECOND_FACTOR_REQUIRED, MAX_AUTHENTICATION_AGE];
+}
+
 pub(crate) mod signing_keys {
     use super::{Column, ScopeKeys, Table};
 
@@ -1426,6 +1442,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
         session_email_challenges::ALL,
     ),
     (sessions::TABLE, sessions::ALL),
+    (sign_in_policies::TABLE, sign_in_policies::ALL),
     (signing_keys::TABLE, signing_keys::ALL),
     (subject_secrets::TABLE, subject_secrets::ALL),
     (tenants::TABLE, tenants::ALL),

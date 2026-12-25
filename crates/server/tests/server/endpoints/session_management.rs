@@ -10,6 +10,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use saffui_core::app::App;
 use saffui_core::authz::capability::Capability;
 use saffui_core::features::Features;
+use saffui_core::login::policy::{SecondFactorRule, SignInPolicy};
 use saffui_core::oidc::session_management::{SessionRecipient, compute_session_state};
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::fixtures::{
@@ -76,6 +77,13 @@ fn write_authorize_path(product: &App, client_id: &str, more: &str) -> String {
 /// Signs `ada` in for `client_id`, from a browser that holds `held`: the
 /// answer, and the cookie of its flow.
 async fn sign_in(product: &App, client_id: &str, held: Option<&str>) -> (Answer, String) {
+    let (answer, flow) = submit_password(product, client_id, held).await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    (answer, flow)
+}
+
+/// Submits the password of `ada` for `client_id`, wherever it leads.
+async fn submit_password(product: &App, client_id: &str, held: Option<&str>) -> (Answer, String) {
     let sent = get(product, &write_authorize_path(product, client_id, ""), &[]).await;
     let request = sent.read_location_parameter("request").expect("a request");
     let flow = sent
@@ -90,7 +98,6 @@ async fn sign_in(product: &App, client_id: &str, held: Option<&str>) -> (Answer,
         &form,
     )
     .await;
-    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
     (answer, flow)
 }
 
@@ -271,6 +278,32 @@ async fn a_sign_in_gives_the_browser_a_marker_that_a_session_keeps_and_a_new_one
         None,
         "nothing to watch, nothing drawn"
     );
+}
+
+/// A sign-in sent to set a second factor up makes a session as well: the
+/// marker of the one before it goes, as at any sign-in.
+#[actix_web::test]
+async fn a_sign_in_sent_to_set_a_factor_up_replaces_the_marker_the_browser_held() {
+    let (product, scope) = start().await;
+    let (first, _) = sign_in(&product, "watched", None).await;
+    let marker = read_set_marker(&first);
+    let required = SignInPolicy {
+        second_factor: SecondFactorRule::Required,
+        ..SignInPolicy::default()
+    };
+    let mut work = product.storage.begin(scope).await.expect("a unit");
+    work.write_sign_in_policy(&required)
+        .await
+        .expect("a policy");
+    work.commit().await.expect("a commit");
+
+    let (held_to_it, _) = submit_password(&product, "watched", Some(&marker)).await;
+
+    assert_eq!(held_to_it.status, StatusCode::OK, "{}", held_to_it.body);
+    assert!(held_to_it.read_cookie(SESSION).is_some(), "a session");
+    assert_ne!(read_set_marker(&held_to_it), marker);
+    let (none_held, _) = submit_password(&product, "watched", None).await;
+    assert_eq!(read_marker_change(&none_held), None, "nothing drawn");
 }
 
 #[actix_web::test]

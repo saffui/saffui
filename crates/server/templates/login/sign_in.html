@@ -28,5 +28,11 @@
             <p>Have your security key at hand.</p>
             {%- include "key_form.html" -%}
         {%- endif -%}
+    {%- when Asked::SetUpSecondFactor with { realm, keys_served } -%}
+        <p>This realm asks for a second factor at every sign-in. Set one up, then sign in again.</p>{# -#}
+        <p><a href="/realms/{{ realm }}/account/authenticator">Set up an authenticator application</a></p>
+        {%- if keys_served -%}
+            <p><a href="/realms/{{ realm }}/account/security-key">Set up a security key</a></p>
+        {%- endif -%}
 {%- endmatch -%}
 {%- endblock %}

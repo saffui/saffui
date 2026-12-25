@@ -232,7 +232,7 @@ in the audit chain, and sent to every webhook of the realm that asks for
 query, which are sealed, never in the host.
 
 - `realm.created`: the realm was made, before any webhook of it.
-- `realm.settings_changed`: the settings of the realm were replaced.
+- `realm.settings_changed`: a part of the settings of the realm was replaced, which `part` names: `registration`, `quotas`, `mail` or `sign_in`. Those recorded before this version name no part: those that carry `max_persons` and `max_clients` replaced the quotas, those that carry `mail_locale` the language of mail, the others the registration settings.
 - `key.created`: a signing key was made.
 - `key.retired`: a signing key no longer signs, and still verifies.
 - `key.deleted`: a signing key was removed, and no longer verifies.
@@ -1033,6 +1033,55 @@ an address of this machine, and reads what a client that registered itself
 publishes with the reader of every other client. Closing again serves the
 clients made as they were made, binds each one it changes to a challenge,
 and refuses a change that names what a closed node refuses.
+
+## Sign-in policy
+
+Read what a realm asks of every sign-in with
+`GET /admin/v1/realms/{realm}/settings/sign-in` and `realm:read`. Replace it
+with `PUT` on the same path and `realm:write`, both fields sent:
+
+- `second_factor`: `optional`, the default, or `required`.
+- `max_authentication_age`: how old, in seconds, a sign-in may be for its
+  session to answer an authorization request without a new sign-in, from
+  300 to 43200, or null for no bound, the default.
+
+A body that leaves out either field, or names another, or gives a value of
+another type, or a number below 0 or above 4294967295, is refused with 400
+`platform.request_invalid`, and a `second_factor` or a count of seconds
+outside these with 400 `realm.settings_invalid`: nothing is written. The
+response is the policy written, with `accepts_requirements`.
+
+Where a realm requires a second factor, a session answers a client only
+when its sign-in proved something the person holds, a code of their
+authenticator application or a security key, beside their password. A
+session opened by the password alone gives no code and no token, and the
+tokens it gave are no longer served: refresh and userinfo refuse them, and
+introspection says they are not active. A person who holds no factor and
+gives the right password is sent to set one up: that session serves the
+pages that set up a factor and the sign-out, nothing else, and the request
+waits until it expires. Once a factor is set up, the person signs in again
+with it.
+
+The age bound is judged when a session is reused for a new request, with
+the `max_age` the client asks for, whichever is shorter, and again when a
+consent is answered. Past it, a new request asks the person to sign in again,
+or tells the client `login_required` under `prompt=none`. A consent answered
+past it gives no code: the person is told to start again from the
+application, and the client is told nothing.
+
+A change applies from its commit to every session, those already open
+included. The audit chain records it as `realm.settings_changed`, with
+`part` set to `sign_in`.
+
+Limits:
+
+- A self-contained access token already issued stays valid until it expires at a resource server that does not introspect it.
+- A request that read its session before a change of the policy may still answer after it, once: with a code, or with the tokens of an exchange, a refresh, or the implicit and hybrid flows.
+- While a person holds no factor, their password alone lets them set one up. Removing the last factor of a person opens the setup again to whoever still knows their password.
+- Lifting the requirement lets the sessions it had stopped answer again, with the tokens they were given.
+- The age bound does not apply to refresh.
+- Clients are not told when a session stops answering under the policy.
+- `accepts_requirements` says whether this node writes a requirement. A policy already written is served either way. A node where `SAFFUI_SIGN_IN_POLICY` is not `open` refuses any policy but the defaults, with 400 `realm.settings_invalid`.
 
 ## What breaks a client
 

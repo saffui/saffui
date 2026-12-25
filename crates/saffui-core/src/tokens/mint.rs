@@ -21,7 +21,7 @@ use crate::ids::{draw_random_id, mint_id};
 use crate::keys::SigningKey;
 use crate::keys::jwks::{DataKeyRead, open_signing_keys_and_secret, open_signing_keys_apart};
 use crate::login::assurance::{Assurance, RequiredLevel};
-use crate::login::session::{AuthenticationMethod, Session};
+use crate::login::session::{AuthenticationMethod, Session, proves_second_factor_by};
 use crate::ports::crypto::{
     CryptoFailure, Digester, KeyMakingFailure, SignatureAlgorithm, SignedSet, SigningSet,
     SigningTurn, WrappedDataKey,
@@ -550,11 +550,10 @@ fn write_level(session: &Session, required: &RequiredLevel) -> Value {
     json!(required.name_reached(Assurance::reached_by(session)).name())
 }
 
-/// Names what proved the person (RFC 8176), and says so when it took more
-/// than one factor.
+/// Names what proved the person (RFC 8176), and says when it took two factors.
 fn write_methods(methods: &[AuthenticationMethod]) -> Value {
     let mut names: Vec<&str> = methods.iter().map(|method| method.name()).collect();
-    if names.len() > 1 {
+    if proves_second_factor_by(methods) {
         names.push("mfa");
     }
     json!(names)
@@ -614,7 +613,7 @@ mod tests {
     use super::{
         AccessTokenSubject, LogoutSet, LogoutTokenSubject, MintedLogoutToken, MintingKey,
         PlacesTaken, SigningPath, TokenSubject, mint_access_token, mint_logout_tokens,
-        open_minting_key,
+        open_minting_key, write_methods,
     };
     use crate::app::App;
     use crate::claims::rules::WrittenClaims;
@@ -627,6 +626,21 @@ mod tests {
     use crate::tokens::jws::verify_compact;
 
     const ISSUER: &str = "https://id.example.test/realms/acme";
+
+    #[test]
+    fn mfa_is_said_of_two_classes_and_never_of_two_methods_of_one() {
+        use crate::login::session::AuthenticationMethod::{OneTimeCode, Password, SecurityKey};
+
+        assert_eq!(write_methods(&[OneTimeCode]), json!(["otp"]));
+        assert_eq!(
+            write_methods(&[OneTimeCode, SecurityKey]),
+            json!(["otp", "pop"])
+        );
+        assert_eq!(
+            write_methods(&[Password, OneTimeCode]),
+            json!(["pwd", "otp", "mfa"])
+        );
+    }
 
     fn open_key() -> (App, MintingKey) {
         open_key_in(DEFAULT_ALGORITHM)

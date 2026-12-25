@@ -160,6 +160,8 @@ pub(crate) struct State {
     pub(crate) webhook_requests: Vec<deliveries::KeptRequest>,
     /// The settings document of each realm, by realm.
     pub(crate) realm_settings: HashMap<Uuid, serde_json::Value>,
+    /// What each realm asks of every sign-in, by realm.
+    pub(crate) sign_in_policies: HashMap<Uuid, crate::login::policy::SignInPolicy>,
     /// The initial access tokens of each realm, with their digests, by realm.
     pub(crate) initial_tokens: HashMap<Uuid, Vec<(InitialAccessToken, Vec<u8>)>>,
     /// The registration of each client that registered itself, by realm
@@ -254,7 +256,12 @@ pub struct MemoryStorage {
     clock: Arc<FixedClock>,
     /// A person of a realm given a key as a sign-in locks her.
     key_at_lock: Arc<Mutex<Option<(RealmId, Uuid)>>>,
+    after_commit: Arc<Mutex<Option<AfterCommit>>>,
 }
+
+/// What another request commits once a unit that records an event of a kind
+/// has committed: seen by the units that begin after it.
+type AfterCommit = (EventKind, Box<dyn FnOnce(&mut State) + Send>);
 
 /// The reads that wait until they are let go: of the location of `names`,
 /// and of the signing keys while `keys`. A read of keys panics if `panic`.
@@ -303,6 +310,7 @@ pub struct MemoryUnitOfWork {
     lost_places: Arc<AtomicUsize>,
     clock: Arc<FixedClock>,
     key_at_lock: Arc<Mutex<Option<(RealmId, Uuid)>>>,
+    after_commit: Arc<Mutex<Option<AfterCommit>>>,
     held_reads: Arc<Mutex<HeldReads>>,
 }
 
@@ -428,6 +436,17 @@ impl MemoryStorage {
     /// `kind`, as a database that loses the link at that commit would.
     pub fn refuse_commits_recording(&self, kind: EventKind) {
         *lock(&self.refused_commits) = Some(kind);
+    }
+
+    /// Commits `change` as another request would, once the next unit that
+    /// records an event of `kind` has committed.
+    #[cfg(test)]
+    pub(crate) fn change_after_commit_recording(
+        &self,
+        kind: EventKind,
+        change: impl FnOnce(&mut State) + Send + 'static,
+    ) {
+        *lock(&self.after_commit) = Some((kind, Box::new(change)));
     }
 
     /// Makes the next `count` writes of a webhook find the place they aim at
@@ -750,6 +769,7 @@ impl MemoryStorage {
             lost_places: Arc::clone(&self.lost_places),
             clock: Arc::clone(&self.clock),
             key_at_lock: Arc::clone(&self.key_at_lock),
+            after_commit: Arc::clone(&self.after_commit),
             held_reads: Arc::clone(&self.held_reads),
         }))
     }
@@ -845,6 +865,14 @@ impl UnitOfWork for MemoryUnitOfWork {
         if refused.is_some_and(|kind| self.records_event(kind)) {
             return Err(StorageError::Unavailable(StorageUnavailable::Unreachable));
         }
+        let armed = lock(&self.after_commit).take();
+        let change = match armed {
+            Some((kind, change)) if self.records_event(kind) => Some(change),
+            armed => {
+                *lock(&self.after_commit) = armed;
+                None
+            }
+        };
         let mut shared = lock(&self.shared);
         let outbox = carry_rows(
             &self.began.0,
@@ -881,6 +909,9 @@ impl UnitOfWork for MemoryUnitOfWork {
         shared.outbox = outbox;
         shared.deferred_pairs = pairs;
         shared.webhook_requests = requests;
+        if let Some(change) = change {
+            change(&mut shared);
+        }
         Ok(())
     }
 

@@ -472,7 +472,7 @@ fn refuse_unproven_session(session: &Session, person_holds_factor: bool) -> Resu
 /// sign-in that holds her, and a sign-in is refused at once while it does.
 /// Whoever changes a factor then takes, in this order, the rows of the
 /// factor, the counters of her codes, her sessions, and the head of the
-/// chain last, with the event.
+/// chain last, with the event, as [`super::store::SessionStore`] orders them.
 async fn begin_factor_change(
     app: &App,
     scope: RealmScope,

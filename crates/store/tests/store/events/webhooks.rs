@@ -205,8 +205,9 @@ const PAIR_COLUMNS: [&str; 8] = [
 ];
 
 /// What each role holds on the pairs kept to be told later: the role that
-/// serves reads and writes each column and removes rows, and the relay reads
-/// which realms keep some; nothing else, whatever an operator granted.
+/// serves reads and writes each column and removes rows, the relay reads
+/// which realms keep some, and retention which sessions keep some and until
+/// when; nothing else, whatever an operator granted.
 async fn assert_pairs_held_by_each_role(owner: &Client) {
     for role in [APP_ROLE, MAINTENANCE_ROLE, RETENTION_ROLE, RELAY_ROLE] {
         for column in PAIR_COLUMNS {
@@ -222,6 +223,9 @@ async fn assert_pairs_held_by_each_role(owner: &Client) {
                 let granted = match (role, privilege) {
                     (APP_ROLE, "SELECT" | "INSERT") => true,
                     (RELAY_ROLE, "SELECT") => ["tenant_id", "realm_id"].contains(&column),
+                    (RETENTION_ROLE, "SELECT") => {
+                        ["tenant_id", "realm_id", "session_id", "expires_at"].contains(&column)
+                    }
                     _ => false,
                 };
                 assert_eq!(held, granted, "{role}: {privilege} ({column})");

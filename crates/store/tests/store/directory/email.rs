@@ -1298,3 +1298,37 @@ async fn a_code_whose_language_cannot_be_read_keeps_and_counts_nothing() {
     assert_eq!(scene.send().await, Ok(()), "the same code, read");
     assert_eq!(scene.count("login_failures WHERE failures = 1").await, 3);
 }
+
+/// The proof of an address takes its challenge, then waits for the person:
+/// while it waits, the challenge is held and the person is not its own.
+#[tokio::test]
+async fn an_address_proof_takes_its_challenge_then_waits_for_the_person() {
+    let scene = Scene::start().await;
+    let code = scene.receive_code().await;
+    let observer = connect(&scene.database, APP_ROLE).await;
+    let holding = scene.begin_as_owner().await;
+    let held = holding
+        .query("SELECT 1 FROM persons FOR NO KEY UPDATE", &[])
+        .await;
+    assert_eq!(held.map(|rows| rows.len()).ok(), Some(1));
+
+    let typed = tokio::spawn(scene.confirm(&code));
+    let waited = wait_for_waiter(&observer, ON_A_ROW, &typed).await;
+    let probe = scene.begin_as_owner().await;
+    let challenge = probe
+        .query(
+            "SELECT 1 FROM session_email_challenges FOR UPDATE NOWAIT",
+            &[],
+        )
+        .await;
+    probe.batch_execute("ROLLBACK").await.expect("a rollback");
+    holding.batch_execute("ROLLBACK").await.expect("a rollback");
+
+    assert!(waited, "the proof waits for the person");
+    assert_eq!(
+        challenge.err().and_then(|refused| refused.code().cloned()),
+        Some(tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+    );
+    assert_eq!(typed.await.expect("an answer"), Ok(()));
+    assert!(scene.is_verified().await);
+}

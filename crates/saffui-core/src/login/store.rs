@@ -114,6 +114,39 @@ pub struct EndedOrHeld {
     pub held: Vec<(Uuid, SessionKind)>,
 }
 
+/// What a unit of work takes of a person, and in which order. A unit that
+/// takes several of these rows takes them in this order, and never waits,
+/// holding one, for one that comes before it:
+///
+/// 1. the person, by [`SessionStore::lock_person_sessions`];
+/// 2. the setup of a factor a session began;
+/// 3. the rows of her factors;
+/// 4. the counters of her codes;
+/// 5. the counters of the brake, the day of the name first;
+/// 6. her known browsers;
+/// 7. her sessions, then their refresh tokens;
+/// 8. the head of the chain, last, with the event.
+///
+/// The removal of the last factor, and the end of the sessions a setup leaves
+/// behind, wait for several sessions in the order of their identifiers.
+/// A lock a row takes on the key of another, as an insertion takes, is not
+/// taken here.
+///
+/// Two units take the person after other rows, and no other may:
+///
+/// - a sign-in forgets the counters of its browser and keeps the browser,
+///   then takes the person without waiting: it is refused as busy while
+///   another unit holds her, and never waits for one that waits for it;
+/// - the proof of an address takes its challenge, then waits for the
+///   person: a unit that holds the person never waits for a challenge.
+///
+/// A unit a session reaches with nothing more, no secret and no brake,
+/// never takes the person: while it held her, each sign-in of hers would
+/// be refused as busy.
+///
+/// Retention is not in this order. It passes over a session, a refresh
+/// token or a counter of the brake another transaction holds, and removes
+/// it at a later pass; what goes with a session it removes, it waits for.
 #[async_trait]
 pub trait SessionStore {
     async fn insert_session(&mut self, session: &Session) -> Result<(), StorageError>;
@@ -161,9 +194,9 @@ pub trait SessionStore {
         kept: Option<Uuid>,
     ) -> Result<EndedOrHeld, StorageError>;
 
-    /// Ends those of `sessions` still active, waiting for a request that
-    /// holds one, and returns them: once none answers any more, what holds
-    /// them is done in an instant.
+    /// Ends those of `sessions` still active, in the order of their
+    /// identifiers, waiting for a request that holds one, and returns them:
+    /// once none answers any more, what holds them is done in an instant.
     async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError>;
 
     /// Ends every active session of a person proven by exactly `methods`, in
@@ -180,9 +213,9 @@ pub trait SessionStore {
 
     /// Locks a person until the commit, waiting for whoever holds her, as
     /// [`Self::end_browser_sessions_past`] locks her without waiting: a
-    /// factor set up or taken away takes it first, so that of it and a
-    /// sign-in, either the sign-in reads the factor or the factor finds the
-    /// session it opened.
+    /// factor set up or taken away takes it first, as the order of this
+    /// trait says, so that of it and a sign-in, either the sign-in reads the
+    /// factor or the factor finds the session it opened.
     async fn lock_person_sessions(&mut self, person: Uuid) -> Result<(), StorageError>;
 
     /// Ends the active browser sessions of a person but `opened` past the

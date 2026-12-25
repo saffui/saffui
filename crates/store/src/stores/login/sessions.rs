@@ -366,12 +366,20 @@ const END_SESSIONS_PROVEN_ONLY_BY: &str = "
            wanted.session_id IN (SELECT session_id FROM ended)
     FROM wanted";
 
-/// Constant SQL: ends those of the sessions `$3` that are `$4`, waiting for
-/// a row another holds, and returns them.
+/// Constant SQL: ends those of the sessions `$3` that are `$4`, and returns
+/// them. Their rows are locked in the order of their identifiers, each
+/// another request holds waited for.
 const END_SESSIONS: &str = "
-    UPDATE sessions SET state = $5
-    WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($3) AND state = $4
-    RETURNING session_id";
+    WITH taken AS (
+        SELECT session_id FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($3) AND state = $4
+        ORDER BY session_id
+        FOR NO KEY UPDATE)
+    UPDATE sessions AS session SET state = $5
+    FROM taken
+    WHERE session.tenant_id = $1 AND session.realm_id = $2
+      AND session.session_id = taken.session_id
+    RETURNING session.session_id";
 
 /// Constant SQL: ends the sessions of the person `$3` that are `$4`, proven
 /// by the methods `$6` alone, and returns each with its kind. Their rows are
@@ -843,7 +851,10 @@ mod tests {
     use serde_json::Value;
     use uuid::Uuid;
 
-    use super::{END_BROWSER_SESSIONS_PAST, END_EVERY_SESSION_PROVEN_ONLY_BY};
+    use super::{
+        END_BROWSER_SESSIONS_PAST, END_EVERY_SESSION_PROVEN_ONLY_BY, END_SESSIONS,
+        LOCK_PERSON_SESSIONS,
+    };
 
     /// The removal of the last factor locks the sessions it waits for in the
     /// order of their identifiers: no plan is trusted with it.
@@ -856,6 +867,31 @@ mod tests {
         assert!(
             statement.contains("ORDER BY session_id FOR NO KEY UPDATE)"),
             "{statement}"
+        );
+    }
+
+    /// The end of the sessions a setup left behind waits for them in the
+    /// order the removal of the last factor does, and ends none of another realm.
+    #[test]
+    fn the_sessions_a_setup_left_are_locked_in_the_order_of_their_identifiers() {
+        let statement = END_SESSIONS
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            statement.contains("ORDER BY session_id FOR NO KEY UPDATE)")
+                && statement.contains("WHERE session.tenant_id = $1 AND session.realm_id = $2"),
+            "{statement}"
+        );
+    }
+
+    /// A sign-in takes its person without waiting for whoever holds her.
+    #[test]
+    fn a_sign_in_takes_its_person_without_waiting() {
+        let statement = LOCK_PERSON_SESSIONS.split_whitespace().collect::<Vec<_>>();
+        assert!(
+            statement.ends_with(&["FOR", "NO", "KEY", "UPDATE", "NOWAIT"]),
+            "{statement:?}"
         );
     }
 

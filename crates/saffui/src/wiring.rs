@@ -26,7 +26,7 @@ use pgcore::creators::{Standpoint, UntrustedCreator, find_untrusted_creator};
 use pgcore::migrate::EMBEDDED;
 use pgcore::migrate::window::SchemaWindow;
 use pgcore::pool::{BuildPoolError, PoolSettings, build_pool};
-use pgcore::probe::describe_driver_error;
+use pgcore::probe::{ServerTooOld, describe_driver_error, read_server_version, refuse_old_server};
 use pgcore::role::{PrivilegedRole, read_role_facts, refuse_privileged_role};
 use saffui_core::app::App;
 use saffui_core::authz::admin_brake::AdminBrake;
@@ -112,6 +112,8 @@ pub(crate) enum StartupRefusal {
     Storage(#[from] StorageUnavailable),
     #[error("the role of the database link cannot be read")]
     RoleUnreadable,
+    #[error(transparent)]
+    Server(#[from] ServerTooOld),
     #[error(transparent)]
     Role(#[from] PrivilegedRole),
     #[error(transparent)]
@@ -310,9 +312,9 @@ fn describe_unserved_keys(service: KeyService) -> Option<&'static str> {
 }
 
 impl Wired {
-    /// Refuses to serve from a database this binary cannot read, under a role
-    /// that row security does not bind, or where a role that is not trusted
-    /// may create objects.
+    /// Refuses to serve from a database this binary cannot read or on a server
+    /// older than it starts on, under a role that row security does not bind,
+    /// or where a role that is not trusted may create objects.
     pub(crate) async fn refuse_unfit_database(&self) -> Result<(), StartupRefusal> {
         self.app.storage.probe().await?;
         let client = self
@@ -320,6 +322,10 @@ impl Wired {
             .get()
             .await
             .map_err(|_| StorageUnavailable::Unreachable)?;
+        let version = read_server_version(&client)
+            .await
+            .map_err(|_| StorageUnavailable::Unreachable)?;
+        refuse_old_server(version)?;
         let unreadable = |error| {
             tracing::error!(
                 cause = %describe_driver_error(&error),

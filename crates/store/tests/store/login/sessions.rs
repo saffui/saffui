@@ -23,6 +23,8 @@ use saffui_core::testkit::fixtures::{
 };
 use saffui_core::tokens::store::RefreshToken;
 use time::Duration;
+use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::support::locks::{ON_A_ROW, wait_for_waiter};
@@ -523,4 +525,132 @@ async fn two_sign_ins_at_once_leave_a_person_the_most_sessions_and_no_more() {
         .expect("a count")
         .get(0);
     assert_eq!(active, i64::from(MOST_BROWSER_SESSIONS));
+}
+
+/// How many rows `statement` took, or the code it was refused with.
+async fn take_rows(client: &Client, statement: &str) -> Result<usize, Option<SqlState>> {
+    let taken = client.query(statement, &[]).await;
+    taken
+        .map(|rows| rows.len())
+        .map_err(|refused| refused.code().cloned())
+}
+
+/// A sign-in from a browser the realm keeps forgets the failures of that
+/// browser and keeps it again before it takes the person: while it waits for
+/// the browser, it holds those counters and not her.
+#[tokio::test]
+async fn a_sign_in_forgets_and_keeps_its_browser_before_it_takes_the_person() {
+    use saffui_core::login::flow::sign_in_with_password;
+    use saffui_core::secret::Secret;
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scope = create_realm(&app, "acme").await;
+    create_person(&app, scope, "ada", PASSWORD).await;
+    let typed = |password: &str| Secret::new(password.as_bytes().to_vec());
+    let first = sign_in_with_password(&app, scope, "ada", typed(PASSWORD), None, &[]).await;
+    let signed_in = first.expect("a sign-in").into_signed_in();
+    let marks = [signed_in.expect("no factor owed").device_mark];
+    let guessed = sign_in_with_password(&app, scope, "ada", typed("a guess"), None, &marks).await;
+    assert_eq!(
+        guessed.err().map(|failure| failure.code),
+        Some(ErrorCode::SignInFailed)
+    );
+    let browser = support::begin_as_owner(&database, scope).await;
+    let held = take_rows(&browser, "SELECT 1 FROM known_browsers FOR SHARE").await;
+    assert_eq!(held, Ok(1));
+
+    let signing_in = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let signed_in =
+                sign_in_with_password(&app, scope, "ada", typed(PASSWORD), None, &marks);
+            signed_in.await.map(|_| ()).map_err(|failure| failure.code)
+        })
+    };
+    let observer = connect(&database, APP_ROLE).await;
+    let waited = wait_for_waiter(&observer, ON_A_ROW, &signing_in).await;
+    let probe = support::begin_as_owner(&database, scope).await;
+    let person = take_rows(&probe, "SELECT 1 FROM persons FOR NO KEY UPDATE NOWAIT").await;
+    let counters = take_rows(&probe, "SELECT 1 FROM login_failures FOR UPDATE NOWAIT").await;
+    probe.batch_execute("ROLLBACK").await.expect("a rollback");
+    browser.batch_execute("ROLLBACK").await.expect("a rollback");
+
+    assert!(waited, "the sign-in waits for its browser");
+    assert_eq!(person, Ok(1), "it does not hold the person yet");
+    assert_eq!(counters, Err(Some(SqlState::LOCK_NOT_AVAILABLE)));
+    assert_eq!(signing_in.await.expect("an answer"), Ok(()));
+}
+
+/// A sign-in never waits for its person: while another unit holds her, it is
+/// refused at once, busy, before that unit lets her go.
+#[tokio::test]
+async fn a_sign_in_is_refused_at_once_while_another_unit_holds_the_person() {
+    use saffui_core::ports::storage::{StorageError, StorageUnavailable};
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, session) = open_session(&app, "acme").await;
+    let holding = support::begin_as_owner(&database, scope).await;
+    let held = take_rows(&holding, "SELECT 1 FROM persons FOR NO KEY UPDATE").await;
+    assert_eq!(held, Ok(1));
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let ending = work.end_browser_sessions_past(session.person, session.id, 1, app.now());
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ending).await;
+    drop(work);
+    holding.batch_execute("ROLLBACK").await.expect("a rollback");
+
+    assert_eq!(
+        ended,
+        Ok(Err(StorageError::Unavailable(StorageUnavailable::TimedOut)))
+    );
+}
+
+/// Three sessions of a person, written in the reverse order of their
+/// identifiers. Another holds the first two, and takes the third once their
+/// end waits: the end waits for the first, and holds none of them meanwhile.
+#[tokio::test]
+async fn two_ends_of_several_sessions_of_a_person_wait_in_one_order() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, kept) = open_session(&app, "acme").await;
+    let ids = [1, 2, 3].map(Uuid::from_u128);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for (rank, id) in ids.into_iter().enumerate().rev() {
+        let later = Duration::minutes(i64::try_from(rank).expect("a rank"));
+        let session = Session {
+            id,
+            authenticated_at: kept.authenticated_at + later,
+            ..kept.clone()
+        };
+        work.insert_session(&session).await.expect("a session");
+    }
+    work.commit().await.expect("a commit");
+    let other = support::begin_as_owner(&database, scope).await;
+    other
+        .batch_execute("SET LOCAL lock_timeout = '2s'")
+        .await
+        .expect("a bound");
+    let take =
+        |id: Uuid| format!("SELECT 1 FROM sessions WHERE session_id = '{id}' FOR NO KEY UPDATE");
+    assert_eq!(take_rows(&other, &take(ids[0])).await, Ok(1));
+    assert_eq!(take_rows(&other, &take(ids[1])).await, Ok(1));
+
+    let ending = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut work = app.storage.begin(scope).await.expect("a unit of work");
+            let ended = work.end_sessions(&ids).await;
+            work.commit().await.expect("a commit");
+            ended
+        })
+    };
+    let observer = connect(&database, APP_ROLE).await;
+    let waited = wait_for_waiter(&observer, ON_A_ROW, &ending).await;
+    let third = take_rows(&other, &take(ids[2])).await;
+    other.batch_execute("ROLLBACK").await.expect("a rollback");
+
+    assert!(waited, "the end waits for the sessions held");
+    assert_eq!(third, Ok(1), "the end holds none while it waits");
+    let mut ended = ending.await.expect("the end").expect("the sessions ended");
+    ended.sort_unstable();
+    assert_eq!(ended, ids);
 }

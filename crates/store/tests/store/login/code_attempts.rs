@@ -14,8 +14,10 @@ use pgcore::{APP_ROLE, MAINTENANCE_ROLE};
 use saffui_core::app::App;
 use saffui_core::audit::EventKind;
 use saffui_core::audit::append::record_event;
+use saffui_core::authz::admin::authorize_admin_call;
+use saffui_core::authz::capability::Capability;
 use saffui_core::error::ErrorCode;
-use saffui_core::login::enroll::{begin_totp_enrollment, confirm_totp_enrollment};
+use saffui_core::login::enroll::{begin_totp_enrollment, confirm_totp_enrollment, remove_totp};
 use saffui_core::login::flow::finish_sign_in_with_code;
 use saffui_core::ports::crypto::{CryptoFailure, OneTimeCodes, TotpEnrollmentText};
 use saffui_core::ports::storage::UnitOfWork;
@@ -24,7 +26,8 @@ use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::clock::FixedClock;
 use saffui_core::testkit::crypto::PredictableCodes;
 use saffui_core::testkit::fixtures::{
-    Application, CodeFlow, create_person, create_realm, register_application, run_code_flow,
+    Application, CodeFlow, create_administrator, create_person, create_realm, register_application,
+    run_code_flow,
 };
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -412,4 +415,83 @@ async fn a_right_code_judged_beside_the_attempt_that_suspends_signs_in_and_lifts
         "only an administrator resumes suspended codes"
     );
     assert_eq!(scene.count_suspensions().await, 1, "said once");
+}
+
+/// The removal of a factor takes it before the counters of its codes: while
+/// it waits for the factor, another clears those counters without waiting.
+#[tokio::test]
+async fn a_removal_takes_the_factor_of_a_person_before_her_codes() {
+    let scene = Scene::start().await;
+    scene.guess(1).await;
+    let (app, scope) = (&scene.app, scene.scope);
+    let capabilities = [Capability::UserWrite];
+    let token = create_administrator(app, "acme", scope, "operator", &capabilities).await;
+    let caller = authorize_admin_call(app, "acme", Some(&token), Capability::UserWrite).await;
+    let caller = caller.expect("an administrator");
+    let held = scene
+        .hold("UPDATE totp_authenticators SET last_step = last_step")
+        .await;
+
+    let removing = {
+        let (app, person) = (scene.app.clone(), scene.person);
+        tokio::spawn(async move {
+            let removed = remove_totp(&app, &caller, person).await;
+            removed.map_err(|failure| failure.code)
+        })
+    };
+    let waited = wait_for_waiter(&scene.observer, ON_A_ROW, &removing).await;
+    held.batch_execute("SET LOCAL lock_timeout = '2s'")
+        .await
+        .expect("a bound");
+    let cleared = held.execute("DELETE FROM code_attempts", &[]).await;
+    held.batch_execute("COMMIT").await.expect("a commit");
+
+    assert!(waited, "the removal waits for the factor");
+    assert_eq!(cleared.ok(), Some(1), "its counters are not held");
+    assert_eq!(removing.await.expect("the removal"), Ok(()));
+}
+
+/// A right code takes its factor before the counters of its codes: while it
+/// waits for the factor, the count it wrote is not held.
+#[tokio::test]
+async fn a_right_code_takes_its_factor_before_its_codes() {
+    let scene = Scene::start().await;
+    let held = scene
+        .hold("SELECT 1 FROM totp_authenticators FOR NO KEY UPDATE")
+        .await;
+
+    let right = tokio::spawn(scene.give(&scene.read_code_now()));
+    let waited = wait_for_waiter(&scene.observer, ON_A_ROW, &right).await;
+    let probe = scene.hold("").await;
+    let counted = probe
+        .query("SELECT 1 FROM code_attempts FOR UPDATE NOWAIT", &[])
+        .await;
+    probe.batch_execute("ROLLBACK").await.expect("a rollback");
+    held.batch_execute("ROLLBACK").await.expect("a rollback");
+
+    assert!(waited, "the code waits for its factor");
+    assert_eq!(
+        counted
+            .map(|rows| rows.len())
+            .map_err(|refused| refused.code().cloned()),
+        Ok(1)
+    );
+    assert_eq!(right.await.expect("an answer"), Ok(()));
+}
+
+/// The same right code, sent twice at once, step after step: one signs in,
+/// the other is told the code served, and neither is ever told busy.
+#[tokio::test]
+async fn a_right_code_sent_twice_at_once_signs_in_once_and_is_never_busy() {
+    let scene = Scene::start().await;
+    for _ in 0..20 {
+        let code = scene.read_code_now();
+        let (first, second) = tokio::join!(scene.give(&code), scene.give(&code));
+        let mut answers = [first, second];
+        answers.sort_by_key(Result::is_err);
+        assert_eq!(answers, [Ok(()), Err(ErrorCode::CodeRejected)]);
+        scene.move_to_the_next_code();
+        let cleared = scene.hold("DELETE FROM code_attempts").await;
+        cleared.batch_execute("COMMIT").await.expect("a commit");
+    }
 }

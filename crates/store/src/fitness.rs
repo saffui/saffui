@@ -44,9 +44,11 @@ const READ_FITNESS: &str = "
        AND (SELECT count(*) FROM named_column
             JOIN pg_class AS class ON class.relname = named_column.relation
             JOIN pg_namespace AS space ON space.oid = class.relnamespace
+            JOIN pg_attribute AS attribute ON attribute.attrelid = class.oid
+                AND attribute.attname = named_column.attribute AND NOT attribute.attisdropped
             WHERE space.nspname = 'public'
               AND has_column_privilege(
-                  role.oid, class.oid, named_column.attribute, named_column.privilege))
+                  role.oid, class.oid, attribute.attnum, named_column.privilege))
            = (SELECT count(*) FROM named_column)
        AND NOT (role.rolsuper OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication)
        AND session_user = current_user
@@ -59,6 +61,7 @@ const READ_FITNESS: &str = "
                class.relowner))) AS granted
            WHERE space.nspname NOT IN ('pg_catalog', 'information_schema')
              AND space.nspname NOT LIKE 'pg\\_toast%'
+             AND NOT pg_is_other_temp_schema(space.oid)
              AND class.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
              AND granted.grantee IN (role.oid, 0::oid)
              AND (granted.is_grantable OR space.nspname <> 'public'
@@ -71,6 +74,7 @@ const READ_FITNESS: &str = "
            JOIN pg_namespace AS space ON space.oid = class.relnamespace
            CROSS JOIN LATERAL aclexplode(attribute.attacl) AS granted
            WHERE space.nspname NOT IN ('pg_catalog', 'information_schema')
+             AND NOT pg_is_other_temp_schema(space.oid)
              AND granted.grantee IN (role.oid, 0::oid)
              AND (granted.is_grantable OR space.nspname <> 'public'
                   OR NOT EXISTS (SELECT 1 FROM named_column
@@ -93,7 +97,29 @@ const READ_FITNESS: &str = "
                        AND class.relnamespace = 'public'::regnamespace
                        AND (class.relname IN (SELECT named.relation FROM named)
                             OR class.relname IN (SELECT named_column.relation
-                                                 FROM named_column)))))))
+                                                 FROM named_column))))
+                 AND NOT pg_is_other_temp_schema(coalesce(
+                     (SELECT class.relnamespace FROM pg_class AS class
+                      WHERE kept.classid = 'pg_class'::regclass AND class.oid = kept.objid),
+                     (SELECT proc.pronamespace FROM pg_proc AS proc
+                      WHERE kept.classid = 'pg_proc'::regclass AND proc.oid = kept.objid),
+                     (SELECT kind.typnamespace FROM pg_type AS kind
+                      WHERE kept.classid = 'pg_type'::regclass AND kind.oid = kept.objid),
+                     0))
+                 AND NOT (kept.classid IN ('pg_largeobject'::regclass, 'pg_default_acl'::regclass,
+                                           'pg_type'::regclass, 'pg_proc'::regclass)
+                          AND EXISTS (
+                     SELECT 1 FROM pg_shdepend AS owned
+                     WHERE owned.dbid = kept.dbid AND owned.classid = kept.classid
+                       AND owned.objid = kept.objid AND owned.deptype = 'o'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM pg_roles AS trusted
+                           WHERE (trusted.rolsuper OR trusted.rolbypassrls
+                                  OR trusted.oid IN (SELECT base.datdba FROM pg_database AS base
+                                                     WHERE base.datname = current_database())
+                                  OR trusted.oid IN (SELECT class.relowner FROM pg_class AS class
+                                                     WHERE class.relnamespace = 'public'::regnamespace))
+                             AND pg_has_role(owned.refobjid, trusted.oid, 'MEMBER')))))))
        AND NOT has_database_privilege(role.oid, current_database(), 'CREATE')
        AND NOT EXISTS (
            SELECT 1 FROM pg_namespace AS space
@@ -103,6 +129,7 @@ const READ_FITNESS: &str = "
            SELECT 1 FROM pg_proc AS proc
            JOIN pg_namespace AS space ON space.oid = proc.pronamespace
            WHERE proc.prosecdef AND space.nspname NOT IN ('pg_catalog', 'information_schema')
+             AND NOT pg_is_other_temp_schema(space.oid)
              AND has_function_privilege(role.oid, proc.oid, 'EXECUTE'))
     FROM pg_roles AS role
     WHERE role.rolname = current_user";

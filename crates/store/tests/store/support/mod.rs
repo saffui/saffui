@@ -15,6 +15,7 @@ use saffui_core::app::App;
 use saffui_core::events::webhooks::StopReason;
 use saffui_core::ports::documents::{RegistrationDocuments, SelfRegisteredDocuments};
 use saffui_core::settings::{PublicOrigin, Settings};
+use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::clock::{FixedClock, MachineClock};
 use saffui_core::testkit::contract::deliveries::{DeliveryRow, Ledger};
 use saffui_core::testkit::contract::outbox::Passage;
@@ -257,9 +258,21 @@ pub fn write_relay_grants(role: &str) -> String {
 }
 
 /// The tables retention reads and removes the rows of, whole.
-pub const PURGED_TABLES: &str = "authorization_requests, authorization_codes, refresh_tokens, session_clients, sessions, \
+const PURGED_TABLES: &str = "authorization_requests, authorization_codes, refresh_tokens, session_clients, sessions, \
      known_browsers, login_failures, key_enrollments, \
      client_assertions, client_registrations, clients";
+
+/// What retention is granted, and nothing else, as the migrations write it
+/// for `role`.
+pub fn write_retention_grants(role: &str) -> String {
+    format!(
+        "GRANT SELECT, DELETE ON {PURGED_TABLES} TO {role};
+         GRANT DELETE, SELECT (ctid, expires_at) ON outbox_messages TO {role};
+         GRANT UPDATE (tenant_id) ON sessions, refresh_tokens, login_failures TO {role};
+         GRANT SELECT (tenant_id, realm_id, session_id, expires_at) ON backchannel_deferred
+             TO {role};"
+    )
+}
 
 /// A relay under `role`, as patient as the one of a node.
 pub fn open_relay(database: &TestDatabase, role: &str) -> PgRelay {
@@ -304,4 +317,19 @@ pub async fn connect(database: &TestDatabase, role: &str) -> Client {
         .connect_directly()
         .await
         .expect("a connection")
+}
+
+/// A transaction of the owner in the realm of `scope`, left open.
+pub async fn begin_as_owner(database: &TestDatabase, scope: RealmScope) -> Client {
+    let owner = connect(database, "saffui_owner").await;
+    owner
+        .batch_execute(&format!(
+            "BEGIN; SELECT set_config('saffui.tenant', '{}', true), \
+             set_config('saffui.realm', '{}', true)",
+            scope.tenant().as_uuid(),
+            scope.realm().as_uuid()
+        ))
+        .await
+        .expect("a scoped transaction");
+    owner
 }

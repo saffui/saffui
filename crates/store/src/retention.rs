@@ -21,7 +21,9 @@ pub const RETENTION_LOCK: i64 = 0x7361_6666_7569_0003;
 
 /// What a pass takes: to read and remove the rows of each table it purges,
 /// and of the outbox, whose content it has no business with, to read when a
-/// row expired and where it is.
+/// row expired and where it is; to lock the sessions, the refresh tokens and
+/// the counters it may remove, by a column that can take no other value; and
+/// to read which sessions keep notices for their clients, and until when.
 const RETENTION_RIGHTS: WorkRights = WorkRights {
     tables: &[
         ("authorization_requests", "SELECT"),
@@ -51,6 +53,13 @@ const RETENTION_RIGHTS: WorkRights = WorkRights {
     columns: &[
         ("outbox_messages", "ctid", "SELECT"),
         ("outbox_messages", "expires_at", "SELECT"),
+        ("sessions", "tenant_id", "UPDATE"),
+        ("refresh_tokens", "tenant_id", "UPDATE"),
+        ("login_failures", "tenant_id", "UPDATE"),
+        ("backchannel_deferred", "tenant_id", "SELECT"),
+        ("backchannel_deferred", "realm_id", "SELECT"),
+        ("backchannel_deferred", "session_id", "SELECT"),
+        ("backchannel_deferred", "expires_at", "SELECT"),
     ],
 };
 
@@ -113,6 +122,12 @@ const BATCH_ROWS: i64 = 1_000;
 /// use left, and nothing else, finds it by an index, and asks again of each
 /// row it removes whether it still has none: a row made to live longer
 /// meanwhile stays. Names are qualified: no search path decides them.
+///
+/// Retention passes over a session, a refresh token or a counter of the
+/// brake another transaction holds, and removes it at a later pass; what goes
+/// with a session it removes, it waits for. Those rows are locked FOR UPDATE,
+/// not FOR NO KEY UPDATE: the row goes, and a key share taken meanwhile would
+/// make its removal wait.
 const PURGES: [(&str, &str); 11] = [
     (
         "authorization_requests",
@@ -132,7 +147,8 @@ const PURGES: [(&str, &str); 11] = [
         "refresh_tokens",
         "DELETE FROM public.refresh_tokens
          WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.refresh_tokens
-                                 WHERE expires_at < $1 LIMIT $2))
+                                 WHERE expires_at < $1 LIMIT $2
+                                 FOR UPDATE SKIP LOCKED))
            AND expires_at < $1",
     ),
     // A line keeps the expiry of its session: the lines go in the order
@@ -155,13 +171,27 @@ const PURGES: [(&str, &str); 11] = [
     // asked: one that still has some keeps its place, and a batch that comes
     // back short ends the table for this pass, the next one going on from
     // there. The lines go in that same order, the first sessions first.
+    // The expired sessions a batch may remove are held, never waited for,
+    // until it ends, those it keeps for their tokens or clients included.
+    // One whose clients may still be told of its end, by a pair live or
+    // expired less than an hour ago, is left for a later pass, so that its
+    // removal takes no notice still to tell with it, and does not count in
+    // the batch: each batch reads such sessions again, and costs more the
+    // more of them there are.
     (
         "sessions",
         "DELETE FROM public.sessions AS session
-         WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.sessions
+         WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.sessions AS candidate
                                  WHERE expires_at < $1
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM public.backchannel_deferred AS pair
+                                       WHERE pair.tenant_id = candidate.tenant_id
+                                         AND pair.realm_id = candidate.realm_id
+                                         AND pair.session_id = candidate.session_id
+                                         AND pair.expires_at > $1 - interval '1 hour')
                                  ORDER BY expires_at
-                                 LIMIT $2))
+                                 LIMIT $2
+                                 FOR UPDATE SKIP LOCKED))
            AND expires_at < $1
            AND NOT EXISTS (SELECT 1 FROM public.refresh_tokens AS token
                            WHERE token.tenant_id = session.tenant_id
@@ -183,7 +213,8 @@ const PURGES: [(&str, &str); 11] = [
         "login_failures",
         "DELETE FROM public.login_failures
          WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.login_failures
-                                 WHERE bucket_start < $1 LIMIT $2))
+                                 WHERE bucket_start < $1 LIMIT $2
+                                 FOR UPDATE SKIP LOCKED))
            AND bucket_start < $1",
     ),
     (
@@ -395,5 +426,42 @@ impl PgRetention {
             client_assertions,
             registered_clients,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PURGES;
+
+    /// The statement that purges `table`, its words one space apart.
+    fn read_purge(table: &str) -> String {
+        let (_, statement) = PURGES
+            .iter()
+            .find(|(name, _)| *name == table)
+            .expect("a purge");
+        statement.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn the_purges_of_sessions_tokens_and_counters_pass_over_a_row_held() {
+        for table in ["sessions", "refresh_tokens", "login_failures"] {
+            let statement = read_purge(table);
+            assert!(
+                statement.contains("FOR UPDATE SKIP LOCKED))"),
+                "{table}: {statement}"
+            );
+        }
+    }
+
+    /// Left out before the batch is cut: such sessions do not shorten it.
+    #[test]
+    fn a_session_whose_clients_may_still_be_told_is_left_out_of_its_batch() {
+        let chosen = "AND NOT EXISTS ( SELECT 1 FROM public.backchannel_deferred AS pair \
+             WHERE pair.tenant_id = candidate.tenant_id AND pair.realm_id = candidate.realm_id \
+             AND pair.session_id = candidate.session_id \
+             AND pair.expires_at > $1 - interval '1 hour') \
+             ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED))";
+        let statement = read_purge("sessions");
+        assert!(statement.contains(chosen), "{statement}");
     }
 }

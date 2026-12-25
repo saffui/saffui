@@ -255,8 +255,9 @@ impl Relay for PgRelay {
         &self,
         tenant: Uuid,
         realm: Uuid,
+        generation: u32,
     ) -> Result<Option<WrappedDataKey>, StorageError> {
-        self.link.read_data_key(tenant, realm).await
+        self.link.read_data_key(tenant, realm, generation).await
     }
 }
 

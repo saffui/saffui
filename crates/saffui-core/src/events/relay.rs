@@ -30,6 +30,7 @@ use super::mail::read_mail;
 use crate::app::App;
 use crate::error::Failure;
 use crate::ids::mint_id;
+use crate::keys::generations::read_sealed_generation;
 use crate::ports::crypto::WrappedDataKey;
 use crate::ports::delivery::{DeliveryFailure, DeliveryVerdict, Mail, MailAddress, Mailer};
 use crate::ports::storage::StorageError;
@@ -156,11 +157,12 @@ pub trait Relay: Send + Sync {
     async fn remove_expired_messages(&self, most: u32)
     -> Result<Vec<ExpiredMessage>, StorageError>;
 
-    /// The data key of a realm, at its latest generation.
+    /// The data key of a realm at `generation`, when it holds it.
     async fn read_data_key(
         &self,
         tenant: Uuid,
         realm: Uuid,
+        generation: u32,
     ) -> Result<Option<WrappedDataKey>, StorageError>;
 }
 
@@ -251,8 +253,8 @@ pub struct RelayReport {
     pub end: PassEnd,
 }
 
-/// The data keys of the realms a pass met, each read once.
-type DataKeys = HashMap<(Uuid, Uuid), Option<WrappedDataKey>>;
+/// The data keys of the realms a pass met, by generation, each read once.
+pub(crate) type DataKeys = HashMap<(Uuid, Uuid, u32), Option<WrappedDataKey>>;
 
 /// What each realm had of its part, since every one that waits had its own.
 /// It is kept from a pass to the next: a pass ends before every realm had
@@ -408,10 +410,16 @@ async fn attempt_message(
     claimed: &ClaimedMessage,
 ) -> (Attempt, std::time::Duration) {
     let given_back = |reason| (Attempt::GivenBack(reason), std::time::Duration::ZERO);
-    let key = match keys.entry((claimed.tenant, claimed.realm)) {
+    let Some(generation) = read_sealed_generation(app, &claimed.sealed_content) else {
+        return given_back(GivenBack::Sealed);
+    };
+    let key = match keys.entry((claimed.tenant, claimed.realm, generation)) {
         Entry::Occupied(read) => read.into_mut(),
         Entry::Vacant(unread) => {
-            match relay.read_data_key(claimed.tenant, claimed.realm).await {
+            match relay
+                .read_data_key(claimed.tenant, claimed.realm, generation)
+                .await
+            {
                 Ok(key) => unread.insert(key),
                 // Of this realm alone, whatever it holds. A database that is
                 // lost says so where the message is settled.
@@ -574,7 +582,7 @@ mod tests {
     use crate::testkit::clock::FixedClock;
     use crate::testkit::delivery::RecordingMailer;
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::create_realm;
+    use crate::testkit::fixtures::{create_realm, forge_generation, hold_data_key};
     use crate::testkit::memory::MemoryStorage;
 
     const REFUSED: DeliveryFailure = DeliveryFailure::Refused {
@@ -858,7 +866,7 @@ mod tests {
             scene.scope.tenant().as_uuid(),
             scene.scope.realm().as_uuid(),
         );
-        let key = complete(scene.outbox.read_data_key(tenant, realm))
+        let key = complete(scene.outbox.read_data_key(tenant, realm, 1))
             .expect("an answer")
             .expect("a data key");
         let seal = |row: Uuid, purpose: &'static str, content: &str| {
@@ -923,6 +931,56 @@ mod tests {
         assert_eq!(scene.pass(), DELAYED, "its first attempt");
         scene.advance(30);
         assert_eq!(scene.pass(), SENT);
+    }
+
+    /// A message opens under the generation its header names, each read once
+    /// a pass. One sealed under a generation the realm does not hold does not
+    /// open; a header that names no generation a realm may hold reads none.
+    #[test]
+    fn a_message_opens_under_the_generation_its_header_names() {
+        let scene = Scene::start();
+        scene.enqueue("ada@example.org");
+        complete(hold_data_key(&scene.app, scene.scope, 2));
+        scene.enqueue("bob@example.org");
+        let relay = Steered::over(&scene, Ok(Settled::Written));
+        assert_eq!(scene.pass_over(&relay), Ok(RelayReport { sent: 2, ..IDLE }));
+        assert_eq!(relay.keys_read.load(Ordering::Relaxed), 2);
+
+        let scene = Scene::start();
+        scene.enqueue("ada@example.org");
+        complete(hold_data_key(&scene.app, scene.scope, 2));
+        scene
+            .outbox
+            .remove_data_key(scene.scope.realm().as_uuid(), 1);
+        let relay = Steered::over(&scene, Ok(Settled::Written));
+        assert_eq!(scene.pass_over(&relay), Ok(GIVEN_BACK));
+        assert_eq!(relay.keys_read.load(Ordering::Relaxed), 1);
+
+        for named in [0, 1_001, 4_000_000_000] {
+            let scene = Scene::start();
+            let (tenant, realm) = (
+                scene.scope.tenant().as_uuid(),
+                scene.scope.realm().as_uuid(),
+            );
+            let key = complete(scene.outbox.read_data_key(tenant, realm, 1));
+            let row = Uuid::from_u128(1);
+            let place = SealPlace {
+                tenant,
+                realm,
+                purpose: "outbox-message",
+                row,
+            };
+            let readable = br#"{"to":"ada@example.org","subject":"s","text":"t"}"#.to_vec();
+            let sealed = scene.app.sealer.seal(
+                &key.expect("an answer").expect("a data key"),
+                &place,
+                &Secret::new(readable),
+            );
+            scene.plant(row, forge_generation(&sealed.expect("a seal"), named));
+            let relay = Steered::over(&scene, Ok(Settled::Written));
+            assert_eq!(scene.pass_over(&relay), Ok(GIVEN_BACK), "{named}");
+            assert_eq!(relay.keys_read.load(Ordering::Relaxed), 0, "{named}");
+        }
     }
 
     /// Every message would fare as the first: one is tried, at no cost for it.
@@ -1478,12 +1536,15 @@ mod tests {
             &self,
             tenant: Uuid,
             realm: Uuid,
+            generation: u32,
         ) -> Result<Option<WrappedDataKey>, StorageError> {
             self.keys_read.fetch_add(1, Ordering::Relaxed);
             match self.keys {
                 Keys::None => Ok(None),
                 Keys::Failing(failing) if failing == realm => Err(StorageError::Failed),
-                Keys::Stored | Keys::Failing(_) => self.outbox.read_data_key(tenant, realm).await,
+                Keys::Stored | Keys::Failing(_) => {
+                    self.outbox.read_data_key(tenant, realm, generation).await
+                }
             }
         }
     }

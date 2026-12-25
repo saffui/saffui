@@ -639,9 +639,14 @@ impl Scenario {
         use crate::ports::crypto::SealPlace;
 
         let (tenant, realm) = (self.scope.tenant().as_uuid(), self.scope.realm().as_uuid());
-        let key = complete(Relay::read_data_key(self.storage.as_ref(), tenant, realm))
-            .expect("an answer")
-            .expect("a data key");
+        let key = complete(Relay::read_data_key(
+            self.storage.as_ref(),
+            tenant,
+            realm,
+            1,
+        ))
+        .expect("an answer")
+        .expect("a data key");
         self.storage
             .list_outbox(Channel::BackchannelLogout)
             .into_iter()

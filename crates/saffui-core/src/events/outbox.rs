@@ -150,7 +150,7 @@ mod tests {
 
         let kept = claim(&app, &storage).expect("a message that waits");
         let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
-        let key = complete(storage.read_data_key(tenant, realm))
+        let key = complete(storage.read_data_key(tenant, realm, 1))
             .expect("an answer")
             .expect("a data key");
         let place = SealPlace {

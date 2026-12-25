@@ -19,6 +19,14 @@ pub trait KeyStore {
         &mut self,
     ) -> Result<(Option<WrappedDataKey>, Option<Vec<u8>>), StorageError>;
 
+    /// The data keys of the realm at those of `generations` it holds, one
+    /// each, in one statement: for the values whose headers name another
+    /// generation than the latest read.
+    async fn read_data_keys(
+        &mut self,
+        generations: &[u32],
+    ) -> Result<Vec<WrappedDataKey>, StorageError>;
+
     /// Writes the sealed secret of the realm unless it has one: one written
     /// meanwhile is left as it is, and nothing tells it.
     async fn insert_sealed_subject_secret(

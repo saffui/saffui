@@ -19,13 +19,20 @@ use crate::ports::crypto::{
 };
 use crate::secret::Secret;
 
-/// A sealer that writes the place in clear in front of the value, and opens
-/// only where the place matches: a moved value fails as it would for real.
+/// A sealer that writes the generation of its key and the place in clear in
+/// front of the value, and opens only where both match: a moved value, or
+/// one opened under another generation, fails as it would for real.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransparentSealer;
 
+/// Four bytes, as the mark of the envelope: the generation sits where it sits
+/// in a real sealed value, and a test forges one header for both sealers.
+const SEALED_MARK: &[u8; 4] = b"SEAL";
+
 fn write_place(data_key: &WrappedDataKey, place: &SealPlace) -> Vec<u8> {
-    let mut written = data_key.wrapped.clone();
+    let mut written = SEALED_MARK.to_vec();
+    written.extend_from_slice(&data_key.generation.to_be_bytes());
+    written.extend_from_slice(&data_key.wrapped);
     written.extend_from_slice(place.tenant.as_bytes());
     written.extend_from_slice(place.realm.as_bytes());
     written.extend_from_slice(place.purpose.as_bytes());
@@ -41,9 +48,12 @@ impl Sealer for TransparentSealer {
         realm: Uuid,
         generation: u32,
     ) -> Result<WrappedDataKey, CryptoFailure> {
+        // Each generation is a key of its own, as unwrapped keys are: a
+        // header rewritten to another does not open under it.
         let mut wrapped = b"data-key:".to_vec();
         wrapped.extend_from_slice(tenant.as_bytes());
         wrapped.extend_from_slice(realm.as_bytes());
+        wrapped.extend_from_slice(&generation.to_be_bytes());
         Ok(WrappedDataKey {
             generation,
             wrapped,
@@ -71,6 +81,11 @@ impl Sealer for TransparentSealer {
             .strip_prefix(write_place(data_key, place).as_slice())
             .map(|plaintext| Secret::new(plaintext.to_vec()))
             .ok_or(CryptoFailure)
+    }
+
+    fn read_generation(&self, sealed: &[u8]) -> Option<u32> {
+        let written = sealed.strip_prefix(SEALED_MARK)?.get(..4)?;
+        written.try_into().ok().map(u32::from_be_bytes)
     }
 
     fn digest_typed_name(
@@ -590,5 +605,35 @@ impl SecurityKeys for UnservedKeys {
         _held: &[Vec<u8>],
     ) -> Result<KeyProof, KeyRefusal> {
         Err(KeyRefusal::Failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::fixtures::forge_generation;
+
+    #[test]
+    fn a_value_opens_under_the_generation_it_was_sealed_under_alone() {
+        let (tenant, realm, row) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let place = SealPlace {
+            tenant,
+            realm,
+            purpose: "client-secret",
+            row,
+        };
+        let first = TransparentSealer.make_data_key(tenant, realm, 1);
+        let second = TransparentSealer.make_data_key(tenant, realm, 2);
+        let (first, second) = (first.expect("a key"), second.expect("a key"));
+        let sealed = TransparentSealer.seal(&first, &place, &Secret::new(b"s".to_vec()));
+        let sealed = sealed.expect("a sealed value");
+
+        assert_eq!(TransparentSealer.read_generation(&sealed), Some(1));
+        assert!(TransparentSealer.open(&first, &place, &sealed).is_ok());
+        for sealed in [sealed.clone(), forge_generation(&sealed, 2)] {
+            let opened = TransparentSealer.open(&second, &place, &sealed);
+            assert_eq!(opened.map(|_| ()), Err(CryptoFailure));
+        }
+        assert_eq!(TransparentSealer.read_generation(b"SEAL\0\0"), None);
     }
 }

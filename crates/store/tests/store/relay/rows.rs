@@ -527,8 +527,9 @@ async fn rows_nobody_reads_in_a_dozen_realms_keep_no_message_of_another_from_lea
 }
 
 /// The role that serves writes no key longer than one is. A hand in the
-/// database may, and what it wrote is none: the messages of the realm open
-/// under the one before, and those of the others leave in the same pass.
+/// database may, and what it wrote is none: the messages of the realm sealed
+/// under the one before still open, and those of the others leave in the
+/// same pass.
 #[tokio::test]
 async fn a_key_of_two_megabytes_in_one_realm_stops_the_messages_of_none() {
     let (app, database, acme) = prepare(1).await;
@@ -561,11 +562,13 @@ async fn a_key_of_two_megabytes_in_one_realm_stops_the_messages_of_none() {
     let report = run_unhurried_pass(&app, &relay, Some(&mailer)).await;
 
     assert_eq!(report.map(|report| report.sent), Ok(2));
-    let key = relay
-        .read_data_key(acme.tenant().as_uuid(), acme.realm().as_uuid())
-        .await;
-    let generation = key.map(|key| key.map(|key| key.generation));
-    assert_eq!(generation, Ok(Some(1)));
+    for (asked, read) in [(1, Some(1)), (2_147_483_647, None)] {
+        let key = relay
+            .read_data_key(acme.tenant().as_uuid(), acme.realm().as_uuid(), asked)
+            .await;
+        let generation = key.map(|key| key.map(|key| key.generation));
+        assert_eq!(generation, Ok(read), "{asked}");
+    }
 }
 
 /// A hand in the database is bound by none of the rules a role is: a row

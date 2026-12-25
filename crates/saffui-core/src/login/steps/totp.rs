@@ -12,6 +12,7 @@ use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
+use crate::keys::generations::read_sealing_key;
 use crate::login::device::{DeviceMark, find_known_browser, prove_device_marks};
 use crate::login::store::PendingTotp;
 use crate::login::throttle::Brake;
@@ -36,23 +37,25 @@ pub(crate) const MAX_CODE_FAILURES: u32 = 10;
 /// lost, the next attempt does, refused whatever it is and never compared.
 pub(crate) const SUSPENDING_COUNT: u32 = MAX_CODE_FAILURES + 1;
 
-/// Where the secret of an authenticator is sealed: under the data key of the
-/// realm, for the row of its person.
-pub(crate) async fn read_secret_place(
-    work: &mut dyn UnitOfWork,
-    person: Uuid,
-) -> Result<(WrappedDataKey, SealPlace), Failure> {
-    let scope = work.scope();
-    let data_key = work.read_data_key().await?.ok_or_else(|| {
-        Failure::with_detail(ErrorCode::CryptoUnavailable, "the realm has no data key")
-    })?;
-    let place = SealPlace {
+fn place_totp_secret(scope: RealmScope, person: Uuid) -> SealPlace {
+    SealPlace {
         tenant: scope.tenant().as_uuid(),
         realm: scope.realm().as_uuid(),
         purpose: TOTP_SECRET_PURPOSE,
         row: person,
-    };
-    Ok((data_key, place))
+    }
+}
+
+/// Where a new secret of an authenticator is sealed: under the latest data
+/// key of the realm, for the row of its person.
+pub(crate) async fn read_secret_place(
+    work: &mut dyn UnitOfWork,
+    person: Uuid,
+) -> Result<(WrappedDataKey, SealPlace), Failure> {
+    let data_key = work.read_data_key().await?.ok_or_else(|| {
+        Failure::with_detail(ErrorCode::CryptoUnavailable, "the realm has no data key")
+    })?;
+    Ok((data_key, place_totp_secret(work.scope(), person)))
 }
 
 fn fail_crypto(detail: &str) -> Failure {
@@ -66,7 +69,10 @@ async fn open_totp_secret(
     person: Uuid,
     sealed_secret: &[u8],
 ) -> Result<Secret, Failure> {
-    let (data_key, place) = read_secret_place(work, person).await?;
+    let data_key = read_sealing_key(app, work, sealed_secret)
+        .await?
+        .ok_or_else(|| fail_crypto("the realm holds no data key an authenticator secret names"))?;
+    let place = place_totp_secret(work.scope(), person);
     app.sealer
         .open(&data_key, &place, sealed_secret)
         .map_err(|_| fail_crypto("an authenticator secret does not open where it is stored"))

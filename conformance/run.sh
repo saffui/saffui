@@ -631,6 +631,8 @@ probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 probe.bind((sys.argv[1], int(sys.argv[2])))
 ' "${listen%:*}" "${node_port}" 2>/dev/null 9>&- \
   || fail "${listen} is taken: the node listens there, and the proxy was told so"
+# provision.py calls the administration plane faster than an operator would:
+# the brake has tests of its own.
 SAFFUI_CONFORMANCE_ROOT_KEY="${root_key}" SAFFUI_ROOT_KEY=env://SAFFUI_CONFORMANCE_ROOT_KEY \
   SAFFUI_DATABASE_URL="${app_url}" SAFFUI_PUBLIC_ORIGIN="${origin}" \
   SAFFUI_RELAY_DATABASE_URL="${relay_url}" SAFFUI_RETENTION=off \
@@ -638,6 +640,7 @@ SAFFUI_CONFORMANCE_ROOT_KEY="${root_key}" SAFFUI_ROOT_KEY=env://SAFFUI_CONFORMAN
   SAFFUI_EGRESS_PERMIT=127.0.0.1/32 SAFFUI_TRUST_ROOTS="file://${tls}/authority.crt" \
   SAFFUI_SIGN_IN_ATTEMPTS_PER_ADDRESS=1000 SAFFUI_PENDING_SIGN_INS_PER_ADDRESS=1000 \
   SAFFUI_REGISTRATIONS_PER_ADDRESS=1000 SAFFUI_REGISTRATION_PARITY=open \
+  SAFFUI_ADMIN_ADDRESS_RATE=1000 SAFFUI_ADMIN_REALM_RATE=1000 \
   "${saffui}" serve >/dev/null 2>"${out}/saffui.log" &
 saffui_pid=$!
 waited=0

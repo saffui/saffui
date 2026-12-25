@@ -192,3 +192,13 @@ nullable column and two NOT VALID checks under a brief exclusive lock. The
 second builds a partial index: writes of clients wait for it, reads do not.
 The third validates the checks under a lock that blocks no write. A node of
 the version before is not ready once the first migration is applied.
+
+## Before you ask for a second factor
+
+A node of the version before does not read the sign-in policy of a realm.
+Once `migrate` has applied this version, such a node is no longer ready, yet
+it answers what still reaches it until it stops, and there a session opened
+by the password alone still answers. Set `SAFFUI_SIGN_IN_POLICY` to `open`
+once none serves. A node of the version before refuses to start on this
+schema: going back means restoring the database from before the migration,
+and everything written since, sign-in policies included, is lost.

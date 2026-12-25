@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::policy::SignInPolicy;
 use super::session::{AuthenticationMethod, ReadSession, Session, SessionKind};
 use crate::clients::subject::SubjectType;
 use crate::ports::crypto::SignatureAlgorithm;
@@ -152,7 +153,7 @@ pub trait SessionStore {
     async fn insert_session(&mut self, session: &Session) -> Result<(), StorageError>;
 
     /// Reads a session and, in the same operation, whether its person holds
-    /// a second factor now.
+    /// a second factor now and the sign-in policy of its realm.
     async fn read_session(&mut self, id: Uuid) -> Result<Option<ReadSession>, StorageError>;
 
     /// As [`SessionStore::read_session`], and in the same operation the
@@ -173,6 +174,12 @@ pub trait SessionStore {
         client_id: &str,
         client_sid: Uuid,
     ) -> Result<Option<ReadSession>, StorageError>;
+
+    /// The sign-in policy of the realm, or none when no administrator wrote one.
+    async fn read_sign_in_policy(&mut self) -> Result<Option<SignInPolicy>, StorageError>;
+
+    /// Writes the sign-in policy of the realm whole.
+    async fn write_sign_in_policy(&mut self, policy: &SignInPolicy) -> Result<(), StorageError>;
 
     /// Ends a session that is still active, and tells whether it did: of two
     /// endings at once, one ends it, the other refused as busy rather than

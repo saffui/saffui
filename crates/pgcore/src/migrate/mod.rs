@@ -133,6 +133,7 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(108, "0108_session_management_opt_in"),
     embed!(109, "0109_session_management_index"),
     embed!(110, "0110_session_management_checked"),
+    embed!(111, "0111_sign_in_policies"),
 ];
 
 /// One numbered step of the schema, as SQL text.

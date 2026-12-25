@@ -37,6 +37,7 @@ use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_pub
 use crate::config::parity::{ParitySettingError, REGISTRATION_PARITY, resolve_registration_parity};
 use crate::config::proxy::resolve_trusted_proxies;
 use crate::config::ranges::RangesError;
+use crate::config::sign_in::{SignInPolicySettingError, resolve_sign_in_policy};
 use crate::config::subjects::{PairwiseSettingError, resolve_pairwise_subjects};
 use crate::config::throttle::{
     ADMIN_UNAUTHENTICATED, AdminBoundsError, BoundError, list_changed_bounds,
@@ -134,6 +135,7 @@ enum ServeError {
     Relay(RelaySettingError),
     Pairwise(PairwiseSettingError),
     Parity(ParitySettingError),
+    SignInPolicy(SignInPolicySettingError),
     Mail(MailSettingsError),
     TrustRoots(TrustRootsError),
     RootKey(RootKeyError),
@@ -160,6 +162,7 @@ impl ServeError {
             | Self::Relay(_)
             | Self::Pairwise(_)
             | Self::Parity(_)
+            | Self::SignInPolicy(_)
             | Self::Mail(_)
             | Self::TrustRoots(_)
             | Self::RootKey(_) => ExitCode::from(2),
@@ -186,6 +189,7 @@ impl fmt::Display for ServeError {
             Self::Relay(error) => error.fmt(formatter),
             Self::Pairwise(error) => error.fmt(formatter),
             Self::Parity(error) => error.fmt(formatter),
+            Self::SignInPolicy(error) => error.fmt(formatter),
             Self::Mail(error) => error.fmt(formatter),
             Self::TrustRoots(error) => error.fmt(formatter),
             Self::RootKey(error) => error.fmt(formatter),
@@ -254,6 +258,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     };
     let pairwise = resolve_pairwise_subjects(read_variable).map_err(ServeError::Pairwise)?;
     let parity = resolve_registration_parity(read_variable).map_err(ServeError::Parity)?;
+    let sign_in_policy = resolve_sign_in_policy(read_variable).map_err(ServeError::SignInPolicy)?;
     telemetry::start_journal();
     let settings_of_the_product = Settings {
         public_origin,
@@ -264,6 +269,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         egress,
         pairwise_subjects: pairwise,
         registration_parity: parity,
+        sign_in_policy,
         admin_bounds,
     };
     let wired = wire_product(

@@ -278,6 +278,61 @@ impl Scenario {
         self.refresh_as("webapp", refresh_token, None)
     }
 
+    /// Writes what `acme` asks of every sign-in, as an administrator of a
+    /// node open to it would.
+    pub(crate) fn ask_sign_in_policy(&self, policy: crate::login::policy::SignInPolicy) {
+        let mut work = complete(self.app.storage.begin(self.scope)).expect("a unit of work");
+        complete(work.write_sign_in_policy(&policy)).expect("a policy");
+        complete(work.commit()).expect("a commit");
+    }
+
+    /// Asks the authorization endpoint for a code for the public client
+    /// `client_id`, from the browser of `ticket` when there is one.
+    pub(crate) fn ask_code(
+        &self,
+        client_id: &str,
+        ticket: Option<&SessionTicket>,
+        max_age: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Result<super::authorize::Authorization, super::authorize::AuthorizationRefusal> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        use super::authorize::{AuthorizationParameters, begin_authorization};
+
+        let challenge = URL_SAFE_NO_PAD.encode(self.app.digester.sha256(VERIFIER.as_bytes()));
+        let parameters = AuthorizationParameters {
+            response_type: Some("code"),
+            client_id: Some(client_id),
+            redirect_uri: Some(CALLBACK),
+            scope: Some("openid"),
+            code_challenge: Some(&challenge),
+            code_challenge_method: Some("S256"),
+            max_age,
+            prompt,
+            ..AuthorizationParameters::default()
+        };
+        complete(begin_authorization(&self.app, "acme", parameters, ticket))
+    }
+
+    /// Gives the answer of `ada` on the page of the request `waiting`.
+    pub(crate) fn answer_on_the_page(
+        &self,
+        waiting: &(uuid::Uuid, Secret),
+        answer: super::authorize::SignInAnswer<'_>,
+    ) -> Result<super::authorize::SignInStep, crate::error::Failure> {
+        use super::authorize::{TypedSignIn, finish_sign_in};
+
+        let typed = TypedSignIn {
+            answer,
+            caller: None,
+            known_browsers: &[],
+        };
+        complete(finish_sign_in(
+            &self.app, "acme", waiting.0, &waiting.1, typed,
+        ))
+    }
+
     /// The code the application holding `typed_secret` shows now.
     pub(crate) fn read_code_now(&self, typed_secret: &str) -> String {
         let seconds = u64::try_from(self.app.now().unix_timestamp()).expect("after 1970");

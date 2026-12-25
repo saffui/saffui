@@ -8,6 +8,7 @@ use crate::app::App;
 use crate::clients::register::{ClientChecker, NewClient, check_new_client, register_client};
 use crate::clients::subject::{Sector, SubjectType, WantedSubject};
 use crate::ids::mint_id;
+use crate::login::policy::{SecondFactorRule, SignInPolicy};
 use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
 use crate::login::store::{Keeping, ServedRecord};
 use crate::settings::PairwiseSubjects;
@@ -144,8 +145,14 @@ pub async fn check_subjects_contract(app: &App) {
     assert_eq!(public, Ok((ServedRecord::Written, None, false)));
     work.commit().await.expect("a commit");
 
-    // Read back by the session, or by the client and the identifier alone.
+    // Read back by the session, or by the client and the identifier alone,
+    // each with what the realm asks of every sign-in.
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let policy = SignInPolicy {
+        second_factor: SecondFactorRule::Required,
+        max_authentication_age: None,
+    };
+    work.write_sign_in_policy(&policy).await.expect("a policy");
     assert_eq!(
         work.read_client_sid(live.id, "north").await,
         Ok(Some(drawn))
@@ -155,10 +162,13 @@ pub async fn check_subjects_contract(app: &App) {
         .read_session_seen_by(live.id, "north")
         .await
         .expect("a read");
+    assert_ne!(drawn, live.id);
     assert_eq!(
-        seen.map(|(read, sid)| (read.session.id, sid)),
-        Some((live.id, Some(drawn)))
+        seen.map(|(read, sid)| (read.session.id, read.policy, sid)),
+        Some((live.id, policy, Some(drawn)))
     );
+    let read = work.read_session(live.id).await.expect("a read");
+    assert_eq!(read.map(|read| read.policy), Some(policy));
     let seen = work
         .read_session_seen_by(live.id, "east")
         .await
@@ -176,7 +186,8 @@ pub async fn check_subjects_contract(app: &App) {
             .find_session_of_client_sid(client_id, sid)
             .await
             .expect("a read");
-        let read = read.map(|read| read.session.id);
+        let read = read.map(|read| (read.session.id, read.policy));
+        let found = found.map(|session| (session, policy));
         assert_eq!(read, found, "{client_id} by {sid}");
     }
     // An offline session is found by its own identifier, for a client with a

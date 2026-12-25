@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use serde_json::json;
 
+use super::policy::{SecondFactorRule, SignInPolicy};
 use super::store::{Keeping, ServedClient, ServedClients};
 use crate::app::App;
 use crate::audit::EventKind;
@@ -139,6 +140,24 @@ impl AuthenticationMethod {
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|method| method.name() == name)
     }
+
+    /// Each method in its class, without a default: a new method is classed
+    /// before it compiles.
+    #[must_use]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn class(self) -> FactorClass {
+        match self {
+            Self::Password => FactorClass::Knowledge,
+            Self::OneTimeCode | Self::SecurityKey => FactorClass::Possession,
+        }
+    }
+}
+
+/// What a method proves of the person: what they know, or what they hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactorClass {
+    Knowledge,
+    Possession,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +182,7 @@ pub struct ReadSession {
     /// A confirmed authenticator application, or a security key. Read with
     /// the session, in the same statement.
     pub person_holds_factor: bool,
+    pub policy: SignInPolicy,
 }
 
 /// What the browser holds: the identifier of the session and its secret.
@@ -322,12 +342,13 @@ pub(crate) async fn read_proven_session(
     }))
 }
 
-/// Finds the live session a ticket proves, if there is one.
+/// Finds the live session a ticket proves, if there is one, whether or not
+/// it answers: what signs out.
 ///
 /// # Errors
 ///
 /// Returns the storage failure. A ticket that proves nothing is `Ok(None)`.
-pub async fn find_live_session(
+pub(crate) async fn find_live_session(
     app: &App,
     work: &mut dyn UnitOfWork,
     ticket: &SessionTicket,
@@ -337,20 +358,44 @@ pub async fn find_live_session(
         .map(|read| read.session))
 }
 
-/// Whether a session was opened with a second factor.
 pub(crate) fn proves_second_factor(session: &Session) -> bool {
-    session
-        .methods
-        .iter()
-        .any(|method| *method != AuthenticationMethod::Password)
+    proves_second_factor_by(&session.methods)
+}
+
+/// Whether `methods` prove two factors: something the person holds, and
+/// something of another class.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) fn proves_second_factor_by(methods: &[AuthenticationMethod]) -> bool {
+    let (mut held, mut other) = (false, false);
+    for method in methods {
+        match method.class() {
+            FactorClass::Possession => held = true,
+            FactorClass::Knowledge => other = true,
+        }
+    }
+    held && other
 }
 
 /// Whether a session still answers for its person. One the password alone
 /// opened stops answering once the person holds a second factor, whenever
 /// it was opened and whoever kept it: the password alone would not open it
-/// any more.
+/// any more. Nor does it answer where the realm asks two factors.
 pub(crate) fn answers_for_its_person(read: &ReadSession) -> bool {
-    proves_second_factor(&read.session) || !read.person_holds_factor
+    answers_with(
+        &read.session.methods,
+        read.person_holds_factor,
+        read.policy.second_factor,
+    )
+}
+
+/// Whether what proved a session answers for its person under the rule of
+/// the realm. One place for the rule: every reader that judges calls it.
+pub(crate) fn answers_with(
+    methods: &[AuthenticationMethod],
+    person_holds_factor: bool,
+    rule: SecondFactorRule,
+) -> bool {
+    proves_second_factor_by(methods) || (!person_holds_factor && rule == SecondFactorRule::Optional)
 }
 
 /// Finds the live session a ticket proves, when it still answers for its
@@ -364,10 +409,53 @@ pub async fn find_answering_session(
     work: &mut dyn UnitOfWork,
     ticket: &SessionTicket,
 ) -> Result<Option<Session>, Failure> {
+    Ok(read_answering_session(app, work, ticket)
+        .await?
+        .map(|read| read.session))
+}
+
+/// As [`find_answering_session`], with what the realm asks of every sign-in.
+pub(crate) async fn read_answering_session(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    ticket: &SessionTicket,
+) -> Result<Option<ReadSession>, Failure> {
     Ok(read_proven_session(app, work, ticket)
         .await?
-        .filter(answers_for_its_person)
-        .map(|read| read.session))
+        .filter(answers_for_its_person))
+}
+
+/// Where the session a sign-in just opened stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignedInStanding {
+    Answers,
+    /// The person holds no factor, and the realm asks one: they set one up.
+    OwesSetUp,
+    /// The person holds a factor the session does not prove.
+    OwesSecondFactor,
+    /// Ended, by a sign-out or past the most sessions a person keeps, or
+    /// expired since it opened.
+    Gone,
+}
+
+/// Reads again the session a sign-in just opened, by its ticket, secret
+/// compared: a session identifier alone tells nothing.
+pub(crate) async fn judge_signed_in_session(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    ticket: &SessionTicket,
+) -> Result<SignedInStanding, Failure> {
+    let Some(read) = read_proven_session(app, work, ticket).await? else {
+        return Ok(SignedInStanding::Gone);
+    };
+    let standing = if answers_for_its_person(&read) {
+        SignedInStanding::Answers
+    } else if !read.person_holds_factor {
+        SignedInStanding::OwesSetUp
+    } else {
+        SignedInStanding::OwesSecondFactor
+    };
+    Ok(standing)
 }
 
 /// Reads the session a code names and its person, when both still stand:
@@ -843,11 +931,15 @@ fn say_untold(scope: RealmScope, algorithm: SignatureAlgorithm, reason: &'static
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use uuid::Uuid;
 
-    use super::SessionTicket;
+    use super::{
+        AuthenticationMethod, Session, SessionKind, SessionState, SessionTicket, answers_with,
+    };
+    use crate::login::assurance::Assurance;
+    use crate::login::policy::SecondFactorRule;
     use crate::secret::Secret;
 
     /// Every function of the core, out of its tests and doubles, that ends a
@@ -925,6 +1017,249 @@ mod tests {
                 "{function} tells the clients of what it ends"
             );
         }
+    }
+
+    /// What reads a session without judging whether it answers for its
+    /// person, and the only functions that call it. A new caller judges what
+    /// it reads, or is added here with why it need not.
+    const UNJUDGED_READERS: [(&str, &[(&str, &str)]); 6] = [
+        (
+            "read_proven_session(",
+            &[
+                (
+                    "saffui-core/src/login/enroll.rs",
+                    "require_signed_in_person",
+                ),
+                ("saffui-core/src/login/session.rs", "find_live_session"),
+                (
+                    "saffui-core/src/login/session.rs",
+                    "judge_signed_in_session",
+                ),
+                ("saffui-core/src/login/session.rs", "read_answering_session"),
+            ],
+        ),
+        (
+            "find_live_session(",
+            &[
+                ("saffui-core/src/oidc/logout.rs", "begin_logout"),
+                ("saffui-core/src/oidc/logout.rs", "confirm_logout"),
+            ],
+        ),
+        (
+            ".read_session(",
+            &[
+                ("saffui-core/src/login/enroll.rs", "require_factor_proof"),
+                ("saffui-core/src/login/session.rs", "read_live_subject"),
+                ("saffui-core/src/login/session.rs", "read_proven_session"),
+                ("saffui-core/src/oidc/authorize.rs", "end_orphan_session"),
+            ],
+        ),
+        (
+            ".read_session_seen_by(",
+            &[("saffui-core/src/login/session.rs", "read_live_subject_for")],
+        ),
+        (
+            ".find_session_of_client_sid(",
+            &[("saffui-core/src/login/session.rs", "read_token_subject")],
+        ),
+        (
+            "judge_signed_in_session(",
+            &[("saffui-core/src/oidc/authorize.rs", "answer_signed_in")],
+        ),
+    ];
+
+    /// The pages of `enroll.rs` that serve a session the realm holds to
+    /// setting a factor up.
+    const SET_UP_PAGES: [&str; 6] = [
+        "begin_key_enrollment",
+        "begin_totp_enrollment",
+        "confirm_totp_enrollment",
+        "count_security_keys",
+        "describe_enrollment",
+        "finish_key_enrollment",
+    ];
+
+    /// The served files where `cfg(test)` marks an item that is not a
+    /// module: they are read whole, their items for tests among the code.
+    const ITEMS_FOR_TESTS_AMONG_CODE: [&str; 3] = [
+        "outbound/src/egress.rs",
+        "outbound/src/resolve.rs",
+        "store/src/query/bind.rs",
+    ];
+
+    fn is_module(line: &str) -> bool {
+        let item = line.trim_start_matches("pub(crate) ");
+        item.trim_start_matches("pub ").starts_with("mod ")
+    }
+
+    /// The code of every crate, by its path under `crates`: out of its tests,
+    /// its doubles, and the modules a parent declares for tests only.
+    fn list_served_code(crates: &Path) -> Vec<(String, String)> {
+        let mut directories: Vec<PathBuf> = std::fs::read_dir(crates)
+            .expect("the crates")
+            .map(|entry| entry.expect("an entry").path().join("src"))
+            .filter(|source| source.is_dir())
+            .collect();
+        let mut sources = Vec::new();
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(&directory).expect("a directory") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() && !path.ends_with("testkit") {
+                    directories.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let text = std::fs::read_to_string(&path).expect("a source");
+                    sources.push((path, text));
+                }
+            }
+        }
+        let mut for_tests = Vec::new();
+        for (path, text) in &sources {
+            let parent = path.parent().expect("a directory");
+            let stem = path.file_stem().unwrap_or_default();
+            let children = if ["mod", "lib", "main"].iter().any(|root| stem == *root) {
+                parent.to_path_buf()
+            } else {
+                parent.join(stem)
+            };
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            let first = lines
+                .iter()
+                .find(|line| !line.is_empty() && !line.starts_with("//!"));
+            if first == Some(&"#![cfg(test)]") {
+                for_tests.push(path.with_extension(""));
+            }
+            for pair in lines.windows(2) {
+                let declared = pair[1]
+                    .strip_suffix(';')
+                    .filter(|_| pair[0] == "#[cfg(test)]");
+                let module = declared.filter(|line| is_module(line));
+                if let Some(name) = module.and_then(|line| line.split("mod ").nth(1)) {
+                    for_tests.push(children.join(name));
+                }
+            }
+        }
+        let is_for_tests = |path: &Path| {
+            let module = path.with_extension("");
+            for_tests
+                .iter()
+                .any(|test| module == *test || path.starts_with(test))
+        };
+        let (mut served, mut marked) = (Vec::new(), Vec::new());
+        for (path, text) in sources.into_iter().filter(|(path, _)| !is_for_tests(path)) {
+            let name = path.strip_prefix(crates).expect("under crates");
+            let name = name.to_string_lossy().into_owned();
+            // The module of tests alone is cut out, from its mark to its
+            // closing brace: what stands above it and below it is read.
+            let mut code: Vec<&str> = text.lines().collect();
+            let start = code.windows(2).position(|pair| {
+                pair[0] == "#[cfg(test)]" && is_module(pair[1]) && pair[1].ends_with(" tests {")
+            });
+            if let Some(start) = start {
+                let end = code[start..].iter().position(|line| *line == "}");
+                code.drain(start..=start + end.expect("a closing brace"));
+            }
+            let marks_item = code.windows(2).any(|pair| {
+                let marks = pair[0].contains("cfg(test)]") && pair[0].trim() != "#![cfg(test)]";
+                marks && !is_module(pair[1].trim())
+            });
+            if marks_item {
+                marked.push(name.clone());
+            }
+            served.push((name, code.join("\n")));
+        }
+        marked.sort_unstable();
+        assert_eq!(
+            marked, ITEMS_FOR_TESTS_AMONG_CODE,
+            "cfg(test) out of a module"
+        );
+        served
+    }
+
+    /// The functions of `code` that call `reader`, as a method or by its path,
+    /// out of `use` lines, once each. A `use` line that renames it fails: its
+    /// calls would go unseen.
+    fn list_callers<'a>(code: &'a str, reader: &str) -> Vec<&'a str> {
+        let name = reader.trim_start_matches('.').trim_end_matches('(');
+        let by_path = format!("::{name}(");
+        let mut function = "";
+        let mut callers = Vec::new();
+        for line in code.lines() {
+            if let Some((_, rest)) = line.split_once("fn ") {
+                function = rest.split('(').next().unwrap_or_default();
+            }
+            assert!(!line.contains(&format!("{name} as ")), "{line}");
+            let declares = line.contains(&format!("fn {name}("));
+            let calls = line.contains(reader) || line.contains(&by_path);
+            if !declares && !line.trim_start().starts_with("use ") && calls {
+                callers.push(function);
+            }
+        }
+        callers.dedup();
+        callers
+    }
+
+    /// The session a sign-in or a reader hands on answers for its person
+    /// only once judged: these readers do not judge, so who calls them is
+    /// frozen, and the gates they keep stay closed to other crates.
+    #[test]
+    fn only_the_frozen_callers_read_a_session_without_judging_its_answer() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let served = list_served_code(&crates);
+        assert!(served.iter().any(|(file, _)| file.starts_with("server/")));
+        for (reader, frozen) in UNJUDGED_READERS {
+            let mut found: Vec<(&str, &str)> = served
+                .iter()
+                .flat_map(|(file, code)| {
+                    let callers = list_callers(code, reader);
+                    callers.into_iter().map(|caller| (file.as_str(), caller))
+                })
+                .collect();
+            found.sort_unstable();
+            assert_eq!(found, frozen, "{reader}");
+        }
+        let code_of = |wanted: &str| {
+            let found = served.iter().find(|(file, _)| file == wanted);
+            found.map(|(_, code)| code.as_str()).expect("a source")
+        };
+        let enroll = code_of("saffui-core/src/login/enroll.rs");
+        let mut pages = list_callers(enroll, "require_signed_in_person(");
+        pages.sort_unstable();
+        assert_eq!(pages, SET_UP_PAGES);
+        assert!(enroll.contains("\nasync fn require_signed_in_person("));
+        let session = code_of("saffui-core/src/login/session.rs");
+        assert!(session.contains("\npub(crate) async fn find_live_session("));
+        assert!(code_of("crypto/src/sd_jwt/mod.rs").contains("pub enum Refused"));
+    }
+
+    fn open_by(methods: &[AuthenticationMethod]) -> Session {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        Session {
+            id: Uuid::nil(),
+            person: Uuid::nil(),
+            secret_digest: Vec::new(),
+            state: SessionState::Active,
+            kind: SessionKind::Browser,
+            methods: methods.to_vec(),
+            authenticated_at: now,
+            expires_at: now + super::SESSION_LIFETIME,
+        }
+    }
+
+    #[test]
+    fn a_session_of_one_class_reaches_one_and_answers_nothing_where_the_realm_asks_two() {
+        use AuthenticationMethod::{OneTimeCode, Password, SecurityKey};
+
+        for methods in [&[OneTimeCode][..], &[OneTimeCode, SecurityKey]] {
+            let session = open_by(methods);
+            assert_eq!(Assurance::reached_by(&session), Assurance::OneFactor);
+            for holds in [false, true] {
+                let rule = SecondFactorRule::Required;
+                assert!(!answers_with(methods, holds, rule), "{methods:?}");
+            }
+        }
+        let two = [Password, OneTimeCode];
+        assert_eq!(Assurance::reached_by(&open_by(&two)), Assurance::TwoFactors);
+        assert!(answers_with(&two, true, SecondFactorRule::Required));
     }
 
     #[test]

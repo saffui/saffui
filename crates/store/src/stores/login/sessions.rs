@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use saffui_core::clients::subject::SubjectType;
+use saffui_core::login::policy::{SecondFactorRule, SignInPolicy, check_sign_in_policy};
 use saffui_core::login::session::{
     AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
 };
@@ -11,7 +12,7 @@ use saffui_core::login::store::{
 };
 use saffui_core::ports::crypto::SignatureAlgorithm;
 use saffui_core::ports::storage::StorageError;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -103,12 +104,17 @@ const READ_CLIENT_SID: &str = "
     WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND client_id = $4";
 
 /// A session as [`read_session_row`] reads it and, in the same statement,
-/// whether its person holds a second factor now: it is asked at each use of
-/// a session, and costs no trip of its own.
+/// whether its person holds a second factor now and what the realm asks of
+/// every sign-in: both asked at each use of a session, at no trip of their
+/// own. The policy is probed once, ahead of the session.
 macro_rules! session_read {
     ($rest:literal) => {
         concat!(
             "
+    WITH policy AS (
+        SELECT p.second_factor_required, p.max_authentication_age
+        FROM sign_in_policies AS p
+        WHERE p.tenant_id = $1 AND p.realm_id = $2)
     SELECT s.person_id, s.secret_digest, s.state, s.authenticated_at, s.expires_at,
            s.methods, s.kind,
            EXISTS (SELECT 1 FROM totp_authenticators AS t
@@ -117,11 +123,16 @@ macro_rules! session_read {
            OR EXISTS (SELECT 1 FROM security_keys AS k
                       WHERE k.tenant_id = $1 AND k.realm_id = $2
                         AND k.person_id = s.person_id),
-           s.session_id",
+           s.session_id,
+           coalesce((SELECT second_factor_required FROM policy), false),
+           (SELECT max_authentication_age FROM policy)",
             $rest
         )
     };
 }
+
+/// The columns `session_read!` reads, ahead of those of its `$rest`.
+const SESSION_READ_COLUMNS: usize = 11;
 
 /// Constant SQL: the session `$3`.
 const READ_SESSION: &str = session_read!(
@@ -445,6 +456,38 @@ fn read_served_record(row: &Row) -> ServedRecord {
     }
 }
 
+/// Constant SQL: what the realm asks of every sign-in.
+const READ_SIGN_IN_POLICY: &str = "
+    SELECT second_factor_required, max_authentication_age FROM sign_in_policies
+    WHERE tenant_id = $1 AND realm_id = $2";
+
+/// Constant SQL: the policy of the realm, written whole.
+const WRITE_SIGN_IN_POLICY: &str = "
+    INSERT INTO sign_in_policies
+        (tenant_id, realm_id, second_factor_required, max_authentication_age)
+    VALUES ($1, $2, $3, $4)
+    ON CONFLICT (tenant_id, realm_id) DO UPDATE
+    SET second_factor_required = EXCLUDED.second_factor_required,
+        max_authentication_age = EXCLUDED.max_authentication_age";
+
+/// A sign-in policy from two columns of a row, from `at`. The schema holds
+/// its bounds: a value outside them was not written by this binary.
+fn read_policy_columns(row: &Row, at: usize) -> Result<SignInPolicy, StorageError> {
+    let unreadable = |_: tokio_postgres::Error| StorageError::Failed;
+    let required: bool = row.try_get(at).map_err(unreadable)?;
+    let seconds: Option<i32> = row.try_get(at + 1).map_err(unreadable)?;
+    let policy = SignInPolicy {
+        second_factor: if required {
+            SecondFactorRule::Required
+        } else {
+            SecondFactorRule::Optional
+        },
+        max_authentication_age: seconds.map(|seconds| Duration::seconds(i64::from(seconds))),
+    };
+    check_sign_in_policy(&policy).map_err(|_| StorageError::Failed)?;
+    Ok(policy)
+}
+
 /// The schema holds the same rule: a sector unknown here was not written by
 /// this binary.
 fn read_subject_type(sector: Option<&str>) -> Result<SubjectType, StorageError> {
@@ -473,6 +516,7 @@ fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
     Ok(ReadSession {
         session,
         person_holds_factor: row.get(7),
+        policy: read_policy_columns(row, 9)?,
     })
 }
 
@@ -515,7 +559,7 @@ impl SessionStore for PgUnitOfWork {
             .read_raw(READ_SESSION_SEEN_BY, &[&tenant, &realm, &id, &client_id])
             .await?;
         rows.first()
-            .map(|row| Ok((read_session_row(row)?, row.get(9))))
+            .map(|row| Ok((read_session_row(row)?, row.get(SESSION_READ_COLUMNS))))
             .transpose()
     }
 
@@ -533,6 +577,31 @@ impl SessionStore for PgUnitOfWork {
             )
             .await?;
         rows.first().map(read_session_row).transpose()
+    }
+
+    async fn read_sign_in_policy(&mut self) -> Result<Option<SignInPolicy>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(READ_SIGN_IN_POLICY, &[&tenant, &realm])
+            .await?;
+        rows.first()
+            .map(|row| read_policy_columns(row, 0))
+            .transpose()
+    }
+
+    async fn write_sign_in_policy(&mut self, policy: &SignInPolicy) -> Result<(), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let required = policy.second_factor == SecondFactorRule::Required;
+        let seconds = policy
+            .max_authentication_age
+            .map(|age| i32::try_from(age.whole_seconds()).map_err(|_| StorageError::Failed))
+            .transpose()?;
+        self.execute_raw(
+            WRITE_SIGN_IN_POLICY,
+            &[&tenant, &realm, &required, &seconds],
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError> {
@@ -868,8 +937,47 @@ mod tests {
 
     use super::{
         END_BROWSER_SESSIONS_PAST, END_EVERY_SESSION_PROVEN_ONLY_BY, END_SESSIONS,
-        LOCK_PERSON_SESSIONS,
+        FIND_SESSION_OF_CLIENT_SID, LOCK_PERSON_SESSIONS, READ_SESSION, READ_SESSION_SEEN_BY,
+        SESSION_READ_COLUMNS,
     };
+
+    const SESSION_READS: [&str; 3] = [
+        READ_SESSION,
+        READ_SESSION_SEEN_BY,
+        FIND_SESSION_OF_CLIENT_SID,
+    ];
+
+    /// The policy of the realm is probed once, ahead of the session, by the
+    /// key of its row: never by the tenant alone.
+    #[test]
+    fn every_read_of_a_session_probes_the_policy_of_its_realm_once_ahead() {
+        for statement in SESSION_READS {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            let statement = words.join(" ");
+            assert!(statement.starts_with("WITH policy AS ("), "{statement}");
+            let probe = "p.tenant_id = $1 AND p.realm_id = $2";
+            assert_eq!(statement.matches(probe).count(), 1, "{statement}");
+        }
+    }
+
+    /// The columns are read by their place: a statement that read one more
+    /// or one less would shift every column after it.
+    #[tokio::test]
+    async fn every_read_of_a_session_gives_the_columns_its_reader_takes() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let client = database
+            .plan(APP_ROLE)
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let mut columns = Vec::new();
+        for statement in SESSION_READS {
+            let prepared = client.prepare(statement).await.expect("a statement");
+            columns.push(prepared.columns().len());
+        }
+        let read = SESSION_READ_COLUMNS;
+        assert_eq!(columns, [read, read + 1, read]);
+    }
 
     /// The removal of the last factor locks the sessions it waits for in the
     /// order of their identifiers: no plan is trusted with it.

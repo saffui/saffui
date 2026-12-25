@@ -17,8 +17,9 @@ use crate::clients::{
 };
 use crate::error::{ErrorCode, Failure};
 use crate::events::webhooks::target::Destination;
+use crate::login::policy::is_recent_enough;
 use crate::login::session::{
-    OFFLINE_SESSION_LIFETIME, Session, SessionTicket, find_answering_session,
+    OFFLINE_SESSION_LIFETIME, Session, SessionTicket, read_answering_session,
 };
 use crate::oidc::authorize::{
     AnswerGrant, issue_answer, leave_out_offline_access, list_owing_claims, record_signed_answer,
@@ -89,8 +90,8 @@ fn expire() -> Failure {
 
 /// Checks that a request read or taken waits for a consent, from this
 /// browser and in the session of this ticket, and returns that session.
-/// Another browser, another session, or a request that waits for no consent
-/// are answered alike.
+/// Another browser, another session, a session older than the realm allows,
+/// or a request that waits for no consent are answered alike.
 async fn check_waiting_consent(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -105,11 +106,15 @@ async fn check_waiting_consent(
     let same_browser = app.digester.equal_in_constant_time(&presented, expected);
     let pending = pending.filter(|_| same_browser).ok_or_else(expire)?;
     let waiting_in = pending.consent_session.ok_or_else(expire)?;
-    let session = find_answering_session(app, work, ticket)
+    let read = read_answering_session(app, work, ticket)
         .await?
-        .filter(|session| session.id == waiting_in)
+        .filter(|read| read.session.id == waiting_in)
         .ok_or_else(expire)?;
-    Ok((pending, session))
+    let allowed = read.policy.max_authentication_age;
+    if !is_recent_enough(read.session.authenticated_at, app.now(), None, allowed) {
+        return Err(expire());
+    }
+    Ok((pending, read.session))
 }
 
 /// The hosts a client sends people back to, each once, in the order of its

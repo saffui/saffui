@@ -225,6 +225,16 @@ pub enum RegistrationParity {
     Open,
 }
 
+/// Whether a realm may ask more of a sign-in than the defaults on this node.
+/// Closed until each node of the deployment reads what a realm asks: a node
+/// of a version before would let a session of the password alone answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SignInPolicySwitch {
+    #[default]
+    Closed,
+    Open,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub public_origin: PublicOrigin,
@@ -244,6 +254,9 @@ pub struct Settings {
     /// Closed, a client that registers itself is judged as the defaults of
     /// its realm say. One made while open stays served.
     pub registration_parity: RegistrationParity,
+    /// Closed, a policy that asks more than the defaults is refused. One
+    /// written while open stays served.
+    pub sign_in_policy: SignInPolicySwitch,
     /// What the brake of the administration plane lets through on this node.
     pub admin_bounds: AdminBounds,
 }
@@ -262,6 +275,7 @@ impl Settings {
             egress: EgressRanges::default(),
             pairwise_subjects: PairwiseSubjects::Closed,
             registration_parity: RegistrationParity::Closed,
+            sign_in_policy: SignInPolicySwitch::Closed,
             admin_bounds: AdminBounds::default(),
         }
     }

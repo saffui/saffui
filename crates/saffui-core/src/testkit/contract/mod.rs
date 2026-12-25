@@ -1492,6 +1492,7 @@ pub async fn check_persons_contract(app: &App) {
 pub async fn check_sign_in_contract(app: &App) {
     use time::Duration;
 
+    use crate::login::policy::{SecondFactorRule, SignInPolicy};
     use crate::login::session::{
         AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
     };
@@ -1533,11 +1534,46 @@ pub async fn check_sign_in_contract(app: &App) {
             Ok(Some(ReadSession {
                 session: kept.clone(),
                 person_holds_factor: false,
+                policy: SignInPolicy::default(),
             }))
         );
     }
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(elsewhere.read_session(session.id).await, Ok(None));
+
+    // What the realm asks of every sign-in: nothing until it is written,
+    // then what was written last, its bounds included, read with each
+    // session of the realm and in no other realm.
+    assert_eq!(work.read_sign_in_policy().await, Ok(None));
+    let required = SignInPolicy {
+        second_factor: SecondFactorRule::Required,
+        max_authentication_age: Some(Duration::seconds(300)),
+    };
+    let longest = SignInPolicy {
+        max_authentication_age: Some(Duration::seconds(43_200)),
+        ..SignInPolicy::default()
+    };
+    for written in [required, longest, SignInPolicy::default(), required] {
+        work.write_sign_in_policy(&written).await.expect("a policy");
+        work.commit().await.expect("a commit");
+        work = app.storage.begin(scope).await.expect("a unit of work");
+        assert_eq!(work.read_sign_in_policy().await, Ok(Some(written)));
+        let read = work.read_session(session.id).await.expect("a read");
+        assert_eq!(read.map(|read| read.policy), Some(written));
+    }
+    assert_eq!(elsewhere.read_sign_in_policy().await, Ok(None));
+    for outside in [299, 43_201] {
+        let mut refused = app.storage.begin(scope).await.expect("a unit of work");
+        let wanted = SignInPolicy {
+            max_authentication_age: Some(Duration::seconds(outside)),
+            ..required
+        };
+        assert!(
+            refused.write_sign_in_policy(&wanted).await.is_err(),
+            "{outside} seconds"
+        );
+    }
+    assert_eq!(work.read_sign_in_policy().await, Ok(Some(required)));
 
     // The brake: counts add up per digest, and only from the window asked for.
     let (digest, another) = ([5_u8; 32], [6_u8; 32]);

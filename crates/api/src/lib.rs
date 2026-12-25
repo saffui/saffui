@@ -845,6 +845,34 @@ pub struct NewRealmSettings {
     pub registered_clients_pkce: Option<String>,
 }
 
+/// What a realm asks of every sign-in, as an administrator reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SignInPolicyView {
+    /// `optional` or `required`.
+    pub second_factor: String,
+    /// Seconds, or null for no bound.
+    #[cfg_attr(feature = "openapi", schema(required))]
+    pub max_authentication_age: Option<u32>,
+    /// Whether this node writes a requirement. A policy already written is
+    /// served either way.
+    pub accepts_requirements: bool,
+}
+
+/// What a realm asks of every sign-in, both fields sent: a field left out
+/// is refused, never read as its default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewSignInPolicy {
+    /// `optional` or `required`.
+    pub second_factor: String,
+    /// Seconds, from 300 to 43200, or null for no bound.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(feature = "openapi", schema(required))]
+    pub max_authentication_age: Option<u32>,
+}
+
 /// An initial access token as an administrator sees it: never the token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

@@ -13,8 +13,9 @@ use saffui_core::login::device::{
     DEVICE_MARK_LIFETIME, keep_device_marks, read_device_marks, write_device_marks,
 };
 use saffui_core::oidc::authorize::{
-    OwedSecondFactor, SentBackWithoutSession, SignInAnswer, SignInStep, SignedInForConsent,
-    SignedInForRequest, TypedSignIn, describe_owed_second_factor, finish_sign_in,
+    OwedSecondFactor, SentBackWithoutSession, SetUpOwed, SignInAnswer, SignInStep,
+    SignedInForConsent, SignedInForRequest, TypedSignIn, describe_owed_second_factor,
+    finish_sign_in,
 };
 use saffui_core::oidc::session_management::TicketChange;
 use saffui_core::secret::Secret;
@@ -107,6 +108,8 @@ enum Asked<'a> {
         code: bool,
         key: Option<KeyPrompt<'a>>,
     },
+    /// Where to set up a second factor: an application, or a key if served.
+    SetUpSecondFactor { realm: &'a str, keys_served: bool },
 }
 
 /// Renders a hosted page, which `page` makes in the frame drawn for this answer.
@@ -482,6 +485,52 @@ fn send_on_to_consent(
         .finish()
 }
 
+/// Sends a browser to set up a second factor, with its session and the mark
+/// of this sign-in. The request waits, and keeps its cookie.
+fn send_to_set_up(
+    product: &Product,
+    http: &HttpRequest,
+    realm: &str,
+    secure: bool,
+    owed: SetUpOwed,
+    known_browsers: &[DeviceMark],
+) -> HttpResponse {
+    let marker = match write_marker_change(product, http, realm, TicketChange::Replaced) {
+        Ok(marker) => marker,
+        Err(failure) => return render_refusal(product, &failure),
+    };
+    let asked = Asked::SetUpSecondFactor {
+        realm,
+        keys_served: owed.keys_served,
+    };
+    let mut page = render_page(product, StatusCode::OK, |frame| SignInPage {
+        frame,
+        message: "",
+        asked,
+    });
+    let marks = keep_device_marks(owed.device_mark, known_browsers, product.now());
+    let cookies = [
+        write_cookie(
+            &name_session_cookie(realm, secure),
+            &owed.ticket.write(),
+            None,
+            secure,
+        ),
+        write_cookie(
+            &name_device_cookie(realm, secure),
+            &write_device_marks(&marks),
+            Some(DEVICE_MARK_LIFETIME.whole_seconds()),
+            secure,
+        ),
+    ];
+    for cookie in cookies.into_iter().chain(marker) {
+        if let Ok(cookie) = cookie.parse() {
+            page.headers_mut().append(SET_COOKIE, cookie);
+        }
+    }
+    page
+}
+
 /// Tells whether a browser says the form was posted from another origin.
 /// The cookie is already withheld from such a post: this refuses it by name.
 pub(crate) fn is_posted_from_elsewhere(product: &Product, http: &HttpRequest) -> bool {
@@ -520,10 +569,7 @@ pub async fn show_sign_in(
 }
 
 #[post("/realms/{realm}/login")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the form and its possible navigation stay together"
-)]
+#[expect(clippy::too_many_lines, reason = "one arm per step a sign-in reaches")]
 pub async fn submit_sign_in(
     product: web::Data<Product>,
     realm: web::Path<String>,
@@ -619,6 +665,9 @@ pub async fn submit_sign_in(
         Ok(SignInStep::ConsentRequired(signed_in)) if is_realm_label(&realm) => {
             send_on_to_consent(&product, &http, &realm, secure, signed_in, &known_browsers)
         }
+        Ok(SignInStep::SecondFactorSetUpRequired(owed)) if is_realm_label(&realm) => {
+            send_to_set_up(&product, &http, &realm, secure, owed, &known_browsers)
+        }
         // The request still waits: the person tries again on the same step.
         // A factor set up since the password was read is asked for after
         // the password, given again.
@@ -639,7 +688,11 @@ pub async fn submit_sign_in(
             };
             show_refused_answer(&product, &waiting, &failure, answered).await
         }
-        Ok(SignInStep::SecondFactorRequired(_) | SignInStep::ConsentRequired(_)) => expired(),
+        Ok(
+            SignInStep::SecondFactorRequired(_)
+            | SignInStep::ConsentRequired(_)
+            | SignInStep::SecondFactorSetUpRequired(_),
+        ) => expired(),
         Err(failure) => render_refusal(&product, &failure),
     }
 }
@@ -804,6 +857,20 @@ pub(crate) mod tests {
                     key: Some(key),
                 },
                 5,
+            ),
+            (
+                Asked::SetUpSecondFactor {
+                    realm: HOSTILE,
+                    keys_served: true,
+                },
+                3,
+            ),
+            (
+                Asked::SetUpSecondFactor {
+                    realm: HOSTILE,
+                    keys_served: false,
+                },
+                2,
             ),
         ];
 

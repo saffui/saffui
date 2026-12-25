@@ -451,6 +451,7 @@ pub async fn change_realm_settings(
     let settings = read_stored_settings(caller.scope, Some(&document))?;
     work.write_realm_settings(&document).await?;
     let told = json!({
+        "part": "registration",
         "actor": describe_actor(caller),
         "max_daily_registrations": wanted.max_daily_registrations,
         "max_redirect_uris": wanted.max_redirect_uris,
@@ -500,6 +501,7 @@ pub async fn change_realm_quotas(
     let settings = read_stored_settings(caller.scope, Some(&document))?;
     work.write_realm_settings(&document).await?;
     let told = json!({
+        "part": "quotas",
         "actor": describe_actor(caller),
         "max_persons": max_persons,
         "max_clients": max_clients,
@@ -536,6 +538,7 @@ pub async fn change_mail_locale(
     let settings = read_stored_settings(caller.scope, Some(&document))?;
     work.write_realm_settings(&document).await?;
     let told = json!({
+        "part": "mail",
         "actor": describe_actor(caller),
         "mail_locale": language.map(MailLanguage::tag),
     });
@@ -978,6 +981,7 @@ mod tests {
         assert_eq!(
             changed["payload"],
             json!({
+                "part": "registration",
                 "actor": { "client_id": "operator" },
                 "max_daily_registrations": 100,
                 "max_redirect_uris": 5,
@@ -1061,7 +1065,12 @@ mod tests {
             .expect("the change is in the chain");
         assert_eq!(
             changed["payload"],
-            json!({ "actor": { "client_id": "operator" }, "max_persons": 3, "max_clients": 4 })
+            json!({
+                "part": "quotas",
+                "actor": { "client_id": "operator" },
+                "max_persons": 3,
+                "max_clients": 4,
+            })
         );
     }
 
@@ -1090,8 +1099,8 @@ mod tests {
         assert_eq!(
             told,
             [
-                json!({ "actor": actor, "mail_locale": "fr" }),
-                json!({ "actor": actor, "mail_locale": null }),
+                json!({ "part": "mail", "actor": actor, "mail_locale": "fr" }),
+                json!({ "part": "mail", "actor": actor, "mail_locale": null }),
             ],
             "each change, and nothing of the refused one"
         );

@@ -12,6 +12,7 @@ use crate::clients::subject::SubjectType;
 use crate::directory::Person;
 use crate::directory::email::{EmailChallenge, EmailProof};
 use crate::directory::store::{PersonOrder, PersonStore};
+use crate::login::policy::{SignInPolicy, check_sign_in_policy};
 use crate::login::session::{
     AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
 };
@@ -72,6 +73,14 @@ impl MemoryUnitOfWork {
             .or_default()
             .push(person.clone());
         Ok(())
+    }
+
+    /// As the probe of the statements that read a session: the defaults
+    /// when the realm has no row.
+    fn read_policy_of_the_realm(&self) -> SignInPolicy {
+        let realm = self.scope.realm().as_uuid();
+        let policy = self.working.sign_in_policies.get(&realm);
+        policy.copied().unwrap_or_default()
     }
 
     fn holds_factor(&self, person: Uuid) -> bool {
@@ -319,9 +328,11 @@ impl SessionStore for MemoryUnitOfWork {
             .get(&self.scope.realm().as_uuid())
             .and_then(|sessions| sessions.iter().find(|session| session.id == id))
             .cloned();
+        let policy = self.read_policy_of_the_realm();
         Ok(session.map(|session| ReadSession {
             person_holds_factor: self.holds_factor(session.person),
             session,
+            policy,
         }))
     }
 
@@ -368,6 +379,22 @@ impl SessionStore for MemoryUnitOfWork {
         }
         self.reads.sessions.fetch_add(1, Ordering::Relaxed);
         Ok(None)
+    }
+
+    async fn read_sign_in_policy(&mut self) -> Result<Option<SignInPolicy>, StorageError> {
+        let realm = self.scope.realm().as_uuid();
+        Ok(self.working.sign_in_policies.get(&realm).copied())
+    }
+
+    async fn write_sign_in_policy(&mut self, policy: &SignInPolicy) -> Result<(), StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        // As the rule of the table: the bound within its range, or none.
+        let outcome = check_sign_in_policy(policy).map_err(|_| StorageError::Failed);
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        self.working.sign_in_policies.insert(realm, *policy);
+        Ok(())
     }
 
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError> {

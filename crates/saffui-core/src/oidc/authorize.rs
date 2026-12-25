@@ -50,7 +50,11 @@ use crate::login::device::DeviceMark;
 use crate::login::flow::{
     FirstStep, SignedIn, finish_sign_in_with_code, finish_sign_in_with_key, sign_in_with_password,
 };
-use crate::login::session::{Session, SessionTicket, close_session, find_answering_session};
+use crate::login::policy::is_recent_enough;
+use crate::login::session::{
+    Session, SessionTicket, SignedInStanding, close_session, judge_signed_in_session,
+    read_answering_session,
+};
 use crate::login::store::ServedRecord;
 use crate::login::throttle::admit_pending_sign_in;
 use crate::ports::documents::{DocumentKind, DocumentRequest};
@@ -1260,21 +1264,26 @@ pub async fn begin_authorization(
         .as_mut()
         .ok_or(Failure::new(ErrorCode::Internal))?;
 
-    let session = match ticket {
+    let read = match ticket {
         Some(ticket) if !trusted.proof.fresh => {
-            find_answering_session(app, work.as_mut(), ticket).await?
+            read_answering_session(app, work.as_mut(), ticket).await?
         }
         _ => None,
     };
-    // A session proven longer ago than the client allows does not answer:
-    // `max_age=0` asks a sign-in now, as `prompt=login` does.
+    // A session proven longer ago than the client or the realm allows does
+    // not answer: `max_age=0` asks a sign-in now, as `prompt=login` does.
     let now = app.now();
-    let session = session.filter(|session| {
-        trusted
-            .proof
-            .max_age
-            .is_none_or(|max_age| (now - session.authenticated_at).whole_seconds() < max_age)
-    });
+    let session = read
+        .filter(|read| {
+            let allowed = read.policy.max_authentication_age;
+            is_recent_enough(
+                read.session.authenticated_at,
+                now,
+                trusted.proof.max_age,
+                allowed,
+            )
+        })
+        .map(|read| read.session);
     let issuer = name_issuer(&app.settings, &trusted.realm);
     let expected_subject = match trusted.id_token_hint.as_deref() {
         Some(hint) => Some(read_hinted_subject(app, work.as_mut(), &trusted, &issuer, hint).await?),
@@ -1426,6 +1435,17 @@ pub enum SignInStep {
     SecondFactorRequired(OwedSecondFactor),
     ConsentRequired(SignedInForConsent),
     SentBack(SentBackWithoutSession),
+    SecondFactorSetUpRequired(SetUpOwed),
+}
+
+/// A person signed in by their password alone where the realm asks a second
+/// factor they do not hold: the session serves to set one up or to sign out.
+#[derive(Debug)]
+pub struct SetUpOwed {
+    pub ticket: SessionTicket,
+    pub device_mark: DeviceMark,
+    /// Whether a security key can be set up here, beside an application.
+    pub keys_served: bool,
 }
 
 /// What the page of a pending request asks next. One of the two is enough.
@@ -1443,7 +1463,10 @@ impl SignInStep {
     pub fn into_finished(self) -> Option<SignedInForRequest> {
         match self {
             Self::Finished(finished) => Some(finished),
-            Self::SecondFactorRequired(_) | Self::ConsentRequired(_) | Self::SentBack(_) => None,
+            Self::SecondFactorRequired(_)
+            | Self::ConsentRequired(_)
+            | Self::SentBack(_)
+            | Self::SecondFactorSetUpRequired(_) => None,
         }
     }
 }
@@ -1605,6 +1628,33 @@ fn judge_sign_in(
     (!met).then_some(SignInRefusal::LevelNotReached)
 }
 
+fn ask_second_factor_set_up(app: &App, signed_in: SignedIn) -> SignInStep {
+    SignInStep::SecondFactorSetUpRequired(SetUpOwed {
+        ticket: signed_in.ticket,
+        device_mark: signed_in.device_mark,
+        keys_served: app.security_keys.are_served(),
+    })
+}
+
+/// The subject the client of a request knows `person` by. The client is read
+/// only when the request names somebody; a client gone since names nobody.
+async fn read_named_subject(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    pending: &PendingAuthorization,
+    person: Uuid,
+) -> Result<Option<Uuid>, Failure> {
+    if !names_a_subject(pending.expected_subject, pending.claims.as_ref()) {
+        return Ok(None);
+    }
+    let Some(client) = work.read_client_standing(&pending.client_id).await? else {
+        return Ok(None);
+    };
+    name_known_subject(app, work, &client.subject_type, person)
+        .await
+        .map(Some)
+}
+
 /// Answers a pending request for the person who just signed in for it, in
 /// one unit of work: the consent they owe first, or what the client asked.
 async fn answer_signed_in(
@@ -1617,19 +1667,20 @@ async fn answer_signed_in(
     let request = pending.id;
     let expired = || Failure::new(ErrorCode::AuthorizationRequestExpired);
     let mut work = app.storage.begin(scope).await?;
-    // The client is read for how it knows the person, only when the request
-    // names them; a client gone since names nobody.
-    let known = if names_a_subject(pending.expected_subject, pending.claims.as_ref()) {
-        match work.read_client_standing(&pending.client_id).await? {
-            Some(standing) => {
-                let person = signed_in.person.id;
-                Some(name_known_subject(app, work.as_mut(), &standing.subject_type, person).await?)
+    // Read again in the unit that would answer: what the realm asks may have
+    // changed since the password was proven, and the session may have ended.
+    // A sign-in with two factors answers under any policy.
+    if signed_in.reached == Assurance::OneFactor {
+        match judge_signed_in_session(app, work.as_mut(), &signed_in.ticket).await? {
+            SignedInStanding::Gone => return Err(expired()),
+            SignedInStanding::Answers => {}
+            SignedInStanding::OwesSetUp => return Ok(ask_second_factor_set_up(app, signed_in)),
+            SignedInStanding::OwesSecondFactor => {
+                return Err(Failure::new(ErrorCode::SecondFactorNowRequired));
             }
-            None => None,
         }
-    } else {
-        None
-    };
+    }
+    let known = read_named_subject(app, work.as_mut(), pending, signed_in.person.id).await?;
     // Whoever the request does not answer is sent back below, and is asked
     // nothing.
     let refusal = judge_sign_in(pending, &signed_in, known);

@@ -829,7 +829,7 @@ fn a_pairwise_client_reads_no_more_than_one_more_row_on_any_path() {
 
 /// What [`walk`] reads for a public client, as it read before pairwise
 /// clients were made: but for the sign-in for a request on a hint, which
-/// reads the client once more.
+/// reads the client once more, and the session it opened again.
 const PUBLIC_READS: [[usize; 4]; 12] = [
     [0, 0, 1, 1],
     [1, 0, 1, 1],
@@ -841,7 +841,7 @@ const PUBLIC_READS: [[usize; 4]; 12] = [
     [1, 0, 1, 1],
     [0, 0, 1, 1],
     [0, 0, 1, 2],
-    [0, 0, 0, 2],
+    [0, 0, 1, 2],
     [0, 0, 1, 0],
 ];
 

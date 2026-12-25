@@ -13,6 +13,7 @@ pub mod realm;
 pub mod relation;
 pub mod role;
 pub mod settings;
+pub mod sign_in;
 pub mod user;
 mod views;
 pub mod webhook;

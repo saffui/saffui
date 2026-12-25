@@ -14,9 +14,9 @@ use api::{
     HeldRoleView, InitialTokenSortKey, InitialTokenView, Items, KeyView, ListParameters,
     MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey,
     NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings, NewRelationSchema,
-    NewRole, NewUser, NewWebhook, Page, PolicyView, RealmSettingsView, RealmView,
-    RelationSchemaView, RoleSortKey, RoleView, RotatedSecret, SortKey, UserSortKey, UserView,
-    WebhookReplay, WebhookView, WrittenRelationSchema,
+    NewRole, NewSignInPolicy, NewUser, NewWebhook, Page, PolicyView, RealmSettingsView, RealmView,
+    RelationSchemaView, RoleSortKey, RoleView, RotatedSecret, SignInPolicyView, SortKey,
+    UserSortKey, UserView, WebhookReplay, WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -499,6 +499,23 @@ fn write_quotas() {}
     responses((status = 200, description = "The settings of the realm with its new mail preference.", body = RealmSettingsView), Conflict)
 )]
 fn write_mail_settings() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/settings/sign-in",
+    security(("admin_token" = ["realm:read"])),
+    responses((status = 200, description = "What the realm asks of every sign-in, and whether this node writes a requirement.", body = SignInPolicyView))
+)]
+fn read_sign_in_settings() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/settings/sign-in",
+    request_body = NewSignInPolicy,
+    security(("admin_token" = ["realm:write"])),
+    responses((status = 200, description = "The policy as it is now written.", body = SignInPolicyView))
+)]
+fn write_sign_in_settings() {}
 
 #[utoipa::path(
     get,

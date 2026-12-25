@@ -1,0 +1,6 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Session check</title></head>
+<body data-cookie="{{ cookie }}">
+{% for origin in origins %}<span data-origin="{{ origin }}" hidden></span>{% endfor %}
+<script>{% include "oidc/check_session.js" %}</script>
+</body></html>

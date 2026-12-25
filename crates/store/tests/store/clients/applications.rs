@@ -72,6 +72,7 @@ async fn an_application_with_a_capability_a_service_without_a_secret_and_a_flow_
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;
     let application = Client {
+        session_origins: None,
         id: mint_id(&app).expect("an identifier"),
         client_id: "webapp".to_owned(),
         name: "Web app".to_owned(),
@@ -179,6 +180,7 @@ async fn a_service_is_given_no_address_to_be_loaded_or_posted_at_whatever_writes
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;
     let service = Client {
+        session_origins: None,
         id: mint_id(&app).expect("an identifier"),
         client_id: "billing".to_owned(),
         name: "Billing".to_owned(),
@@ -248,6 +250,7 @@ async fn a_client_is_handed_back_six_known_types_at_most_whatever_writes_it() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;
     let application = Client {
+        session_origins: None,
         id: mint_id(&app).expect("an identifier"),
         client_id: "webapp".to_owned(),
         name: "Web app".to_owned(),
@@ -379,6 +382,7 @@ async fn a_client_is_let_off_its_verifier_when_it_keeps_a_secret_and_only_its_re
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;
     let confidential = Client {
+        session_origins: None,
         id: mint_id(&app).expect("an identifier"),
         client_id: "portal".to_owned(),
         name: "Portal".to_owned(),

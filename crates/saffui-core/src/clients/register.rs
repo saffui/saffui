@@ -27,6 +27,7 @@ use crate::keys::rotate::list_active_algorithms;
 use crate::keys::subjects::keep_subject_secret;
 use crate::login::throttle::admit_sector_read;
 use crate::oidc::response::ResponseType;
+use crate::oidc::session_management::{admit_session_client, list_session_origins};
 use crate::ports::crypto::{
     KeyCheckLane, KeyMakingFailure, KeyMakingGuard, SealPlace, SignatureAlgorithm,
 };
@@ -480,6 +481,9 @@ pub struct CheckedClient<'a> {
     subject_type: SubjectType,
     /// The document of its sector, while it is still to be read.
     unread_sector: Option<&'a str>,
+    /// The origins the session frame of its realm answers it at, when an
+    /// administrator opted it in.
+    session_origins: Option<Vec<String>>,
 }
 
 impl<'a> CheckedClient<'a> {
@@ -527,6 +531,21 @@ impl<'a> CheckedClient<'a> {
             checker: self.checker,
             subject_type: self.subject_type,
             unread_sector: self.unread_sector,
+            session_origins: self.session_origins,
+        })
+    }
+
+    /// The client as checked, watched by the session frame of its realm at
+    /// the origins of its redirect URIs.
+    ///
+    /// # Errors
+    ///
+    /// As [`list_session_origins`].
+    pub(crate) fn with_session_origins(self, app: &App) -> Result<Self, Failure> {
+        let origins = list_session_origins(app, self.wanted.redirect_uris)?;
+        Ok(Self {
+            session_origins: Some(origins),
+            ..self
         })
     }
 }
@@ -630,6 +649,7 @@ pub async fn check_new_client<'a>(
         checker,
         subject_type,
         unread_sector,
+        session_origins: None,
     })
 }
 
@@ -828,6 +848,8 @@ async fn check_id_token_algorithm(
 ///
 /// Returns [`ErrorCode::KeyAlgorithmUnavailable`] for an algorithm of
 /// identity tokens the realm cannot sign in,
+/// [`ErrorCode::SessionFrameLimitReached`] for a client opted in past the
+/// bounds of its realm,
 /// [`ErrorCode::ClientIdentifierTaken`] when the realm has that client
 /// already, [`ErrorCode::RealmQuotaReached`] or
 /// [`ErrorCode::RealmSettingsUnreadable`], or the storage failure.
@@ -838,6 +860,9 @@ pub async fn register_client(
 ) -> Result<(Client, Option<Secret>), Failure> {
     let settings = read_stored_settings(work.scope(), Some(&work.lock_realm_settings().await?))?;
     admit_client(work, &settings).await?;
+    if let Some(origins) = &checked.session_origins {
+        admit_session_client(work, origins).await?;
+    }
     let (client, secret, created) = insert_checked_client(app, work, checked).await?;
     record_event(app, work, EventKind::ClientCreated, created).await?;
     Ok((client, secret))
@@ -845,6 +870,10 @@ pub async fn register_client(
 
 /// Inserts a client after the caller has admitted it under the realm lock.
 /// Returns what the caller can record in its own creation event.
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps the client and its creation event together"
+)]
 pub(crate) async fn insert_checked_client(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -858,6 +887,7 @@ pub(crate) async fn insert_checked_client(
         checker,
         subject_type,
         unread_sector,
+        session_origins,
     } = checked;
     // Never written on what was not read.
     if unread_sector.is_some() {
@@ -879,6 +909,7 @@ pub(crate) async fn insert_checked_client(
         (None, proof)
     };
     let client = Client {
+        session_origins,
         id,
         client_id: wanted.client_id.to_owned(),
         name: name.to_owned(),
@@ -950,6 +981,9 @@ pub(crate) async fn insert_checked_client(
     // finds who lifted the binding of its codes, and when.
     if !client.require_pkce {
         created["require_pkce"] = json!(false);
+    }
+    if client.session_origins.is_some() {
+        created["session_management_enabled"] = json!(true);
     }
     Ok((client, secret, created))
 }

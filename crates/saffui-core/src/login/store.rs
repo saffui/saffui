@@ -251,14 +251,17 @@ pub trait SessionStore {
     /// gives it, written once and never changed. Answers the identifier
     /// written, or the one kept: none when another unit wrote it and
     /// committed since this one began, which [`SessionStore::read_client_sid`]
-    /// reads again.
+    /// reads again. Answers too, for an address `watched_at`, whether the
+    /// session frame watches the client there: enabled, opted in, and with
+    /// that redirect URI.
     async fn record_served_client_and_sid(
         &mut self,
         session: Uuid,
         client_id: &str,
         client_sid: Uuid,
+        watched_at: Option<&str>,
         now: OffsetDateTime,
-    ) -> Result<(ServedRecord, Option<Uuid>), StorageError>;
+    ) -> Result<(ServedRecord, Option<Uuid>, bool), StorageError>;
 
     /// The identifier the session gave the pairwise client `client_id`.
     async fn read_client_sid(

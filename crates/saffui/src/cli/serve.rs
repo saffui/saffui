@@ -122,6 +122,7 @@ pub(crate) fn run_command(options: &ServeOptions) -> ExitCode {
 
 enum ServeError {
     Settings(ServingSettingsError),
+    Features(saffui_core::features::InvalidFeatures),
     Origin(PublicOriginSettingError),
     Ranges(RangesError),
     Egress(EgressError),
@@ -146,7 +147,8 @@ impl ServeError {
     fn exit_code(&self) -> ExitCode {
         match self {
             // A setting that cannot be used is a usage error, option or variable alike.
-            Self::Settings(_)
+            Self::Features(_)
+            | Self::Settings(_)
             | Self::Origin(_)
             | Self::Ranges(_)
             | Self::Egress(_)
@@ -171,6 +173,7 @@ impl ServeError {
 impl fmt::Display for ServeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Features(error) => write!(formatter, "{error}"),
             Self::Settings(error) => error.fmt(formatter),
             Self::Origin(error) => error.fmt(formatter),
             Self::Ranges(error) => error.fmt(formatter),
@@ -213,6 +216,13 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     .map_err(ServeError::Settings)?;
     let public_origin = resolve_public_origin(options.public_origin.as_deref(), read_variable)
         .map_err(ServeError::Origin)?;
+    let features = saffui_core::features::Features::read(
+        read_variable("SAFFUI_FEATURES")
+            .as_deref()
+            .unwrap_or_default(),
+        &public_origin,
+    )
+    .map_err(ServeError::Features)?;
     let pool = resolve_pool_settings(options.database_pool_size.as_deref(), read_variable)
         .map_err(ServeError::Database)?;
     let root_key = resolve_root_key(read_variable).map_err(ServeError::RootKey)?;
@@ -258,6 +268,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     };
     let wired = wire_product(
         settings_of_the_product,
+        features,
         &database,
         pool,
         Sealing::UnderRootKey(&root_key),

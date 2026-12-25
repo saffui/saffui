@@ -99,7 +99,7 @@ impl Waiting {
 }
 
 /// What a page of consent says it showed of the client, for its answer.
-fn read_shown(page: &str) -> String {
+pub(super) fn read_shown(page: &str) -> String {
     page.split_once(r#"name="shown" value=""#)
         .and_then(|(_, rest)| rest.split_once('"'))
         .map(|(shown, _)| shown.to_owned())
@@ -350,6 +350,7 @@ async fn a_name_that_changes_direction_is_shown_with_the_change_replaced() {
     create_person(&product, scope, "ada", PASSWORD).await;
     // Written behind the back of the product, which refuses such a name.
     let partner = Client {
+        session_origins: None,
         id: uuid::Uuid::from_u128(9),
         client_id: "partner".to_owned(),
         name: "Pay\u{202e}lapyap".to_owned(),

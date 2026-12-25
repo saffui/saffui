@@ -9,6 +9,7 @@ use crate::error::{refuse_unknown_route, refuse_unreadable_json, refuse_unreadab
 use crate::middleware::security_headers::protect_answers;
 use actix_web::web;
 use saffui_core::app::App as Product;
+use saffui_core::features::Feature;
 
 /// The largest JSON body the data plane reads, in bytes: written here, not
 /// inherited, since the plane is reached before anyone is authenticated.
@@ -39,6 +40,13 @@ pub fn register_data_plane(
                 web::scope("")
                     .wrap(protect_answers(&product))
                     .default_service(web::to(refuse_unknown_route))
+                    .configure(|routes| {
+                        if product.features.enabled(Feature::SessionManagement) {
+                            routes
+                                .app_data(oidc::session_management::hash_frame_script(&product))
+                                .service(oidc::session_management::check_session);
+                        }
+                    })
                     .service(oidc::discovery::serve_provider_metadata)
                     .service(oidc::certs::serve_key_set)
                     .service(oidc::token::grant)

@@ -11,13 +11,14 @@ use saffui_core::consent::answer::{
     ClientOrigin, ConsentDecision, ConsentPrompt, answer_consent, describe_consent,
 };
 use saffui_core::error::{ErrorCode, Failure};
+use saffui_core::oidc::session_management::TicketChange;
 use saffui_core::secret::Secret;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use super::page::{Frame, is_posted_from_elsewhere, is_realm_label, render_page, render_refusal};
 use crate::api::rest::endpoints::account::authenticator::read_ticket;
-use crate::api::rest::endpoints::oidc::answer::send_answer_to_client;
+use crate::api::rest::endpoints::oidc::session_management::send_browser_answer;
 use crate::extract::cookies::{is_served_over_tls, name_flow_cookie, read_cookie, write_cookie};
 use crate::extract::form::read_posted_form;
 
@@ -141,7 +142,14 @@ pub async fn submit_consent(
                 SET_COOKIE,
                 write_cookie(&name_flow_cookie(request, secure), "", Some(0), secure),
             ));
-            send_answer_to_client(&product, response, &answer)
+            send_browser_answer(
+                &product,
+                &http,
+                &realm,
+                response,
+                &answer,
+                TicketChange::Kept,
+            )
         }
         // The request still waits: the page says again what it covers.
         Err(failure) if failure.code == ErrorCode::ConsentPageOutdated => HttpResponse::SeeOther()

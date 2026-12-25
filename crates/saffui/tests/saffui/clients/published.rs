@@ -27,6 +27,10 @@ use crate::support::jws::write_input;
 use crate::support::receiver::{answer_document, certify_loopback, start_receiver};
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks the timed journey in one fixture"
+)]
 async fn keys_read_for_a_request_that_gave_up_serve_the_next_and_are_read_again_ahead_of_none() {
     let (server, authority) = certify_loopback();
     let signer = JoseSigner::new(open_provider().expect("a provider"));
@@ -58,6 +62,7 @@ async fn keys_read_for_a_request_that_gave_up_serve_the_next_and_are_read_again_
         transports,
     );
     let app = App {
+        features: saffui_core::features::Features::default(),
         settings,
         signer: Arc::new(signer),
         documents: Arc::new(HttpsDocumentReader::new(egress)),

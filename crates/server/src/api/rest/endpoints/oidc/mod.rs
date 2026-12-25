@@ -6,5 +6,6 @@ pub mod introspect;
 pub mod logout;
 pub mod register;
 pub mod revoke;
+pub(crate) mod session_management;
 pub mod token;
 pub mod userinfo;

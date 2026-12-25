@@ -177,6 +177,7 @@ fn wire_deployment(
     };
     Ok(wire_product(
         Settings::reached_directly(public_origin),
+        saffui_core::features::Features::default(),
         &database,
         one_connection,
         sealing,

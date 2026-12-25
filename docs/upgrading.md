@@ -184,3 +184,11 @@ undoes this change keeps the migration, and so these rights: unless it checks
 them as rights of its own, or takes them back in a migration of its own, its
 nodes refuse to start while their retention is on, and run with
 `SAFFUI_RETENTION=off` until then.
+
+## Browser session management
+
+Three migrations prepare `clients` for the session frame. The first adds a
+nullable column and two NOT VALID checks under a brief exclusive lock. The
+second builds a partial index: writes of clients wait for it, reads do not.
+The third validates the checks under a lock that blocks no write. A node of
+the version before is not ready once the first migration is applied.

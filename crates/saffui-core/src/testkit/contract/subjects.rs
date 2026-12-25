@@ -128,17 +128,20 @@ pub async fn check_subjects_contract(app: &App) {
     let (drawn, again) = (mint_id(app).expect("an id"), mint_id(app).expect("an id"));
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let first = work
-        .record_served_client_and_sid(live.id, "north", drawn, now)
+        .record_served_client_and_sid(live.id, "north", drawn, None, now)
         .await;
-    assert_eq!(first, Ok((ServedRecord::Written, Some(drawn))));
+    assert_eq!(first, Ok((ServedRecord::Written, Some(drawn), false)));
     let second = work
-        .record_served_client_and_sid(live.id, "north", again, now)
+        .record_served_client_and_sid(live.id, "north", again, None, now)
         .await;
-    assert_eq!(second, Ok((ServedRecord::AlreadyWritten, Some(drawn))));
+    assert_eq!(
+        second,
+        Ok((ServedRecord::AlreadyWritten, Some(drawn), false))
+    );
     let public = work
-        .record_served_client_and_sid(live.id, "east", again, now)
+        .record_served_client_and_sid(live.id, "east", again, None, now)
         .await;
-    assert_eq!(public, Ok((ServedRecord::Written, None)));
+    assert_eq!(public, Ok((ServedRecord::Written, None, false)));
     work.commit().await.expect("a commit");
 
     // Read back by the session, or by the client and the identifier alone.

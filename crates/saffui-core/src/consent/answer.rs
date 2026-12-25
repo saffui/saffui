@@ -28,6 +28,7 @@ use crate::oidc::discovery::name_issuer;
 use crate::oidc::errors::OAuthError;
 use crate::oidc::implicit::AnswerSubject;
 use crate::oidc::response::AuthorizationResponse;
+use crate::oidc::session_management::read_session_recipient;
 use crate::oidc::token::OFFLINE_ACCESS_SCOPE;
 use crate::ports::storage::UnitOfWork;
 use crate::ports::transport::ServerName;
@@ -300,6 +301,15 @@ pub async fn answer_consent(
             &name_issuer(&app.settings, &realm),
             pending.state.as_deref(),
             vec![("error", OAuthError::AccessDenied.name().to_owned())],
+        )
+        .with_session_recipient(
+            read_session_recipient(
+                app,
+                work.as_mut(),
+                &pending.client_id,
+                &pending.redirect_uri,
+            )
+            .await?,
         ),
     };
     work.commit().await?;
@@ -942,6 +952,7 @@ mod tests {
         let scenario = Scenario::start();
         // Written behind the back of the product, which refuses such a name.
         let partner = Client {
+            session_origins: None,
             id: Uuid::from_u128(9),
             client_id: "partner".to_owned(),
             name: "Pay\u{202e}lapyap".to_owned(),

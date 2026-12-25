@@ -77,6 +77,34 @@ pub async fn create_client(
     caller: &AdminCaller,
     wanted: NewClient<'_>,
 ) -> Result<(Client, Option<Secret>), Failure> {
+    create_client_with_session_management(app, caller, wanted, SessionManagement::Off).await
+}
+
+/// Whether the session frame of its realm answers for a client an
+/// administrator creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionManagement {
+    Off,
+    /// At the origins of its redirect URIs, under the bounds of its realm.
+    On,
+}
+
+/// As [`create_client`], the session frame of its realm answering for it
+/// when `session` says so.
+///
+/// # Errors
+///
+/// As [`create_client`], and [`ErrorCode::ClientMetadataInvalid`] naming
+/// `session_management_enabled` while the capability is off, for a client
+/// without a redirect URI, with one a browser writes another origin of, or
+/// past the bounds of a realm on its own;
+/// [`ErrorCode::SessionFrameLimitReached`] past the bounds of its realm.
+pub async fn create_client_with_session_management(
+    app: &App,
+    caller: &AdminCaller,
+    wanted: NewClient<'_>,
+    session: SessionManagement,
+) -> Result<(Client, Option<Secret>), Failure> {
     let held = &caller.client.capabilities;
     check_capabilities_held(held, wanted.capabilities)?;
     check_scope_capabilities(wanted.scopes, held)?;
@@ -97,6 +125,10 @@ pub async fn create_client(
         wanted,
     )
     .await?;
+    let checked = match session {
+        SessionManagement::Off => checked,
+        SessionManagement::On => checked.with_session_origins(app)?,
+    };
     // An administrator spends none of what unknown callers may read a day.
     let checked = read_sector_document(app, caller.scope, checked, None).await?;
     let mut work = app.storage.begin(caller.scope).await?;

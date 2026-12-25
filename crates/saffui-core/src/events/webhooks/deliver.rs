@@ -2265,6 +2265,7 @@ mod tests {
         let webhook = scene.open();
         scene.write("ada");
         let app = App {
+            features: crate::features::Features::default(),
             digester: Arc::new(Unkeyed),
             ..scene.app.clone()
         };

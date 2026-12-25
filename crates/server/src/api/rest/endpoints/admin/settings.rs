@@ -34,7 +34,7 @@ use crate::middleware::admin_guard::RequireCapability;
 )]
 pub async fn read_settings(caller: Caller, product: web::Data<Product>) -> HttpResponse {
     match read_realm_settings(&product, &caller).await {
-        Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings)),
+        Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings, product.features)),
         Err(failure) => render_failure(&failure),
     }
 }
@@ -79,7 +79,7 @@ pub async fn write_registration_settings(
         change_realm_settings(&product, &caller, settings).await
     };
     match read.await {
-        Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings)),
+        Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings, product.features)),
         Err(failure) => render_failure(&failure),
     }
 }
@@ -94,7 +94,7 @@ pub async fn write_quotas(
     wanted: web::Json<NewRealmQuotas>,
 ) -> HttpResponse {
     match change_realm_quotas(&product, &caller, wanted.max_persons, wanted.max_clients).await {
-        Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings)),
+        Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings, product.features)),
         Err(failure) => render_failure(&failure),
     }
 }
@@ -109,7 +109,7 @@ pub async fn write_mail_settings(
     wanted: web::Json<NewRealmMail>,
 ) -> HttpResponse {
     match change_mail_locale(&product, &caller, wanted.mail_locale.as_deref()).await {
-        Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings)),
+        Ok(settings) => HttpResponse::Ok().json(show_realm_settings(&settings, product.features)),
         Err(failure) => render_failure(&failure),
     }
 }

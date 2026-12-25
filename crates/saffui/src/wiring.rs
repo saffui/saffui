@@ -132,9 +132,10 @@ pub(crate) enum StartupRefusal {
 
 /// Wires the product on its database, its secrets sealed as `sealing` says
 /// and what clients publish read as `reading` says, whether the node relays
-/// or not. No connection is opened yet.
+/// or not, serving `features`. No connection is opened yet.
 pub(crate) fn wire_product(
     settings: Settings,
+    features: saffui_core::features::Features,
     database: &ConnectionPlan,
     pool: PoolSettings,
     sealing: Sealing<'_>,
@@ -177,6 +178,7 @@ pub(crate) fn wire_product(
     Ok(Wired {
         security_keys_refused,
         app: App {
+            features,
             settings,
             storage: Arc::new(storage),
             clock: Arc::new(SystemClock(Instant::now())),
@@ -450,6 +452,7 @@ mod tests {
             Settings::reached_directly(
                 PublicOrigin::parse("https://id.example.test").expect("an origin"),
             ),
+            saffui_core::features::Features::default(),
             &plan,
             PoolSettings::default(),
             Sealing::Refused,

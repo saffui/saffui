@@ -4025,6 +4025,7 @@
           "require_pkce",
           "subject_type",
           "sector_identifier_uri",
+          "session_management_enabled",
           "enabled",
           "created_at"
         ],
@@ -4144,6 +4145,10 @@
               "null"
             ],
             "description": "The document its sector was read from when it was made."
+          },
+          "session_management_enabled": {
+            "type": "boolean",
+            "description": "Whether the session frame of its realm answers it: counted against\nthe bounds of its realm while it is kept, enabled or not."
           },
           "subject_type": {
             "type": "string",
@@ -4725,6 +4730,11 @@
               "null"
             ],
             "description": "Where a pairwise client whose redirect URIs are on several hosts\npublishes the list of them: an `https` URL read once, when it is made.\nAn administrator who names it takes `egress:write`."
+          },
+          "session_management_enabled": {
+            "type": "boolean",
+            "description": "Whether the session frame of its realm answers it, at the https\norigins of its redirect URIs. Refused unless this process serves the\nexperimental `session-management`, and past 32 clients, 64 client and\norigin pairs or 3 KiB of origins in a realm, disabled clients counted.",
+            "default": false
           },
           "subject_type": {
             "type": [
@@ -5401,6 +5411,7 @@
         "type": "object",
         "description": "The settings of a realm.",
         "required": [
+          "features",
           "registration",
           "registrable_scopes",
           "max_registered_clients",
@@ -5413,6 +5424,13 @@
           "mail_locale"
         ],
         "properties": {
+          "features": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Capabilities active on the process answering this request."
+          },
           "mail_locale": {
             "type": [
               "string",

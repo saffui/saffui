@@ -9,6 +9,7 @@ use crate::app::App;
 use crate::claims::rules::list_scope_claims;
 use crate::clients::{AssertionAlgorithm, ClientAuthMethod};
 use crate::error::Failure;
+use crate::features::Feature;
 use crate::keys::rotate::list_active_algorithms;
 use crate::login::assurance::Assurance;
 use crate::ports::crypto::SignatureAlgorithm;
@@ -32,6 +33,9 @@ pub struct ProviderMetadata {
     pub introspection_endpoint: String,
     pub revocation_endpoint: String,
     pub end_session_endpoint: String,
+    /// Published only while this process serves the session frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_session_iframe: Option<String>,
     /// Published only while the realm lets clients register themselves.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
@@ -118,6 +122,9 @@ pub async fn read_provider_metadata(app: &App, realm: &str) -> Result<ProviderMe
     if settings.registration != RegistrationPolicy::Closed {
         document.registration_endpoint = Some(format!("{}/oauth2/register", document.issuer));
     }
+    if app.features.enabled(Feature::SessionManagement) {
+        document.check_session_iframe = Some(format!("{}/oauth2/check-session", document.issuer));
+    }
     Ok(document)
 }
 
@@ -150,6 +157,7 @@ pub fn describe_provider(
         introspection_endpoint: format!("{issuer}/oauth2/introspect"),
         revocation_endpoint: format!("{issuer}/oauth2/revoke"),
         end_session_endpoint: format!("{issuer}/oauth2/logout"),
+        check_session_iframe: None,
         registration_endpoint: None,
         response_types_supported: ResponseType::ALL.map(ResponseType::name).to_vec(),
         grant_types_supported: vec![

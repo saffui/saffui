@@ -3,7 +3,7 @@ use actix_web::{HttpResponse, delete, get, post, put, web};
 use api::{CreatedClient, ListParameters, NewAuthMethod, NewClient, RotatedSecret};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
-use saffui_core::clients::manage;
+use saffui_core::clients::manage::{self, SessionManagement};
 use saffui_core::clients::register::NewClient as WantedClient;
 use saffui_core::clients::subject::read_wanted_subject;
 use saffui_core::clients::{AssertionAlgorithm, ClientAuthMethod};
@@ -122,7 +122,12 @@ pub async fn create_client(
             subject,
             created_by: None,
         };
-        manage::create_client(&product, &caller, client).await
+        let session = if wanted.session_management_enabled {
+            SessionManagement::On
+        } else {
+            SessionManagement::Off
+        };
+        manage::create_client_with_session_management(&product, &caller, client, session).await
     }
     .await;
     match created {

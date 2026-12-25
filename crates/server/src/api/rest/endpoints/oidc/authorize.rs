@@ -12,11 +12,12 @@ use saffui_core::oidc::authorize::{
     Authorization, AuthorizationParameters, AuthorizationRefusal, begin_authorization,
     write_authorization_query,
 };
+use saffui_core::oidc::session_management::TicketChange;
 use saffui_core::secret::Secret;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::answer::send_answer_to_client;
+use super::session_management::send_browser_answer;
 use crate::api::rest::endpoints::login::page::{is_realm_label, render_refusal};
 use crate::extract::cookies::{
     is_served_over_tls, name_device_cookie, name_flow_cookie, name_session_cookie, read_cookie,
@@ -122,9 +123,14 @@ pub async fn begin(
         // With what it asked for or with an error, the browser goes back to
         // a trusted address, as the request asked.
         Ok(Authorization::Granted { response })
-        | Err(AuthorizationRefusal::Returned { response }) => {
-            send_answer_to_client(&product, HttpResponse::SeeOther(), &response)
-        }
+        | Err(AuthorizationRefusal::Returned { response }) => send_browser_answer(
+            &product,
+            &http,
+            &realm,
+            HttpResponse::SeeOther(),
+            &response,
+            TicketChange::Kept,
+        ),
         Ok(Authorization::SignInRequired {
             request,
             browser_secret,

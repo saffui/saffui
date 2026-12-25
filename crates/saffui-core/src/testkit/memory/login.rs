@@ -507,21 +507,25 @@ impl SessionStore for MemoryUnitOfWork {
         session: Uuid,
         client_id: &str,
         drawn: Uuid,
+        watched_at: Option<&str>,
         now: OffsetDateTime,
-    ) -> Result<(ServedRecord, Option<Uuid>), StorageError> {
+    ) -> Result<(ServedRecord, Option<Uuid>, bool), StorageError> {
         let record = self.record_served_client(session, client_id, now).await?;
-        if record == ServedRecord::SessionEnded {
-            return Ok((record, None));
-        }
         let realm = self.scope.realm().as_uuid();
-        let pairwise = self.working.clients.get(&realm).is_some_and(|clients| {
-            clients.iter().any(|client| {
-                client.client_id == client_id
-                    && matches!(client.subject_type, SubjectType::Pairwise(_))
-            })
+        let named = self
+            .working
+            .clients
+            .get(&realm)
+            .and_then(|clients| clients.iter().find(|client| client.client_id == client_id));
+        let watched = named.is_some_and(|client| {
+            client.enabled
+                && client.session_origins.is_some()
+                && watched_at.is_some_and(|uri| client.redirect_uris.iter().any(|kept| kept == uri))
         });
-        if !pairwise {
-            return Ok((record, None));
+        let pairwise =
+            named.is_some_and(|client| matches!(client.subject_type, SubjectType::Pairwise(_)));
+        if record == ServedRecord::SessionEnded || !pairwise {
+            return Ok((record, None, watched));
         }
         // As the unique rule of the schema: one identifier for each client.
         let taken = self
@@ -539,7 +543,7 @@ impl SessionStore for MemoryUnitOfWork {
                 Some(drawn)
             }
         };
-        Ok((record, given))
+        Ok((record, given, watched))
     }
 
     async fn read_client_sid(

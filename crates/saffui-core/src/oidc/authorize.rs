@@ -24,6 +24,9 @@ use super::request_object::{CarriedParameters, name_request_signer, read_signed_
 use super::response::{
     AuthorizationResponse, ResponseMode, ResponseType, choose_refusal_mode, choose_response_mode,
 };
+use super::session_management::{
+    find_session_recipient, name_session_recipient, read_session_recipient,
+};
 use super::token::OFFLINE_ACCESS_SCOPE;
 use crate::app::App;
 use crate::audit::EventKind;
@@ -39,6 +42,7 @@ use crate::clients::{
 use crate::consent::{Allowance, ConsentHold, ConsentTerms, is_consent_owed, list_covering_scopes};
 use crate::error::{ErrorCode, Failure};
 use crate::events::webhooks::target::Destination;
+use crate::features::Feature;
 use crate::ids::{draw_random_id, mint_id};
 use crate::keys::subjects::read_subject_secret;
 use crate::login::assurance::{Assurance, RequiredLevel};
@@ -387,16 +391,17 @@ fn is_unacceptable_value(value: &str) -> bool {
 /// its answer would have gone, with the `state` it sent when it may be
 /// echoed back.
 fn write_refusal(
+    app: &App,
+    client: &Client,
     redirect_uri: &str,
     parameters: &AuthorizationParameters<'_>,
-    declared: &[ResponseType],
     issuer: &str,
     error: OAuthError,
 ) -> AuthorizationRefusal {
     let refused_in = choose_refusal_mode(
         parameters.response_mode,
         parameters.response_type.and_then(ResponseType::read),
-        declared,
+        &client.response_types,
         redirect_uri,
     );
     AuthorizationRefusal::Returned {
@@ -408,7 +413,8 @@ fn write_refusal(
                 .state
                 .filter(|state| !is_unacceptable_value(state)),
             vec![("error", error.name().to_owned())],
-        ),
+        )
+        .with_session_recipient(find_session_recipient(app, client, redirect_uri)),
     }
 }
 
@@ -424,9 +430,7 @@ fn refuse_on_query(
     shown: ErrorCode,
 ) -> AuthorizationRefusal {
     match trust_redirect_uri(app, client, query) {
-        Ok(redirect_uri) => {
-            write_refusal(&redirect_uri, query, &client.response_types, issuer, error)
-        }
+        Ok(redirect_uri) => write_refusal(app, client, &redirect_uri, query, issuer, error),
         Err(_) => Failure::new(shown).into(),
     }
 }
@@ -732,7 +736,7 @@ async fn trust_request(
     let asked_type = parameters.response_type.and_then(ResponseType::read);
     let declared = &client.response_types;
     let returned =
-        |error: OAuthError| write_refusal(&redirect_uri, &parameters, declared, &issuer, error);
+        |error: OAuthError| write_refusal(app, &client, &redirect_uri, &parameters, &issuer, error);
 
     if parameters.state.is_some_and(is_unacceptable_value)
         || parameters.nonce.is_some_and(is_unacceptable_value)
@@ -877,20 +881,36 @@ pub(crate) async fn issue_answer(
         AnswerSubject::Read { client, .. } => client.subject_type != SubjectType::Public,
         AnswerSubject::Named { .. } => true,
     };
-    let (recorded, given_sid) = if gets_a_sid {
+    // Whether the session frame watches a client not read is answered by
+    // the statement that records it, at no other read.
+    let watched_at = match grant.subject {
+        AnswerSubject::Named { .. } if app.features.enabled(Feature::SessionManagement) => {
+            Some(grant.redirect_uri)
+        }
+        _ => None,
+    };
+    let (recorded, given_sid, watched) = if gets_a_sid {
         let drawn = draw_random_id(app)?;
-        work.record_served_client_and_sid(session, client_id, drawn, app.now())
+        work.record_served_client_and_sid(session, client_id, drawn, watched_at, app.now())
             .await?
     } else {
         let recorded = work
             .record_served_client(session, client_id, app.now())
             .await?;
-        (recorded, None)
+        (recorded, None, false)
     };
     match recorded {
         ServedRecord::Written | ServedRecord::AlreadyWritten => {}
         ServedRecord::SessionEnded => return Err(Failure::new(ErrorCode::SessionRequired)),
     }
+    let recipient = match grant.subject {
+        AnswerSubject::Read { client, .. } => {
+            find_session_recipient(app, client, grant.redirect_uri)
+        }
+        AnswerSubject::Named { client_id, .. } => {
+            name_session_recipient(app, client_id, grant.redirect_uri, watched)
+        }
+    };
     let issuer = name_issuer(&app.settings, grant.realm);
     let code = if grant.response_type.issues_code() {
         Some(issue_code(app, work, &grant).await?)
@@ -925,7 +945,8 @@ pub(crate) async fn issue_answer(
         &issuer,
         grant.state,
         answer,
-    );
+    )
+    .with_session_recipient(recipient);
     Ok(IssuedAnswer { response, told })
 }
 
@@ -957,7 +978,7 @@ async fn read_hinted_subject(
         .await?
         .filter(|named| named.client_id == trusted.client.client_id)
         .and_then(|named| Uuid::parse_str(&named.subject).ok())
-        .ok_or_else(|| tell_client(trusted, issuer, OAuthError::InvalidRequest))
+        .ok_or_else(|| tell_client(app, trusted, issuer, OAuthError::InvalidRequest))
 }
 
 /// Whether a request names its person, by a hint or by the `sub` of its
@@ -1139,7 +1160,12 @@ async fn leave_request_waiting(
 
 /// Sends the client back the error of a request it got right, as its
 /// answer would have gone.
-fn tell_client(trusted: &TrustedRequest, issuer: &str, error: OAuthError) -> AuthorizationRefusal {
+fn tell_client(
+    app: &App,
+    trusted: &TrustedRequest,
+    issuer: &str,
+    error: OAuthError,
+) -> AuthorizationRefusal {
     AuthorizationRefusal::Returned {
         response: AuthorizationResponse::write(
             &trusted.redirect_uri,
@@ -1147,7 +1173,12 @@ fn tell_client(trusted: &TrustedRequest, issuer: &str, error: OAuthError) -> Aut
             issuer,
             trusted.state.as_deref(),
             vec![("error", error.name().to_owned())],
-        ),
+        )
+        .with_session_recipient(find_session_recipient(
+            app,
+            &trusted.client,
+            &trusted.redirect_uri,
+        )),
     }
 }
 
@@ -1261,7 +1292,12 @@ pub async fn begin_authorization(
             Some(judge_consent(work.as_mut(), client, prompted, session.person, &trusted).await?);
     }
     if trusted.proof.silent && matches!(standing, Some(ConsentStanding::Owed)) {
-        return Err(tell_client(&trusted, &issuer, OAuthError::ConsentRequired));
+        return Err(tell_client(
+            app,
+            &trusted,
+            &issuer,
+            OAuthError::ConsentRequired,
+        ));
     }
     let known = match &session {
         Some(session) if names_a_subject(expected_subject, trusted.claims.as_ref()) => {
@@ -1273,7 +1309,12 @@ pub async fn begin_authorization(
     let session =
         session.filter(|session| is_answered_by(&trusted, expected_subject, known, session));
     if session.is_none() && trusted.proof.silent {
-        return Err(tell_client(&trusted, &issuer, OAuthError::LoginRequired));
+        return Err(tell_client(
+            app,
+            &trusted,
+            &issuer,
+            OAuthError::LoginRequired,
+        ));
     }
     if let (Some(session), Some(standing)) = (session, standing) {
         // A session alone gives no code to a client the person must allow:
@@ -1616,6 +1657,13 @@ async fn answer_signed_in(
         return Err(expired());
     };
     if let Some(refusal) = refusal {
+        let recipient = read_session_recipient(
+            app,
+            work.as_mut(),
+            &pending.client_id,
+            &pending.redirect_uri,
+        )
+        .await?;
         work.commit().await?;
         let issuer = name_issuer(&app.settings, realm);
         let response = AuthorizationResponse::write(
@@ -1624,7 +1672,8 @@ async fn answer_signed_in(
             &issuer,
             pending.state.as_deref(),
             vec![("error", refusal.error().name().to_owned())],
-        );
+        )
+        .with_session_recipient(recipient);
         if refusal == SignInRefusal::AnotherSubject {
             end_orphan_session(app, realm, scope, signed_in.session).await;
             return Ok(SignInStep::SentBack(SentBackWithoutSession {
@@ -4595,6 +4644,7 @@ mod tests {
         const NAMED_IN_CAPITALS: &str = "https://LocalHost/cb";
         let scenario = Scenario::start();
         let legacy = Client {
+            session_origins: None,
             id: Uuid::from_u128(7),
             client_id: "legacy".to_owned(),
             name: "An application kept before".to_owned(),

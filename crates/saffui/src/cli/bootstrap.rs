@@ -122,6 +122,7 @@ fn provision_from_options(options: &BootstrapOptions) -> Result<String, Bootstra
     };
     let wired = wire_product(
         Settings::reached_directly(public_origin),
+        saffui_core::features::Features::default(),
         &database,
         one_connection,
         Sealing::UnderRootKey(&root_key),

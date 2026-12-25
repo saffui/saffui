@@ -74,8 +74,8 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
 };
 
 /// As the rule of the table, which a hand in the database may lift: a larger
-/// one is none, told by its length alone and never unfolded, and the key
-/// before it is read.
+/// one is none, told by its length alone and never unfolded, and no other
+/// generation is tried in its place.
 pub(crate) const WRAPPED_KEY_MAX_BYTES: i32 = 1_024;
 
 /// A statement of the relay, with the type of each of its values from `$1`
@@ -88,10 +88,9 @@ pub(crate) struct Statement {
 const READ_DATA_KEY: Statement = Statement {
     text: "
     SELECT generation, wrapped FROM public.realm_data_keys
-    WHERE tenant_id = $1 AND realm_id = $2 AND octet_length(wrapped) <= $3
-    ORDER BY generation DESC
-    LIMIT 1",
-    types: &[Type::UUID, Type::UUID, Type::INT4],
+    WHERE tenant_id = $1 AND realm_id = $2 AND generation = $3
+      AND octet_length(wrapped) <= $4",
+    types: &[Type::UUID, Type::UUID, Type::INT4, Type::INT4],
 };
 
 pub(crate) struct RelayLink {
@@ -216,14 +215,22 @@ impl RelayLink {
         }
     }
 
-    /// The data key of a realm, at its latest generation.
+    /// The data key of a realm at `generation`, when it holds it.
     pub(crate) async fn read_data_key(
         &self,
         tenant: Uuid,
         realm: Uuid,
+        generation: u32,
     ) -> Result<Option<WrappedDataKey>, StorageError> {
+        // Unreachable from the product, which names 1000 at most: no row holds it.
+        let Ok(generation) = i32::try_from(generation) else {
+            return Ok(None);
+        };
         let read = self
-            .read_rows(&READ_DATA_KEY, &[&tenant, &realm, &WRAPPED_KEY_MAX_BYTES])
+            .read_rows(
+                &READ_DATA_KEY,
+                &[&tenant, &realm, &generation, &WRAPPED_KEY_MAX_BYTES],
+            )
             .await?;
         let decode = |row: &Row| -> Result<(i32, Vec<u8>), tokio_postgres::Error> {
             Ok((row.try_get(0)?, row.try_get(1)?))
@@ -422,9 +429,9 @@ mod tests {
     }
 
     /// A key is taken for one by its length, which is read where the row is:
-    /// one that is too long is never unfolded.
+    /// one that is too long is never unfolded, nor replaced by another.
     #[tokio::test]
-    async fn a_key_too_long_to_be_one_is_passed_over_without_being_read() {
+    async fn a_key_too_long_to_be_one_is_refused_without_being_read() {
         let database = TestDatabase::create(EMBEDDED).await;
         let mut owner = database
             .plan("saffui_owner")
@@ -456,14 +463,15 @@ mod tests {
             .connect_directly()
             .await
             .expect("a connection");
-        let values: [&(dyn ToSql + Sync); 3] = [&tenant, &realm, &WRAPPED_KEY_MAX_BYTES];
-
-        let read = relay
-            .query(READ_DATA_KEY.text, &values)
-            .await
-            .expect("a read");
-        let generations: Vec<i32> = read.iter().map(|row| row.get(0)).collect();
-        assert_eq!(generations, [1], "to the byte");
+        for (asked, found) in [(1, &[1][..]), (2, &[][..]), (3, &[][..])] {
+            let values: [&(dyn ToSql + Sync); 4] =
+                [&tenant, &realm, &asked, &WRAPPED_KEY_MAX_BYTES];
+            let read = relay.query(READ_DATA_KEY.text, &values).await;
+            let generations: Vec<i32> =
+                read.expect("a read").iter().map(|row| row.get(0)).collect();
+            assert_eq!(generations, found, "to the byte: {asked}");
+        }
+        let values: [&(dyn ToSql + Sync); 4] = [&tenant, &realm, &3_i32, &WRAPPED_KEY_MAX_BYTES];
 
         let told: Vec<String> = relay
             .query(

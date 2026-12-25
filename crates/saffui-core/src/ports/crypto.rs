@@ -101,6 +101,10 @@ pub trait Sealer: Send + Sync {
         sealed: &[u8],
     ) -> Result<Secret, CryptoFailure>;
 
+    /// The generation of the data key a value was sealed under, as its header
+    /// writes it, read without any key. None for what is not a sealed value.
+    fn read_generation(&self, sealed: &[u8]) -> Option<u32>;
+
     /// Digests what a person typed as their name, under a key derived from
     /// the root key and bound to the realm. People type passwords into the
     /// wrong field: whoever reads the table must not be able to try guesses.

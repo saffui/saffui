@@ -483,8 +483,9 @@ mod tests {
             &self,
             tenant: Uuid,
             realm: Uuid,
+            generation: u32,
         ) -> Result<Option<WrappedDataKey>, StorageError> {
-            WebhookRelay::read_data_key(self.kept.as_ref(), tenant, realm).await
+            WebhookRelay::read_data_key(self.kept.as_ref(), tenant, realm, generation).await
         }
     }
 

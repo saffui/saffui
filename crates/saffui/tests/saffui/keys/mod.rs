@@ -1,6 +1,7 @@
 //! The keys of a realm on Postgres, sealed by the provider under a root key
 //! that never reaches the database.
 
+mod generations;
 mod key_rotation;
 
 use crypto::envelope::is_sealed;

@@ -25,6 +25,10 @@ impl Sealer for RefusingSealer {
         Err(CryptoFailure)
     }
 
+    fn read_generation(&self, _: &[u8]) -> Option<u32> {
+        None
+    }
+
     fn digest_typed_name(&self, _: Uuid, _: Uuid, _: &[u8]) -> Result<Vec<u8>, CryptoFailure> {
         Err(CryptoFailure)
     }
@@ -63,6 +67,7 @@ mod tests {
                 .is_err()
         );
         assert!(sealer.open(&data_key, &place, &[1, 2, 3]).is_err());
+        assert_eq!(sealer.read_generation(b"SAF1\0\0\0\x01"), None);
         assert!(
             sealer
                 .digest_typed_name(place.tenant, place.realm, b"ada")

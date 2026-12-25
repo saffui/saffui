@@ -33,6 +33,17 @@ const READ_DATA_KEY_AND_SUBJECT_SECRET: &str = "
     LEFT JOIN subject_secrets AS secret
       ON secret.tenant_id = $1 AND secret.realm_id = $2";
 
+/// Constant SQL: the data keys of the realm at the generations asked, one
+/// descent of its primary key each. Planned for any values, `= ANY`, or this
+/// join without its limit, may read every key of the realm.
+const READ_DATA_KEYS: &str = "
+    SELECT key.generation, key.wrapped
+    FROM unnest($3::int4[]) AS asked(generation)
+    CROSS JOIN LATERAL (
+        SELECT generation, wrapped FROM realm_data_keys
+        WHERE tenant_id = $1 AND realm_id = $2 AND generation = asked.generation
+        LIMIT 1) AS key";
+
 /// Constant SQL: one statement writes the secret of the realm. Of two at
 /// once, the second waits for the first on the key, then writes nothing.
 /// Naming no target, the conflict reads no column.
@@ -153,6 +164,25 @@ impl KeyStore for PgUnitOfWork {
         Ok((data_key, row.get(2)))
     }
 
+    async fn read_data_keys(
+        &mut self,
+        generations: &[u32],
+    ) -> Result<Vec<WrappedDataKey>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        // Unreachable from the product, which names 1000 at most: no row holds it.
+        let mut generations: Vec<i32> = generations
+            .iter()
+            .filter_map(|generation| i32::try_from(*generation).ok())
+            .collect();
+        // The join answers a generation as many times as it is asked.
+        generations.sort_unstable();
+        generations.dedup();
+        let rows = self
+            .read_raw(READ_DATA_KEYS, &[&tenant, &realm, &generations])
+            .await?;
+        rows.iter().map(read_data_key_row).collect()
+    }
+
     async fn insert_sealed_subject_secret(
         &mut self,
         sealed: &[u8],
@@ -266,13 +296,14 @@ impl KeyStore for PgUnitOfWork {
 
 #[cfg(test)]
 mod tests {
+    use pgcore::APP_ROLE;
     use pgcore::migrate::EMBEDDED;
     use pgcore::testkit::TestDatabase;
     use tokio_postgres::Client;
     use tokio_postgres::types::ToSql;
     use uuid::Uuid;
 
-    use super::{READ_ACTIVE_KEYS, READ_DATA_KEY_AND_SUBJECT_SECRET, select_keys};
+    use super::{READ_ACTIVE_KEYS, READ_DATA_KEY_AND_SUBJECT_SECRET, READ_DATA_KEYS, select_keys};
 
     const TENANT: Uuid = Uuid::from_u128(1);
     const REALM: Uuid = Uuid::from_u128(2);
@@ -292,6 +323,8 @@ mod tests {
     fn the_secret_is_read_by_its_tenant_and_its_realm() {
         let joined = "ON secret.tenant_id = $1 AND secret.realm_id = $2";
         assert!(READ_DATA_KEY_AND_SUBJECT_SECRET.ends_with(joined));
+        let scoped = "WHERE tenant_id = $1 AND realm_id = $2 AND generation = asked.generation";
+        assert!(READ_DATA_KEYS.contains(scoped), "and the data keys");
     }
 
     /// A realm whose keys were turned over by the thousand, past any bound
@@ -376,5 +409,77 @@ mod tests {
             "{plan:#?}"
         );
         assert!(!plan.iter().any(|line| line.contains("Sort")), "{plan:#?}");
+    }
+
+    /// The realm holds the thousand generations of its data key, each written
+    /// beside the one key of another realm: planned for any realm, it looks
+    /// small. Two keys asked, planned for any values or for these, are read by
+    /// one descent of the primary key each.
+    #[tokio::test]
+    async fn the_data_keys_asked_are_read_by_one_descent_of_the_primary_key_each() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let owner = plant_thousands_of_keys(&database).await;
+        let planting = format!(
+            "BEGIN;
+             DO $$
+             DECLARE
+                 wrapped bytea := decode(repeat('ab', 1024), 'hex');
+                 other uuid;
+             BEGIN
+                 PERFORM set_config('saffui.tenant', '{TENANT}', true);
+                 FOR turn IN 1..1000 LOOP
+                     PERFORM set_config('saffui.realm', '{REALM}', true);
+                     INSERT INTO realm_data_keys VALUES ('{TENANT}', '{REALM}', turn, wrapped);
+                     other := gen_random_uuid();
+                     PERFORM set_config('saffui.realm', other::text, true);
+                     INSERT INTO realms VALUES ('{TENANT}', other, 'realm-' || turn, true, now());
+                     INSERT INTO realm_data_keys VALUES ('{TENANT}', other, 1, wrapped);
+                 END LOOP;
+             END $$;
+             COMMIT;
+             ANALYZE realm_data_keys;"
+        );
+        let planted = owner.batch_execute(&planting).await;
+        planted.expect("the data keys of a thousand realms");
+        let app = database.plan(APP_ROLE).connect_directly().await;
+        let app = app.expect("a connection");
+        for mode in ["force_generic_plan", "force_custom_plan"] {
+            let preparing = format!(
+                "BEGIN;
+                 SELECT set_config('saffui.tenant', '{TENANT}', true),
+                        set_config('saffui.realm', '{REALM}', true);
+                 SET LOCAL plan_cache_mode = {mode};
+                 PREPARE read_keys (uuid, uuid, int4[]) AS {READ_DATA_KEYS}"
+            );
+            let prepared = app.batch_execute(&preparing).await;
+            prepared.expect("the read, prepared");
+            let explained = "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)";
+            let executed = format!("EXECUTE read_keys ('{TENANT}', '{REALM}', ARRAY[1, 1000])");
+            let plan = app.query(&format!("{explained} {executed}"), &[]).await;
+            let plan: Vec<String> = plan.expect("a plan").iter().map(|row| row.get(0)).collect();
+            let ended = app.batch_execute("ROLLBACK; DEALLOCATE read_keys").await;
+            ended.expect("a rollback");
+
+            let shows = |words: &[&str]| {
+                plan.iter()
+                    .any(|line| words.iter().all(|w| line.contains(w)))
+            };
+            assert!(!shows(&["Seq Scan"]), "{mode}: {plan:#?}");
+            let descents = ["Index Scan using realm_data_keys_pkey", " loops=2)"];
+            assert!(shows(&descents), "{mode}: {plan:#?}");
+            let bounds = ["Index Cond", "(tenant_id", "(realm_id", "(generation"];
+            assert!(shows(&bounds), "{mode}: {plan:#?}");
+            let pages: u32 = plan
+                .iter()
+                .find_map(|line| line.trim().strip_prefix("Buffers: shared "))
+                .expect("the pages the read took")
+                .split([' ', ','])
+                .filter_map(|count| count.split_once('='))
+                .filter(|(kind, _)| ["hit", "read"].contains(kind))
+                .filter_map(|(_, pages)| pages.parse::<u32>().ok())
+                .sum();
+            // Measured: three a key (root, leaf, row), where `= ANY` reads 286 to 300.
+            assert!(pages <= 8, "{mode}: {pages} pages: {plan:#?}");
+        }
     }
 }

@@ -3,6 +3,7 @@
 //! row and no other.
 
 pub mod generate;
+pub(crate) mod generations;
 pub mod jwks;
 pub mod rotate;
 pub mod shares;

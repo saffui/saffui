@@ -5,7 +5,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{HeldReads, MemoryUnitOfWork};
+use super::{HeldReads, MemoryUnitOfWork, State};
 use crate::keys::store::KeyStore;
 use crate::keys::{KeyStatus, MAX_SIGNING_KEYS, SealedSigningKey, SigningKey};
 use crate::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
@@ -31,6 +31,12 @@ fn measure_jsonb_text(document: &Value) -> usize {
     document.to_string().len() + count_spaces(document)
 }
 
+impl State {
+    pub(crate) fn find_latest_data_key(&self, realm: Uuid) -> Option<WrappedDataKey> {
+        self.data_keys.get(&realm)?.last().cloned()
+    }
+}
+
 impl MemoryUnitOfWork {
     fn keep_data_key(&mut self, key: &WrappedDataKey) -> Result<(), StorageError> {
         self.refuse_in_snapshot()?;
@@ -38,14 +44,17 @@ impl MemoryUnitOfWork {
         // As the primary key does: a generation is written once.
         let newer = self
             .working
-            .data_keys
-            .get(&realm)
+            .find_latest_data_key(realm)
             .is_none_or(|known| known.generation < key.generation);
         // As the rules of the table: a bounded length and generation.
         if !newer || key.wrapped.len() > 1_024 || key.generation > 1_000 {
             return Err(StorageError::Failed);
         }
-        self.working.data_keys.insert(realm, key.clone());
+        self.working
+            .data_keys
+            .entry(realm)
+            .or_default()
+            .push(key.clone());
         Ok(())
     }
 
@@ -121,11 +130,8 @@ impl KeyStore for MemoryUnitOfWork {
 
     async fn read_data_key(&mut self) -> Result<Option<WrappedDataKey>, StorageError> {
         self.reads.data_keys.fetch_add(1, Ordering::Relaxed);
-        Ok(self
-            .working
-            .data_keys
-            .get(&self.scope.realm().as_uuid())
-            .cloned())
+        let realm = self.scope.realm().as_uuid();
+        Ok(self.working.find_latest_data_key(realm))
     }
 
     async fn read_data_key_and_subject_secret(
@@ -134,9 +140,19 @@ impl KeyStore for MemoryUnitOfWork {
         self.reads.data_keys.fetch_add(1, Ordering::Relaxed);
         let realm = self.scope.realm().as_uuid();
         Ok((
-            self.working.data_keys.get(&realm).cloned(),
+            self.working.find_latest_data_key(realm),
             self.working.subject_secrets.get(&realm).cloned(),
         ))
+    }
+
+    async fn read_data_keys(
+        &mut self,
+        generations: &[u32],
+    ) -> Result<Vec<WrappedDataKey>, StorageError> {
+        self.reads.data_keys.fetch_add(1, Ordering::Relaxed);
+        let held = self.working.data_keys.get(&self.scope.realm().as_uuid());
+        let asked = |key: &&WrappedDataKey| generations.contains(&key.generation);
+        Ok(held.into_iter().flatten().filter(asked).cloned().collect())
     }
 
     async fn insert_sealed_subject_secret(
@@ -207,11 +223,8 @@ impl KeyStore for MemoryUnitOfWork {
     async fn lock_signing_keys(&mut self) -> Result<Option<WrappedDataKey>, StorageError> {
         // A unit of work of the double sees no other until it commits.
         self.refuse_in_snapshot()?;
-        Ok(self
-            .working
-            .data_keys
-            .get(&self.scope.realm().as_uuid())
-            .cloned())
+        let realm = self.scope.realm().as_uuid();
+        Ok(self.working.find_latest_data_key(realm))
     }
 
     async fn retire_signing_key(&mut self, id: Uuid) -> Result<bool, StorageError> {

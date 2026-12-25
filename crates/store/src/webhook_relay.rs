@@ -726,8 +726,9 @@ impl WebhookRelay for PgWebhookRelay {
         &self,
         tenant: Uuid,
         realm: Uuid,
+        generation: u32,
     ) -> Result<Option<WrappedDataKey>, StorageError> {
-        self.link.read_data_key(tenant, realm).await
+        self.link.read_data_key(tenant, realm, generation).await
     }
 }
 
@@ -1455,7 +1456,7 @@ mod tests {
         };
         let events = relay.read_events(&claimed, claimed.head, 10).await;
         assert_eq!(events.map(|events| events.len()), Ok(1));
-        let key = relay.read_data_key(realm.tenant, realm.realm).await;
+        let key = relay.read_data_key(realm.tenant, realm.realm, 1).await;
         assert!(key.is_ok_and(|key| key.is_none()));
         let settled = relay.settle_webhook(&claimed, Settlement::Returned).await;
         settled.expect("a settlement");

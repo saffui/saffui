@@ -16,6 +16,7 @@
 //! answer in time, then of those it never heard, never of one it heard
 //! answer late.
 
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -31,10 +32,14 @@ use super::{
 use crate::app::App;
 use crate::error::Failure;
 use crate::events::locate_content;
-use crate::events::relay::{Claim, ClaimedMessage, Parts, PassBounds, Settled, Settlement};
+use crate::events::relay::{
+    Claim, ClaimedMessage, DataKeys, Parts, PassBounds, Settled, Settlement,
+};
 use crate::events::webhooks::turns::Lane;
 use crate::ids::mint_id;
+use crate::keys::generations::read_sealed_generation;
 use crate::oidc::authorize::write_query_value;
+use crate::ports::crypto::WrappedDataKey;
 use crate::ports::delivery::{CallFailure, CrowdKind, LogoutCaller, LogoutRequest};
 use crate::secret::Secret;
 use crate::tenancy::{RealmId, TenantId};
@@ -204,6 +209,7 @@ pub async fn run_notice_pass(
     // notices is claimed, of the sort of client those names are of.
     let mut unopened = Vec::new();
     let mut crowded = NoticeCrowds::default();
+    let mut keys = DataKeys::new();
     for _ in 0..MOST_NOTICES_PER_PASS {
         if let Some(end) = find_end() {
             report.end = end;
@@ -221,7 +227,9 @@ pub async fn run_notice_pass(
             NoticeClaimed::Undecodable => continue,
             NoticeClaimed::Nothing => return Ok(report),
         };
-        let (attempt, sending) = attempt_notice(app, caller, sender, asked, call, &claimed).await;
+        let key = find_notice_key(app, relay, &mut keys, &claimed).await;
+        let (attempt, sending) =
+            attempt_notice(app, caller, sender, asked, call, &claimed, key).await;
         settle_attempt(relay, left, &claimed, attempt, &mut report).await?;
         let (tenant, realm) = (claimed.message.tenant, claimed.message.realm);
         match attempt {
@@ -370,6 +378,33 @@ async fn claim_in_turn(
     claim_passing_over(unopened.to_vec()).await
 }
 
+/// The data key the header of a claimed notice names: the latest its claim
+/// read when it is that one, or else read once a pass. None for a generation
+/// its realm does not hold, or a header that names none a realm may hold.
+async fn find_notice_key<'a>(
+    app: &App,
+    relay: &dyn NoticeRelay,
+    keys: &'a mut DataKeys,
+    claimed: &'a ClaimedNotice,
+) -> Option<&'a WrappedDataKey> {
+    let message = &claimed.message;
+    let generation = read_sealed_generation(app, &message.sealed_content)?;
+    let latest = claimed.data_key.as_ref();
+    if latest.is_some_and(|latest| latest.generation == generation) {
+        return latest;
+    }
+    let read = match keys.entry((message.tenant, message.realm, generation)) {
+        Entry::Occupied(read) => read.into_mut(),
+        // A failure is not kept, and passes over this realm alone: a
+        // database that is lost says so where the notice is settled.
+        Entry::Vacant(unread) => {
+            let read = relay.read_data_key(message.tenant, message.realm, generation);
+            unread.insert(read.await.ok()?)
+        }
+    };
+    read.as_ref()
+}
+
 /// Opens a claimed notice and posts it, unless its claim, asked for at
 /// `asked` by the clock that never goes back, came back too late for a whole
 /// call, or its token would expire before the call ends. Says how quick its
@@ -382,12 +417,13 @@ async fn attempt_notice(
     asked: std::time::Duration,
     call: Duration,
     claimed: &ClaimedNotice,
+    key: Option<&WrappedDataKey>,
 ) -> (Attempt, std::time::Duration) {
     let unposted = |attempt| (attempt, std::time::Duration::ZERO);
     if app.clock.read_monotonic().saturating_sub(asked) > START_GRACE {
         return unposted(Attempt::GivenBack(GivenBack::Late));
     }
-    let notice = match open_notice(app, claimed) {
+    let notice = match open_notice(app, key, claimed) {
         Ok(notice) => notice,
         Err(reason) => return unposted(Attempt::GivenBack(reason)),
     };
@@ -417,10 +453,14 @@ async fn attempt_notice(
 
 /// Reads what a claimed notice says. One that this node does not open or does
 /// not read, another may: its keys or its version may be the wrong ones.
-fn open_notice(app: &App, claimed: &ClaimedNotice) -> Result<LogoutNotice, GivenBack> {
+fn open_notice(
+    app: &App,
+    key: Option<&WrappedDataKey>,
+    claimed: &ClaimedNotice,
+) -> Result<LogoutNotice, GivenBack> {
     let message = &claimed.message;
     let place = locate_content(message.tenant, message.realm, message.id);
-    let key = claimed.data_key.as_ref().ok_or(GivenBack::Sealed)?;
+    let key = key.ok_or(GivenBack::Sealed)?;
     let opened = app
         .sealer
         .open(key, &place, &message.sealed_content)
@@ -617,7 +657,7 @@ mod tests {
     use crate::testkit::clock::FixedClock;
     use crate::testkit::contract::notices::create_realm_beside;
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::create_realm;
+    use crate::testkit::fixtures::{create_realm, forge_generation, hold_data_key};
     use crate::testkit::memory::MemoryStorage;
 
     const ADDRESS: &str = "https://rp.saffui.github.io/backchannel?from=idp";
@@ -810,6 +850,61 @@ mod tests {
         scene.wait(60);
         assert_eq!(scene.pass(&receiver), NoticeReport::default());
         assert_eq!(receiver.count_heard(), 1, "never posted again");
+    }
+
+    /// A notice opens under the generation its header names, read once a
+    /// pass when its claim read another; one sealed under a generation its
+    /// realm no longer holds does not open, and a header that names none a
+    /// realm may hold reads no key.
+    #[test]
+    fn a_notice_opens_under_the_generation_its_header_names() {
+        let scene = Scene::start();
+        scene.enqueue("first");
+        scene.enqueue("second");
+        complete(hold_data_key(&scene.app, scene.scope, 2));
+        scene.enqueue("middle");
+        complete(hold_data_key(&scene.app, scene.scope, 3));
+        scene.enqueue("latest");
+        let reads = scene.outbox.count_data_key_reads();
+        let receiver = Scripted::answering(&scene.clock, &[(Ok(200), QUICK); 4]);
+        assert_eq!(scene.pass(&receiver).taken, 4);
+        assert_eq!(scene.outbox.count_data_key_reads(), reads + 2);
+        let inherited = Slowed {
+            kept: Arc::clone(&scene.outbox),
+            clock: Arc::clone(&scene.clock),
+            late: wait(0),
+        };
+        let (tenant, realm) = (scene.scope.tenant(), scene.scope.realm());
+        let read = inherited.read_data_key(tenant.as_uuid(), realm.as_uuid(), 1);
+        assert_eq!(complete(read), Err(StorageError::Failed), "a key it holds");
+
+        let scene = Scene::start();
+        scene.enqueue("first");
+        complete(hold_data_key(&scene.app, scene.scope, 2));
+        let realm = scene.scope.realm().as_uuid();
+        scene.outbox.remove_data_key(realm, 1);
+        let report = scene.pass(&Scripted::answering(&scene.clock, &[]));
+        assert_eq!((report.given_back, scene.count_waiting()), (1, 1));
+
+        for named in [0, 1_001, 4_000_000_000] {
+            let scene = Scene::start();
+            scene.enqueue("first");
+            let (first, _) = scene.outbox.list_outbox(Channel::BackchannelLogout)[0].clone();
+            let forged = OutboxMessage {
+                id: mint_id(&scene.app).expect("an identifier"),
+                sealed_content: forge_generation(&first.sealed_content, named),
+                ..first
+            };
+            complete(async {
+                let mut work = scene.app.storage.begin(scene.scope).await.expect("a unit");
+                work.insert_outbox_message(&forged).await.expect("a notice");
+                work.commit().await.expect("a commit");
+            });
+            let reads = scene.outbox.count_data_key_reads();
+            let report = scene.pass(&Scripted::answering(&scene.clock, &[(Ok(200), QUICK)]));
+            assert_eq!((report.taken, report.given_back), (1, 1), "{named}");
+            assert_eq!(scene.outbox.count_data_key_reads(), reads, "{named}");
+        }
     }
 
     #[test]

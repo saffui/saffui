@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
@@ -235,9 +236,13 @@ impl Relay for MemoryStorage {
         &self,
         _tenant: Uuid,
         realm: Uuid,
+        generation: u32,
     ) -> Result<Option<WrappedDataKey>, StorageError> {
         self.check_reachable()?;
-        Ok(lock(&self.state).data_keys.get(&realm).cloned())
+        self.reads.data_keys.fetch_add(1, Ordering::Relaxed);
+        let state = lock(&self.state);
+        let mut held = state.data_keys.get(&realm).into_iter().flatten();
+        Ok(held.find(|key| key.generation == generation).cloned())
     }
 }
 
@@ -307,7 +312,7 @@ impl NoticeRelay for MemoryStorage {
         let client_id = recipient.map(|recipient| recipient.client_id.clone());
         Ok(NoticeClaimed::Notice(ClaimedNotice {
             client_id: client_id.unwrap_or_default(),
-            data_key: state.data_keys.get(&message.realm).cloned(),
+            data_key: state.find_latest_data_key(message.realm),
             message,
         }))
     }
@@ -327,6 +332,15 @@ impl NoticeRelay for MemoryStorage {
         left: Duration,
     ) -> Result<Vec<ExpiredMessage>, StorageError> {
         self.remove_rows_ending_by(Channel::BackchannelLogout, most, left)
+    }
+
+    async fn read_data_key(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+        generation: u32,
+    ) -> Result<Option<WrappedDataKey>, StorageError> {
+        Relay::read_data_key(self, tenant, realm, generation).await
     }
 
     async fn list_deferring_realms(

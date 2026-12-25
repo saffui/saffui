@@ -2,7 +2,7 @@
 //! the one of the mail is not waited for. They are rows of the outbox, of
 //! their own channel, taken and settled as messages are, under the same
 //! role: a claim takes one only while it lives as long as a call needs, and
-//! reads with it the data key that opens it.
+//! reads with it the latest data key of its realm that fits its bound.
 
 use std::time::Duration;
 
@@ -474,6 +474,15 @@ impl NoticeRelay for PgNoticeRelay {
             })
             .collect::<Result<_, tokio_postgres::Error>>()
             .map_err(|error| report_failure(&error))
+    }
+
+    async fn read_data_key(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+        generation: u32,
+    ) -> Result<Option<WrappedDataKey>, StorageError> {
+        self.link.read_data_key(tenant, realm, generation).await
     }
 
     async fn list_deferring_realms(

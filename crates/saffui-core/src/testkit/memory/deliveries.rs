@@ -603,7 +603,8 @@ impl WebhookRelay for MemoryStorage {
         &self,
         tenant: Uuid,
         realm: Uuid,
+        generation: u32,
     ) -> Result<Option<WrappedDataKey>, StorageError> {
-        Relay::read_data_key(self, tenant, realm).await
+        Relay::read_data_key(self, tenant, realm, generation).await
     }
 }

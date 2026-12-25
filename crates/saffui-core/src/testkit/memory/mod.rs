@@ -67,8 +67,8 @@ pub(crate) struct State {
     pub(crate) realms: HashMap<Uuid, Realm>,
     /// The chain of each realm, by realm.
     pub(crate) audit: HashMap<Uuid, Vec<ChainedEvent>>,
-    /// The newest data key of each realm, by realm.
-    pub(crate) data_keys: HashMap<Uuid, WrappedDataKey>,
+    /// Every generation of the data key of each realm, oldest first, by realm.
+    pub(crate) data_keys: HashMap<Uuid, Vec<WrappedDataKey>>,
     /// The sealed secret of the pairwise subjects of each realm, by realm.
     pub(crate) subject_secrets: HashMap<Uuid, Vec<u8>>,
     /// The session identifier each pairwise client was given, by realm,
@@ -407,6 +407,14 @@ impl MemoryStorage {
     pub fn remove_client(&self, client_id: &str) {
         for clients in lock(&self.state).clients.values_mut() {
             clients.retain(|client| client.client_id != client_id);
+        }
+    }
+
+    /// Removes a generation of the data key of a realm, as someone with a
+    /// hand in the database would: the product removes none.
+    pub fn remove_data_key(&self, realm: Uuid, generation: u32) {
+        if let Some(held) = lock(&self.state).data_keys.get_mut(&realm) {
+            held.retain(|key| key.generation != generation);
         }
     }
 

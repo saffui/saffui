@@ -257,6 +257,7 @@ mod tests {
     use crate::tenancy::RealmScope;
     use crate::testkit::crypto::{PredictableCodes, TransparentSealer, TrustingKeys, UnservedKeys};
     use crate::testkit::drive::complete;
+    use crate::testkit::fixtures::hold_data_key;
     use crate::testkit::memory::MemoryStorage;
 
     /// A person with an authenticator, and the secret their application holds.
@@ -350,6 +351,29 @@ mod tests {
                 AuthenticationMethod::OneTimeCode
             ]
         );
+    }
+
+    /// The secret of an authenticator opens under the generation it was
+    /// sealed under, one before the latest too, in one statement, and no
+    /// longer once the realm does not hold it.
+    #[test]
+    fn an_authenticator_sealed_before_the_latest_data_key_proves_codes_while_its_key_is_held() {
+        let (scenario, secret) = start_enrolled();
+        let prove = || {
+            let person = owe_a_code(&scenario, &[]);
+            let code = scenario.read_code_now(&secret);
+            let reads = scenario.storage.count_data_key_reads();
+            let given = give_code(&scenario, person, &code, &[]).map(|_| ());
+            scenario.clock.advance(Duration::from_secs(30));
+            (given, scenario.storage.count_data_key_reads() - reads)
+        };
+
+        assert_eq!(prove(), (Ok(()), 1));
+        complete(hold_data_key(&scenario.app, scenario.scope, 2));
+        assert_eq!(prove(), (Ok(()), 1));
+        let realm = scenario.scope.realm().as_uuid();
+        scenario.storage.remove_data_key(realm, 1);
+        assert_eq!(prove(), (Err(ErrorCode::CryptoUnavailable), 1));
     }
 
     /// A factor committed after her password was read, as her sign-in locks
@@ -627,6 +651,10 @@ mod tests {
             _sealed: &[u8],
         ) -> Result<Secret, CryptoFailure> {
             Err(CryptoFailure)
+        }
+
+        fn read_generation(&self, sealed: &[u8]) -> Option<u32> {
+            TransparentSealer.read_generation(sealed)
         }
 
         fn digest_typed_name(

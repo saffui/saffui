@@ -121,7 +121,7 @@ pub async fn check_outbox_contract(app: &App, relay: &dyn Relay, passage: &dyn P
     check_that_no_message_waits_past_its_expiry(app, relay, passage).await;
     check_that_a_message_given_back_stays_as_if_untried(app, relay, passage).await;
     check_that_a_claim_passes_over_the_realms_it_is_told(app, relay, passage).await;
-    check_that_each_realm_is_relayed_with_its_latest_key(app, relay).await;
+    check_that_each_realm_is_relayed_with_the_key_of_a_generation(app, relay).await;
 }
 
 async fn check_that_a_message_waits_once_committed(
@@ -413,7 +413,10 @@ async fn check_that_a_claim_passes_over_the_realms_it_is_told(
     }
 }
 
-async fn check_that_each_realm_is_relayed_with_its_latest_key(app: &App, relay: &dyn Relay) {
+async fn check_that_each_realm_is_relayed_with_the_key_of_a_generation(
+    app: &App,
+    relay: &dyn Relay,
+) {
     let mut scopes = Vec::new();
     for name in ["contract-outbox-one", "contract-outbox-two"] {
         let scope = create_realm(app, name).await;
@@ -437,7 +440,7 @@ async fn check_that_each_realm_is_relayed_with_its_latest_key(app: &App, relay: 
     let scope = scopes[0];
     let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
     let first = relay
-        .read_data_key(tenant, realm)
+        .read_data_key(tenant, realm, 1)
         .await
         .expect("an answer")
         .expect("a realm has a data key");
@@ -449,9 +452,15 @@ async fn check_that_each_realm_is_relayed_with_its_latest_key(app: &App, relay: 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     work.insert_data_key(&latest).await.expect("a data key");
     work.commit().await.expect("a commit");
-    assert_eq!(relay.read_data_key(tenant, realm).await, Ok(Some(latest)));
+    // Each generation is read as it is asked, the one before the latest too.
     assert_eq!(
-        relay.read_data_key(tenant, Uuid::from_u128(9)).await,
+        relay.read_data_key(tenant, realm, 2).await,
+        Ok(Some(latest))
+    );
+    assert_eq!(relay.read_data_key(tenant, realm, 1).await, Ok(Some(first)));
+    assert_eq!(relay.read_data_key(tenant, realm, 3).await, Ok(None));
+    assert_eq!(
+        relay.read_data_key(tenant, Uuid::from_u128(9), 1).await,
         Ok(None),
         "no such realm"
     );

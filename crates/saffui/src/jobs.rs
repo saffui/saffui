@@ -415,6 +415,7 @@ mod tests {
             &self,
             _tenant: Uuid,
             _realm: Uuid,
+            _generation: u32,
         ) -> Result<Option<WrappedDataKey>, StorageError> {
             unreachable!("without a mailer no key is read")
         }
@@ -753,9 +754,10 @@ mod tests {
             &self,
             tenant: Uuid,
             realm: Uuid,
+            generation: u32,
         ) -> Result<Option<WrappedDataKey>, StorageError> {
             if self.opens {
-                self.outbox.read_data_key(tenant, realm).await
+                self.outbox.read_data_key(tenant, realm, generation).await
             } else {
                 Ok(None)
             }

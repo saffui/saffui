@@ -21,5 +21,6 @@ mod problems;
 mod registration;
 mod roles;
 mod second_factor;
+mod session_management;
 mod token;
 mod webhooks;

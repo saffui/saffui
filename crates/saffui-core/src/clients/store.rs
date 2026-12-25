@@ -5,6 +5,7 @@ use uuid::Uuid;
 use super::registration::InitialAccessToken;
 use super::{Client, ClientAuthMethod, ClientStanding, KeptProof};
 use crate::authz::capability::Capability;
+use crate::oidc::session_management::SessionClient;
 use crate::ports::storage::StorageError;
 
 /// A window on a list: where it starts and how many rows it holds at most.
@@ -137,6 +138,11 @@ pub trait ClientStore {
     async fn count_clients(&mut self) -> Result<u64, StorageError>;
     /// Counts at most `limit` rows of the scoped realm.
     async fn count_clients_at_most(&mut self, limit: u32) -> Result<u64, StorageError>;
+
+    /// At most `most` clients of the realm the session frame answers for,
+    /// disabled ones among them, in the order of their identifiers.
+    async fn read_session_clients(&mut self, most: u32)
+    -> Result<Vec<SessionClient>, StorageError>;
 
     /// Replaces what a client may do on the administration plane. Answers
     /// whether the realm has that client.

@@ -5,9 +5,13 @@
 # containers. What a run leaves is under target/conformance/, never tracked,
 # but for its lock, in the home directory of the account, and the cluster of
 # .pg/, which it makes and starts when it must, and leaves running.
-# Usage: conformance/run.sh [check-tree | -- OPTION...]
+# Usage: conformance/run.sh [check-tree | [--session-management] [--list | -- OPTION...]]
 #   check-tree   refuses under conformance/ any file but its scripts, lists
 #                and settings, in printable ASCII, with no key in them
+#   --session-management
+#                the plans of plans-manual.txt, run by hand, on a node that
+#                serves the experimental session frame
+#   --list       prints the plans a run would start, and starts none
 #   -- OPTION... options handed to the runner before the plans (--verbose,
 #                --rerun 2:6)
 set -eu
@@ -88,10 +92,24 @@ conformance/run.sh
 )
 
 runner_options=""
+plans="${here}/plans.txt"
+features=""
+manual=""
+if [ "${1:-}" = "--session-management" ]; then
+  shift
+  plans="${here}/plans-manual.txt"
+  features="+session-management"
+  manual="--session-management"
+fi
 case "${1:-}" in
   check-tree)
     check_tree
     echo "run.sh: conformance/ holds its scripts, lists and settings alone"
+    exit 0
+    ;;
+  --list)
+    [ "$#" = 1 ] || fail "--list takes no arguments"
+    cat "${plans}"
     exit 0
     ;;
   --)
@@ -99,7 +117,7 @@ case "${1:-}" in
     runner_options="$*"
     ;;
   "") ;;
-  *) fail "usage: conformance/run.sh [check-tree | -- OPTION...]" ;;
+  *) fail "usage: conformance/run.sh [check-tree | [--session-management] [--list | -- OPTION...]]" ;;
 esac
 
 # The children this script was handed at its start, by an exec: they are not
@@ -360,7 +378,7 @@ take_project_down="docker rm -f -v \$(docker ps -aq --filter ${project}); docker
 summary_tried=""
 write_summary() {
   written=0
-  python3 -I "${here}/summarize.py" --exports "${out}/exports" --plans "${here}/plans.txt" \
+  python3 -I "${here}/summarize.py" --exports "${out}/exports" --plans "${plans}" \
     --expected-skips "${here}/expected-skips.json" --out "${out}/summary.txt" --within 60 \
     || written=$?
   summary_tried=yes
@@ -641,7 +659,7 @@ SAFFUI_CONFORMANCE_ROOT_KEY="${root_key}" SAFFUI_ROOT_KEY=env://SAFFUI_CONFORMAN
   SAFFUI_SIGN_IN_ATTEMPTS_PER_ADDRESS=1000 SAFFUI_PENDING_SIGN_INS_PER_ADDRESS=1000 \
   SAFFUI_REGISTRATIONS_PER_ADDRESS=1000 SAFFUI_REGISTRATION_PARITY=open \
   SAFFUI_ADMIN_ADDRESS_RATE=1000 SAFFUI_ADMIN_REALM_RATE=1000 \
-  "${saffui}" serve >/dev/null 2>"${out}/saffui.log" &
+  SAFFUI_FEATURES="${features}" "${saffui}" serve >/dev/null 2>"${out}/saffui.log" &
 saffui_pid=$!
 waited=0
 until grep -q ' listening ' "${out}/saffui.log"; do
@@ -740,7 +758,7 @@ run_probe compose --progress quiet run --rm --no-deps -T --entrypoint bash runne
 say_step "the probe of the network"
 
 python3 -I "${here}/provision.py" --node "${node}" --issuer "${issuer}" --suite "${suite}" \
-  --alias saffui --admin-client operator --admin-secret-file "${out}/admin-secret" --out "${out}" 9>&-
+  --alias saffui --admin-client operator --admin-secret-file "${out}/admin-secret" --out "${out}" ${manual:+"${manual}"} 9>&-
 say_step "the node"
 
 set --
@@ -749,7 +767,7 @@ while read -r plan configuration; do
     "" | "#"*) continue ;;
   esac
   set -- "$@" "${plan}" "/configs/${configuration}"
-done <"${here}/plans.txt"
+done <"${plans}"
 # What the runner prints names modules, blocks and conditions, never a
 # message, but for the whole entry it prints of a log it cannot read, after
 # the time it prefixes to every line: that line stays in runner.log, and

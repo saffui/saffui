@@ -155,6 +155,7 @@ async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: 
         // little more, or a little less, than a month ago.
         let client_id = format!("registered-{digest}");
         let registered = saffui_core::clients::Client {
+            session_origins: None,
             id: identify(),
             client_id: client_id.clone(),
             name: "Registered".to_owned(),
@@ -1271,7 +1272,7 @@ async fn a_session_that_waits_for_its_token_keeps_the_sids_its_round_tells() {
         };
         work.insert_client(&client, &proof).await.expect("a client");
         let served =
-            work.record_served_client_and_sid(session.id, &client.client_id, identify(), now);
+            work.record_served_client_and_sid(session.id, &client.client_id, identify(), None, now);
         let sid = served.await.expect("served").1.expect("a sid");
         given.push((client.client_id, sid));
     }
@@ -1806,6 +1807,7 @@ async fn retention_removes_a_client_whose_registration_ended_and_no_other() {
         created_at: now,
     };
     let registered = |client_id: &str, enabled: bool| Client {
+        session_origins: None,
         id: identify(),
         client_id: client_id.to_owned(),
         name: client_id.to_owned(),

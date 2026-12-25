@@ -88,7 +88,12 @@ const RECORD_SERVED_CLIENT_AND_SID: &str = concat!(
                (SELECT client_sid FROM given),
                (SELECT kept.client_sid FROM session_client_sids AS kept
                 WHERE kept.tenant_id = $1 AND kept.realm_id = $2 AND kept.session_id = $3
-                  AND kept.client_id = $4))"
+                  AND kept.client_id = $4)),
+           EXISTS (
+               SELECT 1 FROM clients AS client
+               WHERE client.tenant_id = $1 AND client.realm_id = $2 AND client.client_id = $4
+                 AND client.enabled AND client.session_origins IS NOT NULL
+                 AND $8::text = ANY (client.redirect_uris))"
 );
 
 /// Constant SQL: the session identifier the session `$3` gave the client
@@ -630,18 +635,28 @@ impl SessionStore for PgUnitOfWork {
         session: Uuid,
         client_id: &str,
         drawn: Uuid,
+        watched_at: Option<&str>,
         now: OffsetDateTime,
-    ) -> Result<(ServedRecord, Option<Uuid>), StorageError> {
+    ) -> Result<(ServedRecord, Option<Uuid>, bool), StorageError> {
         let (tenant, realm) = self.scope_keys();
         let active = SessionState::Active.name();
         let rows = self
             .read_raw(
                 RECORD_SERVED_CLIENT_AND_SID,
-                &[&tenant, &realm, &session, &client_id, &now, &active, &drawn],
+                &[
+                    &tenant,
+                    &realm,
+                    &session,
+                    &client_id,
+                    &now,
+                    &active,
+                    &drawn,
+                    &watched_at,
+                ],
             )
             .await?;
         let row = rows.first().ok_or(StorageError::Failed)?;
-        Ok((read_served_record(row), row.get(2)))
+        Ok((read_served_record(row), row.get(2), row.get(3)))
     }
 
     async fn read_client_sid(

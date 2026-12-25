@@ -3,6 +3,7 @@
 use crate::app::App;
 use crate::clients::Client;
 use crate::clients::authenticate::PresentedSecret;
+use crate::clients::manage::SessionManagement;
 use crate::clients::register::{
     ClientChecker, NewClient, NewServiceClient, check_new_client, register_client,
     register_service_client,
@@ -309,6 +310,35 @@ pub async fn register_answered_application(
     wanted: Application<'_>,
     response_types: &[ResponseType],
 ) -> Option<Secret> {
+    register_kept_application(app, scope, wanted, response_types, SessionManagement::Off)
+        .await
+        .expect("an application")
+}
+
+/// As [`register_answered_application`], the session frame of its realm
+/// answering for it: the process must serve the frame.
+///
+/// # Errors
+///
+/// As [`check_new_client`] and [`register_client`], and
+/// [`crate::error::ErrorCode::ClientMetadataInvalid`] for a client the
+/// frame cannot answer.
+pub async fn register_watched_application(
+    app: &App,
+    scope: RealmScope,
+    wanted: Application<'_>,
+    response_types: &[ResponseType],
+) -> Result<Option<Secret>, Failure> {
+    register_kept_application(app, scope, wanted, response_types, SessionManagement::On).await
+}
+
+async fn register_kept_application(
+    app: &App,
+    scope: RealmScope,
+    wanted: Application<'_>,
+    response_types: &[ResponseType],
+    session: SessionManagement,
+) -> Result<Option<Secret>, Failure> {
     let scopes = ["openid", "profile", "email", "roles", "offline_access"].map(str::to_owned);
     let callbacks = [wanted.redirect_uri.to_owned()];
     let goodbyes: Vec<String> = wanted
@@ -316,10 +346,9 @@ pub async fn register_answered_application(
         .map(str::to_owned)
         .into_iter()
         .collect();
-    let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    let (_client, secret) = check_and_register_client(
+    let checked = check_new_client(
         app,
-        work.as_mut(),
+        ClientChecker::Administrator(scope.tenant()),
         NewClient {
             client_id: wanted.client_id,
             name: wanted.client_id,
@@ -346,10 +375,15 @@ pub async fn register_answered_application(
             subject: WantedSubject::Public,
         },
     )
-    .await
-    .expect("an application");
-    work.commit().await.expect("a commit");
-    secret
+    .await?;
+    let checked = match session {
+        SessionManagement::Off => checked,
+        SessionManagement::On => checked.with_session_origins(app)?,
+    };
+    let mut work = app.storage.begin(scope).await?;
+    let (_client, secret) = register_client(app, work.as_mut(), checked).await?;
+    work.commit().await?;
+    Ok(secret)
 }
 
 /// Registers an application that sends people back to `callback`, and

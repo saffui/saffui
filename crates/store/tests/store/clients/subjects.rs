@@ -27,6 +27,7 @@ pub(crate) async fn open_pairwise(app: &App) -> (RealmScope, Client, Session) {
     let scope = create_realm(app, "acme").await;
     let now = app.now();
     let client = Client {
+        session_origins: None,
         id: mint_id(app).expect("an identifier"),
         client_id: "north".to_owned(),
         name: "North".to_owned(),
@@ -184,15 +185,15 @@ async fn two_first_answers_to_a_pairwise_client_give_it_one_sid() {
 
     let mut first = app.storage.begin(scope).await.expect("a unit of work");
     let recorded = first
-        .record_served_client_and_sid(session.id, &client.client_id, given, app.now())
+        .record_served_client_and_sid(session.id, &client.client_id, given, None, app.now())
         .await;
-    assert_eq!(recorded, Ok((ServedRecord::Written, Some(given))));
+    assert_eq!(recorded, Ok((ServedRecord::Written, Some(given), false)));
     let second = {
         let app = app.clone();
         tokio::spawn(async move {
             let mut work = app.storage.begin(scope).await.expect("a unit of work");
             let recorded = work
-                .record_served_client_and_sid(session.id, "north", drawn, app.now())
+                .record_served_client_and_sid(session.id, "north", drawn, None, app.now())
                 .await
                 .expect("a record");
             let read = work
@@ -208,7 +209,7 @@ async fn two_first_answers_to_a_pairwise_client_give_it_one_sid() {
         "the second waits"
     );
     first.commit().await.expect("a commit");
-    let ((recorded, seen), read) = second.await.expect("the second");
+    let ((recorded, seen, _), read) = second.await.expect("the second");
     assert_eq!(recorded, ServedRecord::AlreadyWritten);
     assert!(seen.is_none_or(|seen| seen == given), "{seen:?}");
     assert_eq!(read, Some(given), "read again, as the first wrote it");

@@ -13,6 +13,7 @@ use crate::clients::store::{
 };
 use crate::clients::subject::SubjectType;
 use crate::clients::{AssertionAlgorithm, Client, ClientAuthMethod, ClientStanding, KeptProof};
+use crate::oidc::session_management::SessionClient;
 use crate::ports::storage::StorageError;
 
 /// What proves a client, as the double holds it: its state is copied into
@@ -326,6 +327,29 @@ impl MemoryUnitOfWork {
 
 #[async_trait]
 impl ClientStore for MemoryUnitOfWork {
+    async fn read_session_clients(
+        &mut self,
+        most: u32,
+    ) -> Result<Vec<SessionClient>, StorageError> {
+        let mut watched: Vec<&Client> = self
+            .working
+            .clients
+            .get(&self.scope.realm().as_uuid())
+            .into_iter()
+            .flatten()
+            .filter(|client| client.session_origins.is_some())
+            .collect();
+        watched.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+        Ok(watched
+            .into_iter()
+            .take(usize::try_from(most).unwrap_or(usize::MAX))
+            .map(|client| SessionClient {
+                enabled: client.enabled,
+                origins: client.session_origins.clone().unwrap_or_default(),
+            })
+            .collect())
+    }
+
     async fn insert_client(
         &mut self,
         client: &Client,

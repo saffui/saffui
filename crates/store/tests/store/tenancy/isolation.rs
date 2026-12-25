@@ -1640,6 +1640,7 @@ async fn plant_registered_client(
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let registered = Client {
+        session_origins: None,
         id: saffui_core::ids::mint_id(app).expect("an identifier"),
         client_id: client_id.to_owned(),
         name: client_id.to_owned(),

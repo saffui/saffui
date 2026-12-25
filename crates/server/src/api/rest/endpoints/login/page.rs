@@ -16,12 +16,15 @@ use saffui_core::oidc::authorize::{
     OwedSecondFactor, SentBackWithoutSession, SignInAnswer, SignInStep, SignedInForConsent,
     SignedInForRequest, TypedSignIn, describe_owed_second_factor, finish_sign_in,
 };
+use saffui_core::oidc::session_management::TicketChange;
 use saffui_core::secret::Secret;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use super::key_form::{KEY_SILENT, KeyCeremonyKind, KeyPrompt};
-use crate::api::rest::endpoints::oidc::answer::send_answer_to_client;
+use crate::api::rest::endpoints::oidc::session_management::{
+    send_browser_answer, write_marker_change,
+};
 use crate::extract::cookies::{
     is_served_over_tls, name_device_cookie, name_flow_cookie, name_session_cookie, read_cookie,
     write_cookie,
@@ -345,6 +348,7 @@ async fn show_refused_answer(
 /// flow over.
 fn send_back_to_client(
     product: &Product,
+    http: &HttpRequest,
     realm: &str,
     secure: bool,
     flow_cookie: &str,
@@ -382,7 +386,14 @@ fn send_back_to_client(
         ))
         // The flow is over: its cookie goes with it.
         .append_header((SET_COOKIE, write_cookie(flow_cookie, "", Some(0), secure)));
-    send_answer_to_client(product, response, &signed_in.response)
+    send_browser_answer(
+        product,
+        http,
+        realm,
+        response,
+        &signed_in.response,
+        TicketChange::Replaced,
+    )
 }
 
 /// Where a browser goes once its person signed in for a request that named
@@ -390,6 +401,7 @@ fn send_back_to_client(
 /// sign-in kept beside the others, and the flow over.
 fn send_back_without_session(
     product: &Product,
+    http: &HttpRequest,
     realm: &str,
     flow_cookie: &str,
     sent_back: SentBackWithoutSession,
@@ -412,7 +424,14 @@ fn send_back_without_session(
             ),
         ))
         .append_header((SET_COOKIE, write_cookie(flow_cookie, "", Some(0), secure)));
-    send_answer_to_client(product, response, &sent_back.response)
+    send_browser_answer(
+        product,
+        http,
+        realm,
+        response,
+        &sent_back.response,
+        TicketChange::Kept,
+    )
 }
 
 /// Where a browser goes once its person signed in for a client they must
@@ -420,12 +439,19 @@ fn send_back_without_session(
 /// this sign-in. The flow goes on, and keeps its cookie.
 fn send_on_to_consent(
     product: &Product,
+    http: &HttpRequest,
     realm: &str,
     secure: bool,
     signed_in: SignedInForConsent,
     known_browsers: &[DeviceMark],
 ) -> HttpResponse {
-    HttpResponse::SeeOther()
+    let mut response = HttpResponse::SeeOther();
+    match write_marker_change(product, http, realm, TicketChange::Replaced) {
+        Ok(Some(marker)) => drop(response.append_header((SET_COOKIE, marker))),
+        Ok(None) => {}
+        Err(failure) => return render_refusal(product, &failure),
+    }
+    response
         .insert_header((
             LOCATION,
             format!("/realms/{realm}/consent?request={}", signed_in.request),
@@ -494,6 +520,10 @@ pub async fn show_sign_in(
 }
 
 #[post("/realms/{realm}/login")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the form and its possible navigation stay together"
+)]
 pub async fn submit_sign_in(
     product: web::Data<Product>,
     realm: web::Path<String>,
@@ -568,20 +598,26 @@ pub async fn submit_sign_in(
     match step {
         Ok(SignInStep::Finished(signed_in)) => send_back_to_client(
             &product,
+            &http,
             &realm,
             secure,
             &flow_cookie,
             signed_in,
             &known_browsers,
         ),
-        Ok(SignInStep::SentBack(sent_back)) => {
-            send_back_without_session(&product, &realm, &flow_cookie, sent_back, &known_browsers)
-        }
+        Ok(SignInStep::SentBack(sent_back)) => send_back_without_session(
+            &product,
+            &http,
+            &realm,
+            &flow_cookie,
+            sent_back,
+            &known_browsers,
+        ),
         Ok(SignInStep::SecondFactorRequired(owed)) if is_realm_label(&realm) => {
             render_second_factor(&product, &realm, request, &owed, StatusCode::OK, "")
         }
         Ok(SignInStep::ConsentRequired(signed_in)) if is_realm_label(&realm) => {
-            send_on_to_consent(&product, &realm, secure, signed_in, &known_browsers)
+            send_on_to_consent(&product, &http, &realm, secure, signed_in, &known_browsers)
         }
         // The request still waits: the person tries again on the same step.
         // A factor set up since the password was read is asked for after

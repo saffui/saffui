@@ -353,6 +353,7 @@ impl MemoryStorage {
             )
         };
         let app = App {
+            features: crate::features::Features::default(),
             admin_brake: Arc::new(AdminBrake::new(settings.admin_bounds)),
             settings,
             storage: storage.clone(),

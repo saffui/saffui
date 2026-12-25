@@ -284,6 +284,9 @@ pub struct ClientView {
     /// The document its sector was read from when it was made.
     #[cfg_attr(feature = "openapi", schema(required))]
     pub sector_identifier_uri: Option<String>,
+    /// Whether the session frame of its realm answers it: counted against
+    /// the bounds of its realm while it is kept, enabled or not.
+    pub session_management_enabled: bool,
     pub enabled: bool,
     #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
@@ -398,6 +401,13 @@ pub struct NewClient {
     /// An administrator who names it takes `egress:write`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sector_identifier_uri: Option<String>,
+    /// Whether the session frame of its realm answers it, at the https
+    /// origins of its redirect URIs. Refused unless this process serves the
+    /// experimental `session-management`, and past 32 clients, 64 client and
+    /// origin pairs or 3 KiB of origins in a realm, disabled clients counted.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = false))]
+    pub session_management_enabled: bool,
 }
 
 /// Left out, a client binds its codes to a verifier.
@@ -763,6 +773,8 @@ pub struct HeldRoleView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RealmSettingsView {
+    /// Capabilities active on the process answering this request.
+    pub features: Vec<String>,
     /// `closed`, `initial_token` or `open`.
     pub registration: String,
     pub registrable_scopes: Vec<String>,
@@ -1197,6 +1209,7 @@ mod tests {
                 require_pkce: true,
                 subject_type: "public".to_owned(),
                 sector_identifier_uri: None,
+                session_management_enabled: false,
                 enabled: true,
                 created_at: "2026-10-31T00:00:00Z".to_owned(),
             },

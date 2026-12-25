@@ -30,8 +30,12 @@ pub(super) fn show_realm(realm: &Realm, issuer: String) -> RealmView {
     }
 }
 
-pub(super) fn show_realm_settings(settings: &RealmSettings) -> RealmSettingsView {
+pub(super) fn show_realm_settings(
+    settings: &RealmSettings,
+    features: saffui_core::features::Features,
+) -> RealmSettingsView {
     RealmSettingsView {
+        features: features.list_active().map(str::to_owned).collect(),
         max_persons: settings.max_persons,
         max_clients: settings.max_clients,
         mail_locale: settings
@@ -102,6 +106,7 @@ pub(super) fn show_client(client: &Client) -> ClientView {
         require_pkce: client.require_pkce,
         subject_type: client.subject_type.name().to_owned(),
         sector_identifier_uri: client.sector_identifier_uri.clone(),
+        session_management_enabled: client.session_origins.is_some(),
         enabled: client.enabled,
         created_at: write_instant(client.created_at),
     }

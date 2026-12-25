@@ -34,6 +34,7 @@ pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
     let database = TestDatabase::create(EMBEDDED).await;
     let pool = build_pool(&database.plan(APP_ROLE), pool).expect("a pool");
     let app = App {
+        features: saffui_core::features::Features::default(),
         settings: Settings::reached_directly(
             PublicOrigin::parse("https://id.example.test").expect("an origin"),
         ),

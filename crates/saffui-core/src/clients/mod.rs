@@ -115,6 +115,9 @@ impl AssertionAlgorithm {
     reason = "each is a column of its own: a grant refused, a consent not asked, unless written"
 )]
 pub struct Client {
+    /// The origins the frame of its realm answers it at, read from its
+    /// redirect URIs when an administrator opted it in. None: never watched.
+    pub session_origins: Option<Vec<String>>,
     pub id: Uuid,
     /// The public identifier, unique in its realm.
     pub client_id: String,
@@ -541,7 +544,7 @@ const LONGEST_FRAME_SOURCE: usize = 8 + 253 + 6;
 /// [`LONGEST_FRAME_SOURCE`] bytes, a port it writes without a leading zero:
 /// a browser never writes `:0443` for `:443`, and zeros only make an origin
 /// longer.
-fn is_frame_source_bounded(source: &str) -> bool {
+pub(crate) fn is_frame_source_bounded(source: &str) -> bool {
     let leading_zero = source
         .rsplit_once(':')
         .is_some_and(|(_, port)| port.starts_with('0'));
@@ -553,7 +556,7 @@ fn is_frame_source_bounded(source: &str) -> bool {
 /// resolves nowhere, and only fills the policy of the page that frames it.
 /// A final dot needs no allowance: no `frame-src` names a host that ends
 /// with one.
-fn is_within_dns_lengths(host: &str) -> bool {
+pub(crate) fn is_within_dns_lengths(host: &str) -> bool {
     host.len() <= 253 && host.split('.').all(|label| label.len() <= 63)
 }
 
@@ -897,6 +900,7 @@ mod tests {
     #[test]
     fn a_client_that_proves_nothing_is_held_to_its_verifier_whatever_its_column_says() {
         let let_off = Client {
+            session_origins: None,
             id: uuid::Uuid::nil(),
             client_id: "portal".to_owned(),
             name: "Portal".to_owned(),

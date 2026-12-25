@@ -401,6 +401,8 @@ pub(crate) mod clients {
     pub(crate) const SECTOR_IDENTIFIER_URI: Column = Column("sector_identifier_uri");
     /// text, nullable
     pub(crate) const INITIATE_LOGIN_URI: Column = Column("initiate_login_uri");
+    /// ARRAY, nullable
+    pub(crate) const SESSION_ORIGINS: Column = Column("session_origins");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -435,6 +437,7 @@ pub(crate) mod clients {
         SUBJECT_SECTOR,
         SECTOR_IDENTIFIER_URI,
         INITIATE_LOGIN_URI,
+        SESSION_ORIGINS,
     ];
 }
 

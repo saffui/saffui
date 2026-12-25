@@ -42,6 +42,7 @@ pub fn wire_app(database: &TestDatabase, root_key: &Secret) -> App {
     // Cut from the hasher itself, as the binary does.
     let hashing_shares = HashingShares::new(hasher.count_workers());
     App {
+        features: saffui_core::features::Features::default(),
         settings: Settings::reached_directly(
             PublicOrigin::parse("https://id.example.test").expect("an origin"),
         ),

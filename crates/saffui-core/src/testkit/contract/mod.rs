@@ -5,6 +5,7 @@ pub mod deliveries;
 pub mod email;
 pub mod notices;
 pub mod outbox;
+mod session_clients;
 pub mod subjects;
 pub mod webhooks;
 
@@ -663,6 +664,7 @@ pub async fn check_clients_contract(app: &App) {
     let digested = || proof(Some(&[7; 32]), None, None);
     let nothing = || proof(None, None, None);
     let client = Client {
+        session_origins: None,
         id: mint_id(app).expect("an identifier"),
         client_id: "billing".to_owned(),
         name: "Billing".to_owned(),
@@ -1368,6 +1370,9 @@ pub async fn check_clients_contract(app: &App) {
         Ok(false),
         "kept past the unit that wrote it"
     );
+    drop(work);
+    session_clients::check_session_clients_contract(app, [scopes[0], scopes[1]], &application)
+        .await;
 }
 
 /// What every storage must answer of the people of a realm.

@@ -11,6 +11,7 @@ pub mod directory;
 pub mod egress;
 pub mod error;
 pub mod events;
+pub mod features;
 pub mod ids;
 pub mod instant;
 pub mod keys;

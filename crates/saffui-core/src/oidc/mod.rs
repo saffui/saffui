@@ -16,5 +16,6 @@ pub mod response;
 pub mod revoke;
 #[cfg(test)]
 pub(crate) mod scenario;
+pub mod session_management;
 pub mod token;
 pub mod userinfo;

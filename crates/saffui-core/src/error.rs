@@ -116,6 +116,7 @@ pub enum ErrorCode {
     AnswerPostedToDeployment = 332,
     RequestObjectInvalid = 333,
     ClientDocumentsBusy = 334,
+    SessionFrameLimitReached = 335,
     AdminAuthenticationFailed = 400,
     CapabilityMissing = 401,
     SignInFailed = 402,
@@ -163,7 +164,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 125] = [
+    pub const ALL: [Self; 126] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -289,6 +290,7 @@ impl ErrorCode {
         Self::RealmQuotaReached,
         Self::RealmSettingsUnreadable,
         Self::WebhookReplaysWaiting,
+        Self::SessionFrameLimitReached,
     ];
 
     #[must_use]
@@ -340,6 +342,7 @@ impl ErrorCode {
             | Self::InitialTokenLimitReached
             | Self::WebhookLimitReached
             | Self::WebhookReplaysWaiting
+            | Self::SessionFrameLimitReached
             | Self::ConsentPageOutdated
             | Self::ClientHasNoSecret => ErrorKind::Conflict,
             Self::RealmNotFound
@@ -504,6 +507,7 @@ impl ErrorCode {
             Self::AnswerPostedToDeployment => "client.answer_posted_to_deployment",
             Self::RequestObjectInvalid => "client.request_object_invalid",
             Self::ClientDocumentsBusy => "client.documents_busy",
+            Self::SessionFrameLimitReached => "client.session_frame_limit_reached",
             Self::TokenInvalid => "token.invalid",
             Self::GrantInvalid => "token.grant_invalid",
             Self::TokenScopeInsufficient => "token.scope_insufficient",
@@ -757,6 +761,9 @@ impl ErrorCode {
             }
             Self::RequestObjectInvalid => {
                 "The application signed a request that cannot be read, or that was not made for this realm now."
+            }
+            Self::SessionFrameLimitReached => {
+                "The session frame of a realm answers at most 32 clients, 64 pairs of a client and an origin, and 3 KiB of origins, disabled clients counted."
             }
             Self::ClaimsTooLarge => "The mappers of this client write more than a token can carry.",
             Self::EmailMissing => "This account has no email address.",
@@ -1032,6 +1039,7 @@ mod tests {
         RealmQuotaReached => 122,
         RealmSettingsUnreadable => 123,
         WebhookReplaysWaiting => 124,
+        SessionFrameLimitReached => 125,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

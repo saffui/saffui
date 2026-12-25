@@ -23,6 +23,7 @@ use crate::tenancy::RealmId;
 /// Everything a use case can reach. The binary fills it once.
 #[derive(Clone)]
 pub struct App {
+    pub features: crate::features::Features,
     pub settings: Settings,
     pub storage: Arc<dyn Storage>,
     pub clock: Arc<dyn Clock>,

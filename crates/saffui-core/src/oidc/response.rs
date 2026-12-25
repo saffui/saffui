@@ -9,6 +9,7 @@ use std::fmt::{self, Write as _};
 
 use super::authorize::write_query_value;
 use super::errors::OAuthError;
+use super::session_management::SessionRecipient;
 use crate::clients::{is_on_origin, read_redirect_host};
 use crate::settings::PublicOrigin;
 
@@ -262,6 +263,8 @@ pub struct AuthorizationResponse {
     redirect_uri: String,
     mode: ResponseMode,
     parameters: Vec<(&'static str, String)>,
+    /// Who its `session_state` is for, when the frame watches the client.
+    session_recipient: Option<SessionRecipient>,
 }
 
 // Written by hand: an answer carries a code, or tokens.
@@ -273,7 +276,7 @@ impl fmt::Debug for AuthorizationResponse {
             .field("redirect_uri", &self.redirect_uri)
             .field("mode", &self.mode)
             .field("parameters", &names)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -298,7 +301,25 @@ impl AuthorizationResponse {
             redirect_uri: redirect_uri.to_owned(),
             mode,
             parameters,
+            session_recipient: None,
         }
+    }
+
+    #[must_use]
+    pub fn session_recipient(&self) -> Option<&SessionRecipient> {
+        self.session_recipient.as_ref()
+    }
+
+    /// Carries `session_state` after every other parameter, in the same mode.
+    #[must_use]
+    pub(crate) fn with_session_state(mut self, state: String) -> Self {
+        self.parameters.push(("session_state", state));
+        self
+    }
+
+    pub(crate) fn with_session_recipient(mut self, recipient: Option<SessionRecipient>) -> Self {
+        self.session_recipient = recipient;
+        self
     }
 
     #[must_use]

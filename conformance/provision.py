@@ -57,6 +57,7 @@ def read_arguments():
     parser.add_argument("--admin-client", required=True)
     parser.add_argument("--admin-secret-file", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--session-management", action="store_true")
     return parser.parse_args()
 
 
@@ -309,6 +310,8 @@ def main():
         token = take_admin_token(node, realm, arguments.admin_client, admin_secret)
         person = create_person(node, realm, token)
         signing_in = {"redirect_uris": [callback]}
+        if arguments.session_management:
+            signing_in["session_management_enabled"] = True
         signing_out = {**signing_in, "post_logout_redirect_uris": [base + "/post_logout_redirect"]}
         clients = {
             "client": create_client(node, realm, token, {"client_id": "suite-first", **signing_in}),
@@ -365,6 +368,18 @@ def main():
     }
     configurations = os.path.join(arguments.out, "configs")
     os.makedirs(configurations, mode=0o700, exist_ok=True)
+    if arguments.session_management:
+        write_configuration(
+            os.path.join(configurations, "session-management.json"),
+            {
+                "description": "saffui, Session Management",
+                **common,
+                **clients,
+                "browser": [authorize],
+                "override": sign_in_overrides,
+            },
+        )
+        return
     for name, family in families.items():
         write_configuration(
             os.path.join(configurations, name),

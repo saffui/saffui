@@ -8,6 +8,7 @@ use saffui_core::clients::{
     AssertionAlgorithm, Client, ClientAuthMethod, ClientStanding, KeptProof,
 };
 use saffui_core::oidc::response::ResponseType;
+use saffui_core::oidc::session_management::SessionClient;
 use saffui_core::ports::crypto::SignatureAlgorithm;
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
@@ -90,6 +91,7 @@ const CLIENT: &[Column] = &[
     clients::SUBJECT_SECTOR,
     clients::SECTOR_IDENTIFIER_URI,
     clients::INITIATE_LOGIN_URI,
+    clients::SESSION_ORIGINS,
 ];
 
 /// Constant SQL: the columns of [`CLIENT`], in its order, and the row stays
@@ -101,7 +103,7 @@ const READ_CLIENT_FOR_UPDATE: &str = "
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
         backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri,
-        initiate_login_uri
+        initiate_login_uri, session_origins
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR NO KEY UPDATE";
@@ -116,10 +118,19 @@ const READ_CLIENT_FOR_SHARE: &str = "
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
         backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri,
-        initiate_login_uri
+        initiate_login_uri, session_origins
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR SHARE";
+
+/// Constant SQL: what the session frame reads of the clients opted in, by
+/// the index that holds them alone.
+const READ_SESSION_CLIENTS: &str = "
+    SELECT enabled, session_origins
+    FROM clients
+    WHERE tenant_id = $1 AND realm_id = $2 AND session_origins IS NOT NULL
+    ORDER BY client_id
+    LIMIT $3";
 
 /// What a token of a client is worth now, and nothing else of it.
 const STANDING: &[Column] = &[
@@ -157,6 +168,7 @@ const CLIENT_WITH_PROOF: &[Column] = &[
     clients::SUBJECT_SECTOR,
     clients::SECTOR_IDENTIFIER_URI,
     clients::INITIATE_LOGIN_URI,
+    clients::SESSION_ORIGINS,
     clients::SECRET_DIGEST,
     clients::SEALED_SECRET,
     clients::JWKS,
@@ -172,6 +184,7 @@ fn read_client_row(row: &Row) -> Result<Client, StorageError> {
     // The schema holds the same lists: a name unknown here was not written
     // by this binary.
     Ok(Client {
+        session_origins: row.get(27),
         id: row.get(0),
         client_id: row.get(1),
         name: row.get(2),
@@ -248,6 +261,23 @@ fn select_client_page(ordered: &ListQuery) -> Built<'_> {
 
 #[async_trait]
 impl ClientStore for PgUnitOfWork {
+    async fn read_session_clients(
+        &mut self,
+        most: u32,
+    ) -> Result<Vec<SessionClient>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(READ_SESSION_CLIENTS, &[&tenant, &realm, &i64::from(most)])
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| SessionClient {
+                enabled: row.get(0),
+                origins: row.get(1),
+            })
+            .collect())
+    }
+
     async fn insert_client(
         &mut self,
         client: &Client,
@@ -308,6 +338,7 @@ impl ClientStore for PgUnitOfWork {
                 col(clients::JWKS_URI, &client.jwks_uri),
                 col(clients::REQUEST_URIS, &client.request_uris),
                 col(clients::INITIATE_LOGIN_URI, &client.initiate_login_uri),
+                col(clients::SESSION_ORIGINS, &client.session_origins),
                 col(clients::SUBJECT_SECTOR, &subject_sector),
                 col(
                     clients::SECTOR_IDENTIFIER_URI,
@@ -564,9 +595,12 @@ impl ClientStore for PgUnitOfWork {
 mod tests {
     use saffui_core::clients::store::{ClientOrder, ListWindow};
 
+    use pgcore::migrate::EMBEDDED;
+    use pgcore::testkit::TestDatabase;
+
     use super::{
-        CLIENT, CLIENT_WITH_PROOF, READ_CLIENT_FOR_SHARE, READ_CLIENT_FOR_UPDATE, order_clients,
-        select_client_page,
+        CLIENT, CLIENT_WITH_PROOF, READ_CLIENT_FOR_SHARE, READ_CLIENT_FOR_UPDATE,
+        READ_SESSION_CLIENTS, order_clients, select_client_page,
     };
 
     #[test]
@@ -606,5 +640,88 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Twenty thousand clients of one realm, 32 of them opted in: the frame
+    /// reads these, planned for any realm, by the index that holds them
+    /// alone and in its order, and reads nothing of their addresses.
+    #[tokio::test]
+    async fn the_clients_the_frame_watches_are_read_by_their_index_alone() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let owner = database
+            .plan("saffui_owner")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let (tenant, realm) = (
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
+        );
+        let scoped = format!(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '{tenant}', true),
+                    set_config('saffui.realm', '{realm}', true);"
+        );
+        owner
+            .batch_execute(&format!(
+                "{scoped}
+                 INSERT INTO tenants VALUES ('{tenant}', 'acme', now());
+                 INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
+                 INSERT INTO clients (tenant_id, realm_id, client_row_id, client_id, name,
+                     allows_client_credentials, scopes, enabled, created_at,
+                     allows_authorization_code, redirect_uris, post_logout_redirect_uris,
+                     requires_consent, auth_method, self_registered, session_origins)
+                 SELECT '{tenant}', '{realm}', gen_random_uuid(), 'client-' || n, 'Client',
+                        false, '{{}}', true, now(), true, ARRAY['https://app.example.org/cb'],
+                        '{{}}', false, 'none', false,
+                        CASE WHEN n % 625 = 0 THEN ARRAY['https://app.example.org'] END
+                 FROM generate_series(1, 20000) n;
+                 COMMIT;
+                 ANALYZE clients;"
+            ))
+            .await
+            .expect("the clients of a realm");
+
+        owner
+            .batch_execute(&format!(
+                "{scoped}
+                 SET LOCAL plan_cache_mode = force_generic_plan;
+                 PREPARE watched (uuid, uuid, bigint) AS {READ_SESSION_CLIENTS}"
+            ))
+            .await
+            .expect("the clients watched, planned for any realm");
+        let plan = owner
+            .query(
+                &format!(
+                    "EXPLAIN (VERBOSE, COSTS OFF) EXECUTE watched ('{tenant}', '{realm}', 33)"
+                ),
+                &[],
+            )
+            .await
+            .expect("the plan");
+        let read = owner
+            .query(&format!("EXECUTE watched ('{tenant}', '{realm}', 33)"), &[])
+            .await
+            .expect("the clients watched");
+        owner
+            .batch_execute("ROLLBACK; DEALLOCATE watched")
+            .await
+            .expect("a rollback");
+
+        assert_eq!(read.len(), 32);
+        let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("using clients_session_management")),
+            "{plan:#?}"
+        );
+        for refused in ["Seq Scan", "redirect_uris"] {
+            assert!(!plan.iter().any(|line| line.contains(refused)), "{plan:#?}");
+        }
+        let sorted = plan.iter().any(|line| {
+            let node = line.trim_start().trim_start_matches("->  ");
+            node.starts_with("Sort") && !node.starts_with("Sort Key")
+        });
+        assert!(!sorted, "{plan:#?}");
     }
 }

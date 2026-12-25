@@ -3,7 +3,7 @@
 //! served.
 
 use actix_web::http::StatusCode;
-use actix_web::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
+use actix_web::http::header::{CACHE_CONTROL, HeaderValue, LOCATION, SET_COOKIE};
 use actix_web::{HttpRequest, HttpResponse, get, post, web};
 use askama::Template;
 use saffui_core::app::App as Product;
@@ -13,8 +13,10 @@ use saffui_core::oidc::logout::{
     ConfirmationCause, FrontChannelLogout, Logout, LogoutParameters, begin_logout, confirm_logout,
     write_logout_query,
 };
+use saffui_core::oidc::session_management::TicketChange;
 use serde::Deserialize;
 
+use super::session_management::write_marker_change;
 use crate::api::rest::endpoints::login::page::{
     Frame, is_posted_from_elsewhere, is_realm_label, render_framing_page, render_page,
     render_refusal,
@@ -77,6 +79,23 @@ fn clear_session_cookie(product: &Product, realm: &str) -> Option<String> {
         .then(|| write_cookie(&name_session_cookie(realm, secure), "", Some(0), secure))
 }
 
+/// Takes back the marker of the session frame the browser holds, if any,
+/// when it sends a session cookie: a sign-out without one leaves it as it is.
+fn expire_browser_marker(
+    product: &Product,
+    page: &mut HttpResponse,
+    http: &HttpRequest,
+    realm: &str,
+) {
+    if read_ticket(product, realm, http).is_none() {
+        return;
+    }
+    let expired = write_marker_change(product, http, realm, TicketChange::Ended);
+    if let Some(Ok(cookie)) = expired.ok().flatten().map(HeaderValue::try_from) {
+        page.headers_mut().append(SET_COOKIE, cookie);
+    }
+}
+
 fn read_ticket(product: &Product, realm: &str, http: &HttpRequest) -> Option<SessionTicket> {
     let name = name_session_cookie(realm, is_served_over_tls(product));
     read_cookie(http, &name).and_then(|value| SessionTicket::parse(&value))
@@ -125,12 +144,16 @@ pub async fn begin(
             if let Some(cookie) = clear_session_cookie(&product, &realm) {
                 response.insert_header((SET_COOKIE, cookie));
             }
-            response.finish()
+            let mut response = response.finish();
+            expire_browser_marker(&product, &mut response, &http, &realm);
+            response
         }
         // A redirection would leave before the frames load: the page goes
         // on by itself once they did.
         Ok(Logout::SignedOut { location, frames }) => {
-            render_signed_out(&product, &realm, &frames, location.as_deref())
+            let mut page = render_signed_out(&product, &realm, &frames, location.as_deref());
+            expire_browser_marker(&product, &mut page, &http, &realm);
+            page
         }
         // Nothing a client sent is written on this page: the form carries no field.
         Ok(Logout::ConfirmationRequired(cause)) if is_realm_label(&realm) => {
@@ -201,7 +224,9 @@ pub async fn confirm(
         },
         None => Vec::new(),
     };
-    render_signed_out(&product, &realm, &frames, None)
+    let mut page = render_signed_out(&product, &realm, &frames, None);
+    expire_browser_marker(&product, &mut page, &http, &realm);
+    page
 }
 
 #[cfg(test)]

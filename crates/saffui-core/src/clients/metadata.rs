@@ -22,7 +22,9 @@ use crate::tenancy::settings::RealmSettings;
 
 /// Known, and not honored. Each asks for a safeguard or a path this realm
 /// does not hold, or holds for an administrator alone.
-pub const UNHONORED_MEMBERS: [&str; 24] = [
+pub const UNHONORED_MEMBERS: [&str; 25] = [
+    // The frame that watches sessions, granted by an administrator alone.
+    "session_management_enabled",
     // Sign-ins a client bounds by default.
     "default_max_age",
     "default_acr_values",
@@ -639,6 +641,21 @@ mod tests {
                     "{member}: {asking_nothing} asks for nothing"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_client_that_registers_itself_is_refused_the_session_frame_and_may_ask_for_none() {
+        let asked = read_client_metadata(&with("session_management_enabled", json!(true)));
+        assert_eq!(
+            asked.err().and_then(|failure| failure.detail).as_deref(),
+            Some("session_management_enabled")
+        );
+        for unasked in [json!(false), Value::Null] {
+            assert!(
+                read(&with("session_management_enabled", unasked.clone())).is_ok(),
+                "{unasked} asks for nothing, as a node that does not know the member reads it"
+            );
         }
     }
 

@@ -134,6 +134,7 @@ async fn prepare_realm() -> Realm {
     let (app, database) = product::wire_on_postgres().await;
     let published = Arc::new(PublishingClients::default());
     let app = App {
+        features: saffui_core::features::Features::default(),
         documents: published.clone(),
         ..app
     };

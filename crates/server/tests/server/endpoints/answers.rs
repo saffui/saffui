@@ -326,6 +326,7 @@ async fn an_administrator_declares_what_a_client_is_handed_back_and_reads_it() {
 /// would: an address kept before a rule is served as it is kept.
 async fn plant_relay(product: &saffui_core::app::App, scope: RealmScope, redirect_uris: &[&str]) {
     let relay = Client {
+        session_origins: None,
         id: mint_id(product).expect("an identifier"),
         client_id: "relay".to_owned(),
         name: "Relay".to_owned(),

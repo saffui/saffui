@@ -1,0 +1,1 @@
+oidcc-session-management-certification-test-plan[client_registration=static_client][response_type=code] session-management.json

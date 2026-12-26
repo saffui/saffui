@@ -157,7 +157,7 @@ fn sign_in_for_tokens(node: &node::Node) -> (String, Value) {
     (session.expect("a session"), read_json(&granted.body))
 }
 
-fn sign_out(node: &node::Node, session: &str, identity: &str) {
+pub(super) fn sign_out(node: &node::Node, session: &str, identity: &str) {
     let out = http::send_request(
         node.data,
         "GET",

@@ -140,6 +140,7 @@ const READ_BY_THE_RELAY: [(&str, &[&str]); 7] = [
             "webhook_id",
             "sealed_target",
             "kinds",
+            "audience",
         ],
     ),
     (

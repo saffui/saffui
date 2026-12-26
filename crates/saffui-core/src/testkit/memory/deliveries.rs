@@ -565,8 +565,12 @@ impl WebhookRelay for MemoryStorage {
         let Some((webhook, sealed)) = webhook else {
             return Ok(Claimed::Nothing);
         };
-        let (realm_name, sealed_target, kinds) =
-            (realm.name.clone(), sealed.clone(), webhook.kinds.clone());
+        let (realm_name, sealed_target, kinds, audience) = (
+            realm.name.clone(),
+            sealed.clone(),
+            webhook.kinds.clone(),
+            webhook.audience.clone(),
+        );
         if !parked {
             let requests = &mut state.webhook_requests;
             requests.retain(|kept| (kept.realm, kept.webhook) != (key.realm, key.webhook));
@@ -614,6 +618,7 @@ impl WebhookRelay for MemoryStorage {
             realm_name,
             sealed_target,
             kinds,
+            audience,
         }))
     }
 

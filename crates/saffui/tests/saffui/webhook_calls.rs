@@ -59,7 +59,8 @@ fn post(caller: &HttpsCaller, url: &str) -> Result<WebhookAnswer, CallFailure> {
             ("webhook-timestamp", "1767268800"),
             ("webhook-signature", "v1,c2lnbmF0dXJl"),
         ]
-        .map(|(name, value)| (name, value.to_owned())),
+        .map(|(name, value)| (name, value.to_owned()))
+        .into(),
         body: b"{}".to_vec(),
         tenant: TenantId::from_uuid(Uuid::from_u128(1)),
         realm: RealmId::from_uuid(Uuid::from_u128(2)),

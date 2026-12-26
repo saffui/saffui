@@ -16,6 +16,7 @@ fn describe(app: &App, host: &'static str) -> NewWebhook<'static> {
         host,
         sealed_target: b"sealed",
         kinds: &["person.created", "realm.created"],
+        audience: None,
         created_by: "operator",
     }
 }
@@ -26,6 +27,7 @@ fn show(webhook: &NewWebhook<'_>, created_at: OffsetDateTime) -> Webhook {
         id: webhook.id,
         host: webhook.host.to_owned(),
         kinds: webhook.kinds.iter().map(|&kind| kind.to_owned()).collect(),
+        audience: webhook.audience.map(str::to_owned),
         created_by: webhook.created_by.to_owned(),
         created_at,
         delivery: DeliveryState::default(),
@@ -90,6 +92,7 @@ pub async fn check_webhooks_contract(app: &App, passage: &dyn Passage) {
     check_that_a_row_is_kept_to_its_bounds(app).await;
     check_that_a_row_past_its_bounds_is_refused(app).await;
     check_that_a_host_is_written_as_one(app).await;
+    check_that_an_audience_is_printable_and_bounded(app).await;
 }
 
 async fn check_that_a_webhook_is_there_once_committed(app: &App) {
@@ -222,17 +225,20 @@ async fn check_that_a_row_is_kept_to_its_bounds(app: &App) {
     let scope = create_realm(app, "contract-webhooks-kept").await;
     let blank = || describe(app, "hooks.saffui.github.io");
     let (host, sealed, name) = ("h".repeat(270), vec![7; 4096], "c".repeat(64));
+    let audience = "!~".repeat(256);
     let (one_long, every_byte) = ([LONG_KIND], vec![&LONG_KIND[..64]; 128]);
     let kept = [
         NewWebhook {
             host: &host,
             sealed_target: &sealed,
             kinds: &every_byte,
+            audience: Some(&audience),
             created_by: &name,
             ..blank()
         },
         NewWebhook {
             kinds: &one_long,
+            audience: Some("a"),
             ..blank()
         },
         NewWebhook {
@@ -296,6 +302,21 @@ async fn check_that_a_host_is_written_as_one(app: &App) {
             ..describe(app, "")
         };
         refuse(app, scope, &webhook, host).await;
+    }
+    assert_eq!(count(app, scope).await, 0);
+}
+
+/// An audience is one text that a token names, whole: nothing of it is escaped
+/// or trimmed.
+async fn check_that_an_audience_is_printable_and_bounded(app: &App) {
+    let scope = create_realm(app, "contract-webhooks-audiences").await;
+    let long = "a".repeat(513);
+    for audience in ["", &long, " ", "a b", "a\n", "\ta", "caf\u{e9}", "a\u{7f}"] {
+        let webhook = NewWebhook {
+            audience: Some(audience),
+            ..describe(app, "hooks.saffui.github.io")
+        };
+        refuse(app, scope, &webhook, audience).await;
     }
     assert_eq!(count(app, scope).await, 0);
 }

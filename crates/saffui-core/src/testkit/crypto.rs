@@ -3,14 +3,15 @@
 //! without a cryptographic library.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::digest::WeakDigester;
+use super::memory::MemoryStorage;
 use crate::ports::crypto::{
     CryptoFailure, Digester, EnrolledKey, GeneratedSigningKey, HashingGuard, KeyCeremony,
     KeyCheckLane, KeyMakingFailure, KeyMakingGuard, KeyProof, KeyRefusal, OneTimeCodes,
@@ -18,6 +19,7 @@ use crate::ports::crypto::{
     SignedSet, Signer, SigningSet, SigningTurn, TotpEnrollmentText, WrappedDataKey,
 };
 use crate::secret::Secret;
+use crate::tenancy::TenantId;
 
 /// A sealer that writes the generation of its key and the place in clear in
 /// front of the value, and opens only where both match: a moved value, or
@@ -119,7 +121,7 @@ impl Sealer for TransparentSealer {
 /// A signer whose public key is a digest of its private key, and whose
 /// signature is a digest of that public key and the message: anyone can
 /// forge it. It only keeps the shape of a signature.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct WeakSigner {
     generated: AtomicU64,
     /// An algorithm it does not sign in, as a build that refuses one.
@@ -127,8 +129,15 @@ pub struct WeakSigner {
     /// How many turns it refuses before it signs, and checks of published
     /// keys before it checks: every place is taken, past any patience.
     busy_for: AtomicU32,
+    /// A tenant whose turns fail so: those that wait for a place, then those
+    /// that ask for one at once.
+    refused_tenant: Option<(TenantId, KeyMakingFailure, KeyMakingFailure)>,
+    /// A storage no unit of work of which may be alive while it signs a turn.
+    apart_from: Option<Arc<MemoryStorage>>,
     /// Each turn it was asked to sign in, in the order asked.
     turns: Mutex<Vec<SigningTurn>>,
+    /// How many messages it signed in those turns.
+    signed: AtomicUsize,
     /// The lane of each set of keys of a client it was asked to check.
     checks: Mutex<Vec<KeyCheckLane>>,
 }
@@ -159,6 +168,34 @@ impl WeakSigner {
             busy_for: AtomicU32::new(turns),
             ..Self::default()
         }
+    }
+
+    /// A signer that fails each turn of one tenant, as `waited` when it waits
+    /// for a place and as `at_once` otherwise, and signs for every other.
+    #[must_use]
+    pub fn refusing_tenant(
+        tenant: TenantId,
+        waited: KeyMakingFailure,
+        at_once: KeyMakingFailure,
+    ) -> Self {
+        Self {
+            refused_tenant: Some((tenant, waited, at_once)),
+            ..Self::default()
+        }
+    }
+
+    /// A signer that fails each turn asked while a unit of `storage` is alive.
+    #[must_use]
+    pub fn apart_from(storage: Arc<MemoryStorage>) -> Self {
+        Self {
+            apart_from: Some(storage),
+            ..Self::default()
+        }
+    }
+
+    /// How many messages it signed in the turns it was asked for.
+    pub fn count_signed_in_turns(&self) -> usize {
+        self.signed.load(Ordering::Relaxed)
     }
 
     /// Each turn it was asked to sign in, in the order asked.
@@ -261,9 +298,21 @@ impl Signer for WeakSigner {
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
         turns.push(turn);
         drop(turns);
+        let beside = self.apart_from.as_ref();
+        if beside.is_some_and(|storage| storage.count_live_units_of_work() > 0) {
+            return Err(KeyMakingFailure::Failed);
+        }
+        if let Some((tenant, waited, at_once)) = self.refused_tenant
+            && tenant == turn.tenant
+        {
+            let waits = turn.deadline > std::time::Instant::now();
+            return Err(if waits { waited } else { at_once });
+        }
         if self.refuse_as_busy() {
             return Err(KeyMakingFailure::Busy);
         }
+        let messages = sets.iter().map(|set| set.messages.len()).sum();
+        self.signed.fetch_add(messages, Ordering::Relaxed);
         let signed = sets.iter().map(|set| {
             set.messages
                 .iter()

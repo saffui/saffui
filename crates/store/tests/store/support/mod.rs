@@ -257,7 +257,8 @@ pub fn write_relay_grants(role: &str) -> String {
              ON webhook_deliveries TO {role};
          GRANT SELECT (tenant_id, realm_id, webhook_id, seq, kind, rank), DELETE
              ON webhook_requests TO {role};
-         GRANT SELECT (tenant_id, realm_id, webhook_id, sealed_target, kinds) ON webhooks TO {role};
+         GRANT SELECT (tenant_id, realm_id, webhook_id, sealed_target, kinds, audience)
+             ON webhooks TO {role};
          GRANT SELECT (tenant_id, realm_id, seq) ON audit_chain_heads TO {role};
          GRANT SELECT (tenant_id, realm_id, seq, kind, envelope) ON audit_events TO {role};
          GRANT SELECT (tenant_id, realm_id, name, enabled) ON realms TO {role};

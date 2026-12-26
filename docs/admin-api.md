@@ -19,8 +19,9 @@ A route asks for an access token the realm issued to one of its clients
 for the client itself, never in a person's name, with the scope `admin`
 and the realm as its only audience, in the `Authorization` header
 (`Bearer`). Each route requires one capability of that client, such as
-`client:read`, but for three that require two: to create, enable or replay
-a webhook takes `audit:read` beside `egress:write`. The description writes
+`client:read`, but for five that require two: to create, enable, replay or
+pass a webhook, or to create a signal stream, takes `audit:read` beside
+`egress:write`. The description writes
 them as the roles of the route's security requirement. An administrator who
 creates a client with a [back-channel logout address](#back-channel-logout),
 or with [addresses of keys or requests](#keys-and-requests-a-client-publishes),
@@ -230,7 +231,8 @@ The host of its URL is no secret: it is shown in clear in the list, written
 in the audit chain, and sent to every webhook of the realm that asks for
 `webhook.created`, `webhook.deleted`, `webhook.enabled`, `webhook.replayed`
 or `webhook.passed`. A token the receiver checks goes in the path or the
-query, which are sealed, never in the host.
+query, which are sealed, never in the host. `webhook.created` says the audience
+of a [signal stream](#signal-streams) as well.
 
 - `realm.created`: the realm was made, before any webhook of it.
 - `realm.settings_changed`: a part of the settings of the realm was replaced, which `part` names: `registration`, `quotas`, `mail` or `sign_in`. Those recorded before this version name no part: those that carry `max_persons` and `max_clients` replaced the quotas, those that carry `mail_locale` the language of mail, the others the registration settings.
@@ -344,7 +346,7 @@ is for the receiver to escape as any text it is sent:
 - `relation.written` and `relation.deleted`: the identifiers of the object
   and the subject, and `relation.schema_written` the schema whole;
 - `webhook.created`, `webhook.deleted`, `webhook.enabled`, `webhook.replayed`
-  and `webhook.passed`: the host.
+  and `webhook.passed`: the host, and the first the audience of a stream.
 
 ### What a receiver checks
 
@@ -505,8 +507,8 @@ replay or an enable asked before the upgrade, and found among the last
 
 ### What is never sent
 
-- What happened before the webhook was created, its own creation included,
-  even by a replay.
+- What happened before the webhook was created, its own creation included but
+  for a signal stream, even by a replay.
 - The `webhook.deleted` of the webhook that is deleted: what was not sent to
   it by then is not sent.
 - An event that was passed, once more, unless a replay goes back before it:
@@ -519,6 +521,151 @@ What a webhook is sent is not judged again when it is sent: it goes on after
 the client that created it lost its capabilities or was disabled, until it is
 deleted. Two webhooks of one realm are sent the same event apart, each in its
 own time.
+
+## Signal streams
+
+A signal stream is a webhook that is pushed security event tokens (RFC 8417, as
+the Shared Signals Framework 1.0 and CAEP 1.0 write them) in place of the events
+themselves. Its receiver learns of a session that a sign-out ended, or that the
+person or an administrator ended from elsewhere, and ends what it keeps of it.
+Each token is posted alone (RFC 8935), signed in RS256 by the realm. A realm
+without an active RS256 key is refused one (`realm.key_algorithm_unavailable`),
+until a key of that algorithm is rotated in.
+
+`POST /admin/v1/realms/{realm}/signal-streams` opens one. It takes `audit:read`
+beside `egress:write`:
+
+```json
+{
+  "url": "https://signals.example.test/events",
+  "kinds": ["session.ended"],
+  "audience": "https://signals.example.test"
+}
+```
+
+`session.ended` is the one kind it asks for of what happens in the realm. Those
+that tell of the stream itself are added: `webhook.created`, `webhook.enabled`,
+`webhook.replayed` and `webhook.passed`. `audience` is a text of 1 to 512
+printable ASCII characters, without a space. An audience is that of the stream
+alone, never that of an API: a receiver that checks the signature, `iss` and
+`aud` alone would take a signal for a token of its own. An API takes an access
+token only when its `typ` is `at+jwt` and it carries an `exp`. The issuer of the
+realm, which its access tokens name, is refused. There is no secret: the keys
+the realm publishes check each token.
+
+A stream takes one of the twenty places of the webhooks of the realm, and is
+listed, deleted, enabled, replayed and passed as one. Its order, its retries and
+what an answer does are those of a webhook: any answer from 200 to 299 takes a
+signal, and 202 is the one of RFC 8935. The body of an answer that refuses one
+is not read.
+
+The streams and the webhooks of one realm are sent to one call at a time, and
+each signal is a call: when one takes 60 ms, some 13 signals a second leave for
+the whole realm, half of them to each of two streams. Sign-outs past that rate
+wait in order, and `progress` shows how far each stream went.
+
+A stream a node cannot sign for (no place to sign came, its database does not
+answer, the key of the realm does not open) or that asks for a kind of a later
+version is given back and tried again at each round without end: it counts as no
+failure and does not move, and the journal of the node alone says why, or, while
+its tenant signs as much as it may, how many were given back (`signing`).
+
+To sign, a sender waits for a connection to the database, which the requests of
+its node take too. While they are all taken, the webhooks of every realm leave
+later, the later the more realms have a stream. Where that counts, send no
+request to the nodes that relay, and have the others not relay
+(`SAFFUI_RELAY=off`).
+
+### What a stream is pushed
+
+A `POST` whose `content-type` is `application/secevent+jwt`, and whose body is
+one token. Its header names `RS256`, the key that signed it and the type
+`secevent+jwt`. Its claims, for the end of a session:
+
+```json
+{
+  "iat": 1796117402,
+  "iss": "https://id.example.test/realms/acme",
+  "aud": "https://signals.example.test",
+  "jti": "5b1f6a52-93c1-8e0d-a1f4-0c7d2be99a13",
+  "txn": "0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a69",
+  "sub_id": {
+    "format": "complex",
+    "user": {
+      "format": "iss_sub",
+      "iss": "https://id.example.test/realms/acme",
+      "sub": "0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a70"
+    },
+    "session": { "format": "opaque", "id": "0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a71" }
+  },
+  "events": {
+    "https://schemas.openid.net/secevent/caep/event-type/session-revoked": {
+      "event_timestamp": 1796117400,
+      "initiating_entity": "admin",
+      "reason_admin": { "en": "An administrator ended the session." }
+    }
+  }
+}
+```
+
+`sub` and the identifier of the session are those a client with a public subject
+reads in `sub` and `sid`. `event_timestamp` is when the session ended, and `iat`
+when this token was signed: each attempt signs anew. `jti` stays the same from
+an attempt to the next and in a replay, and so does all the rest as long as the
+public origin of the deployment did not change. `txn` is the event of the audit
+chain it says. `initiating_entity` is `admin` or `user` when the end was
+asked by an administrator, or by the person from another session, and is left
+out otherwise. A session that ends twice in the chain is said ended twice.
+
+A stream is pushed its own life too, its subject being its identifier: a
+`verification` event of the framework first, without a `state`, which a replay
+after its `start_rank` sends again, then a `stream-updated` that says `enabled`
+each time it is enabled, replayed or passed.
+A receiver that refuses `stream-updated` gets one more each time its stream is
+enabled, replayed or passed.
+
+### What the receiver of a stream checks
+
+In this order, before it believes anything of a token:
+
+1. Its signature, under the key of `jwks_uri` that its `kid` names, in RS256 and
+   nothing else.
+2. `typ` is `secevent+jwt`.
+3. `iss` is the issuer of the realm, and `aud` its own audience.
+4. `iat` is within five minutes of its own clock.
+5. `jti` is none it already took, kept for as long at least: a signal comes at
+   least once, and may come again.
+
+A receiver answers 2xx to a signal about a person it does not know, and to an
+event it does not use: anything else holds the signals that follow.
+
+### What a stream does not say
+
+- That a session ended with time.
+- That the setting up or the removal of a factor, or a sign-in past the most
+  sessions a person keeps, ended some: a webhook that asks for those events
+  reads which.
+- That a session answers nothing since its person lost a factor that proved it:
+  it is not ended.
+- That an offline session ended, or that a grant was taken back.
+- That the stream was stopped or deleted: the list does.
+- That the realm was disabled: its streams fall silent, while its sessions
+  answer nothing.
+- What a later version says more: a stream opened before it is opened again.
+
+A signal is a proof that can be handed on: whoever holds one checks it with the
+keys of the realm, where the signature of a webhook proves something to the one
+that holds its secret alone.
+
+A stream belongs to no client, and says every session of its realm that ends. It
+does not suit:
+
+- a client with pairwise subjects, which would not know this `sub`, and would
+  learn what its own subject hides;
+- one client among others, which would learn the end of sessions that never
+  served it;
+- a product that is no client of the realm with a public subject: it never saw
+  this `sub` nor this session, and matches nothing.
 
 ### Where a webhook may lead
 
@@ -914,7 +1061,9 @@ request that asks after it, of its tenant for the first, of any tenant for
 the second, which keeps its pairs meanwhile. Past the second, the realms of
 the tenant wait for the next round when its place did not come, and the
 round ends when the place of the node did not. A set of the pairs kept is
-signed on its places whatever its size.
+signed on its places whatever its size. What a signal stream is pushed is signed
+on the same places, and waits for them as a set does: a request that finds none
+free meanwhile keeps its pairs.
 
 A node posts a token within seconds of its writing, while it is not behind:
 its senders rest three to five seconds between two passes, less, after a

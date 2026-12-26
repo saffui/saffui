@@ -254,6 +254,7 @@ pub(super) fn show_webhook(webhook: &Webhook) -> WebhookView {
         id: webhook.id.to_string(),
         host: webhook.host.clone(),
         kinds: webhook.kinds.clone(),
+        audience: webhook.audience.clone(),
         created_at: write_instant(webhook.created_at),
         created_by: webhook.created_by.clone(),
         enabled: delivery.stopped.is_none(),

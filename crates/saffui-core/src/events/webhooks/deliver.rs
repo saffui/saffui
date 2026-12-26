@@ -39,11 +39,17 @@ use super::verdict::{Verdict, judge_call, plan_waits};
 use super::{MOST_FAILURES, StopReason, WebhookTarget, locate_target};
 use crate::app::App;
 use crate::error::Failure;
+use crate::events::backchannel::deferred::DEFERRED_PATIENCE;
+use crate::events::signals::sign::{Unsigned, sign_signals};
+use crate::events::signals::translate::{
+    Said, SignalClaims, StreamSeen, Untranslated, translate_event,
+};
+use crate::events::signals::{SignalTarget, write_push};
 use crate::ids::mint_id;
 use crate::keys::generations::read_sealed_generation;
 use crate::oidc::discovery::name_issuer;
 use crate::ports::crypto::WrappedDataKey;
-use crate::ports::delivery::{CallFailure, CrowdKind, WebhookCaller};
+use crate::ports::delivery::{CallFailure, CrowdKind, WebhookCaller, WebhookRequest};
 use crate::ports::random::Random;
 use crate::ports::storage::StorageError;
 use crate::secret::Secret;
@@ -77,6 +83,8 @@ pub struct ClaimedWebhook {
     pub realm_name: RealmName,
     pub sealed_target: Vec<u8>,
     pub kinds: Vec<String>,
+    /// Whom its signals are for, when it is a signal stream.
+    pub audience: Option<String>,
 }
 
 impl ClaimedWebhook {
@@ -264,6 +272,11 @@ enum GivenBack {
     Unsigned(Unwritable),
     #[error("{0}")]
     Uncalled(CallFailure),
+    /// A newer node opened the stream: its event is not gone past.
+    #[error("it asks for a kind of event this node does not know")]
+    KindUnknown,
+    #[error("its signals are not signed: {0}")]
+    SignalsUnsigned(Unsigned),
 }
 
 /// Why nothing could be sent of an event, the node itself or the event at
@@ -305,7 +318,8 @@ pub enum Turn {
     /// No webhook waits that it may take.
     Nothing,
     /// The sender goes on: it took a webhook, missed its claim, or gave back
-    /// one whose realm or tenant asks as many names as it may.
+    /// one whose realm or tenant asks as many names as it may, or a signal
+    /// stream it was not signed for.
     Taken,
     /// It gave back what it took, for what the node lacks: the sender rests.
     GaveBack,
@@ -330,6 +344,20 @@ pub struct Tally {
     /// Webhooks given back while their realm or tenant asks as many names as
     /// it may: apart from `given_back`, and said in no warning of their own.
     pub crowded: u32,
+    /// Signal streams given back while their tenant signs as much as it may, or
+    /// for what another one of the round was found to lack: apart from
+    /// `given_back`, and said in no warning of their own.
+    pub signing: u32,
+}
+
+/// One call to a claimed webhook.
+struct Step {
+    /// The rank of the event it is sent.
+    seq: i64,
+    /// Where its cursor goes once that is taken.
+    cursor: i64,
+    /// Whether another call follows in this claim.
+    follows: bool,
 }
 
 /// Where the node found each realm clean.
@@ -532,7 +560,9 @@ impl Courier {
                 return Ok(Turn::Taken);
             }
         };
-        let (turn, again) = self.send_claimed(&claimed, lane, stopping).await?;
+        let (turn, again) = self
+            .send_claimed(&claimed, due.failing, lane, stopping)
+            .await?;
         held.again = again;
         Ok(turn)
     }
@@ -546,6 +576,7 @@ impl Courier {
     async fn send_claimed(
         &self,
         claimed: &ClaimedWebhook,
+        failing: bool,
         lane: Lane,
         stopping: &AtomicBool,
     ) -> Result<(Turn, Option<DueWebhook>), Failure> {
@@ -555,14 +586,26 @@ impl Courier {
             .relay
             .read_events(claimed, last, MOST_EVENTS_PER_PART)
             .await?;
+        // Fewer than it may be: none is left in the window after the last.
+        let whole_part =
+            usize::try_from(MOST_EVENTS_PER_PART).is_ok_and(|most| events.len() >= most);
+        let end = events
+            .last()
+            .filter(|_| whole_part)
+            .map_or(last, |event| event.seq);
         if events.is_empty() {
-            let skipped = Settlement::Skipped { cursor: last };
-            let settled = self.settle(claimed, skipped).await?;
-            self.lock_waiting()
-                .turns
-                .record_turn(claimed.key, started.elapsed());
-            let again = find_again(claimed, last, settled);
-            return Ok((Turn::Taken, again));
+            return self.skip(claimed, end, started).await;
+        }
+        if let Some(audience) = &claimed.audience {
+            let spoken = self.translate_events(claimed, audience, &events);
+            let silent = spoken.first().is_none_or(|(seq, _)| *seq != events[0].seq);
+            if silent {
+                let cursor = find_cursor_before(&spoken, 0, end);
+                return self.skip(claimed, cursor, started).await;
+            }
+            return self
+                .send_signals(claimed, &spoken, end, failing, lane, stopping)
+                .await;
         }
         let opened = match self.open_target(claimed).await {
             Ok(opened) => opened,
@@ -573,54 +616,203 @@ impl Courier {
                 .fail_unsent(claimed, Unwritable::Target.into(), None)
                 .await;
         };
-        // Fewer than it may be: none is left in the window after the last.
-        let whole_part =
-            usize::try_from(MOST_EVENTS_PER_PART).is_ok_and(|most| events.len() >= most);
         for (event, follows) in events.iter().zip((0..events.len()).rev()) {
-            let rank = Some(event.seq);
             let written = match self.write_event(claimed, event) {
                 Ok(written) => written,
-                Err(reason) => return self.fail_unsent(claimed, reason.into(), rank).await,
+                Err(reason) => {
+                    let rank = Some(event.seq);
+                    return self.fail_unsent(claimed, reason.into(), rank).await;
+                }
             };
-            let (verdict, took) = match self.attempt(claimed, &target, &written).await {
-                Ok(attempted) => attempted,
+            let digester = self.app.digester.as_ref();
+            let now = self.app.now();
+            let request = match write_request(digester, claimed.key, &target, &written, now) {
+                Ok(request) => request,
                 Err(reason) => return self.fail_unsent(claimed, reason.into(), None).await,
             };
-            let status = match verdict {
-                Verdict::Taken { status } => status,
-                Verdict::GivenBack(failure) => {
-                    let reason = GivenBack::Uncalled(failure);
-                    return self.give_back(claimed, reason).await;
-                }
-                Verdict::Gone { .. } | Verdict::Refused { .. } | Verdict::Unreachable(_) => {
-                    self.lock_waiting().turns.record_call(claimed.key, took);
-                    self.put_off(claimed, event.seq, verdict).await?;
-                    return Ok((Turn::Taken, None));
-                }
+            let step = Step {
+                seq: event.seq,
+                cursor: if follows > 0 { event.seq } else { end },
+                follows: follows > 0,
             };
-            let goes_on = {
-                let mut waiting = self.lock_waiting();
-                waiting.turns.record_call(claimed.key, took);
-                waiting.turns.goes_on(claimed.key.realm, lane, took)
-            };
-            let goes_on = goes_on && follows > 0 && !stopping.load(Ordering::Relaxed);
-            let cursor = if follows > 0 || whole_part {
-                event.seq
-            } else {
-                last
-            };
-            let taken = Settlement::Taken {
-                cursor,
-                status,
-                held_for: goes_on.then(|| self.plan_hold()),
-            };
-            self.count(|tally| tally.sent += 1);
-            let settled = self.settle(claimed, taken).await?;
-            if !goes_on || settled == Settled::ClaimLost {
-                return Ok((Turn::Taken, find_again(claimed, cursor, settled)));
+            let ended = self.send_one(claimed, &step, request, lane, stopping);
+            if let Some(ended) = ended.await? {
+                return Ok(ended);
             }
         }
         Ok((Turn::Taken, None))
+    }
+
+    /// Moves a claimed webhook past what has nothing to send it.
+    async fn skip(
+        &self,
+        claimed: &ClaimedWebhook,
+        cursor: i64,
+        started: Instant,
+    ) -> Result<(Turn, Option<DueWebhook>), Failure> {
+        let settled = self.settle(claimed, Settlement::Skipped { cursor }).await?;
+        self.lock_waiting()
+            .turns
+            .record_turn(claimed.key, started.elapsed());
+        Ok((Turn::Taken, find_again(claimed, cursor, settled)))
+    }
+
+    /// What the events a stream asked for say to it, but those that say
+    /// nothing.
+    fn translate_events(
+        &self,
+        claimed: &ClaimedWebhook,
+        audience: &str,
+        events: &[ChainEvent],
+    ) -> Vec<Spoken> {
+        let stream = StreamSeen {
+            id: claimed.key.webhook,
+            issuer: &name_issuer(&self.app.settings, &claimed.realm_name),
+            audience,
+        };
+        let digester = self.app.digester.as_ref();
+        let translate = |event: &ChainEvent| {
+            let envelope = event.envelope.as_deref().ok_or(Untranslated::Unreadable);
+            match envelope.and_then(|envelope| translate_event(digester, &stream, envelope)) {
+                Ok(Said::Nothing) => None,
+                Ok(Said::Signal(claims)) => Some((event.seq, Ok(claims))),
+                Err(reason) => Some((event.seq, Err(reason))),
+            }
+        };
+        events.iter().filter_map(translate).collect()
+    }
+
+    /// Sends a claimed stream what its events say, up to one that this node
+    /// does not read, and no more than the part of its realm leaves it: one when
+    /// it is slow, or was `failing`. What is signed is sent, but past a call
+    /// that fails or turns slow. Its cursor is always just before the event of
+    /// the call, so that a pass of that event finds none it asks for in between.
+    async fn send_signals(
+        &self,
+        claimed: &ClaimedWebhook,
+        spoken: &[Spoken],
+        end: i64,
+        failing: bool,
+        lane: Lane,
+        stopping: &AtomicBool,
+    ) -> Result<(Turn, Option<DueWebhook>), Failure> {
+        match spoken.first() {
+            Some((seq, Err(Untranslated::Unreadable))) => {
+                return self
+                    .fail_unsent(claimed, Unwritable::Event.into(), Some(*seq))
+                    .await;
+            }
+            Some((_, Err(Untranslated::UnknownKind))) => {
+                return self.give_back(claimed, GivenBack::KindUnknown).await;
+            }
+            Some((_, Ok(_))) | None => {}
+        }
+        let WebhookKey { tenant, realm, .. } = claimed.key;
+        if !self.lock_waiting().turns.may_sign_for(realm) {
+            return self.give_back_unsaid(claimed).await;
+        }
+        let opened = match self.open_target(claimed).await {
+            Ok(opened) => opened,
+            Err(reason) => return self.give_back(claimed, reason).await,
+        };
+        let Ok(target) = serde_json::from_slice::<SignalTarget<'_>>(opened.expose()) else {
+            return self
+                .fail_unsent(claimed, Unwritable::Target.into(), None)
+                .await;
+        };
+        let (left, busy) = {
+            let waiting = self.lock_waiting();
+            let turns = &waiting.turns;
+            (turns.count_left(realm), turns.is_busy_signing(tenant))
+        };
+        let left = if failing { 1 } else { left };
+        let signals: Vec<&SignalClaims> = spoken
+            .iter()
+            .take(usize::try_from(left).unwrap_or(usize::MAX))
+            .map_while(|(_, said)| said.as_ref().ok())
+            .collect();
+        // The first of a tenant in the round waits for its turn. The others
+        // find a place at once, or none, once it found the tenant busy.
+        let patience = if busy {
+            std::time::Duration::ZERO
+        } else {
+            DEFERRED_PATIENCE
+        };
+        let signed = sign_signals(
+            &self.app,
+            &claimed.realm_name,
+            claimed.key,
+            &signals,
+            patience,
+        );
+        let tokens = match signed.await {
+            Ok(tokens) => tokens,
+            // It waited for none: the node may have a place for the next.
+            Err(Unsigned::NodeBusy) if patience.is_zero() => {
+                return self.give_back_unsaid(claimed).await;
+            }
+            Err(reason) => {
+                let reason = GivenBack::SignalsUnsigned(reason);
+                return self.give_back(claimed, reason).await;
+            }
+        };
+        let follows = (0..tokens.len()).rev();
+        for ((at, token), follows) in tokens.into_iter().enumerate().zip(follows) {
+            let step = Step {
+                seq: spoken[at].0,
+                cursor: find_cursor_before(spoken, at + 1, end),
+                follows: follows > 0,
+            };
+            let request = write_push(claimed.key, &target, token);
+            let ended = self.send_one(claimed, &step, request, lane, stopping);
+            if let Some(ended) = ended.await? {
+                return Ok(ended);
+            }
+        }
+        Ok((Turn::Taken, None))
+    }
+
+    /// Makes one call to a claimed webhook and settles what came of it. Tells
+    /// how the claim ended, unless it goes on with the next call.
+    async fn send_one(
+        &self,
+        claimed: &ClaimedWebhook,
+        step: &Step,
+        request: WebhookRequest,
+        lane: Lane,
+        stopping: &AtomicBool,
+    ) -> Result<Option<(Turn, Option<DueWebhook>)>, Failure> {
+        let (verdict, took) = self.attempt(claimed, request).await;
+        let status = match verdict {
+            Verdict::Taken { status } => status,
+            Verdict::GivenBack(failure) => {
+                let reason = GivenBack::Uncalled(failure);
+                return self.give_back(claimed, reason).await.map(Some);
+            }
+            Verdict::Gone { .. } | Verdict::Refused { .. } | Verdict::Unreachable(_) => {
+                self.lock_waiting().turns.record_call(claimed.key, took);
+                self.put_off(claimed, step.seq, verdict).await?;
+                return Ok(Some((Turn::Taken, None)));
+            }
+        };
+        let goes_on = {
+            let mut waiting = self.lock_waiting();
+            waiting.turns.record_call(claimed.key, took);
+            waiting.turns.goes_on(claimed.key.realm, lane, took)
+        };
+        let goes_on = goes_on && step.follows && !stopping.load(Ordering::Relaxed);
+        let taken = Settlement::Taken {
+            cursor: step.cursor,
+            status,
+            held_for: goes_on.then(|| self.plan_hold()),
+        };
+        self.count(|tally| tally.sent += 1);
+        let settled = self.settle(claimed, taken).await?;
+        if goes_on && settled != Settled::ClaimLost {
+            return Ok(None);
+        }
+        let again = find_again(claimed, step.cursor, settled);
+        Ok(Some((Turn::Taken, again)))
     }
 
     /// Opens what is sealed of a claimed webhook: its URL and its secret.
@@ -661,17 +853,14 @@ impl Courier {
     async fn attempt(
         &self,
         claimed: &ClaimedWebhook,
-        target: &WebhookTarget<'_>,
-        event: &EventBody,
-    ) -> Result<(Verdict, std::time::Duration), Unwritable> {
-        let digester = self.app.digester.as_ref();
-        let request = write_request(digester, claimed.key, target, event, self.app.now())?;
+        request: WebhookRequest,
+    ) -> (Verdict, std::time::Duration) {
         let started = Instant::now();
         let answered = self.caller.post_webhook(request).await;
         let took = started.elapsed();
         let verdict = judge_call(answered, self.app.now());
         say_failed(claimed, verdict);
-        Ok((verdict, took))
+        (verdict, took)
     }
 
     /// Settles an attempt at the event of `seq` that failed, and says what it
@@ -751,13 +940,15 @@ impl Courier {
     }
 
     /// Gives a claimed webhook back, its attempt not counted. What the node
-    /// lacks to open it or to write what it is sent, it lacks for the realm.
+    /// lacks to open it or to write what it is sent, it lacks for the realm;
+    /// what it lacks to sign a stream is no lack of the webhooks: the sender
+    /// goes on.
     async fn give_back(
         &self,
         claimed: &ClaimedWebhook,
         reason: GivenBack,
     ) -> Result<(Turn, Option<DueWebhook>), Failure> {
-        match reason {
+        let rests = match reason {
             // Its realm or its tenant asks as many names as it may: the other
             // webhooks of that one would wait too, and nothing keeps the sender
             // from the next.
@@ -770,11 +961,27 @@ impl Courier {
                 self.settle(claimed, Settlement::Returned).await?;
                 return Ok((Turn::Taken, None));
             }
-            GivenBack::Uncalled(_) => {}
+            GivenBack::SignalsUnsigned(reason) => {
+                self.note_unsigned(claimed.key, reason);
+                if reason == Unsigned::TenantBusy {
+                    return self.give_back_unsaid(claimed).await;
+                }
+                if reason == Unsigned::OtherRealm {
+                    tracing::error!(
+                        realm = %claimed.key.realm,
+                        name = claimed.realm_name.as_str(),
+                        "a realm is not the one its name leads to: its streams are sent nothing"
+                    );
+                }
+                false
+            }
+            GivenBack::KindUnknown => false,
+            GivenBack::Uncalled(_) => true,
             GivenBack::Sealed | GivenBack::KeyUnread(_) | GivenBack::Unsigned(_) => {
                 self.lock_waiting().turns.pass_over(claimed.key);
+                true
             }
-        }
+        };
         self.count(|tally| tally.given_back += 1);
         tracing::warn!(
             realm = %claimed.key.realm,
@@ -783,7 +990,33 @@ impl Courier {
             "a webhook is given back, to this node later or to another"
         );
         self.settle(claimed, Settlement::Returned).await?;
-        Ok((Turn::GaveBack, None))
+        let turn = if rests { Turn::GaveBack } else { Turn::Taken };
+        Ok((turn, None))
+    }
+
+    /// Keeps for the round whom the node was found not to sign for.
+    fn note_unsigned(&self, key: WebhookKey, reason: Unsigned) {
+        let turns = &mut self.lock_waiting().turns;
+        match reason {
+            Unsigned::TenantBusy => turns.note_busy_signing(key.tenant),
+            Unsigned::NodeBusy | Unsigned::StorageUnavailable => turns.note_signs_nothing(),
+            Unsigned::RealmGone
+            | Unsigned::OtherRealm
+            | Unsigned::KeyMissing
+            | Unsigned::KeyRefused
+            | Unsigned::RealmUnread(_) => turns.note_unsigned_realm(key.realm),
+        }
+    }
+
+    /// Gives a stream back that is not signed for, and says nothing of it: its
+    /// tenant is only busy, or the first stream of the round said why.
+    async fn give_back_unsaid(
+        &self,
+        claimed: &ClaimedWebhook,
+    ) -> Result<(Turn, Option<DueWebhook>), Failure> {
+        self.count(|tally| tally.signing += 1);
+        self.settle(claimed, Settlement::Returned).await?;
+        Ok((Turn::Taken, None))
     }
 
     async fn settle(
@@ -802,6 +1035,16 @@ impl Courier {
         }
         Ok(settled)
     }
+}
+
+/// What an event says to a stream that asked for it, or why this node cannot
+/// tell, at its rank.
+type Spoken = (i64, Result<SignalClaims, Untranslated>);
+
+/// Just before the event at that place of those that speak, or `end` past the
+/// last of them.
+fn find_cursor_before(spoken: &[Spoken], at: usize, end: i64) -> i64 {
+    spoken.get(at).map_or(end, |(seq, _)| seq - 1)
 }
 
 /// What waits again of a webhook whose cursor is there: one whose chain went
@@ -862,6 +1105,7 @@ mod tests {
     use crate::audit::EventKind;
     use crate::audit::append::record_event;
     use crate::error::ErrorCode;
+    use crate::events::signals::sign::Unsigned;
     use crate::events::webhooks::turns::{DueWebhook, Lane, WebhookKey};
     use crate::events::webhooks::{
         DeliveryState, NewWebhook, StopReason, WebhookTarget, locate_target,
@@ -921,6 +1165,16 @@ mod tests {
         /// Opens a webhook that asks for the people who are made, its target
         /// sealed as `seal` does it.
         fn open_sealed(&self, scope: RealmScope, seal: impl FnOnce(Uuid) -> Vec<u8>) -> Uuid {
+            self.open_as(None, scope, seal)
+        }
+
+        /// Opens a webhook, or a signal stream when it has an audience.
+        fn open_as(
+            &self,
+            audience: Option<&str>,
+            scope: RealmScope,
+            seal: impl FnOnce(Uuid) -> Vec<u8>,
+        ) -> Uuid {
             let id = mint_id(&self.app).expect("an identifier");
             let sealed_target = seal(id);
             complete(async {
@@ -929,7 +1183,8 @@ mod tests {
                     id,
                     host: "hooks.saffui.github.io",
                     sealed_target: &sealed_target,
-                    kinds: &["person.created", "role.created"],
+                    kinds: &["person.created", "role.created", "session.ended"],
+                    audience,
                     created_by: "operator",
                 };
                 let written = work.insert_webhook(&webhook).await.expect("a webhook");
@@ -1071,6 +1326,7 @@ mod tests {
         lost: 0,
         missed: 0,
         crowded: 0,
+        signing: 0,
     };
 
     #[test]
@@ -1109,6 +1365,42 @@ mod tests {
             ..DeliveryState::default()
         };
         assert_eq!(scene.read_state(webhook), state);
+    }
+
+    /// Its URL, its headers in order and its body, as they are handed over.
+    fn write_out(request: &WebhookRequest) -> String {
+        let headers = request.headers.iter();
+        let headers: String = headers
+            .flat_map(|(name, value)| ["\n", name, ": ", value])
+            .collect();
+        let url = String::from_utf8_lossy(request.url.expose());
+        let body = String::from_utf8_lossy(&request.body);
+        format!("{url}{headers}\n\n{body}")
+    }
+
+    /// Every byte a webhook that is no signal stream is sent.
+    #[test]
+    fn the_request_of_a_webhook_is_these_bytes_and_no_other() {
+        let scene = Scene::start();
+        scene.open();
+        scene.write("ada");
+
+        scene.go_round();
+
+        let posted: Vec<String> = scene.caller.take_posted().iter().map(write_out).collect();
+        let expected = concat!(
+            "https://hooks.saffui.github.io/in?key=T0KEN\n",
+            "content-type: application/cloudevents+json; charset=utf-8\n",
+            "user-agent: saffui\n",
+            "webhook-id: 019b796d-d67b-7d29-825c-75521255c3cf\n",
+            "webhook-timestamp: 1767268800\n",
+            "webhook-signature: v1,cpqhqqGSucfpkENnJWDIY58u7Ui0qvdahe3n3fYuSkk=\n\n",
+            r#"{"specversion":"1.0","id":"019b796d-d67b-7d29-825c-75521255c3cf","#,
+            r#""source":"https://id.example.test/realms/acme","type":"person.created","#,
+            r#""time":"2026-01-01T12:00:00.123456Z","datacontenttype":"application/json","#,
+            r#""chainseq":"4","data":{"username":"ada"}}"#,
+        );
+        assert_eq!(posted, [expected]);
     }
 
     /// Two realms at one rank, and each with its own.
@@ -1455,17 +1747,22 @@ mod tests {
     /// receiver that does not answer does, and its realm goes on.
     #[test]
     fn a_target_that_does_not_read_counts_as_an_attempt_that_failed() {
-        let targets: [(&str, &[u8]); 3] = [
+        let targets: [(&str, &[u8]); 4] = [
             ("not json", b"not json"),
             ("one member more", br#"{"url":"u","secret":"s","x":1}"#),
             ("no key", br#"{"url":"https://a.b/","secret":"whsec_"}"#),
+            ("a stream", br#"{"url":"https://a.b/","secret":"s"}"#),
         ];
+        let id = Uuid::nil();
+        let ended = json!({ "username": "ada", "person_id": id, "session_id": id });
         for (what, written) in targets {
             let scene = Scene::start();
-            let webhook = scene.open_sealed(scene.scope, |id| scene.seal(scene.scope, id, written));
+            let audience = (what == "a stream").then_some("https://a.b");
+            let seal = |id| scene.seal(scene.scope, id, written);
+            let webhook = scene.open_as(audience, scene.scope, seal);
             let second = scene.open();
             let cursor = scene.read_cursor(webhook);
-            scene.write("ada");
+            scene.write_in(scene.scope, EventKind::SessionEnded, ended.clone());
 
             let turns = scene.go_round();
 
@@ -1748,6 +2045,29 @@ mod tests {
         assert_eq!(list_examined(&relay), [realm; 3], "and found clean");
         assert_eq!(scene.read_cursor(webhook), scene.read_head());
         assert_eq!(relay.claims.lock().expect("the claims").len(), 1);
+    }
+
+    #[test]
+    fn what_a_realm_lacks_to_be_signed_for_is_a_lack_of_no_other() {
+        let [realm, other] = [1, 2].map(Uuid::from_u128);
+        let key = WebhookKey {
+            tenant: realm,
+            realm,
+            webhook: realm,
+        };
+        for reason in [
+            Unsigned::RealmGone,
+            Unsigned::OtherRealm,
+            Unsigned::KeyMissing,
+            Unsigned::KeyRefused,
+            Unsigned::RealmUnread(ErrorCode::Internal),
+        ] {
+            let scene = Scene::start();
+            scene.courier.note_unsigned(key, reason);
+            let turns = &scene.courier.lock_waiting().turns;
+            assert!(!turns.may_sign_for(realm), "{reason}");
+            assert!(turns.may_sign_for(other), "{reason}");
+        }
     }
 
     /// Those behind that are held by nobody share what a look reads: three

@@ -1437,6 +1437,8 @@ pub(crate) mod webhooks {
     pub(crate) const CREATED_BY: Column = Column("created_by");
     /// timestamp with time zone
     pub(crate) const CREATED_AT: Column = Column("created_at");
+    /// text, nullable
+    pub(crate) const AUDIENCE: Column = Column("audience");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -1447,6 +1449,7 @@ pub(crate) mod webhooks {
         KINDS,
         CREATED_BY,
         CREATED_AT,
+        AUDIENCE,
     ];
 }
 

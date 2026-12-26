@@ -156,6 +156,15 @@ realm of 100 000 events once they are in memory. It took 3.8 s at most for
 PostgreSQL that left the cache of the system as it was; read from a disk, it
 takes longer.
 
+## Before you open a signal stream
+
+Have no node relay while you migrate (`SAFFUI_RELAY=off`), then start the nodes
+of this version, and open the first stream once no node of the version before
+relays. A link such a node opens after the migration is refused. One it opened
+before goes on: it sends to the webhooks as before, and counts a failure for
+each stream it takes, to which it sends nothing. No webhook opened before
+becomes a stream, and nothing changes in what it is sent.
+
 ## A migration that keeps writes of policies waiting
 
 0106 builds one index on authorization policies, read when a schema of
@@ -238,7 +247,7 @@ gives, whichever capability guards it elsewhere:
   second factors;
 - who holds which role or is in which group, and the reasons written with it;
 - the settings of the realm, in the parts `registration`, `quotas`, `mail` and
-  `sign_in`, and the host of each webhook;
+  `sign_in`, the host of each webhook and the audience of each signal stream;
 - the source of every schema of relations written, and the relations;
 - the conditions of every policy created;
 - the definition of every mapper created;

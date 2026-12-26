@@ -137,6 +137,7 @@ impl Deliveries<'_> {
             host: "hooks.saffui.github.io",
             sealed_target: b"sealed",
             kinds: &["person.created", "role.created"],
+            audience: None,
             created_by: "operator",
         };
         let written = work.insert_webhook(&webhook).await.expect("a write");
@@ -385,6 +386,7 @@ fn list_due(examined: &Examined) -> Vec<Uuid> {
 /// Panics at the first answer the contract does not allow.
 pub async fn check_deliveries_contract(storage: &Deliveries<'_>) {
     check_that_a_webhook_is_there_with_its_delivery(storage).await;
+    check_that_a_stream_starts_with_the_event_that_opened_it(storage).await;
     check_that_a_claim_holds_until_it_ends(storage).await;
     check_that_a_settlement_takes_the_token_of_the_claim(storage).await;
     check_that_each_settlement_writes_what_it_says(storage).await;
@@ -423,6 +425,7 @@ async fn check_that_a_webhook_is_there_with_its_delivery(storage: &Deliveries<'_
         host: "hooks.saffui.github.io",
         sealed_target: b"sealed",
         kinds: &["person.created"],
+        audience: None,
         created_by: "operator",
     };
     // As a node of the version before would: at the commit, and no sooner.
@@ -457,14 +460,15 @@ async fn check_that_a_webhook_is_there_with_its_delivery(storage: &Deliveries<'_
     record_event(app, work.as_mut(), EventKind::WebhookCreated, json!({}))
         .await
         .expect("an event");
-    let rank = work.start_webhook_delivery(written.id).await.expect("it");
+    let progress = work.start_webhook_delivery(written.id).await.expect("it");
     work.commit().await.expect("a commit");
     let started = storage.row(written.id).await;
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let head = work.read_audit_head().await.expect("a head");
     drop(work);
-    assert_eq!(started.cursor, head.expect("an event").seq);
-    assert_eq!(rank, started.cursor, "the rank it starts at");
+    let head = head.expect("an event").seq;
+    assert_eq!(started.cursor, head);
+    assert_eq!(progress, DeliveryProgress::start_at(head, head));
     let fresh = DeliveryRow {
         cursor: started.cursor,
         failures: 0,
@@ -485,6 +489,62 @@ async fn check_that_a_webhook_is_there_with_its_delivery(storage: &Deliveries<'_
     storage.close(scope, written.id).await;
     assert_eq!(storage.ledger.read_row(written.id).await, None);
     assert_eq!(storage.row(webhook).await.cursor, fresh.cursor - 1);
+}
+
+/// A webhook that has an audience starts one rank before any other: its first
+/// claim finds the event its unit wrote last, and nothing before. The claim and
+/// the list tell its audience, and only its own.
+async fn check_that_a_stream_starts_with_the_event_that_opened_it(storage: &Deliveries<'_>) {
+    const AUDIENCE: &str = "https://signals.example.test";
+    let app = storage.app;
+    let scope = create_realm(app, "contract-streams").await;
+    let neighbour = storage.open(scope).await;
+    for _ in 0..3 {
+        storage.write(scope, EventKind::WebhookCreated).await;
+    }
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let stream = NewWebhook {
+        id: mint_id(app).expect("an identifier"),
+        host: "signals.saffui.github.io",
+        sealed_target: b"sealed",
+        kinds: &["webhook.created"],
+        audience: Some(AUDIENCE),
+        created_by: "operator",
+    };
+    work.insert_webhook(&stream).await.expect("a write");
+    for kind in [EventKind::TokenIssued, EventKind::WebhookCreated] {
+        record_event(app, work.as_mut(), kind, json!({}))
+            .await
+            .expect("an event");
+    }
+    let progress = work.start_webhook_delivery(stream.id).await.expect("it");
+    work.commit().await.expect("a commit");
+
+    let head = storage.read_head(scope).await;
+    assert_eq!(progress, DeliveryProgress::start_at(head - 1, head));
+    assert_eq!(storage.show_progress(scope, stream.id).await, progress);
+    assert_eq!(storage.row(stream.id).await.cursor, head - 1);
+    assert_eq!(
+        storage.read_span(scope, stream.id).await,
+        Some(head - 1..=head)
+    );
+    let listed = storage.find_listed(scope, stream.id).await.webhook;
+    assert_eq!(listed.audience.as_deref(), Some(AUDIENCE));
+    let beside = storage.find_listed(scope, neighbour).await.webhook;
+    assert_eq!(beside.audience, None);
+
+    let claimed = storage.claim(locate(scope, stream.id)).await;
+    assert_eq!(claimed.audience.as_deref(), Some(AUDIENCE));
+    let found = storage.relay.read_events(&claimed, head, 10).await;
+    let ranks: Vec<i64> = found
+        .expect("events")
+        .iter()
+        .map(|event| event.seq)
+        .collect();
+    assert_eq!(ranks, [head], "the event that opened it, and no other");
+    let claimed = storage.claim(locate(scope, neighbour)).await;
+    assert_eq!(claimed.audience, None);
 }
 
 async fn check_that_a_claim_holds_until_it_ends(storage: &Deliveries<'_>) {
@@ -1512,7 +1572,11 @@ async fn check_that_a_replay_waits_for_the_one_under_way(storage: &Deliveries<'_
     let key = locate(scope, webhook);
     let start = storage.row(webhook).await.cursor;
     let progress = storage.show_progress(scope, webhook).await;
-    assert_eq!(progress, DeliveryProgress::start_at(start), "as it starts");
+    assert_eq!(
+        progress,
+        DeliveryProgress::start_at(start, start),
+        "as it starts"
+    );
     let mut head = start;
     for _ in 0..3 {
         head = storage.write_person(scope).await;
@@ -1808,6 +1872,7 @@ async fn check_that_a_look_moves_past_what_none_asks_for(storage: &Deliveries<'_
         host: "hooks.saffui.github.io",
         sealed_target: b"sealed",
         kinds: &["token.issued"],
+        audience: None,
         created_by: "operator",
     };
     work.insert_webhook(&narrower).await.expect("a write");

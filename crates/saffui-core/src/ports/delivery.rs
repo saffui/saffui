@@ -272,13 +272,13 @@ pub trait Mailer: Send + Sync {
     async fn send_mail(&self, mail: Mail) -> Result<(), DeliveryFailure>;
 }
 
-/// What one attempt posts to a webhook, whole.
-#[derive(Debug)]
+/// What one attempt posts to a webhook, whole. No `Debug`: the body of a
+/// signal stream is a signed token.
 pub struct WebhookRequest {
     /// It often carries a token of its own.
     pub url: Secret,
     /// Every header but those of the protocol itself, each once.
-    pub headers: [(&'static str, String); 5],
+    pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
     /// Whose webhook it is: each counts its names from when they are asked
     /// until they are answered.

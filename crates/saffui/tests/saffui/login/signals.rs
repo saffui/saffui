@@ -1,0 +1,138 @@
+//! A journey through the real binary: a session that ends reaches the receiver
+//! of a signal stream, pushed over TLS as a token it checks with the keys the
+//! realm publishes. One it refuses comes again, and one that is passed does
+//! not.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pgcore::migrate::EMBEDDED;
+use saffui_core::ports::crypto::SignatureAlgorithm;
+use serde_json::{Value, json};
+
+use super::backchannel::sign_out;
+use super::{
+    ask_operator_token, prepare_realm_with_operator, sign_in_for_tokens, verify_as_published,
+};
+use crate::support::jws::decode_part;
+use crate::support::receiver::TakenRequest;
+use crate::support::{database, node, read_json};
+use crate::webhook_delivery::{Operator, Receiver};
+use crate::webhooks::{list_written_forms, read_every_row};
+
+const AUDIENCE: &str = "https://signals.example.test";
+
+/// Checks a push in the order `docs/admin-api.md` tells its receiver to, and
+/// returns its claims with the one event they say.
+fn read_signal(node: &node::Node, request: &TakenRequest) -> (Value, String, Value) {
+    let content_type = request.read_header("content-type");
+    assert_eq!(content_type, "application/secevent+jwt");
+    assert_eq!(request.read_header("accept"), "application/json");
+    let (header, claims) = verify_as_published(node, &request.body, SignatureAlgorithm::Rs256);
+    assert_eq!(header["typ"], "secevent+jwt");
+    let issuer = format!("{}/realms/acme", node::PUBLIC_ORIGIN);
+    assert_eq!(claims["iss"], issuer);
+    assert_eq!(claims["aud"], AUDIENCE);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let signed = claims["iat"].as_u64().expect("an instant");
+    let age = now.expect("a clock").as_secs().abs_diff(signed);
+    assert!(age <= 300, "signed {age} seconds away");
+    let events = claims["events"].as_object().expect("events");
+    let (uri, event) = events.iter().next().expect("an event");
+    let name = uri.rsplit('/').next().expect("a name").to_owned();
+    let event = event.clone();
+    (claims, name, event)
+}
+
+/// Signs `ada` in, then out, and tells what her identity token said.
+fn end_a_session(node: &node::Node) -> Value {
+    let (tokens, session) = sign_in_for_tokens(node);
+    let identity = tokens["id_token"].as_str().expect("an identity token");
+    sign_out(node, &session, identity);
+    decode_part(identity.split('.').nth(1).expect("claims"))
+}
+
+#[test]
+fn the_end_of_a_session_reaches_the_receiver_of_a_stream_until_it_takes_it_or_it_is_passed() {
+    let database = database::create_database(EMBEDDED);
+    let receiver = Receiver::start();
+    let (node, operator) =
+        prepare_realm_with_operator(&database, receiver.write_command(&database));
+    let bearer = ask_operator_token(&node, &operator);
+    let admin = Operator {
+        node: &node,
+        realm: "acme",
+        token: bearer.trim_start_matches("Bearer ").to_owned(),
+    };
+    let url = receiver.write_url("/signals?key=T0KEN-of-the-query");
+    let wanted = json!({ "url": url, "kinds": ["session.ended"], "audience": AUDIENCE });
+    let opened = admin.ask("POST", "signal-streams", &wanted.to_string());
+    assert_eq!(opened.status, 201, "{}", opened.body);
+    let stream = read_json(&opened.body)["id"]
+        .as_str()
+        .expect("one")
+        .to_owned();
+
+    let first = receiver.take();
+    assert_eq!(first.line, "POST /signals?key=T0KEN-of-the-query HTTP/1.1");
+    let (claims, name, event) = read_signal(&node, &first);
+    assert_eq!((name.as_str(), event), ("verification", json!({})));
+    assert_eq!(
+        claims["sub_id"],
+        json!({ "format": "opaque", "id": stream })
+    );
+
+    // What a webhook opened beside it writes in the chain says nothing to it,
+    // and stands before what is refused.
+    admin.open(&receiver.write_url("/events"), &["role.created"]);
+    receiver.answer(500);
+    let ended = end_a_session(&node);
+    let refused = receiver.take();
+    receiver.answer(202);
+    let (claims, name, event) = read_signal(&node, &refused);
+    assert_eq!(name, "session-revoked");
+    let subject = json!({
+        "format": "complex",
+        "user": { "format": "iss_sub", "iss": ended["iss"], "sub": ended["sub"] },
+        "session": { "format": "opaque", "id": ended["sid"] },
+    });
+    assert_eq!(claims["sub_id"], subject);
+    let (again, name, same) = read_signal(&node, &receiver.take());
+    assert_eq!((name.as_str(), same), ("session-revoked", event));
+    assert_eq!(again["jti"], claims["jti"], "the same signal");
+    assert!(
+        again["iat"].as_u64() > claims["iat"].as_u64(),
+        "signed as it left"
+    );
+
+    receiver.answer(500);
+    end_a_session(&node);
+    let (passed, ..) = read_signal(&node, &receiver.take());
+    assert_ne!(passed["jti"], claims["jti"], "of another session");
+    admin.pass_failing(&stream, 0);
+    receiver.answer(202);
+    let updated = loop {
+        let (claims, name, event) = read_signal(&node, &receiver.take());
+        if name == "stream-updated" {
+            break event;
+        }
+        // Its next attempt was due before the pass was asked.
+        assert_eq!(claims["jti"], passed["jti"]);
+    };
+    assert_eq!(updated, json!({ "status": "enabled" }));
+    receiver.take_nothing();
+
+    let shown = admin.show();
+    assert_eq!(shown["audience"], AUDIENCE);
+    assert_eq!(
+        shown["progress"]["reached_rank"],
+        shown["progress"]["head_rank"]
+    );
+    let rows = read_every_row(&database);
+    for kept in ["T0KEN-of-the-query", refused.body.as_str()] {
+        assert_eq!(node.count_journal_lines(&[kept]), 0, "{kept}");
+        for form in list_written_forms(kept.as_bytes()) {
+            let row = rows.iter().find(|row| row.contains(&form));
+            assert_eq!(row, None, "{kept}");
+        }
+    }
+}

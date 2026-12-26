@@ -57,6 +57,7 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
         ("webhooks", "webhook_id", "SELECT"),
         ("webhooks", "sealed_target", "SELECT"),
         ("webhooks", "kinds", "SELECT"),
+        ("webhooks", "audience", "SELECT"),
         ("audit_chain_heads", "tenant_id", "SELECT"),
         ("audit_chain_heads", "realm_id", "SELECT"),
         ("audit_chain_heads", "seq", "SELECT"),

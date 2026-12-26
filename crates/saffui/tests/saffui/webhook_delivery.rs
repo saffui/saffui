@@ -33,7 +33,7 @@ type Answers = Arc<AtomicU16>;
 
 /// A receiver of the loopback, an authority the nodes trust, and the settings
 /// that lead a node to it.
-struct Receiver {
+pub(crate) struct Receiver {
     address: SocketAddr,
     requests: mpsc::Receiver<TakenRequest>,
     answers: Answers,
@@ -41,7 +41,7 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let authority = SoftAuthority::make("the authority of the deployment");
         let own = ["127.0.0.1".parse().expect("an address")];
         let server = authority.certify(&Certified::by_addresses(&own), Speech::Tls13);
@@ -62,16 +62,16 @@ impl Receiver {
         }
     }
 
-    fn answer(&self, status: u16) {
+    pub(crate) fn answer(&self, status: u16) {
         self.answers.store(status, Ordering::SeqCst);
     }
 
-    fn write_url(&self, rest: &str) -> String {
+    pub(crate) fn write_url(&self, rest: &str) -> String {
         format!("https://{}{rest}", self.address)
     }
 
     /// The command of a node that relays, and reaches this receiver.
-    fn write_command(&self, database: &TestDatabase) -> Command {
+    pub(crate) fn write_command(&self, database: &TestDatabase) -> Command {
         let mut command = support::saffui_command();
         command
             .env_remove("SAFFUI_RELAY")
@@ -88,22 +88,22 @@ impl Receiver {
         node::Node::start(self.write_command(database), database)
     }
 
-    fn take(&self) -> TakenRequest {
+    pub(crate) fn take(&self) -> TakenRequest {
         self.requests.recv_timeout(PATIENCE).expect("a request")
     }
 
     /// What it is sent within a few seconds, when it is to be sent nothing.
-    fn take_nothing(&self) {
+    pub(crate) fn take_nothing(&self) {
         let taken = self.requests.recv_timeout(Duration::from_secs(3));
         assert!(taken.is_err(), "{taken:?}");
     }
 }
 
 /// An administrator of a realm, and the node they ask.
-struct Operator<'a> {
-    node: &'a node::Node,
-    realm: &'static str,
-    token: String,
+pub(crate) struct Operator<'a> {
+    pub(crate) node: &'a node::Node,
+    pub(crate) realm: &'static str,
+    pub(crate) token: String,
 }
 
 impl<'a> Operator<'a> {
@@ -115,13 +115,13 @@ impl<'a> Operator<'a> {
         }
     }
 
-    fn ask(&self, method: &str, path: &str, body: &str) -> http::Answer {
+    pub(crate) fn ask(&self, method: &str, path: &str, body: &str) -> http::Answer {
         let path = format!("/admin/v1/realms/{}/{path}", self.realm);
         call(self.node, method, &path, &self.token, body)
     }
 
     /// Opens a webhook, and returns its identifier and its secret.
-    fn open(&self, url: &str, kinds: &[&str]) -> (String, String) {
+    pub(crate) fn open(&self, url: &str, kinds: &[&str]) -> (String, String) {
         let wanted = json!({ "url": url, "kinds": kinds });
         let opened = self.ask("POST", "webhooks", &wanted.to_string());
         assert_eq!(opened.status, 201, "{}", opened.body);
@@ -135,8 +135,8 @@ impl<'a> Operator<'a> {
         assert_eq!(made.status, 201, "{}", made.body);
     }
 
-    /// What the list shows of the one webhook of the realm.
-    fn show(&self) -> Value {
+    /// What the list shows of the first webhook of the realm.
+    pub(crate) fn show(&self) -> Value {
         let listed = self.ask("GET", "webhooks", "");
         assert_eq!(listed.status, 200, "{}", listed.body);
         read_json(&listed.body)["items"][0].clone()
@@ -166,7 +166,7 @@ impl<'a> Operator<'a> {
     }
 
     /// Passes the rank the list comes to show as failing past `after`.
-    fn pass_failing(&self, id: &str, after: i64) -> i64 {
+    pub(crate) fn pass_failing(&self, id: &str, after: i64) -> i64 {
         let read = |shown: &Value| shown["progress"]["failing_rank"].as_i64();
         let shown = self.wait_until_shown(|shown| read(shown) > Some(after));
         let rank = read(&shown).expect("a rank");

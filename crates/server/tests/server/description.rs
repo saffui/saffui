@@ -39,7 +39,8 @@ type Routes = BTreeMap<(String, String), Route>;
 
 /// What a use case requires beside the capability of its route: no macro
 /// says it, so each is named here.
-const SECOND_CAPABILITIES: [(&str, Capability); 4] = [
+const SECOND_CAPABILITIES: [(&str, Capability); 5] = [
+    ("create_signal_stream", Capability::AuditRead),
     ("create_webhook", Capability::AuditRead),
     ("enable_webhook", Capability::AuditRead),
     ("pass_webhook", Capability::AuditRead),

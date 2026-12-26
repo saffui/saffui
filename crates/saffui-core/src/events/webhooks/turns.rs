@@ -4,7 +4,9 @@
 //! theirs: neither a backlog nor receivers that are slow, mute or opened again
 //! without end hold another realm up for longer than that and the call at
 //! hand. One sender keeps to the realms that are not slow, so that as many
-//! slow ones as there are senders leave one to the others.
+//! slow ones as there are senders leave one to the others. What the node lacks
+//! to sign for a stream is found out by those at hand: the others that would
+//! lack it go back for the round, and no sender rests for it.
 //!
 //! It is the memory of one node, and no promise: what the storage grants a
 //! claim on is what is sent. It holds the realms it heard of in the last round
@@ -79,6 +81,16 @@ struct Part {
 impl Part {
     fn is_spent(self) -> bool {
         self.events >= MOST_EVENTS_PER_PART || self.sending >= LONGEST_SENDING_PER_PART
+    }
+
+    /// How many calls it leaves: one once it is spent, for a sender that has
+    /// the realm at hand makes one.
+    fn count_left(self) -> u32 {
+        if self.is_spent() {
+            1
+        } else {
+            MOST_EVENTS_PER_PART - self.events
+        }
     }
 }
 
@@ -171,6 +183,12 @@ pub struct Turns {
     ready: BTreeSet<Rank>,
     /// The tenants none of whose realms is sent to, for the round.
     passed_tenants: HashSet<Uuid>,
+    /// The tenants found signing as much as they may, for the round.
+    busy_signing: HashSet<Uuid>,
+    /// The realms found without a key that signs, for the round.
+    unsigned_realms: HashSet<Uuid>,
+    /// Whether the node was found to sign for no realm, for the round.
+    signs_nothing: bool,
 }
 
 impl Turns {
@@ -284,6 +302,45 @@ impl Turns {
         !spent && !leaves
     }
 
+    /// How many calls the part of a realm leaves to the webhook at hand: what
+    /// is signed past them is signed for nothing. One when the realm is slow,
+    /// whose part may be over at any call.
+    #[must_use]
+    pub fn count_left(&self, realm: Uuid) -> u32 {
+        match self.realms.get(&realm) {
+            None => Part::default().count_left(),
+            Some(realm) if realm.pace == Pace::Slow => 1,
+            Some(realm) => realm.part.count_left(),
+        }
+    }
+
+    /// Keeps, for the rest of the round, that no place to sign of a tenant
+    /// came in time.
+    pub fn note_busy_signing(&mut self, tenant: Uuid) {
+        self.busy_signing.insert(tenant);
+    }
+
+    #[must_use]
+    pub fn is_busy_signing(&self, tenant: Uuid) -> bool {
+        self.busy_signing.contains(&tenant)
+    }
+
+    /// Keeps, for the rest of the round, that the node signs for no realm.
+    pub fn note_signs_nothing(&mut self) {
+        self.signs_nothing = true;
+    }
+
+    /// Keeps, for the rest of the round, that a realm is not signed for.
+    pub fn note_unsigned_realm(&mut self, realm: Uuid) {
+        self.unsigned_realms.insert(realm);
+    }
+
+    /// Whether signing for a realm is worth a try in this round.
+    #[must_use]
+    pub fn may_sign_for(&self, realm: Uuid) -> bool {
+        !self.signs_nothing && !self.unsigned_realms.contains(&realm)
+    }
+
     /// Lets go of a realm. The webhook that was at hand waits again when there
     /// is more to send to it.
     pub fn release(&mut self, realm: Uuid, again: Option<DueWebhook>) {
@@ -344,6 +401,9 @@ impl Turns {
             realm.passed_over = false;
         }
         self.passed_tenants.clear();
+        self.busy_signing.clear();
+        self.unsigned_realms.clear();
+        self.signs_nothing = false;
         self.realms.shrink_to_fit();
     }
 
@@ -455,6 +515,40 @@ mod tests {
         let order = [(); 4].map(|()| send_one(&mut turns, Lane::Any, INSTANT));
 
         assert_eq!(order, [Some((2, 2)), Some((3, 3)), Some((1, 1)), None]);
+    }
+
+    /// Ten calls, or five seconds of them, and one past either.
+    #[test]
+    fn a_part_leaves_what_is_left_of_ten_calls_and_one_once_it_is_spent() {
+        let mut turns = Turns::default();
+        let realm = Uuid::from_u128(1);
+        assert_eq!(turns.count_left(realm), 10, "a realm it knows nothing of");
+        for left in [9, 8, 7, 6, 5, 4, 3, 2, 1, 1, 1] {
+            turns.record_call(key(1, 1), INSTANT);
+            assert_eq!(turns.count_left(realm), left);
+        }
+        let other = Uuid::from_u128(2);
+        turns.record_call(key(2, 2), SLOW);
+        assert_eq!(turns.count_left(other), 1, "slow");
+        turns.record_call(key(2, 2), INSTANT);
+        assert_eq!(turns.count_left(other), 8, "quick again");
+        spend_part(&mut turns, 2, INSTANT);
+        assert_eq!(turns.count_left(other), 1, "nine seconds");
+    }
+
+    #[test]
+    fn what_is_found_unsigned_is_kept_for_its_round_and_of_no_other_tenant_or_realm() {
+        let (one, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut turns = Turns::default();
+        turns.note_busy_signing(one);
+        assert!(turns.is_busy_signing(one) && !turns.is_busy_signing(other));
+        turns.note_unsigned_realm(one);
+        assert!(turns.may_sign_for(other) && !turns.may_sign_for(one));
+        turns.note_signs_nothing();
+        assert!(!turns.may_sign_for(other));
+
+        turns.start_round();
+        assert!(turns.may_sign_for(one) && !turns.is_busy_signing(one));
     }
 
     #[test]

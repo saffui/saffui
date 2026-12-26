@@ -999,6 +999,11 @@ pub struct WebhookView {
     pub host: String,
     /// The kinds of events it is to be sent, by name, sorted.
     pub kinds: Vec<String>,
+    /// Whom the tokens it is sent name as their audience: a signal stream has
+    /// one, and any other webhook has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub audience: Option<String>,
     #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub created_at: String,
     /// The client of the administration plane that made it.
@@ -1090,6 +1095,34 @@ impl fmt::Debug for NewWebhook {
     }
 }
 
+/// A signal stream to create: a webhook that is sent signed security event
+/// tokens in place of the events themselves.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewSignalStream {
+    /// Where the tokens are pushed: a URL as that of a webhook.
+    pub url: String,
+    /// The kinds of events whose signals it asks for, at least one, each by its
+    /// exact name and once. Those of the stream itself are added.
+    pub kinds: Vec<String>,
+    /// Whom its tokens are for, 512 printable ASCII characters without a space
+    /// at most. The issuer of the realm is refused, and no API is to have it.
+    pub audience: String,
+}
+
+// Written by hand: a derived `Debug` would print the URL.
+impl fmt::Debug for NewSignalStream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NewSignalStream")
+            .field("url", &"..")
+            .field("kinds", &self.kinds)
+            .field("audience", &self.audience)
+            .finish()
+    }
+}
+
 /// A webhook that was just created, with the one showing of its secret.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1141,9 +1174,9 @@ mod tests {
 
     use super::{
         AttributesView, ClientView, CreatedClient, CreatedInitialToken, CreatedWebhook,
-        InitialTokenView, Items, ListParameters, NewAttributes, NewClient, NewUser, NewWebhook,
-        NoParameters, PROBLEM_TYPE_BASE, Page, Problem, RoleSortKey, RotatedSecret, Sort,
-        SortDirection, UnknownSort, WebhookView,
+        InitialTokenView, Items, ListParameters, NewAttributes, NewClient, NewSignalStream,
+        NewUser, NewWebhook, NoParameters, PROBLEM_TYPE_BASE, Page, Problem, RoleSortKey,
+        RotatedSecret, Sort, SortDirection, UnknownSort, WebhookView,
     };
 
     #[test]
@@ -1381,6 +1414,7 @@ mod tests {
                 id: "0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a69".to_owned(),
                 host: "hooks.saffui.github.io".to_owned(),
                 kinds: vec!["person.created".to_owned()],
+                audience: None,
                 created_at: "2026-12-01T00:00:00Z".to_owned(),
                 created_by: "operator".to_owned(),
                 enabled: true,
@@ -1393,7 +1427,17 @@ mod tests {
             secret: "whsec_hunter2".to_owned(),
         };
 
-        for printed in [format!("{wanted:?}"), format!("{created:?}")] {
+        let stream = NewSignalStream {
+            url: wanted.url.clone(),
+            kinds: wanted.kinds.clone(),
+            audience: "https://signals.example.test".to_owned(),
+        };
+
+        for printed in [
+            format!("{wanted:?}"),
+            format!("{created:?}"),
+            format!("{stream:?}"),
+        ] {
             assert!(printed.contains("person.created"), "{printed}");
             assert!(!printed.contains("hunter2"), "{printed}");
         }

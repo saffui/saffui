@@ -28,6 +28,7 @@ use crate::support::{self, database, http, node, read_json};
 mod backchannel;
 mod pairwise;
 mod policy;
+mod signals;
 
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
 const JSON: (&str, &str) = ("Content-Type", "application/json");
@@ -198,9 +199,18 @@ pub(crate) fn exchange_code(node: &node::Node, code: &str, verifier: &str) -> ht
     http::send_request(node.data, "POST", TOKEN, &[FORM], &form).expect("an answer")
 }
 
-/// Verifies a token with the keys the realm publishes, and returns its
-/// header and its claims.
+/// Verifies a token in ES256 with the keys the realm publishes, and returns
+/// its header and its claims.
 pub(crate) fn verify_with_published_keys(node: &node::Node, token: &str) -> (Value, Value) {
+    verify_as_published(node, token, SignatureAlgorithm::Es256)
+}
+
+/// As [`verify_with_published_keys`], in `algorithm`.
+fn verify_as_published(
+    node: &node::Node,
+    token: &str,
+    algorithm: SignatureAlgorithm,
+) -> (Value, Value) {
     let key_set = read_json(
         &http::get(node.data, "/realms/acme/oauth2/jwks")
             .expect("an answer")
@@ -217,7 +227,7 @@ pub(crate) fn verify_with_published_keys(node: &node::Node, token: &str) -> (Val
     let signature = URL_SAFE_NO_PAD.decode(parts[2]).expect("base64url");
     assert_eq!(
         JoseSigner::new(open_provider().expect("a provider")).verify(
-            SignatureAlgorithm::Es256,
+            algorithm,
             key,
             signed.as_bytes(),
             &signature

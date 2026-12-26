@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use super::admin::{Answer, call, start};
 
 const WEBHOOKS: &str = "/admin/v1/realms/acme/webhooks";
+const STREAMS: &str = "/admin/v1/realms/acme/signal-streams";
 const OPENS: &[Capability] = &[Capability::EgressWrite, Capability::AuditRead];
 const URL: &str = "https://Hooks.saffui.github.io:8443/in/T0KEN-of-the-path?key=T0KEN-of-the-query";
 
@@ -45,6 +46,10 @@ async fn send(
 
 async fn open(product: &App, token: &str, body: &Value) -> Answer {
     send(product, token, Method::POST, WEBHOOKS, Some(body)).await
+}
+
+fn ask_stream(kinds: &[&str], audience: &str) -> Value {
+    json!({ "url": URL, "kinds": kinds, "audience": audience })
 }
 
 async fn read(product: &App, token: &str, query: &str) -> Answer {
@@ -96,12 +101,14 @@ async fn every_route_of_webhooks_asks_for_a_token_and_for_egress_write() {
         .collect();
     let (product, token) = start(&others).await;
     let wanted = ask(URL, &["person.created"]).to_string();
+    let stream = ask_stream(&["session.ended"], "https://signals.example.test").to_string();
     let one = format!("{WEBHOOKS}/0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a69");
     let replay = json!({ "after": 1 }).to_string();
     let pass = json!({ "rank": 1 }).to_string();
 
     for (method, path, body) in [
         (Method::POST, WEBHOOKS, Some(wanted.as_str())),
+        (Method::POST, STREAMS, Some(stream.as_str())),
         (Method::GET, WEBHOOKS, None),
         (Method::DELETE, one.as_str(), None),
         (Method::POST, &*format!("{one}/enable"), None),
@@ -138,6 +145,9 @@ async fn egress_write_without_audit_read_lists_and_closes_and_neither_opens_nor_
         let refused = open(&product, &token, &body).await;
         assert_refused(&refused, StatusCode::FORBIDDEN, "auth.capability_missing");
     }
+    let stream = ask_stream(&["session.ended"], "https://signals.example.test");
+    let refused = send(&product, &token, Method::POST, STREAMS, Some(&stream)).await;
+    assert_refused(&refused, StatusCode::FORBIDDEN, "auth.capability_missing");
     assert_eq!(count_listed(&product, &token).await, 0);
 
     let acme = format!("{WEBHOOKS}/0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a69");
@@ -233,6 +243,68 @@ async fn a_webhook_is_opened_with_its_secret_shown_this_once_listed_without_it_a
         }
     }
     assert_eq!(read(&product, &token, "").await.body["items"], json!([]));
+}
+
+/// It is listed and closed among the webhooks: what it alone has is its
+/// audience, and what it lacks a secret.
+#[actix_web::test]
+async fn a_signal_stream_is_opened_without_a_secret_and_listed_with_its_audience() {
+    let (product, token) = start(OPENS).await;
+    let audience = "https://signals.example.test";
+    let post = async |body: &Value| send(&product, &token, Method::POST, STREAMS, Some(body)).await;
+
+    let opened = post(&ask_stream(&["session.ended"], audience)).await;
+
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+    assert_eq!(
+        name_members(&opened.body),
+        [
+            "audience",
+            "created_at",
+            "created_by",
+            "enabled",
+            "failures",
+            "host",
+            "id",
+            "kinds",
+            "progress"
+        ]
+    );
+    assert_eq!(opened.body["audience"], audience);
+    assert!(!opened.body.to_string().contains("T0KEN"));
+    let progress = &opened.body["progress"];
+    let read_rank = |member: &str| progress[member].as_i64().expect("a rank");
+    assert_eq!(read_rank("head_rank"), read_rank("start_rank") + 1);
+    let listed = read(&product, &token, "").await;
+    assert_eq!(listed.body, json!({ "items": [opened.body] }));
+
+    let mut wider = ask_stream(&["session.ended"], audience);
+    wider["secret"] = json!("T0KEN");
+    let issuer = "https://id.example.test/realms/acme";
+    for (body, code) in [
+        (
+            ask_stream(&["session.ended"], issuer),
+            "realm.webhook_invalid",
+        ),
+        (
+            ask_stream(&["session.ended"], "a T0KEN"),
+            "realm.webhook_invalid",
+        ),
+        (
+            ask_stream(&["person.created"], audience),
+            "realm.webhook_invalid",
+        ),
+        (ask(URL, &["session.ended"]), "platform.request_invalid"),
+        (wider, "platform.request_invalid"),
+    ] {
+        let refused = post(&body).await;
+        assert_refused(&refused, StatusCode::BAD_REQUEST, code);
+    }
+    assert_eq!(count_listed(&product, &token).await, 1);
+    let id = opened.body["id"].as_str().expect("an identifier");
+    let path = format!("{WEBHOOKS}/{id}");
+    let closed = send(&product, &token, Method::DELETE, &path, None).await;
+    assert_eq!(closed.status, StatusCode::NO_CONTENT, "{}", closed.body);
 }
 
 /// Ranks of the chain are shown to whoever reads it, and to nobody else: an

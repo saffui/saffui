@@ -92,6 +92,7 @@ fn every_handler_that_opens_shows_or_closes_a_channel_out_of_a_realm_requires_eg
             "delete_webhook",
             "enable_webhook",
             "list_webhooks",
+            "pass_webhook",
             "replay_webhook"
         ]
     );

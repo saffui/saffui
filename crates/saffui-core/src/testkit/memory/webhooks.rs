@@ -5,13 +5,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::MemoryUnitOfWork;
-use super::deliveries::{KeptAsk, KeptDelivery, KeptRequest};
+use super::deliveries::{KeptAsk, KeptDelivery, KeptRequest, find_pass, starts_again};
 use super::outbox::read_clock;
 use crate::clients::check_client_identifier;
 use crate::events::store::WebhookStore;
 use crate::events::webhooks::{
     DeliveryProgress, DeliveryState, Enabled, ListedWebhook, MOST_REPLAYS_IN_WAIT, MOST_WEBHOOKS,
-    NewWebhook, ReplaySpan, RequestFound, Webhook,
+    NewWebhook, PassFound, PassState, ReplaySpan, RequestFound, Webhook,
 };
 use crate::ports::storage::StorageError;
 
@@ -75,7 +75,7 @@ impl MemoryUnitOfWork {
         let replays: Vec<i64> = asked
             .iter()
             .filter_map(|ask| match ask {
-                KeptAsk::Resume => None,
+                KeptAsk::Resume | KeptAsk::Pass(_) => None,
                 KeptAsk::Replay(rank) => Some(*rank),
             })
             .collect();
@@ -187,7 +187,7 @@ impl WebhookStore for MemoryUnitOfWork {
         };
         let now = read_clock(&self.clock);
         let realm = self.scope.realm().as_uuid();
-        let waits = !self.working.list_asked(realm, webhook).is_empty();
+        let waits = starts_again(&self.working.list_asked(realm, webhook));
         let delivery = self.working.webhook_deliveries.get(&(realm, webhook));
         Ok(Some(match delivery {
             Some(held)
@@ -207,7 +207,7 @@ impl WebhookStore for MemoryUnitOfWork {
             .working
             .webhook_deliveries
             .contains_key(&(realm, webhook));
-        let waits = !self.working.list_asked(realm, webhook).is_empty();
+        let waits = starts_again(&self.working.list_asked(realm, webhook));
         let mut written = None;
         if present && !waits {
             let seq = self.find_fresh_event()?;
@@ -275,6 +275,42 @@ impl WebhookStore for MemoryUnitOfWork {
             present: start.is_some(),
             covered,
             capped,
+        })
+    }
+
+    async fn read_pass(
+        &mut self,
+        webhook: Uuid,
+        rank: i64,
+    ) -> Result<Option<PassState>, StorageError> {
+        let realm = self.scope.realm().as_uuid();
+        let mut webhooks = self.list_kept_webhooks().into_iter();
+        let of_it = webhooks.find(|kept| kept.id == webhook);
+        let delivery = self.working.webhook_deliveries.get(&(realm, webhook));
+        Ok(of_it.zip(delivery).map(|(of_it, kept)| PassState {
+            host: of_it.host,
+            admitted: kept.admits_pass(rank),
+            waiting: find_pass(&self.working.list_asked(realm, webhook)),
+        }))
+    }
+
+    async fn request_pass(&mut self, webhook: Uuid, rank: i64) -> Result<PassFound, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        let waiting = find_pass(&self.working.list_asked(realm, webhook));
+        let delivery = self.working.webhook_deliveries.get(&(realm, webhook));
+        let admitted = delivery.map(|kept| kept.admits_pass(rank));
+        let mut written = None;
+        if admitted == Some(true) && waiting.is_none() {
+            let seq = self.find_fresh_event()?;
+            self.keep_request(webhook, seq, KeptAsk::Pass(rank));
+            written = Some(seq);
+        }
+        Ok(PassFound {
+            written,
+            present: admitted.is_some(),
+            waiting,
         })
     }
 

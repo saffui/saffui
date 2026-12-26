@@ -7,8 +7,8 @@
 //! token of that claim alone: the events its cursor is before are read,
 //! posted one by one in the order of the chain, and the cursor follows each
 //! that was taken. Nothing goes past an event that was not: it is tried
-//! again, under the same identifier, until it is taken or the webhook is
-//! stopped.
+//! again, under the same identifier, until it is taken, a claim applies the
+//! pass an administrator asked for, or the webhook is stopped.
 //!
 //! The token is the whole safety: whoever no longer holds it settles nothing,
 //! so that no settlement moves a cursor back, nor past what was taken. What a
@@ -94,7 +94,8 @@ pub enum Claimed {
     Undecodable,
     /// It is not due any more, another holds it, or it is gone.
     Nothing,
-    /// Nothing was taken, and requests that ask for nothing were removed.
+    /// Nothing was taken, and requests that ask for nothing, or for nothing
+    /// any more, were removed.
     Cancelled,
 }
 
@@ -130,11 +131,11 @@ pub struct Examined {
     /// is gone, or has no webhook any more.
     pub head: Option<i64>,
     /// Whether every webhook of it that is not stopped is at that head, held
-    /// by nobody, and has no replay or resume waiting.
+    /// by nobody, and has no replay or resume waiting, and none a pass to judge.
     pub clean: bool,
     /// Those held by nobody that have an event to send, were just moved and
-    /// are still behind, or have a replay or a resume waiting, and those whose
-    /// claim ran out, when they are due.
+    /// are still behind, or have a replay, a resume or a pass to judge waiting,
+    /// and those whose claim ran out, when they are due.
     pub due: Vec<DueWebhook>,
     /// How many were moved past what none of them asks for.
     pub moved: u32,
@@ -170,6 +171,9 @@ pub enum Settlement {
         status: Option<u16>,
         waits: [Duration; MOST_FAILURES as usize - 1],
         gone: bool,
+        /// The rank it failed at, which an administrator may pass: none when
+        /// any other event would have failed alike.
+        rank: Option<i64>,
     },
     /// No attempt was made: the claim ends, the webhook is due, and nothing
     /// is counted.
@@ -204,15 +208,22 @@ pub trait WebhookRelay: Send + Sync {
     /// by nobody that have an event to send, were just moved and are still
     /// behind, or have a replay or a resume waiting, even at the head, and
     /// those whose claim ran out, when they are due: a claim takes each, and
-    /// goes on window after window. A row another holds is passed over.
+    /// goes on window after window. A row another holds is passed over. The
+    /// rank a webhook fails at is kept until it is moved there or past it. A
+    /// pass that waits is due at once, to be applied or removed: only one
+    /// that applies has it told as failing no more, and one of a webhook a 410
+    /// stopped waits for the resume or the replay that starts it again.
     async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError>;
 
     /// Claims a webhook that is due, or that a request waits for even
     /// stopped, behind the head or with a replay or a resume waiting, and
     /// applies each request it removes, once: it forgets the failures, the
     /// stop and the wait; the cursor goes back to the replay, never forward,
-    /// unless a replay under way has not reached the head it read. One
-    /// operation: no two claims hold one, and no two apply one request.
+    /// unless a replay under way has not reached the head it read. A pass it
+    /// removes moves the cursor to the rank the webhook fails at, and there
+    /// alone: not past another event it asks for, nor past one a replay sends
+    /// again, nor out of the stop of a 410. One operation: no two claims hold
+    /// one, and no two apply one request.
     async fn claim_webhook(&self, claim: &WebhookClaim) -> Result<Claimed, StorageError>;
 
     /// The events of its realm a claimed webhook asks for, after its cursor
@@ -558,19 +569,22 @@ impl Courier {
             Err(reason) => return self.give_back(claimed, reason).await,
         };
         let Ok(target) = serde_json::from_slice::<WebhookTarget<'_>>(opened.expose()) else {
-            return self.fail_unsent(claimed, Unwritable::Target.into()).await;
+            return self
+                .fail_unsent(claimed, Unwritable::Target.into(), None)
+                .await;
         };
         // Fewer than it may be: none is left in the window after the last.
         let whole_part =
             usize::try_from(MOST_EVENTS_PER_PART).is_ok_and(|most| events.len() >= most);
         for (event, follows) in events.iter().zip((0..events.len()).rev()) {
+            let rank = Some(event.seq);
             let written = match self.write_event(claimed, event) {
                 Ok(written) => written,
-                Err(reason) => return self.fail_unsent(claimed, reason.into()).await,
+                Err(reason) => return self.fail_unsent(claimed, reason.into(), rank).await,
             };
             let (verdict, took) = match self.attempt(claimed, &target, &written).await {
                 Ok(attempted) => attempted,
-                Err(reason) => return self.fail_unsent(claimed, reason.into()).await,
+                Err(reason) => return self.fail_unsent(claimed, reason.into(), None).await,
             };
             let status = match verdict {
                 Verdict::Taken { status } => status,
@@ -580,7 +594,7 @@ impl Courier {
                 }
                 Verdict::Gone { .. } | Verdict::Refused { .. } | Verdict::Unreachable(_) => {
                     self.lock_waiting().turns.record_call(claimed.key, took);
-                    self.put_off(claimed, verdict).await?;
+                    self.put_off(claimed, event.seq, verdict).await?;
                     return Ok((Turn::Taken, None));
                 }
             };
@@ -660,28 +674,36 @@ impl Courier {
         Ok((verdict, took))
     }
 
-    /// Settles an attempt that failed, and says what it stopped.
-    async fn put_off(&self, claimed: &ClaimedWebhook, verdict: Verdict) -> Result<(), Failure> {
-        let (status, retry_after) = match verdict {
-            Verdict::Taken { status } | Verdict::Gone { status } => (Some(status), None),
+    /// Settles an attempt at the event of `seq` that failed, and says what it
+    /// stopped. Only an answer that refuses the event has it passed: a mute or
+    /// gone receiver would answer the next one alike.
+    async fn put_off(
+        &self,
+        claimed: &ClaimedWebhook,
+        seq: i64,
+        verdict: Verdict,
+    ) -> Result<(), Failure> {
+        let (status, retry_after, rank) = match verdict {
+            Verdict::Taken { status } | Verdict::Gone { status } => (Some(status), None, None),
             Verdict::Refused {
                 status,
                 retry_after,
-            } => (Some(status), retry_after),
-            Verdict::Unreachable(_) | Verdict::GivenBack(_) => (None, None),
+            } => (Some(status), retry_after, Some(seq)),
+            Verdict::Unreachable(_) | Verdict::GivenBack(_) => (None, None, None),
         };
         let gone = matches!(verdict, Verdict::Gone { .. });
-        self.settle_failure(claimed, status, retry_after, gone)
+        self.settle_failure(claimed, status, retry_after, gone, rank)
             .await
     }
 
     /// Settles what could not be sent: a failure when the event or the target
     /// is at fault, which no other node writes better; given back when the
-    /// node is.
+    /// node is. `rank` is that of an event at fault, which may be passed.
     async fn fail_unsent(
         &self,
         claimed: &ClaimedWebhook,
         reason: Unsent,
+        rank: Option<i64>,
     ) -> Result<(Turn, Option<DueWebhook>), Failure> {
         let reason = match reason {
             Unsent::GivenBack(reason) => return self.give_back(claimed, reason).await,
@@ -696,7 +718,8 @@ impl Courier {
         self.lock_waiting()
             .turns
             .record_turn(claimed.key, std::time::Duration::ZERO);
-        self.settle_failure(claimed, None, None, false).await?;
+        self.settle_failure(claimed, None, None, false, rank)
+            .await?;
         Ok((Turn::Taken, None))
     }
 
@@ -706,11 +729,13 @@ impl Courier {
         status: Option<u16>,
         retry_after: Option<Duration>,
         gone: bool,
+        rank: Option<i64>,
     ) -> Result<(), Failure> {
         let put_off = Settlement::PutOff {
             status,
             waits: plan_waits(draw(self.app.random.as_ref()), retry_after),
             gone,
+            rank,
         };
         self.count(|tally| tally.failed += 1);
         if let Settled::Stopped(reason) = self.settle(claimed, put_off).await? {
@@ -1007,6 +1032,11 @@ mod tests {
                 .cursor
         }
 
+        fn read_failing_rank(&self, webhook: Uuid) -> Option<i64> {
+            let row = self.storage.read_delivery(webhook);
+            row.expect("a delivery").failing_rank
+        }
+
         fn read_state(&self, webhook: Uuid) -> DeliveryState {
             let listed = complete(async {
                 let mut work = self.app.storage.begin(self.scope).await.expect("a unit");
@@ -1248,6 +1278,7 @@ mod tests {
         let state = scene.read_state(webhook);
         assert_eq!(state.stopped, Some(StopReason::Gone));
         assert_eq!((state.failures, state.last_status), (1, Some(410)));
+        assert_eq!(scene.read_failing_rank(webhook), None, "none at fault");
         scene.advance(30 * HOUR);
         assert_eq!(scene.go_round(), []);
     }
@@ -1264,7 +1295,7 @@ mod tests {
         ] {
             let scene = Scene::start();
             let webhook = scene.open();
-            scene.write("ada");
+            let rank = scene.write("ada");
             scene.caller.end_next(Ok(WebhookAnswer {
                 status: 429,
                 retry_after: asked.map(str::to_owned),
@@ -1278,6 +1309,7 @@ mod tests {
             let within = (seconds..=most).contains(&wait.whole_seconds());
             assert!(within, "{asked:?}: {wait}");
             assert_eq!(state.last_status, Some(429));
+            assert_eq!(scene.read_failing_rank(webhook), Some(rank));
         }
     }
 
@@ -1294,9 +1326,10 @@ mod tests {
         ] {
             let scene = Scene::start();
             let webhook = scene.open();
-            scene.write("ada");
+            let rank = scene.write("ada");
             scene.caller.answer_next(500);
             scene.go_round();
+            assert_eq!(scene.read_failing_rank(webhook), Some(rank));
             scene.advance(6);
             scene.caller.end_next(Err(failure));
 
@@ -1304,6 +1337,7 @@ mod tests {
 
             let state = scene.read_state(webhook);
             assert_eq!((state.failures, state.last_status), (2, None), "{failure}");
+            assert_eq!(scene.read_failing_rank(webhook), None, "{failure}");
         }
     }
 
@@ -1446,19 +1480,20 @@ mod tests {
             let state = scene.read_state(webhook);
             assert_eq!((state.failures, state.last_status), (1, None), "{what}");
             assert!(state.next_attempt_at.is_some(), "{what}");
+            assert_eq!(scene.read_failing_rank(webhook), None, "{what}");
             assert_eq!(scene.read_cursor(webhook), cursor, "{what}");
             assert!(scene.read_state(second).last_status.is_some(), "{what}");
         }
     }
 
     /// An event no node reads fails as long as it is there, and holds what
-    /// follows it until the webhook stops.
+    /// follows it until the webhook stops, or it is passed.
     #[test]
     fn an_event_the_node_does_not_read_counts_as_an_attempt_that_failed_and_none_passes_it() {
         let scene = Scene::start();
         let webhook = scene.open();
         scene.write("ada");
-        scene.write("bob");
+        let rank = scene.write("bob");
         scene.write("eve");
         let realm = scene.scope.realm();
         scene.storage.tamper_with_audit_chain(realm, |chain| {
@@ -1478,6 +1513,7 @@ mod tests {
         assert_eq!(scene.tally(), tally);
         let state = scene.read_state(webhook);
         assert_eq!((state.failures, state.last_status), (1, None));
+        assert_eq!(scene.read_failing_rank(webhook), Some(rank));
         assert_eq!(scene.go_round(), [], "not before its wait");
         for failed in 2..=10 {
             scene.advance(30 * HOUR);
@@ -1759,6 +1795,7 @@ mod tests {
             status: Some(500),
             waits: [Duration::hours(1); 9],
             gone: false,
+            rank: None,
         };
         let settled = complete(scene.storage.settle_webhook(&failed, put_off));
         assert!(

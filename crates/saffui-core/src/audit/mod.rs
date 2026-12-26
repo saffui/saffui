@@ -65,6 +65,7 @@ pub enum EventKind {
     WebhookDeleted,
     WebhookEnabled,
     WebhookReplayed,
+    WebhookPassed,
 }
 
 impl EventKind {
@@ -122,6 +123,7 @@ impl EventKind {
             Self::WebhookDeleted => "webhook.deleted",
             Self::WebhookEnabled => "webhook.enabled",
             Self::WebhookReplayed => "webhook.replayed",
+            Self::WebhookPassed => "webhook.passed",
         }
     }
 }
@@ -167,5 +169,6 @@ mod tests {
         assert_eq!(EventKind::WebhookCreated.name(), "webhook.created");
         assert_eq!(EventKind::WebhookDeleted.name(), "webhook.deleted");
         assert_eq!(EventKind::WebhookEnabled.name(), "webhook.enabled");
+        assert_eq!(EventKind::WebhookPassed.name(), "webhook.passed");
     }
 }

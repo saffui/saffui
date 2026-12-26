@@ -193,6 +193,7 @@ async fn a_relay_role_short_of_any_right_it_takes_is_refused() {
         ("UPDATE (replay_after)", "webhook_deliveries"),
         ("UPDATE (stepped_at)", "webhook_deliveries"),
         ("UPDATE (replay_until)", "webhook_deliveries"),
+        ("UPDATE (failing_rank)", "webhook_deliveries"),
         ("SELECT (rank)", "webhook_requests"),
         ("DELETE", "webhook_requests"),
         ("SELECT (tenant_id)", "webhooks"),

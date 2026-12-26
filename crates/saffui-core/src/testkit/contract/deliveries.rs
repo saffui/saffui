@@ -10,8 +10,8 @@ use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::events::webhooks::deliver::{
-    Claimed, ClaimedWebhook, Examined, RealmHead, RealmKey, Settled, Settlement, WebhookClaim,
-    WebhookRelay,
+    Claimed, ClaimedWebhook, Examined, RealmHead, RealmKey, Settled, Settlement, WINDOW_RANKS,
+    WebhookClaim, WebhookRelay,
 };
 use crate::events::webhooks::turns::WebhookKey;
 use crate::events::webhooks::{
@@ -44,6 +44,10 @@ pub struct DeliveryRow {
     /// The head the last claim that went back read.
     pub replay_until: Option<i64>,
     pub stepped_at: Option<OffsetDateTime>,
+    /// The rank its receiver refused last, until an attempt ends another way.
+    pub failing_rank: Option<i64>,
+    /// A pass asked for that no claim judged yet.
+    pub pass_asked: bool,
 }
 
 /// What a test reads of a storage that no interface of the product shows.
@@ -94,8 +98,35 @@ fn put_off(status: Option<u16>) -> Settlement {
         status,
         waits: plan_waits(),
         gone: false,
+        rank: None,
     }
 }
+
+/// The receiver refuses the event of `rank`.
+fn refuse(rank: i64) -> Settlement {
+    Settlement::PutOff {
+        status: Some(500),
+        waits: plan_waits(),
+        gone: false,
+        rank: Some(rank),
+    }
+}
+
+/// The receiver asks to be sent nothing any more.
+fn answer_gone() -> Settlement {
+    Settlement::PutOff {
+        status: Some(410),
+        waits: plan_waits(),
+        gone: true,
+        rank: None,
+    }
+}
+
+/// What a pass asked for met: whether the webhook fails there and may pass it,
+/// and the pass that waited already. It is written on the first of these.
+type Asked = Option<(bool, Option<i64>)>;
+const WRITTEN: Asked = Some((true, None));
+const REFUSED: Asked = Some((false, None));
 
 impl Deliveries<'_> {
     /// Opens a webhook that asks for the people who are made.
@@ -178,6 +209,54 @@ impl Deliveries<'_> {
         Ok(Some(span.host))
     }
 
+    async fn record_pass(&self, work: &mut dyn UnitOfWork, webhook: Uuid, rank: i64) {
+        let told = json!({ "rank": rank, "webhook_id": webhook.to_string() });
+        record_event(self.app, work, EventKind::WebhookPassed, told)
+            .await
+            .expect("an event");
+    }
+
+    /// Asks for a rank to be passed, as an administrator does: its request in
+    /// the unit of its event, when what was read admits it.
+    async fn ask_pass(&self, scope: RealmScope, webhook: Uuid, rank: i64) -> Asked {
+        let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
+        let state = work.read_pass(webhook, rank).await.expect("an answer")?;
+        assert_eq!(state.host, "hooks.saffui.github.io");
+        let asked = Some((state.admitted, state.waiting));
+        if asked == WRITTEN {
+            self.record_pass(work.as_mut(), webhook, rank).await;
+            let found = work.request_pass(webhook, rank).await.expect("an answer");
+            assert!(found.written.is_some(), "{found:?}");
+            work.commit().await.expect("a commit");
+        }
+        asked
+    }
+
+    /// A webhook of a realm of its own, sent five events of eight, whose
+    /// receiver refuses the seventh: it asks for each but the sixth.
+    async fn open_failing(&self, name: &str) -> (RealmScope, WebhookKey, i64) {
+        let scope = create_realm(self.app, name).await;
+        let webhook = self.open(scope).await;
+        let start = self.row(webhook).await.cursor;
+        for rank in 1..=8 {
+            let kind = match rank {
+                6 => EventKind::TokenIssued,
+                _ => EventKind::PersonCreated,
+            };
+            self.write(scope, kind).await;
+        }
+        let claimed = self.claim(locate(scope, webhook)).await;
+        self.write_taken(&claimed, taken(start + 5, true)).await;
+        self.write_taken(&claimed, refuse(start + 7)).await;
+        (scope, claimed.key, start)
+    }
+
+    /// Claims a webhook that failed, whatever it waits for.
+    async fn claim_now(&self, key: WebhookKey) -> ClaimedWebhook {
+        self.ledger.put_off_row(key.webhook, Duration::ZERO).await;
+        self.claim(key).await
+    }
+
     async fn read_span(&self, scope: RealmScope, webhook: Uuid) -> Option<RangeInclusive<i64>> {
         let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
         let span = work.read_replay_span(webhook, 0).await.expect("an answer");
@@ -222,17 +301,22 @@ impl Deliveries<'_> {
         self.write(scope, EventKind::PersonCreated).await
     }
 
-    async fn try_claim(&self, key: WebhookKey) -> Option<ClaimedWebhook> {
+    async fn ask_claim(&self, key: WebhookKey) -> Claimed {
         let claim = WebhookClaim {
             key,
             token: mint_id(self.app).expect("an identifier"),
             held_for: LEASE,
         };
-        match self.relay.claim_webhook(&claim).await.expect("an answer") {
-            Claimed::Webhook(claimed) => {
-                assert_eq!((claimed.key, claimed.token), (key, claim.token));
-                Some(claimed)
-            }
+        let claimed = self.relay.claim_webhook(&claim).await.expect("an answer");
+        if let Claimed::Webhook(claimed) = &claimed {
+            assert_eq!((claimed.key, claimed.token), (key, claim.token));
+        }
+        claimed
+    }
+
+    async fn try_claim(&self, key: WebhookKey) -> Option<ClaimedWebhook> {
+        match self.ask_claim(key).await {
+            Claimed::Webhook(claimed) => Some(claimed),
             Claimed::Nothing => None,
             Claimed::Undecodable => panic!("a row it wrote and cannot decode"),
             Claimed::Cancelled => panic!("a request written with its event, not applied"),
@@ -316,6 +400,12 @@ pub async fn check_deliveries_contract(storage: &Deliveries<'_>) {
     check_that_the_wider_replay_stays(storage).await;
     check_that_a_replay_that_waits_asks_no_enable(storage).await;
     check_that_requests_wait_once_and_within_their_bound(storage).await;
+    check_that_the_rank_refused_is_kept_until_it_is_settled(storage).await;
+    check_that_a_pass_lets_go_of_the_rank_that_fails_alone(storage).await;
+    check_that_a_pass_gives_way_to_the_replay_that_sends_its_rank(storage).await;
+    check_that_a_pass_is_judged_on_what_the_attempt_at_hand_came_to(storage).await;
+    check_that_a_pass_that_applies_no_more_is_removed_alone(storage).await;
+    check_that_a_look_that_stops_short_of_the_rank_keeps_it(storage).await;
     check_that_events_are_read_in_order_in_their_realm(storage).await;
     check_that_heads_are_found_window_by_window(storage).await;
     check_that_a_disabled_realm_counts_in_its_window_of_heads(storage).await;
@@ -385,6 +475,8 @@ async fn check_that_a_webhook_is_there_with_its_delivery(storage: &Deliveries<'_
         resume_asked: false,
         replay_until: None,
         stepped_at: None,
+        failing_rank: None,
+        pass_asked: false,
     };
     assert_eq!(started, fresh);
     let state = storage.show(scope, written.id).await;
@@ -462,11 +554,7 @@ async fn check_that_a_settlement_takes_the_token_of_the_claim(storage: &Deliveri
         taken(head, false),
         Settlement::Skipped { cursor: head },
         put_off(Some(500)),
-        Settlement::PutOff {
-            status: Some(410),
-            waits: plan_waits(),
-            gone: true,
-        },
+        answer_gone(),
         Settlement::Returned,
     ];
     let nobody = ClaimedWebhook {
@@ -534,6 +622,8 @@ async fn check_that_each_settlement_writes_what_it_says(storage: &Deliveries<'_>
         resume_asked: false,
         replay_until: None,
         stepped_at: None,
+        failing_rank: None,
+        pass_asked: false,
     };
     // When it stepped is checked on its own.
     let read = async || DeliveryRow {
@@ -637,11 +727,6 @@ async fn check_that_failures_wait_then_stop(storage: &Deliveries<'_>) {
     assert_eq!(storage.try_claim(key).await, None, "stopped");
 
     // At whichever failure the receiver says that it is gone.
-    let gone = Settlement::PutOff {
-        status: Some(410),
-        waits: plan_waits(),
-        gone: true,
-    };
     for failures in [0, 9] {
         let webhook = storage.open(scope).await;
         let key = locate(scope, webhook);
@@ -652,7 +737,7 @@ async fn check_that_failures_wait_then_stop(storage: &Deliveries<'_>) {
             storage.pass(Duration::hours(10)).await;
         }
         let claimed = storage.claim(key).await;
-        let settled = storage.settle(&claimed, gone).await;
+        let settled = storage.settle(&claimed, answer_gone()).await;
         assert_eq!(settled, Settled::Stopped(StopReason::Gone), "{failures}");
         let state = storage.show(scope, webhook).await;
         assert_eq!(state.stopped, Some(StopReason::Gone));
@@ -686,6 +771,7 @@ async fn check_that_a_webhook_is_enabled_from_where_it_was(storage: &Deliveries<
             status: Some(410),
             waits: plan_waits(),
             gone,
+            rank: None,
         };
         storage.settle(&claimed, failed).await;
         assert_eq!(storage.try_claim(key).await, None);
@@ -883,12 +969,7 @@ async fn check_that_a_webhook_is_replayed_from_a_rank_after_its_start(storage: &
 
     // Stopped, it is asked to go on: the next claim enables it, its failures
     // forgotten.
-    let gone = Settlement::PutOff {
-        status: Some(410),
-        waits: plan_waits(),
-        gone: true,
-    };
-    let settled = storage.settle(&third, gone).await;
+    let settled = storage.settle(&third, answer_gone()).await;
     assert_eq!(settled, Settled::Stopped(StopReason::Gone));
     assert_eq!(storage.replay(scope, webhook, start).await, host());
     let row = storage.row(webhook).await;
@@ -951,12 +1032,7 @@ async fn check_that_a_replay_waits_through_a_stop(storage: &Deliveries<'_>) {
     let host = Ok(Some("hooks.saffui.github.io".to_owned()));
     assert_eq!(storage.replay(scope, webhook, start + 1).await, host);
     head += 1;
-    let gone = Settlement::PutOff {
-        status: Some(410),
-        waits: plan_waits(),
-        gone: true,
-    };
-    let settled = storage.settle(&at_hand, gone).await;
+    let settled = storage.settle(&at_hand, answer_gone()).await;
     assert_eq!(settled, Settled::Stopped(StopReason::Gone));
 
     let row = storage.row(webhook).await;
@@ -1010,12 +1086,7 @@ async fn check_that_a_replay_that_waits_asks_no_enable(storage: &Deliveries<'_>)
             "{gone}: in the column"
         );
         if gone {
-            let gone = Settlement::PutOff {
-                status: Some(410),
-                waits: plan_waits(),
-                gone: true,
-            };
-            let settled = storage.settle(&claimed, gone).await;
+            let settled = storage.settle(&claimed, answer_gone()).await;
             assert_eq!(settled, Settled::Stopped(StopReason::Gone));
             for _ in 0..10 {
                 storage.pass(LEASE).await;
@@ -1109,6 +1180,269 @@ async fn check_that_requests_wait_once_and_within_their_bound(storage: &Deliveri
     assert_eq!(claimed.cursor, start + 1, "the lowest");
     assert!(!read(start).await, "taken");
     assert_eq!(storage.replay(scope, webhook, start).await, host);
+}
+
+/// The rank a receiver refused is kept until an attempt is settled another
+/// way: a claim, even of a resume, and a claim given back leave it.
+async fn check_that_the_rank_refused_is_kept_until_it_is_settled(storage: &Deliveries<'_>) {
+    let (scope, key, start) = storage.open_failing("contract-failing-rank").await;
+    let read = async || {
+        let kept = storage.row(key.webhook).await.failing_rank;
+        let shown = storage.show_progress(scope, key.webhook).await;
+        assert_eq!(shown.failing_rank, kept);
+        kept
+    };
+    let rank = start + 7;
+    for (settlement, left) in [
+        (Settlement::Returned, Some(rank)),
+        (refuse(rank + 1), Some(rank + 1)),
+        (put_off(None), None),
+        (taken(start + 5, true), None),
+        (taken(start + 5, false), None),
+        (Settlement::Skipped { cursor: start + 6 }, None),
+        (answer_gone(), None),
+    ] {
+        let claimed = storage.claim_now(key).await;
+        storage.settle(&claimed, refuse(rank)).await;
+        assert_eq!(read().await, Some(rank));
+        let asked = storage.enable(scope, key.webhook).await;
+        assert!(matches!(asked, Some(Enabled::Asked(_))), "{asked:?}");
+        let claimed = storage.claim(key).await;
+        assert_eq!(read().await, Some(rank), "a resume");
+        storage.settle(&claimed, settlement).await;
+        assert_eq!(read().await, left, "{settlement:?}");
+        storage.settle(&claimed, Settlement::Returned).await;
+    }
+}
+
+/// A pass has the rank that fails let go, and it alone: what follows is sent
+/// at once, the failures and their stop forgotten. Asked again it waits once.
+async fn check_that_a_pass_lets_go_of_the_rank_that_fails_alone(storage: &Deliveries<'_>) {
+    let other = create_realm(storage.app, "contract-pass-other").await;
+    for failures in [1, 10] {
+        let name = format!("contract-pass-{failures}");
+        let (scope, key, start) = storage.open_failing(&name).await;
+        let (webhook, rank) = (key.webhook, start + 7);
+        for _ in 1..failures {
+            let claimed = storage.claim_now(key).await;
+            storage.settle(&claimed, refuse(rank)).await;
+        }
+        let before = storage.row(webhook).await;
+        let stopped = (failures == 10).then_some(StopReason::Failures);
+        assert_eq!((before.failures, before.stopped), (failures, stopped));
+        assert_eq!(storage.ask_pass(other, webhook, rank).await, None);
+        assert_eq!(storage.ask_pass(scope, Uuid::nil(), rank).await, None);
+        for wrong in [start + 5, rank - 1, rank + 1, -1] {
+            assert_eq!(storage.ask_pass(scope, webhook, wrong).await, REFUSED);
+        }
+        let head = storage.read_head(scope).await;
+
+        assert_eq!(storage.ask_pass(scope, webhook, rank).await, WRITTEN);
+
+        let waits = Some(rank);
+        let again = storage.ask_pass(scope, webhook, rank).await;
+        assert_eq!(again, Some((true, waits)), "once");
+        let next = storage.ask_pass(scope, webhook, rank + 1).await;
+        assert_eq!(next, Some((false, waits)), "one place");
+        assert_eq!(storage.read_head(scope).await, head + 1, "one event");
+        // What another unit finds once it holds the head.
+        for (webhook, present, waiting) in [(webhook, true, waits), (Uuid::nil(), false, None)] {
+            let mut work = storage.app.storage.begin(scope).await.expect("a unit");
+            storage.record_pass(work.as_mut(), webhook, rank).await;
+            let found = work.request_pass(webhook, rank).await.expect("an answer");
+            let told = (found.written, found.present, found.waiting);
+            assert_eq!(told, (None, present, waiting));
+        }
+        let asked = DeliveryRow {
+            pass_asked: true,
+            ..before
+        };
+        assert_eq!(storage.row(webhook).await, asked, "until a claim");
+        assert!(storage.show_progress(scope, webhook).await.pass_asked);
+        let examined = storage.examine(scope).await;
+        assert_eq!(
+            (examined.clean, list_due(&examined)),
+            (false, vec![webhook])
+        );
+        assert!(!examined.due[0].failing, "as the claim leaves it");
+        storage.pass(Duration::SECOND).await;
+        let claimed = storage.claim(key).await;
+        assert_eq!(claimed.cursor, rank, "what follows it");
+        let row = storage.row(webhook).await;
+        assert!(row.stepped_at > before.stepped_at, "a step");
+        let passed = DeliveryRow {
+            cursor: rank,
+            failures: 0,
+            token: Some(claimed.token),
+            held: true,
+            stopped: None,
+            stepped_at: row.stepped_at,
+            failing_rank: None,
+            ..before
+        };
+        assert_eq!(row, passed);
+    }
+}
+
+/// A replay that sends the rank again has the pass let go, whether it moves
+/// the cursor back or not. One after the rank does not, nor does one that
+/// waits for the replay under way: that one is taken once this is over.
+async fn check_that_a_pass_gives_way_to_the_replay_that_sends_its_rank(storage: &Deliveries<'_>) {
+    for (after, cursor, failing) in [(3, 3, None), (6, 5, Some(7)), (7, 7, None)] {
+        let name = format!("contract-pass-replay-{after}");
+        let (scope, key, start) = storage.open_failing(&name).await;
+        let asked = storage.ask_pass(scope, key.webhook, start + 7).await;
+        assert_eq!(asked, WRITTEN);
+        let replayed = storage.replay(scope, key.webhook, start + after).await;
+        assert!(matches!(replayed, Ok(Some(_))), "{after}");
+        let claimed = storage.claim(key).await;
+        assert_eq!(claimed.cursor, start + cursor, "after {after}");
+        let row = storage.row(key.webhook).await;
+        let left = (row.failing_rank, row.pass_asked);
+        let failing = failing.map(|rank: i64| start + rank);
+        assert_eq!(left, (failing, false), "after {after}");
+    }
+
+    let (scope, key, start) = storage.open_failing("contract-pass-replay-waits").await;
+    let replay = async |after| {
+        let replayed = storage.replay(scope, key.webhook, start + after).await;
+        assert!(matches!(replayed, Ok(Some(_))), "{after}");
+    };
+    replay(0).await;
+    let first = storage.claim(key).await;
+    storage.write_taken(&first, taken(start + 5, true)).await;
+    storage.write_taken(&first, refuse(start + 7)).await;
+    replay(3).await;
+    let asked = storage.ask_pass(scope, key.webhook, start + 7).await;
+    assert_eq!(asked, WRITTEN);
+    let second = storage.claim(key).await;
+    assert_eq!(second.cursor, start + 7, "passed meanwhile");
+    let row = storage.row(key.webhook).await;
+    let waits = (row.replay_after, row.replay_until, row.failing_rank);
+    assert_eq!(waits, (Some(start + 3), Some(first.head), None));
+    storage.write_taken(&second, taken(first.head, false)).await;
+    let third = storage.claim(key).await;
+    assert_eq!(third.cursor, start + 3, "then the replay, whole");
+}
+
+/// Asked while an attempt is under way, a pass is judged on what that attempt
+/// came to: it is applied whatever wait the receiver asks for, removed of an
+/// event that was taken, and waits through a 410, which it does not lift.
+async fn check_that_a_pass_is_judged_on_what_the_attempt_at_hand_came_to(storage: &Deliveries<'_>) {
+    let ask = async |name| {
+        let (scope, key, start) = storage.open_failing(name).await;
+        let claimed = storage.claim_now(key).await;
+        let asked = storage.ask_pass(scope, key.webhook, start + 7).await;
+        assert_eq!(asked, WRITTEN);
+        (scope, claimed, start)
+    };
+    let (scope, claimed, start) = ask("contract-pass-refused").await;
+    storage.write_taken(&claimed, refuse(start + 7)).await;
+    let examined = storage.examine(scope).await;
+    assert_eq!(list_due(&examined), [claimed.key.webhook], "due at once");
+    assert!(!examined.due[0].failing);
+    assert_eq!(storage.claim(claimed.key).await.cursor, start + 7);
+
+    let (scope, claimed, _) = ask("contract-pass-taken").await;
+    let head = storage.read_head(scope).await;
+    storage.write_taken(&claimed, taken(head, false)).await;
+    let examined = storage.examine(scope).await;
+    let told = (examined.clean, list_due(&examined));
+    assert_eq!(told, (false, vec![claimed.key.webhook]), "to be removed");
+    assert_eq!(storage.ask_claim(claimed.key).await, Claimed::Cancelled);
+    assert!(!storage.row(claimed.key.webhook).await.pass_asked);
+    assert!(storage.examine(scope).await.clean);
+
+    let (scope, claimed, start) = ask("contract-pass-gone").await;
+    let (key, webhook) = (claimed.key, claimed.key.webhook);
+    let settled = storage.settle(&claimed, answer_gone()).await;
+    assert_eq!(settled, Settled::Stopped(StopReason::Gone));
+    let examined = storage.examine(scope).await;
+    assert_eq!((examined.clean, list_due(&examined)), (true, Vec::new()));
+    assert_eq!(storage.try_claim(key).await, None);
+    let row = storage.row(webhook).await;
+    let waits = (row.stopped, row.pass_asked, row.resume_asked);
+    assert_eq!(waits, (Some(StopReason::Gone), true, false));
+    for rank in [start + 7, start + 8] {
+        let asked = storage.ask_pass(scope, webhook, rank).await;
+        assert_eq!(asked, Some((false, Some(start + 7))), "the one that waits");
+    }
+    let enabled = storage.enable(scope, webhook).await;
+    assert!(matches!(enabled, Some(Enabled::Asked(_))), "{enabled:?}");
+    let started = storage.claim(key).await;
+    assert_eq!(started.cursor, start + 5, "started, and passed nothing");
+    assert!(!storage.row(webhook).await.pass_asked);
+}
+
+/// A pass of a rank the webhook fails at no more is due to be removed, even
+/// once failures stopped it, and changes nothing else: another rank may then
+/// be passed.
+async fn check_that_a_pass_that_applies_no_more_is_removed_alone(storage: &Deliveries<'_>) {
+    for stopped in [false, true] {
+        let name = format!("contract-pass-stale-{stopped}");
+        let (scope, key, start) = storage.open_failing(&name).await;
+        for _ in 1..if stopped { 9 } else { 1 } {
+            let claimed = storage.claim_now(key).await;
+            storage.write_taken(&claimed, refuse(start + 7)).await;
+        }
+        let claimed = storage.claim_now(key).await;
+        let asked = storage.ask_pass(scope, key.webhook, start + 7).await;
+        assert_eq!(asked, WRITTEN);
+        if stopped {
+            let tenth = storage.settle(&claimed, put_off(None)).await;
+            assert_eq!(tenth, Settled::Stopped(StopReason::Failures));
+        } else {
+            storage.write_taken(&claimed, taken(start + 7, true)).await;
+            storage.write_taken(&claimed, refuse(start + 8)).await;
+            let asked = storage.ask_pass(scope, key.webhook, start + 8).await;
+            assert_eq!(asked, Some((true, Some(start + 7))), "the place is taken");
+        }
+        let before = storage.row(key.webhook).await;
+        let examined = storage.examine(scope).await;
+        let told = (examined.clean, list_due(&examined));
+        assert_eq!(told, (false, vec![key.webhook]), "{stopped}");
+        assert!(examined.due[0].failing, "{stopped}: it lifts nothing");
+        assert_eq!(storage.ask_claim(key).await, Claimed::Cancelled);
+        let removed = DeliveryRow {
+            pass_asked: false,
+            ..before
+        };
+        assert_eq!(storage.row(key.webhook).await, removed, "{stopped}");
+        if !stopped {
+            let asked = storage.ask_pass(scope, key.webhook, start + 8).await;
+            assert_eq!(asked, WRITTEN);
+            assert_eq!(storage.claim(key).await.cursor, start + 8);
+        }
+    }
+}
+
+/// Those behind share the ranks of a look, while a claim reads as many alone:
+/// one a look moves short of the rank that fails is passed there still.
+async fn check_that_a_look_that_stops_short_of_the_rank_keeps_it(storage: &Deliveries<'_>) {
+    let scope = create_realm(storage.app, "contract-pass-look").await;
+    let (webhook, beside) = (storage.open(scope).await, storage.open(scope).await);
+    let start = storage.row(webhook).await.cursor;
+    let share = WINDOW_RANKS / 2;
+    let mut work = storage.app.storage.begin(scope).await.expect("a unit");
+    for _ in 0..=share {
+        let (app, kind) = (storage.app, EventKind::TokenIssued);
+        let told = record_event(app, work.as_mut(), kind, json!({})).await;
+        told.expect("an event");
+    }
+    work.commit().await.expect("a commit");
+    let rank = storage.write_person(scope).await;
+    let claimed = storage.claim(locate(scope, webhook)).await;
+    storage.write_taken(&claimed, refuse(rank)).await;
+
+    let examined = storage.examine(scope).await;
+
+    assert_eq!(examined.moved, 2);
+    for webhook in [webhook, beside] {
+        assert_eq!(storage.row(webhook).await.cursor, start + share);
+    }
+    assert_eq!(storage.row(webhook).await.failing_rank, Some(rank));
+    assert_eq!(storage.ask_pass(scope, webhook, rank).await, WRITTEN);
+    assert_eq!(storage.claim(locate(scope, webhook)).await.cursor, rank);
 }
 
 /// When the cursor last went to another rank: a claim, a skip where it is,
@@ -1206,6 +1540,8 @@ async fn check_that_a_replay_waits_for_the_one_under_way(storage: &Deliveries<'_
         replay_after: Some(start + 1),
         replaying_until: Some(bound),
         resume_asked: true,
+        failing_rank: None,
+        pass_asked: false,
     };
     assert_eq!(storage.show_progress(scope, webhook).await, progress);
     let waits = storage.claim(key).await;
@@ -1568,12 +1904,7 @@ async fn check_that_a_look_tells_what_is_due_and_moves_no_claim(storage: &Delive
     let failed = storage.claim(keys[1]).await;
     storage.settle(&failed, put_off(Some(500))).await;
     let stopped = storage.claim(keys[2]).await;
-    let gone_for_good = Settlement::PutOff {
-        status: Some(410),
-        waits: plan_waits(),
-        gone: true,
-    };
-    storage.settle(&stopped, gone_for_good).await;
+    storage.settle(&stopped, answer_gone()).await;
     let examined = storage.examine(scope).await;
     assert_eq!(list_due(&examined), vec![held, free]);
     assert!(examined.due.iter().all(|due| !due.failing));
@@ -1941,6 +2272,7 @@ impl World {
                         status: None,
                         waits: [Duration::ZERO; 9],
                         gone: false,
+                        rank: None,
                     }
                 };
                 let settled = storage.settle(&claimed, settlement).await;

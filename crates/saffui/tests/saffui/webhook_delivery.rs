@@ -164,6 +164,17 @@ impl<'a> Operator<'a> {
         let wanted = json!({ "after": after }).to_string();
         self.ask("POST", &format!("webhooks/{id}/replay"), &wanted)
     }
+
+    /// Passes the rank the list comes to show as failing past `after`.
+    fn pass_failing(&self, id: &str, after: i64) -> i64 {
+        let read = |shown: &Value| shown["progress"]["failing_rank"].as_i64();
+        let shown = self.wait_until_shown(|shown| read(shown) > Some(after));
+        let rank = read(&shown).expect("a rank");
+        let wanted = json!({ "rank": rank }).to_string();
+        let passed = self.ask("POST", &format!("webhooks/{id}/pass"), &wanted);
+        assert_eq!(passed.status, 204, "{}", passed.body);
+        rank
+    }
 }
 
 /// SHA-256 (FIPS 180-4), by another hand than the one that signs.
@@ -737,6 +748,50 @@ fn a_webhook_replayed_is_sent_again_what_came_after_the_rank_as_it_was_and_never
     receiver.take_nothing();
     let again = here.wait_until_shown(reached)["progress"].clone();
     assert_ne!(again["stepped_at"], sent["stepped_at"], "{again}");
+    assert_eq!(node.count_journal_lines(&["T0KEN"]), 0);
+}
+
+/// What a receiver always refuses is let go one event at a time, and what
+/// follows is sent at once: refused as well, the event that says so is as far
+/// from the end of the chain as the first was.
+#[test]
+fn an_event_a_receiver_always_refuses_is_passed_alone_and_the_next_is_sent_at_once() {
+    let database = database::create_database(EMBEDDED);
+    let acme = bootstrap_realm(&database, "acme");
+    let receiver = Receiver::start();
+    let node = receiver.start_node(&database);
+    let here = Operator::sign_in(&node, "acme", &acme.secret);
+    let kinds = ["person.created", "webhook.passed"];
+    let (id, secret) = here.open(&receiver.write_url("/T0KEN"), &kinds);
+    receiver.answer(422);
+    here.make_person("ada");
+    let refused = verify(&receiver.take(), &secret);
+
+    let ada = here.pass_failing(&id, 0);
+    assert_eq!(refused["chainseq"], ada.to_string());
+    let said = verify(&receiver.take(), &secret);
+    assert_eq!(said["type"], "webhook.passed");
+    assert_eq!(
+        said["data"],
+        json!({
+            "actor": { "client_id": "operator" },
+            "host": receiver.address.to_string(),
+            "rank": ada,
+            "webhook_id": id,
+        })
+    );
+    let passed = here.pass_failing(&id, ada);
+    assert_eq!(said["chainseq"], passed.to_string());
+    let next = receiver.take();
+    assert_eq!(verify(&next, &secret)["data"]["rank"], passed);
+
+    receiver.answer(204);
+    here.enable(&id);
+    assert_eq!(receiver.take().body, next.body, "neither of the two passed");
+    receiver.take_nothing();
+    let sent = here.wait_until_shown(|shown| shown["last_status"] == 204);
+    assert_eq!(sent["progress"].get("failing_rank"), None, "{sent}");
+    assert_eq!(sent["progress"]["pass_asked"], false, "{sent}");
     assert_eq!(node.count_journal_lines(&["T0KEN"]), 0);
 }
 

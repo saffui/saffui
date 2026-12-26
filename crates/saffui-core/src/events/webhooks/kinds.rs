@@ -69,6 +69,7 @@ list_kinds! {
     48 => WebhookDeleted,
     49 => WebhookEnabled,
     50 => WebhookReplayed,
+    51 => WebhookPassed,
 }
 
 /// Each kind is where the list says.

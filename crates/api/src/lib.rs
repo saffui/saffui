@@ -953,8 +953,8 @@ pub struct WebhookView {
     pub created_at: String,
     /// The client of the administration plane that made it.
     pub created_by: String,
-    /// Whether it is sent what it asks for: not once it is stopped, until a
-    /// node takes the enable that was asked.
+    /// Whether it is sent what it asks for: not once it is stopped, until a node
+    /// takes an enable or a replay, or a pass where its failures stopped it.
     pub enabled: bool,
     /// Why it is stopped, when it is: `gone`, its receiver answered 410, or
     /// `failures`, ten attempts in a row failed.
@@ -1005,6 +1005,13 @@ pub struct WebhookProgress {
     pub replaying_until: Option<i64>,
     /// Whether an enable was asked that no node took yet.
     pub resume_asked: bool,
+    /// The rank of the event its last attempt was refused for, or could not read:
+    /// the one a pass names. An attempt not answered, or a 410, leaves none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub failing_rank: Option<i64>,
+    /// Whether a pass waits, even while a 410 stops the webhook.
+    pub pass_asked: bool,
 }
 
 /// A webhook to create. Its URL is used as it was written: its path, if any,
@@ -1066,6 +1073,16 @@ impl fmt::Debug for CreatedWebhook {
 pub struct WebhookReplay {
     /// A rank of the chain, the number `chainseq` writes as text.
     pub after: i64,
+}
+
+/// Which event a webhook is to be sent no more: the one at the
+/// `failing_rank` its progress shows, and no other.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WebhookPass {
+    /// A rank of the chain, the number `chainseq` writes as text.
+    pub rank: i64,
 }
 
 #[cfg(test)]

@@ -26,6 +26,32 @@ pub enum OAuthError {
 }
 
 impl OAuthError {
+    pub const ALL: [Self; 17] = [
+        Self::InvalidRequest,
+        Self::InvalidClient,
+        Self::UnauthorizedClient,
+        Self::UnsupportedGrantType,
+        Self::InvalidGrant,
+        Self::InvalidScope,
+        Self::UnsupportedResponseType,
+        Self::UnsupportedResponseMode,
+        Self::InvalidRequestObject,
+        Self::InvalidRequestUri,
+        Self::LoginRequired,
+        Self::ConsentRequired,
+        Self::UnmetAuthenticationRequirements,
+        Self::AccessDenied,
+        Self::UnsupportedTokenType,
+        Self::ServerError,
+        Self::TemporarilyUnavailable,
+    ];
+
+    /// The error of this name, as [`Self::name`] writes it.
+    #[must_use]
+    pub fn read(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|error| error.name() == name)
+    }
+
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -129,5 +155,18 @@ impl OAuthFailure {
 impl From<ErrorCode> for OAuthFailure {
     fn from(code: ErrorCode) -> Self {
         Failure::new(code).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OAuthError;
+
+    #[test]
+    fn each_error_is_read_back_from_its_name_and_no_other_name_reads() {
+        for error in OAuthError::ALL {
+            assert_eq!(OAuthError::read(error.name()), Some(error), "{error:?}");
+        }
+        assert_eq!(OAuthError::read("invalid_request "), None);
     }
 }

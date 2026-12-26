@@ -117,6 +117,7 @@ pub enum ErrorCode {
     RequestObjectInvalid = 333,
     ClientDocumentsBusy = 334,
     SessionFrameLimitReached = 335,
+    PushesTooFrequent = 336,
     AdminAuthenticationFailed = 400,
     CapabilityMissing = 401,
     SignInFailed = 402,
@@ -164,7 +165,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 126] = [
+    pub const ALL: [Self; 127] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -291,6 +292,7 @@ impl ErrorCode {
         Self::RealmSettingsUnreadable,
         Self::WebhookReplaysWaiting,
         Self::SessionFrameLimitReached,
+        Self::PushesTooFrequent,
     ];
 
     #[must_use]
@@ -312,6 +314,7 @@ impl ErrorCode {
             | Self::MailUnavailable
             | Self::KeyMakingBusy
             | Self::ClientDocumentsBusy
+            | Self::PushesTooFrequent
             | Self::AdminBusy => ErrorKind::Unavailable,
             Self::AdminRequestsTooFrequent => ErrorKind::TooFrequent,
             Self::Conflict
@@ -508,6 +511,7 @@ impl ErrorCode {
             Self::RequestObjectInvalid => "client.request_object_invalid",
             Self::ClientDocumentsBusy => "client.documents_busy",
             Self::SessionFrameLimitReached => "client.session_frame_limit_reached",
+            Self::PushesTooFrequent => "client.pushes_too_frequent",
             Self::TokenInvalid => "token.invalid",
             Self::GrantInvalid => "token.grant_invalid",
             Self::TokenScopeInsufficient => "token.scope_insufficient",
@@ -603,6 +607,9 @@ impl ErrorCode {
             | Self::AdminBusy => "The service is busy. Try again in a moment.",
             Self::AdminRequestsTooFrequent => {
                 "Too many requests came from here or for this realm. Try again later."
+            }
+            Self::PushesTooFrequent => {
+                "This client or its realm pushed too many requests. Wait before pushing again."
             }
             Self::AuthorizationRequestExpired => {
                 "This sign-in has expired. Start again from the application."
@@ -1040,6 +1047,7 @@ mod tests {
         RealmSettingsUnreadable => 123,
         WebhookReplaysWaiting => 124,
         SessionFrameLimitReached => 125,
+        PushesTooFrequent => 126,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

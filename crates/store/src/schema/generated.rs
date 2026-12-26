@@ -403,6 +403,9 @@ pub(crate) mod clients {
     pub(crate) const INITIATE_LOGIN_URI: Column = Column("initiate_login_uri");
     /// ARRAY, nullable
     pub(crate) const SESSION_ORIGINS: Column = Column("session_origins");
+    /// boolean
+    pub(crate) const REQUIRE_PUSHED_AUTHORIZATION_REQUESTS: Column =
+        Column("require_pushed_authorization_requests");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -438,6 +441,7 @@ pub(crate) mod clients {
         SECTOR_IDENTIFIER_URI,
         INITIATE_LOGIN_URI,
         SESSION_ORIGINS,
+        REQUIRE_PUSHED_AUTHORIZATION_REQUESTS,
     ];
 }
 
@@ -822,6 +826,37 @@ pub(crate) mod persons {
         ENABLED,
         CREATED_AT,
         ATTRIBUTES,
+    ];
+}
+
+pub(crate) mod pushed_requests {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "pushed_requests",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// bytea
+    pub(crate) const REFERENCE_DIGEST: Column = Column("reference_digest");
+    /// text
+    pub(crate) const CLIENT_ID: Column = Column("client_id");
+    /// uuid
+    pub(crate) const CLIENT_ROW: Column = Column("client_row");
+    /// jsonb
+    pub(crate) const PARAMETERS: Column = Column("parameters");
+    /// text, nullable
+    pub(crate) const SIGNED_WITH: Column = Column("signed_with");
+    /// timestamp with time zone
+    pub(crate) const EXPIRES_AT: Column = Column("expires_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[
+        REFERENCE_DIGEST,
+        CLIENT_ID,
+        CLIENT_ROW,
+        PARAMETERS,
+        SIGNED_WITH,
+        EXPIRES_AT,
     ];
 }
 
@@ -1425,6 +1460,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (password_credentials::TABLE, password_credentials::ALL),
     (person_roles::TABLE, person_roles::ALL),
     (persons::TABLE, persons::ALL),
+    (pushed_requests::TABLE, pushed_requests::ALL),
     (realm_data_keys::TABLE, realm_data_keys::ALL),
     (realm_settings::TABLE, realm_settings::ALL),
     (realms::TABLE, realms::ALL),

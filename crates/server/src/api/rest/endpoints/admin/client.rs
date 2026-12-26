@@ -119,6 +119,7 @@ pub async fn create_client(
             request_object_signing_alg,
             require_signed_request_object: wanted.require_signed_request_object,
             require_pkce: wanted.require_pkce,
+            require_pushed_authorization_requests: wanted.require_pushed_authorization_requests,
             subject,
             created_by: None,
         };

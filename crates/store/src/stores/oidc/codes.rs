@@ -1,6 +1,8 @@
 use async_trait::async_trait;
+use saffui_core::clients::AssertionAlgorithm;
 use saffui_core::oidc::code::{
-    AuthorizationCode, CodeStore, PendingAuthorization, PendingKeyProof, ReplayedCode,
+    AuthorizationCode, CodeStore, KeptRequest, PendingAuthorization, PendingKeyProof,
+    PushedRequest, ReplayedCode,
 };
 use saffui_core::oidc::response::{ResponseMode, ResponseType};
 use saffui_core::ports::storage::StorageError;
@@ -17,6 +19,59 @@ use crate::query::update::Update;
 use crate::schema::{authorization_codes, authorization_requests};
 use crate::stores::claims::{read_kept_claims, write_kept_claims};
 use crate::work::PgUnitOfWork;
+
+/// Constant SQL: a push keeps its request, and first removes at most two of
+/// its realm that expired, under their row locks, by where each row is: the
+/// plan holds without statistics. It walks the index of its realm and stops
+/// at the first request that has not expired, however many wait. A plan a
+/// connection made while the table was small and analyzed reads it whole,
+/// until it is analyzed again. A row another unit of work holds is passed
+/// over, never waited for. A statement of a `WITH` runs whether or not
+/// anything reads it.
+const INSERT_PUSHED_REQUEST: &str = "
+    WITH doomed AS (
+        SELECT ctid FROM pushed_requests
+         WHERE tenant_id = $1 AND realm_id = $2 AND expires_at < $9
+         ORDER BY expires_at
+         LIMIT 2
+         FOR UPDATE SKIP LOCKED),
+    spent AS (
+        DELETE FROM pushed_requests USING doomed
+         WHERE tenant_id = $1 AND realm_id = $2 AND pushed_requests.ctid = doomed.ctid)
+    INSERT INTO pushed_requests (tenant_id, realm_id, reference_digest, client_id, client_row,
+                                 parameters, signed_with, expires_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
+
+/// Constant SQL: one statement finds the request and removes it. Of two
+/// presentations of one reference, the second waits for the first, then
+/// finds no row.
+const TAKE_PUSHED_REQUEST: &str = "
+    DELETE FROM pushed_requests
+     WHERE tenant_id = $1 AND realm_id = $2 AND reference_digest = $3
+       AND client_id = $4 AND expires_at > $5
+     RETURNING client_row, parameters, signed_with, expires_at";
+
+/// A pushed request read in the order of [`TAKE_PUSHED_REQUEST`]. A member
+/// this binary does not write is a failure: the request is not served.
+fn read_pushed_row(
+    reference_digest: &[u8; 32],
+    client_id: &str,
+    row: &Row,
+) -> Result<PushedRequest, StorageError> {
+    let failed = |_| StorageError::Failed;
+    let parameters: serde_json::Value = row.try_get(1).map_err(failed)?;
+    let signed_with: Option<String> = row.try_get(2).map_err(failed)?;
+    Ok(PushedRequest {
+        reference_digest: *reference_digest,
+        client_id: client_id.to_owned(),
+        client_row: row.try_get(0).map_err(failed)?,
+        kept: KeptRequest::read_document(&parameters).ok_or(StorageError::Failed)?,
+        signed_with: signed_with
+            .map(|name| AssertionAlgorithm::parse(&name).ok_or(StorageError::Failed))
+            .transpose()?,
+        expires_at: row.try_get(3).map_err(failed)?,
+    })
+}
 
 const PENDING: &[Column] = &[
     authorization_requests::BROWSER_DIGEST,
@@ -337,5 +392,195 @@ impl CodeStore for PgUnitOfWork {
             session: row.get(1),
             family: row.get(2),
         }))
+    }
+
+    async fn insert_pushed_request(
+        &mut self,
+        pushed: &PushedRequest,
+        now: OffsetDateTime,
+    ) -> Result<(), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let digest = &pushed.reference_digest[..];
+        let parameters = pushed.kept.write_document();
+        let signed_with = pushed.signed_with.map(AssertionAlgorithm::name);
+        self.execute_raw(
+            INSERT_PUSHED_REQUEST,
+            &[
+                &tenant,
+                &realm,
+                &digest,
+                &pushed.client_id,
+                &pushed.client_row,
+                &parameters,
+                &signed_with,
+                &pushed.expires_at,
+                &now,
+            ],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn take_pushed_request(
+        &mut self,
+        reference_digest: &[u8; 32],
+        client_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<PushedRequest>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let digest = &reference_digest[..];
+        let rows = self
+            .read_raw(
+                TAKE_PUSHED_REQUEST,
+                &[&tenant, &realm, &digest, &client_id, &now],
+            )
+            .await?;
+        rows.first()
+            .map(|row| read_pushed_row(reference_digest, client_id, row))
+            .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgcore::migrate::EMBEDDED;
+    use pgcore::testkit::TestDatabase;
+    use serde_json::Value;
+    use tokio_postgres::Client;
+
+    use super::INSERT_PUSHED_REQUEST;
+    use crate::retention::PURGES;
+
+    /// The pages a statement reads: its plan, and each statement of its
+    /// `WITH`, which runs apart from the plan when nothing reads it.
+    fn sum_blocks(plan: &Value) -> u64 {
+        let read = |node: &Value| -> u64 {
+            ["Shared Hit Blocks", "Shared Read Blocks"]
+                .iter()
+                .filter_map(|name| node[name].as_u64())
+                .sum()
+        };
+        let parts = plan["Plans"].as_array().into_iter().flatten();
+        let named = |part: &&Value| {
+            part["Subplan Name"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("CTE")
+        };
+        read(plan) + parts.filter(named).map(read).sum::<u64>()
+    }
+
+    /// Whether a node of the plan read rows that a join then put aside.
+    fn filters_a_join(node: &Value) -> bool {
+        let mut parts = node["Plans"].as_array().into_iter().flatten();
+        node["Rows Removed by Join Filter"].as_u64().unwrap_or(0) > 0 || parts.any(filters_a_join)
+    }
+
+    /// The plan of a push to realm `realm` after six others, as `mode` holds
+    /// plans, all rolled back.
+    async fn explain_push(app: &Client, realm: &str, mode: &str) -> Value {
+        let push = |digest: &str| {
+            format!(
+                "push('{realm}', '{realm}', sha256('{digest}'), 'portal', '{realm}', '{{}}', NULL,
+                      now() + interval '1 minute', now())"
+            )
+        };
+        let before: Vec<String> = (0..6).map(|run| push(&run.to_string())).collect();
+        let before = format!("EXECUTE {};", before.join("; EXECUTE "));
+        let prepared = format!(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '{realm}', true),
+                    set_config('saffui.realm', '{realm}', true);
+             SET LOCAL plan_cache_mode = {mode};
+             PREPARE push(uuid, uuid, bytea, text, uuid, jsonb, text, timestamptz,
+                          timestamptz) AS {INSERT_PUSHED_REQUEST};
+             {before}"
+        );
+        app.batch_execute(&prepared).await.expect("six pushes");
+        let explain = format!(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE {}",
+            push("new")
+        );
+        let explained = app.query_one(&explain, &[]).await.expect("a plan");
+        let ended = app.batch_execute("ROLLBACK; DEALLOCATE push").await;
+        ended.expect("a rollback");
+        explained.get(0)
+    }
+
+    /// A push removes what expired in its realm by where each row is, and
+    /// reads a few pages, with statistics never taken, taken empty or taken
+    /// full, and whether the plan is held to any value: when its realm and
+    /// another keep each as many expired requests as a minute of pushes, the
+    /// other's older, and when a few of its realm expired beside ten thousand
+    /// that did not. There, the purge of retention is planned by its index.
+    #[tokio::test]
+    async fn a_push_removes_what_expired_in_its_realm_in_a_few_pages_whatever_its_statistics() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let superuser = database.plan("postgres").connect_directly().await;
+        let superuser = superuser.expect("a connection");
+        let (one, two) = (
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
+        );
+        let plant = |first: i32, last: i32| {
+            format!(
+                "INSERT INTO pushed_requests (tenant_id, realm_id, reference_digest, client_id,
+                                          client_row, parameters, expires_at)
+                 SELECT realm, realm, sha256((realm::text || n)::bytea), 'portal',
+                        gen_random_uuid(), '{{}}',
+                        now() - make_interval(days => (realm = '{two}')::int, mins => n)
+                 FROM unnest(ARRAY['{one}', '{two}']::uuid[]) AS realm,
+                      generate_series({first}, {last}) AS n;"
+            )
+        };
+        let planted = plant(1, 1240);
+        let realms = format!(
+            "INSERT INTO tenants VALUES ('{one}', 'one', now()), ('{two}', 'two', now());
+             INSERT INTO realms VALUES ('{one}', '{one}', 'one', true, now()),
+                                       ('{two}', '{two}', 'two', true, now());
+             ALTER TABLE pushed_requests SET (autovacuum_enabled = false);
+             {planted}"
+        );
+        superuser.batch_execute(&realms).await.expect("two realms");
+        let app = database.plan("saffui_app").connect_directly().await;
+        let app = app.expect("a connection");
+
+        for (state, analyzed) in [
+            ("never analyzed", String::new()),
+            (
+                "analyzed empty",
+                format!("TRUNCATE pushed_requests; ANALYZE pushed_requests; {planted}"),
+            ),
+            ("analyzed full", "ANALYZE pushed_requests".to_owned()),
+            (
+                "12400 live, 13 expired",
+                format!(
+                    "TRUNCATE pushed_requests; {} ANALYZE pushed_requests",
+                    plant(-12_400, 12)
+                ),
+            ),
+        ] {
+            let analyzed = superuser.batch_execute(&analyzed).await;
+            analyzed.expect("statistics");
+            for mode in ["force_generic_plan", "auto"] {
+                let plan = explain_push(&app, one, mode).await;
+                let written = plan.to_string();
+                assert!(written.contains("Tid Scan"), "{state}, {mode}: {written}");
+                let by_realm = written.contains("pushed_requests_realm_expiry");
+                assert!(by_realm, "{state}, {mode}: {written}");
+                let plan = &plan[0]["Plan"];
+                assert!(!filters_a_join(plan), "{state}, {mode}: {written}");
+                let read = sum_blocks(plan);
+                assert!(read < 40, "{state}, {mode}: {read} pages: {written}");
+            }
+        }
+        let purge = PURGES.iter().find(|(table, _)| *table == "pushed_requests");
+        let (_, purge) = purge.expect("the purge of pushed requests");
+        let prepared = format!("PREPARE purge(timestamptz, bigint) AS {purge}");
+        superuser.batch_execute(&prepared).await.expect("a purge");
+        let explain = "EXPLAIN (FORMAT JSON) EXECUTE purge(now(), 1000)";
+        let plan = superuser.query_one(explain, &[]).await.expect("a plan");
+        let plan = plan.get::<_, Value>(0).to_string();
+        assert!(plan.contains("pushed_requests_expiry"), "{plan}");
     }
 }

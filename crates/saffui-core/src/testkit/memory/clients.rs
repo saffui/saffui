@@ -145,6 +145,13 @@ impl MemoryUnitOfWork {
         if !fits_method(client, &held) {
             return Err(StorageError::Failed);
         }
+        // As the checks of the table: no client that registered itself, nor
+        // a public one, is bound to push its requests.
+        if client.require_pushed_authorization_requests
+            && (client.self_registered || client.is_public())
+        {
+            return Err(StorageError::Failed);
+        }
         let realm = self.scope.realm().as_uuid();
         let clients = self.working.clients.entry(realm).or_default();
         if clients

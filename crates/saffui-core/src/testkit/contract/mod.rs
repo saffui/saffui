@@ -690,6 +690,7 @@ pub async fn check_clients_contract(app: &App) {
         request_object_signing_alg: None,
         require_signed_request_object: false,
         require_pkce: true,
+        require_pushed_authorization_requests: false,
         enabled: true,
         self_registered: false,
         created_at: app.now(),
@@ -782,6 +783,7 @@ pub async fn check_clients_contract(app: &App) {
         auth_method: ClientAuthMethod::ClientSecretBasic,
         self_registered: false,
         require_pkce: false,
+        require_pushed_authorization_requests: false,
         ..application.clone()
     };
     let mut work = app.storage.begin(scopes[0]).await.expect("a unit of work");
@@ -1747,6 +1749,88 @@ pub async fn check_codes_contract(app: &App) {
     work.commit().await.expect("a commit");
     check_that_each_answer_is_kept(app, scope, &pending).await;
     check_that_a_code_is_spent_once(app, scope, other, &session).await;
+    check_that_a_pushed_request_is_taken_once(app, scope, other).await;
+}
+
+/// A pushed request is taken once, by its client, in its realm, while it has
+/// not expired. A push removes the two oldest that expired in its realm.
+async fn check_that_a_pushed_request_is_taken_once(
+    app: &App,
+    scope: RealmScope,
+    other: RealmScope,
+) {
+    use time::Duration;
+
+    use crate::oidc::code::{KeptRequest, PushedRequest};
+
+    let now = app.now();
+    let kept = KeptRequest::read_document(&serde_json::json!({ "state": "s" })).expect("kept");
+    let push = |digest: u8, expires_at| PushedRequest {
+        reference_digest: [digest; 32],
+        client_id: "portal".to_owned(),
+        client_row: Uuid::from_u128(7),
+        kept: kept.clone(),
+        signed_with: None,
+        expires_at,
+    };
+    let long_ago = now - Duration::hours(1);
+    for realm in [scope, other] {
+        let mut work = app.storage.begin(realm).await.expect("a unit of work");
+        for digest in 1..=5 {
+            let expired = push(digest, now - Duration::minutes(i64::from(6 - digest)));
+            work.insert_pushed_request(&expired, long_ago)
+                .await
+                .expect("a request");
+        }
+        work.commit().await.expect("a commit");
+    }
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let live = push(9, now + Duration::microseconds(1));
+    work.insert_pushed_request(&live, now)
+        .await
+        .expect("a request");
+    assert_eq!(
+        work.take_pushed_request(&[9; 32], "webapp", now).await,
+        Ok(None)
+    );
+    assert_eq!(
+        work.take_pushed_request(&[9; 32], "portal", now).await,
+        Ok(Some(live))
+    );
+    assert_eq!(
+        work.take_pushed_request(&[9; 32], "portal", now).await,
+        Ok(None)
+    );
+    let at_its_end = push(8, now);
+    work.insert_pushed_request(&at_its_end, long_ago)
+        .await
+        .expect("a request");
+    assert_eq!(
+        work.take_pushed_request(&[8; 32], "portal", now).await,
+        Ok(None)
+    );
+    for (digest, kept) in [(1, false), (2, false), (3, true), (4, true), (5, true)] {
+        let taken = work
+            .take_pushed_request(&[digest; 32], "portal", long_ago)
+            .await;
+        assert_eq!(
+            taken.expect("a take").is_some(),
+            kept,
+            "the oldest two went: {digest}"
+        );
+    }
+    work.commit().await.expect("a commit");
+    let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
+    for digest in 1..=5 {
+        let taken = elsewhere
+            .take_pushed_request(&[digest; 32], "portal", long_ago)
+            .await;
+        assert!(
+            taken.expect("a take").is_some(),
+            "none of another realm: {digest}"
+        );
+    }
+    elsewhere.commit().await.expect("a commit");
 }
 
 /// A request is read back with what it asks to be handed back and how:
@@ -2814,6 +2898,7 @@ pub async fn check_served_clients_contract(app: &App) {
             request_object_signing_alg: None,
             require_signed_request_object: false,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             created_by: None,
             subject: WantedSubject::Public,
         };
@@ -5962,6 +6047,7 @@ pub async fn check_registration_contract(app: &App) {
     work.commit().await.expect("a commit");
     let unbound = Client {
         require_pkce: false,
+        require_pushed_authorization_requests: false,
         ..registered.clone()
     };
     for (written, keys, why) in [
@@ -6104,6 +6190,7 @@ pub async fn check_registration_contract(app: &App) {
         request_uris: vec!["https://requests.saffui.github.io/r".to_owned()],
         request_object_signing_alg: AssertionAlgorithm::parse("RS256"),
         require_pkce: false,
+        require_pushed_authorization_requests: false,
         ..registered.clone()
     };
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
@@ -6119,6 +6206,7 @@ pub async fn check_registration_contract(app: &App) {
         request_uris: vec!["https://requests.saffui.github.io/moved".to_owned()],
         request_object_signing_alg: AssertionAlgorithm::parse("PS256"),
         require_pkce: true,
+        require_pushed_authorization_requests: false,
         ..publishing.clone()
     };
     let left_out = Client {
@@ -6126,6 +6214,7 @@ pub async fn check_registration_contract(app: &App) {
         request_uris: Vec::new(),
         request_object_signing_alg: None,
         require_pkce: false,
+        require_pushed_authorization_requests: false,
         ..publishing.clone()
     };
     let keys = json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": "AA" }] });

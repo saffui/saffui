@@ -15,10 +15,13 @@ use serde_json::Value;
 use time::Duration;
 use uuid::Uuid;
 
-use super::code::{AuthorizationCode, PendingAuthorization, PendingKeyProof};
+use super::code::{
+    AuthorizationCode, KeptRequest, PendingAuthorization, PendingKeyProof, PushedRequest,
+};
 use super::discovery::name_issuer;
 use super::errors::OAuthError;
 use super::implicit::{AnswerSubject, AuthorizationSigning, sign_at_authorization};
+use super::par::read_pushed_reference;
 use super::pkce::is_well_formed_challenge;
 use super::request_object::{CarriedParameters, name_request_signer, read_signed_request};
 use super::response::{
@@ -36,8 +39,8 @@ use crate::claims::rules::list_claims_owing_consent;
 use crate::clients::published::{find_published_key, prove_with_published_key, with_key};
 use crate::clients::subject::{SubjectType, name_pairwise_subject};
 use crate::clients::{
-    Client, KeptProof, check_scope_token, is_loopback_host, is_on_origin, read_named_client,
-    read_named_client_with_proof, read_redirect_host,
+    AssertionAlgorithm, Client, KeptProof, check_scope_token, is_loopback_host, is_on_origin,
+    read_named_client, read_named_client_with_proof, read_redirect_host,
 };
 use crate::consent::{Allowance, ConsentHold, ConsentTerms, is_consent_owed, list_covering_scopes};
 use crate::error::{ErrorCode, Failure};
@@ -198,12 +201,20 @@ struct TrustedRequest {
     code_challenge: Option<String>,
     /// How the person must have proved who they are for a session to serve.
     proof: ProofAsked,
-    /// The identity token that names the person the client expects.
-    id_token_hint: Option<String>,
+    /// What names the person the client expects.
+    id_token_hint: Option<Hint>,
     /// The claims the request names one by one, when it names any.
     claims: Option<ClaimsRequest>,
     /// Whether its caller was counted already, before its object was read.
     caller_counted: bool,
+}
+
+/// What names the person a client expects.
+enum Hint {
+    /// An identity token, read once the request is trusted.
+    Token(String),
+    /// The subject the hint of a pushed request named, read when it was pushed.
+    Subject(Uuid),
 }
 
 /// What `prompt` and `max_age` ask of the session that would answer.
@@ -464,7 +475,9 @@ async fn read_requesting_client(
 
 /// Reads what a request carries in place of its query: the parameters of
 /// its request object, or nothing when the query is the request. Refused on
-/// what the query says, its object believed in nothing.
+/// what the query says, its object believed in nothing. A request pushed in
+/// an object was read in the algorithm its client registered then, and is
+/// served only while the client registers that one still.
 async fn read_carried_request(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -472,14 +485,21 @@ async fn read_carried_request(
     kept: Option<&KeptProof>,
     issuer: &str,
     query: &AuthorizationParameters<'_>,
+    pushed: Option<&PushedRequest>,
 ) -> Result<Option<CarriedParameters>, AuthorizationRefusal> {
     let refuse = |error, shown| refuse_on_query(app, client, query, issuer, error, shown);
+    let signed_with = pushed.and_then(|pushed| pushed.signed_with);
+    if signed_with.is_some() && signed_with != client.request_object_signing_alg {
+        return Err(refuse(
+            OAuthError::InvalidRequestObject,
+            ErrorCode::RequestObjectInvalid,
+        ));
+    }
     match (query.request, query.request_uri) {
         // A client that requires its requests signed sends no other (RFC 9101, 10.5).
-        (None, None) if client.require_signed_request_object => Err(refuse(
-            OAuthError::InvalidRequest,
-            ErrorCode::RequestInvalid,
-        )),
+        (None, None) if client.require_signed_request_object && signed_with.is_none() => Err(
+            refuse(OAuthError::InvalidRequest, ErrorCode::RequestInvalid),
+        ),
         (None, None) => Ok(None),
         (Some(_), None) => {
             let kept = kept.ok_or(Failure::new(ErrorCode::Internal))?;
@@ -571,6 +591,13 @@ async fn fetch_request_object(
     let mut work = app.storage.begin(scope).await.map_err(Failure::from)?;
     let (client, _) = read_requesting_client(work.as_mut(), query).await?;
     let refuse = |error, shown| refuse_on_query(app, &client, query, issuer, error, shown);
+    // Before anything is counted or read: a client bound to push sends no other.
+    if client.require_pushed_authorization_requests {
+        return Err(refuse(
+            OAuthError::InvalidRequest,
+            ErrorCode::RequestInvalid,
+        ));
+    }
     let address = asked.split_once('#').map_or(asked, |(before, _)| before);
     if !client.request_uris.iter().any(|known| known == address) {
         return Err(refuse(
@@ -639,17 +666,30 @@ async fn fetch_request_object(
 /// read at an address, the client is read again whole, and the object is
 /// believed only at an address and of keys it still registers. For an
 /// object by value of a client that publishes its keys, the key that signed
-/// it is found, or read with no unit of work open.
+/// it is found, or read with no unit of work open. A client bound to push
+/// is refused any request it did not push, before any key is read.
 async fn read_signing_client(
     app: &App,
     scope: RealmScope,
     issuer: &str,
     query: &AuthorizationParameters<'_>,
     fetched: Option<&FetchedRequest>,
+    pushed: Option<&PushedRequest>,
 ) -> Result<(Client, Option<KeptProof>, Box<dyn UnitOfWork>), AuthorizationRefusal> {
     let mut work = app.storage.begin(scope).await.map_err(Failure::from)?;
     // Shown, never returned: there is nowhere trusted to return to yet.
     let (client, kept) = read_requesting_client(work.as_mut(), query).await?;
+    if client.require_pushed_authorization_requests && pushed.is_none() {
+        let error = OAuthError::InvalidRequest;
+        return Err(refuse_on_query(
+            app,
+            &client,
+            query,
+            issuer,
+            error,
+            ErrorCode::RequestInvalid,
+        ));
+    }
     let refuse = |client: &Client, error| {
         refuse_on_query(
             app,
@@ -699,6 +739,67 @@ async fn read_signing_client(
     }
 }
 
+/// A parameter sent without a value is one that was not sent (RFC 6749, 3.1).
+fn leave_out_empty_values<'a>(query: &AuthorizationParameters<'a>) -> AuthorizationParameters<'a> {
+    AuthorizationParameters {
+        request: query.request.filter(|text| !text.is_empty()),
+        request_uri: query.request_uri.filter(|text| !text.is_empty()),
+        code_challenge: query.code_challenge.filter(|text| !text.is_empty()),
+        code_challenge_method: query.code_challenge_method.filter(|text| !text.is_empty()),
+        ..*query
+    }
+}
+
+/// Takes the request a client pushed under the reference `asked`, in a unit
+/// of work of its own, committed before anything of it is judged: a request
+/// refused now never serves later. A reference this node did not write, or
+/// that holds no request of the client of the query, is shown as a request
+/// that expired, and the client is told nothing.
+async fn take_pushed_reference(
+    app: &App,
+    scope: RealmScope,
+    query: &AuthorizationParameters<'_>,
+    asked: &str,
+) -> Result<PushedRequest, AuthorizationRefusal> {
+    let expired = || Failure::new(ErrorCode::AuthorizationRequestExpired);
+    let (Some(client_id), Some(digest)) = (query.client_id, read_pushed_reference(app, asked))
+    else {
+        return Err(expired().into());
+    };
+    let mut work = app.storage.begin(scope).await.map_err(Failure::from)?;
+    let taken = work
+        .take_pushed_request(&digest, client_id, app.now())
+        .await
+        .map_err(Failure::from)?;
+    work.commit().await.map_err(Failure::from)?;
+    Ok(taken.ok_or_else(expired)?)
+}
+
+/// The request a client pushed, read in place of the query, of which only
+/// the client and the browser stand (RFC 9101, section 5).
+fn read_kept_request<'a>(
+    kept: &'a KeptRequest,
+    query: &AuthorizationParameters<'a>,
+) -> AuthorizationParameters<'a> {
+    AuthorizationParameters {
+        response_type: kept.read("response_type"),
+        client_id: query.client_id,
+        redirect_uri: kept.read("redirect_uri"),
+        scope: kept.read("scope"),
+        state: kept.read("state"),
+        nonce: kept.read("nonce"),
+        code_challenge: kept.read("code_challenge"),
+        code_challenge_method: kept.read("code_challenge_method"),
+        response_mode: kept.read("response_mode"),
+        prompt: kept.read("prompt"),
+        max_age: kept.read("max_age"),
+        claims: kept.read("claims"),
+        caller: query.caller,
+        known_browsers: query.known_browsers,
+        ..AuthorizationParameters::default()
+    }
+}
+
 async fn trust_request(
     app: &App,
     realm: &str,
@@ -706,15 +807,17 @@ async fn trust_request(
     work_slot: &mut Option<Box<dyn UnitOfWork>>,
 ) -> Result<TrustedRequest, AuthorizationRefusal> {
     let (realm, scope) = resolve_realm(app, realm).await?;
-    // A parameter sent without a value is one that was not sent (RFC 6749, 3.1).
-    let query = AuthorizationParameters {
-        request: query.request.filter(|text| !text.is_empty()),
-        request_uri: query.request_uri.filter(|text| !text.is_empty()),
-        code_challenge: query.code_challenge.filter(|text| !text.is_empty()),
-        code_challenge_method: query.code_challenge_method.filter(|text| !text.is_empty()),
-        ..*query
-    };
+    let query = leave_out_empty_values(query);
     let issuer = name_issuer(&app.settings, &realm);
+    let pushed = match (query.request, query.request_uri) {
+        (None, Some(asked)) if asked.starts_with(super::par::PUSHED_REFERENCE_PREFIX) => {
+            Some(take_pushed_reference(app, scope, &query, asked).await?)
+        }
+        _ => None,
+    };
+    let query = pushed
+        .as_ref()
+        .map_or(query, |pushed| read_kept_request(&pushed.kept, &query));
     let fetched = match (query.request, query.request_uri) {
         (None, Some(asked)) => {
             Some(fetch_request_object(app, scope, &issuer, &query, asked).await?)
@@ -724,15 +827,65 @@ async fn trust_request(
     let query = fetched
         .as_ref()
         .map_or(query, |fetched| fetched.carry(&query));
-    let (client, kept, work) =
-        read_signing_client(app, scope, &issuer, &query, fetched.as_ref()).await?;
+    let (client, kept, work) = read_signing_client(
+        app,
+        scope,
+        &issuer,
+        &query,
+        fetched.as_ref(),
+        pushed.as_ref(),
+    )
+    .await?;
+    // A client made again under the same identifier did not push it.
+    if pushed
+        .as_ref()
+        .is_some_and(|pushed| pushed.client_row != client.id)
+    {
+        return Err(Failure::new(ErrorCode::AuthorizationRequestExpired).into());
+    }
     let work = work_slot.insert(work);
-    let carried =
-        read_carried_request(app, work.as_mut(), &client, kept.as_ref(), &issuer, &query).await?;
+    let carried = read_carried_request(
+        app,
+        work.as_mut(),
+        &client,
+        kept.as_ref(),
+        &issuer,
+        &query,
+        pushed.as_ref(),
+    )
+    .await?;
     let parameters = carried
         .as_ref()
         .map_or(query, |carried| carried.over(&query));
-    let redirect_uri = trust_redirect_uri(app, &client, &parameters)?;
+    let mut trusted = judge_authorization_request(app, realm, client, &parameters, &issuer)?;
+    trusted.id_token_hint = match &pushed {
+        Some(pushed) => pushed
+            .kept
+            .read("expected_subject")
+            .map(|subject| Uuid::parse_str(subject).map(Hint::Subject))
+            .transpose()
+            .map_err(|_| Failure::new(ErrorCode::Internal))?,
+        None => parameters
+            .id_token_hint
+            .filter(|hint| !hint.is_empty())
+            .map(|hint| Hint::Token(hint.to_owned())),
+    };
+    trusted.caller_counted = fetched.is_some();
+    Ok(trusted)
+}
+
+/// Judges what a request asks of `client`, as `parameters` say it once its
+/// object, if any, is read: the same judgment whether the request is sent
+/// here or pushed first. Refused once its redirect URI is trusted, a
+/// refusal goes back to the client.
+fn judge_authorization_request(
+    app: &App,
+    realm: RealmName,
+    client: Client,
+    parameters: &AuthorizationParameters<'_>,
+    issuer: &str,
+) -> Result<TrustedRequest, AuthorizationRefusal> {
+    let redirect_uri = trust_redirect_uri(app, &client, parameters)?;
 
     let state = parameters
         .state
@@ -740,7 +893,7 @@ async fn trust_request(
     let asked_type = parameters.response_type.and_then(ResponseType::read);
     let declared = &client.response_types;
     let returned =
-        |error: OAuthError| write_refusal(app, &client, &redirect_uri, &parameters, &issuer, error);
+        |error: OAuthError| write_refusal(app, &client, &redirect_uri, parameters, issuer, error);
 
     if parameters.state.is_some_and(is_unacceptable_value)
         || parameters.nonce.is_some_and(is_unacceptable_value)
@@ -805,13 +958,101 @@ async fn trust_request(
         response_mode,
         code_challenge,
         proof,
-        id_token_hint: parameters
-            .id_token_hint
-            .filter(|hint| !hint.is_empty())
-            .map(str::to_owned),
+        id_token_hint: None,
         claims,
-        caller_counted: fetched.is_some(),
+        caller_counted: false,
     })
+}
+
+/// Judges a request `client` pushes, kept with `proof`, as a request sent
+/// here is judged, and writes it as it is kept: what the judgment read, in
+/// its words, so that judged again it reads the same. Its hint is read down
+/// to the subject it names, now. Gives back the algorithm of its object,
+/// when it came in one.
+pub(crate) async fn judge_pushed_request(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    (realm, issuer): (RealmName, &str),
+    (client, proof): (Client, &KeptProof),
+    form: &AuthorizationParameters<'_>,
+) -> Result<(KeptRequest, Option<AssertionAlgorithm>), AuthorizationRefusal> {
+    let form = leave_out_empty_values(form);
+    let carried =
+        read_carried_request(app, work, &client, Some(proof), issuer, &form, None).await?;
+    let parameters = carried.as_ref().map_or(form, |carried| carried.over(&form));
+    let signed_with = carried.as_ref().and(client.request_object_signing_alg);
+    let trusted = judge_authorization_request(app, realm, client, &parameters, issuer)?;
+    let expected_subject = match parameters.id_token_hint.filter(|hint| !hint.is_empty()) {
+        Some(hint) => Some(read_hinted_subject(app, work, &trusted, issuer, hint).await?),
+        None => None,
+    };
+    Ok((
+        keep_judged_request(&trusted, &parameters, expected_subject),
+        signed_with,
+    ))
+}
+
+/// Writes a judged request as a pushed one is kept: the type by its name,
+/// the scopes allowed, `prompt` and `max_age` as they were read, the
+/// claims as they were sent, and nothing that was not asked.
+fn keep_judged_request(
+    trusted: &TrustedRequest,
+    parameters: &AuthorizationParameters<'_>,
+    expected_subject: Option<Uuid>,
+) -> KeptRequest {
+    let mut kept = KeptRequest::default();
+    kept.keep("response_type", trusted.response_type.name().to_owned());
+    kept.keep("redirect_uri", trusted.redirect_uri.clone());
+    if !trusted.scopes.is_empty() {
+        kept.keep("scope", trusted.scopes.join(" "));
+    }
+    let optional = [
+        ("state", trusted.state.clone()),
+        ("nonce", trusted.nonce.clone()),
+        ("code_challenge", trusted.code_challenge.clone()),
+        (
+            "code_challenge_method",
+            trusted.code_challenge.as_ref().map(|_| "S256".to_owned()),
+        ),
+        (
+            "response_mode",
+            parameters
+                .response_mode
+                .filter(|asked| !asked.is_empty())
+                .map(|_| trusted.response_mode.name().to_owned()),
+        ),
+        ("max_age", trusted.proof.max_age.map(|age| age.to_string())),
+        (
+            "claims",
+            parameters
+                .claims
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+        ),
+        (
+            "expected_subject",
+            expected_subject.map(|subject| subject.to_string()),
+        ),
+    ];
+    for (name, value) in optional {
+        if let Some(value) = value {
+            kept.keep(name, value);
+        }
+    }
+    let ProofAsked {
+        fresh,
+        silent,
+        consent,
+        ..
+    } = trusted.proof;
+    let prompts: Vec<&str> = [(silent, "none"), (fresh, "login"), (consent, "consent")]
+        .into_iter()
+        .filter_map(|(asked, prompt)| asked.then_some(prompt))
+        .collect();
+    if !prompts.is_empty() {
+        kept.keep("prompt", prompts.join(" "));
+    }
+    kept
 }
 
 pub(crate) struct AnswerGrant<'a> {
@@ -1285,8 +1526,11 @@ pub async fn begin_authorization(
         })
         .map(|read| read.session);
     let issuer = name_issuer(&app.settings, &trusted.realm);
-    let expected_subject = match trusted.id_token_hint.as_deref() {
-        Some(hint) => Some(read_hinted_subject(app, work.as_mut(), &trusted, &issuer, hint).await?),
+    let expected_subject = match &trusted.id_token_hint {
+        Some(Hint::Token(hint)) => {
+            Some(read_hinted_subject(app, work.as_mut(), &trusted, &issuer, hint).await?)
+        }
+        Some(Hint::Subject(subject)) => Some(*subject),
         None => None,
     };
     // What the person of the session allowed is judged first: without a
@@ -2274,6 +2518,7 @@ mod tests {
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
                 require_pkce: false,
+                require_pushed_authorization_requests: false,
                 created_by: None,
                 subject: WantedSubject::Public,
             },
@@ -3254,6 +3499,7 @@ mod tests {
             request_object_signing_alg: None,
             require_signed_request_object: false,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             created_by: Some("operator"),
             subject: WantedSubject::Public,
         };
@@ -3638,6 +3884,7 @@ mod tests {
                 request_object_signing_alg: Some(AssertionAlgorithm::Hs256),
                 require_signed_request_object: false,
                 require_pkce: true,
+                require_pushed_authorization_requests: false,
                 created_by: None,
                 subject: WantedSubject::Public,
             };
@@ -3800,6 +4047,7 @@ mod tests {
             request_object_signing_alg: Some(AssertionAlgorithm::Hs256),
             require_signed_request_object: false,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             created_by: None,
             subject: WantedSubject::Public,
         };
@@ -4627,6 +4875,7 @@ mod tests {
             request_object_signing_alg: None,
             require_signed_request_object: false,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             created_by: Some("operator"),
             subject: WantedSubject::Public,
         };
@@ -4722,6 +4971,7 @@ mod tests {
             request_object_signing_alg: None,
             require_signed_request_object: false,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             enabled: true,
             self_registered: false,
             created_at: scenario.app.now(),
@@ -4887,6 +5137,7 @@ mod tests {
             request_object_signing_alg: None,
             require_signed_request_object: false,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             created_by: Some("operator"),
             subject: WantedSubject::Public,
         };

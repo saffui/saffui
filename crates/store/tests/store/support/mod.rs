@@ -63,6 +63,7 @@ pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
         published_key_shares: Arc::default(),
         self_registered_key_shares: Arc::default(),
         admin_brake: Arc::default(),
+        push_pace: Arc::default(),
         decoy_hash: Arc::new(OnceLock::new()),
     };
     (app, database)
@@ -268,7 +269,7 @@ const PURGED_TABLES: &str = "authorization_requests, authorization_codes, refres
 pub fn write_retention_grants(role: &str) -> String {
     format!(
         "GRANT SELECT, DELETE ON {PURGED_TABLES} TO {role};
-         GRANT DELETE, SELECT (ctid, expires_at) ON outbox_messages TO {role};
+         GRANT DELETE, SELECT (ctid, expires_at) ON outbox_messages, pushed_requests TO {role};
          GRANT UPDATE (tenant_id) ON sessions, refresh_tokens, login_failures TO {role};
          GRANT SELECT (tenant_id, realm_id, session_id, expires_at) ON backchannel_deferred
              TO {role};"

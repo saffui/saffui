@@ -181,6 +181,7 @@ async fn a_path_or_a_method_the_data_plane_does_not_serve_is_a_problem() {
     for (method, path) in [
         (Method::GET, "/nowhere"),
         (Method::GET, "/admin/v1/realms/acme/nothing"),
+        (Method::GET, "/realms/acme/oauth2/par"),
         (
             Method::DELETE,
             "/realms/acme/.well-known/openid-configuration",

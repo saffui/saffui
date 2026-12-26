@@ -33,6 +33,7 @@ pub struct ProviderMetadata {
     pub introspection_endpoint: String,
     pub revocation_endpoint: String,
     pub end_session_endpoint: String,
+    pub pushed_authorization_request_endpoint: String,
     /// Published only while this process serves the session frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_session_iframe: Option<String>,
@@ -83,6 +84,8 @@ pub struct ProviderMetadata {
     /// token, from server to server, with the `sid` of its identity tokens.
     pub backchannel_logout_supported: bool,
     pub backchannel_logout_session_supported: bool,
+    /// Written out: a client is bound to push only by its own registration.
+    pub require_pushed_authorization_requests: bool,
 }
 
 /// The claims a token says of a person: those of the protocol, then those
@@ -157,6 +160,7 @@ pub fn describe_provider(
         introspection_endpoint: format!("{issuer}/oauth2/introspect"),
         revocation_endpoint: format!("{issuer}/oauth2/revoke"),
         end_session_endpoint: format!("{issuer}/oauth2/logout"),
+        pushed_authorization_request_endpoint: format!("{issuer}/oauth2/par"),
         check_session_iframe: None,
         registration_endpoint: None,
         response_types_supported: ResponseType::ALL.map(ResponseType::name).to_vec(),
@@ -196,6 +200,7 @@ pub fn describe_provider(
         frontchannel_logout_session_supported: true,
         backchannel_logout_supported: true,
         backchannel_logout_session_supported: true,
+        require_pushed_authorization_requests: false,
         issuer,
     }
 }

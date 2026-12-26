@@ -279,6 +279,8 @@ pub struct ClientView {
     pub require_signed_request_object: bool,
     /// Whether each of its codes is bound to a verifier.
     pub require_pkce: bool,
+    /// Whether each of its requests must be one it pushed first.
+    pub require_pushed_authorization_requests: bool,
     /// How its tokens name a person: `public` or `pairwise`.
     pub subject_type: String,
     /// The document its sector was read from when it was made.
@@ -388,6 +390,11 @@ pub struct NewClient {
     #[serde(default = "require_pkce_unless_told")]
     #[cfg_attr(feature = "openapi", schema(default = require_pkce_unless_told))]
     pub require_pkce: bool,
+    /// Each of its requests must be one it pushed to the pushed authorization
+    /// request endpoint first. Refused for a public client.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = false))]
+    pub require_pushed_authorization_requests: bool,
     /// How its tokens name a person, chosen once: `public`, the same
     /// identifier for every client, or `pairwise`, a subject of its sector
     /// alone, for an application that signs people in. Its sector is the
@@ -1235,6 +1242,7 @@ mod tests {
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
                 require_pkce: true,
+                require_pushed_authorization_requests: false,
                 subject_type: "public".to_owned(),
                 sector_identifier_uri: None,
                 session_management_enabled: false,

@@ -91,6 +91,11 @@ pub const MAX_DAILY_EMAIL_CODES_PER_SESSION: u32 = 3;
 /// its 5 000 messages leave under the one sender of the deployment.
 pub const MAX_DAILY_EMAIL_CODES_PER_REALM: u32 = 5_000;
 
+/// How many requests one client may push in the window, from every node and
+/// whatever the judgment says of them, unless the node sets another bound:
+/// about two a second.
+pub const MAX_RECENT_PUSHES_PER_CLIENT: u32 = 1_200;
+
 /// The start of the bucket an instant falls in.
 #[must_use]
 pub fn start_bucket(now: OffsetDateTime) -> OffsetDateTime {
@@ -635,6 +640,38 @@ pub(crate) async fn admit_email_code(
     }
 }
 
+/// The counter of the pushes of `client_id`, of a kind of its own.
+fn digest_client_push_counter(
+    app: &App,
+    scope: RealmScope,
+    client_id: &str,
+) -> Result<Vec<u8>, Failure> {
+    digest_counter(app, scope, 20, &[client_id.as_bytes()])
+}
+
+/// Counts one more request `client_id` pushes, or refuses it once the
+/// client pushed as many in the window as the node lets it. Refused, it
+/// adds nothing.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::PushesTooFrequent`],
+/// [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest, or the
+/// storage failure.
+pub(crate) async fn admit_client_push(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    client_id: &str,
+) -> Result<(), Failure> {
+    let counter = digest_client_push_counter(app, work.scope(), client_id)?;
+    let most = app.settings.pushes_per_client;
+    if count_one_more(work, &counter, app.now(), most).await? {
+        Ok(())
+    } else {
+        Err(Failure::new(ErrorCode::PushesTooFrequent))
+    }
+}
+
 /// What the codes of a realm come to once one more is counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RealmEmailCodes {
@@ -688,10 +725,10 @@ mod tests {
     use std::net::IpAddr;
 
     use super::{
-        digest_client_change_counter, digest_counter, digest_email_code_counter,
-        digest_realm_email_code_counter, digest_registration_counters, digest_sector_read_counter,
-        digest_session_email_code_counter, is_locked, start_bucket, start_window,
-        write_address_bucket, write_network_bucket,
+        digest_client_change_counter, digest_client_push_counter, digest_counter,
+        digest_email_code_counter, digest_realm_email_code_counter, digest_registration_counters,
+        digest_sector_read_counter, digest_session_email_code_counter, is_locked, start_bucket,
+        start_window, write_address_bucket, write_network_bucket,
     };
     use crate::oidc::scenario::Scenario;
 
@@ -789,6 +826,21 @@ mod tests {
         for kind in 1..=18 {
             let other = digest_counter(app, scope, kind, &[]).expect("a counter");
             assert_ne!(reads, other, "kind {kind}");
+        }
+    }
+
+    #[test]
+    fn the_pushes_of_a_client_are_counted_apart_from_every_other_counter() {
+        let scenario = Scenario::start();
+        let (app, scope) = (&scenario.app, scenario.scope);
+        // Written as a client whose changes are counted: the kind alone
+        // tells the two apart.
+        let client_id = "203.0.113.7";
+        let pushes = digest_client_push_counter(app, scope, client_id).expect("a counter");
+        for kind in 1..=19 {
+            let other =
+                digest_counter(app, scope, kind, &[client_id.as_bytes()]).expect("a counter");
+            assert_ne!(pushes, other, "kind {kind}");
         }
     }
 

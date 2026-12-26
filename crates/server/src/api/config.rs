@@ -50,6 +50,7 @@ pub fn register_data_plane(
                     .service(oidc::discovery::serve_provider_metadata)
                     .service(oidc::certs::serve_key_set)
                     .service(oidc::token::grant)
+                    .service(oidc::par::push_request)
                     .service(oidc::userinfo::read)
                     .service(oidc::introspect::describe_token)
                     .service(oidc::revoke::take_back_token)

@@ -49,6 +49,10 @@ pub struct PresentedProof<'a> {
 /// A client identified, and the unit of work its request goes on in.
 pub type IdentifiedClient = (Client, Box<dyn UnitOfWork>);
 
+/// A client identified, what proved it as the read that identified it found
+/// it, and the unit of work its request goes on in.
+pub type ProvenClient = (Client, KeptProof, Box<dyn UnitOfWork>);
+
 /// Reads what a request carries: a secret or an assertion, never both, and
 /// an assertion of the one type served.
 ///
@@ -78,7 +82,7 @@ fn check_presented_secret(
     app: &App,
     found: Option<(Client, KeptProof)>,
     presented: PresentedSecret,
-) -> Result<Client, Failure> {
+) -> Result<(Client, KeptProof), Failure> {
     let (method, secret) = match presented {
         PresentedSecret::Basic(secret) => (ClientAuthMethod::ClientSecretBasic, secret),
         PresentedSecret::Posted(secret) => (ClientAuthMethod::ClientSecretPost, secret),
@@ -93,8 +97,7 @@ fn check_presented_secret(
         .digester
         .equal_in_constant_time(&presented_digest, expected);
     found
-        .map(|(client, _)| client)
-        .filter(|known| matches && known.enabled)
+        .filter(|(known, _)| matches && known.enabled)
         .ok_or(Failure::new(ErrorCode::ClientAuthenticationFailed))
 }
 
@@ -228,6 +231,24 @@ pub async fn identify_client(
     proof: ClientProof<'_>,
     issuer: &str,
 ) -> Result<IdentifiedClient, Failure> {
+    let (client, _, work) = identify_client_with_proof(app, scope, claimed, proof, issuer).await?;
+    Ok((client, work))
+}
+
+/// As [`identify_client`], with what proved the client as the read that
+/// identified it found it: after an assertion, the key that signed it is
+/// the one key of a client that publishes its keys.
+///
+/// # Errors
+///
+/// As [`identify_client`].
+pub async fn identify_client_with_proof(
+    app: &App,
+    scope: RealmScope,
+    claimed: Option<&str>,
+    proof: ClientProof<'_>,
+    issuer: &str,
+) -> Result<ProvenClient, Failure> {
     let failed = || Failure::new(ErrorCode::ClientAuthenticationFailed);
     let read = match &proof {
         ClientProof::Assertion(text) => {
@@ -255,15 +276,14 @@ pub async fn identify_client(
     };
     match proof {
         ClientProof::Secret(presented) => {
-            let client = check_presented_secret(app, found, presented)?;
-            Ok((client, work))
+            let (client, kept) = check_presented_secret(app, found, presented)?;
+            Ok((client, kept, work))
         }
         ClientProof::Nothing => {
-            let client = found
-                .map(|(client, _)| client)
-                .filter(|known| known.enabled && known.is_public())
+            let (client, kept) = found
+                .filter(|(known, _)| known.enabled && known.is_public())
                 .ok_or_else(failed)?;
-            Ok((client, work))
+            Ok((client, kept, work))
         }
         ClientProof::Assertion(_) => {
             let (Some((client, kept)), Some(read)) =
@@ -302,7 +322,7 @@ pub async fn identify_client(
             }
             work.commit().await?;
             let work = app.storage.begin(scope).await?;
-            Ok((client, work))
+            Ok((client, kept, work))
         }
     }
 }
@@ -320,11 +340,28 @@ pub async fn authenticate_client(
     proof: ClientProof<'_>,
     issuer: &str,
 ) -> Result<IdentifiedClient, Failure> {
-    let (client, work) = identify_client(app, scope, claimed, proof, issuer).await?;
-    if client.is_public() {
+    let (client, _, work) =
+        authenticate_client_with_proof(app, scope, claimed, proof, issuer).await?;
+    Ok((client, work))
+}
+
+/// As [`authenticate_client`], with what proved the client.
+///
+/// # Errors
+///
+/// As [`identify_client`].
+pub async fn authenticate_client_with_proof(
+    app: &App,
+    scope: RealmScope,
+    claimed: Option<&str>,
+    proof: ClientProof<'_>,
+    issuer: &str,
+) -> Result<ProvenClient, Failure> {
+    let proven = identify_client_with_proof(app, scope, claimed, proof, issuer).await?;
+    if proven.0.is_public() {
         return Err(Failure::new(ErrorCode::ClientAuthenticationFailed));
     }
-    Ok((client, work))
+    Ok(proven)
 }
 
 #[cfg(test)]
@@ -391,6 +428,7 @@ mod tests {
             request_object_signing_alg: None,
             require_signed_request_object: false,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             created_by: None,
             subject: WantedSubject::Public,
         };

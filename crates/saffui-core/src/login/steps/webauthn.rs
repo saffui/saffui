@@ -12,6 +12,7 @@ use crate::audit::append::record_event;
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::login::device::{DeviceMark, find_known_browser, prove_device_marks};
+use crate::login::session::ServedFactor;
 use crate::login::steps::totp::MAX_CODE_FAILURES;
 use crate::login::throttle::Brake;
 use crate::ports::crypto::{KeyCeremony, KeyRefusal};
@@ -62,7 +63,7 @@ pub(crate) async fn start_key_proof(
 
 /// Proves that a person holds one of their security keys, with the answer
 /// of the key to the challenge kept in `state`, and gives back the brake the
-/// answer was counted under, for the flow to clear.
+/// answer was counted under, for the flow to clear, and the key that served.
 ///
 /// The key is believed only if it is held when its answer comes. Its
 /// counter is kept at once, in place of the record the proof was judged
@@ -85,7 +86,7 @@ pub(crate) async fn verify_key(
     answer: &serde_json::Value,
     caller: Option<IpAddr>,
     known_browsers: &[DeviceMark],
-) -> Result<Brake, Failure> {
+) -> Result<(Brake, ServedFactor), Failure> {
     let typed = person.username.as_str();
     let mut brake = Brake::of(app, scope, typed, caller)?;
     let now = app.now();
@@ -101,7 +102,7 @@ pub(crate) async fn verify_key(
     }
     let keys = work.list_security_keys(person.id).await?;
     let held: Vec<Vec<u8>> = keys.iter().map(|key| key.record.clone()).collect();
-    let refusal = match app.security_keys.finish_proof(state, answer, &held) {
+    let outcome = match app.security_keys.finish_proof(state, answer, &held) {
         // The counter the key moved is kept in place of the one this proof
         // was compared to and of no other: a copy of the key is told by a
         // counter that goes back, and two proofs compared to one counter are
@@ -117,16 +118,20 @@ pub(crate) async fn verify_key(
                 }
                 None => false,
             };
-            (!recorded).then_some(KeyRefusal::Refused)
+            if recorded {
+                Ok(proof.credential_id)
+            } else {
+                Err(KeyRefusal::Refused)
+            }
         }
         Err(KeyRefusal::Failed) => {
             return Err(fail_ceremony(
                 "a proof by a security key cannot be finished",
             ));
         }
-        Err(refusal) => Some(refusal),
+        Err(refusal) => Err(refusal),
     };
-    if refusal.is_none() {
+    if outcome.is_ok() {
         work.clear_code_attempts_below(person.id, MAX_CODE_FAILURES)
             .await?;
     } else {
@@ -135,13 +140,13 @@ pub(crate) async fn verify_key(
     // Refused as any other answer, and said after the counters, as a
     // suspension of codes is: the key may have been copied, and whoever
     // holds the realm should look.
-    if refusal == Some(KeyRefusal::CopySuspected) {
+    if outcome == Err(KeyRefusal::CopySuspected) {
         let suspected = json!({ "person_id": person.id.to_string() });
         record_event(app, work.as_mut(), EventKind::KeyCopySuspected, suspected).await?;
     }
     work.commit().await?;
-    match refusal {
-        None => Ok(brake),
-        Some(_) => Err(Failure::new(ErrorCode::KeyRejected)),
+    match outcome {
+        Ok(credential_id) => Ok((brake, ServedFactor::SecurityKey { credential_id })),
+        Err(_) => Err(Failure::new(ErrorCode::KeyRejected)),
     }
 }

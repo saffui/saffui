@@ -224,8 +224,7 @@ async fn a_sign_in_ends_a_session_asked_to_end_once_and_its_end_then_finds_nothi
     work.commit().await.expect("a commit");
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    let methods = [AuthenticationMethod::Password];
-    let (_, _, opened) = open_session(&app, work.as_mut(), session.person, &methods)
+    let (_, _, opened) = open_session(&app, work.as_mut(), session.person, None)
         .await
         .expect("a sign-in");
     work.commit().await.expect("a commit");

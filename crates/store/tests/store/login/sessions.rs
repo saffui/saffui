@@ -472,10 +472,9 @@ async fn two_sign_ins_at_once_leave_a_person_the_most_sessions_and_no_more() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;
     let person = create_person(&app, scope, "ada", PASSWORD).await.id;
-    let methods = [AuthenticationMethod::Password];
     for _ in 1..MOST_BROWSER_SESSIONS {
         let mut work = app.storage.begin(scope).await.expect("a unit");
-        let opened = open_session(&app, work.as_mut(), person, &methods).await;
+        let opened = open_session(&app, work.as_mut(), person, None).await;
         opened.expect("a session");
         work.commit().await.expect("a commit");
     }
@@ -484,10 +483,9 @@ async fn two_sign_ins_at_once_leave_a_person_the_most_sessions_and_no_more() {
         .map(|_| {
             let app = Arc::clone(&app);
             tokio::spawn(async move {
-                let methods = [AuthenticationMethod::Password];
                 let mut work = app.storage.begin(scope).await.expect("a unit");
                 let started = std::time::Instant::now();
-                let opened = open_session(&app, work.as_mut(), person, &methods).await;
+                let opened = open_session(&app, work.as_mut(), person, None).await;
                 let took = started.elapsed();
                 if opened.is_err() {
                     return (opened.map(|_| ()).map_err(|failure| failure.code), took);

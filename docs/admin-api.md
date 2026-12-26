@@ -256,7 +256,8 @@ query, which are sealed, never in the host.
 - `person.email_code_exhausted`: a code that proves an address has no try left.
 - `authenticator.enrolled`: a person was given a second factor.
 - `authenticator.removed`: a person lost a second factor, and with her last
-  one every session the password alone opened.
+  one every session the password alone opened. `factors_left` names the kinds
+  she still holds.
 - `authenticator.codes_suspended`: the codes of a person are no longer read.
 - `authenticator.codes_resumed`: the codes of a person are read again.
 - `authenticator.key_copy_suspected`: a security key answered as a copy would.
@@ -938,6 +939,22 @@ first is told `auth.second_factor_now_required`, and the page of the realm
 asks for the password again, then the factor. While the setting up holds
 the person, a sign-in is told at once that the node is busy (503).
 
+The removal of a factor takes one kind away, the authenticator application of
+the person or all her security keys, and leaves the other:
+`authenticator.removed` names what she still holds in `factors_left`, `totp`
+or `security_key`.
+
+A session answers only while its person holds each factor that proved it, set
+up no later than the session was opened. Once one of them is taken away, no
+answer is decided for the session from then on: she is sent to sign in, and its
+refresh tokens are refused. An answer decided before is completed, and may
+still give a code or a token. An access token of the session is told inactive
+at introspection and refused at userinfo; a server that checks its signature
+alone takes it until it expires, five minutes at most. The session is not
+ended, and its clients are not told until it is: it may still be signed out or
+ended from elsewhere, and it counts among the sessions she keeps until it ends
+or expires.
+
 The removal of the last factor of a person ends every session the password
 alone opened that is still active, among them the session that set the factor
 up, which the setting up kept, one the setting up found held and failed to end,
@@ -981,8 +998,9 @@ their identifier, how many it served, "100 or more" past a hundred, and
 which one is in use. One that ended, expired or was asked to end is not
 shown. One that answers no client is, for her to end it: one the password
 alone opened while she holds a second factor, the one she set it up in among
-them, or one the realm holds to setting a second factor up (see [Sign-in
-policy](#sign-in-policy)). None of these reaches the page.
+them, one a factor she no longer holds proved, or one the realm holds to
+setting a second factor up (see [Sign-in policy](#sign-in-policy)). None of
+these reaches the page.
 
 Ending another session asks for the password again. A wrong password is
 refused as at a sign-in, and counted with the attempts on her name; a form

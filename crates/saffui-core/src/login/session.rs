@@ -36,8 +36,8 @@ use crate::tokens::mint::{
 pub const SESSION_LIFETIME: Duration = Duration::hours(12);
 
 /// The instant at or before which no browser session still live at `now`
-/// was opened: each expires [`SESSION_LIFETIME`] after its sign-in. Should
-/// that lifetime ever vary, this is to be the longest one ever given.
+/// was opened: each expires [`SESSION_LIFETIME`] after its sign-in at most.
+/// Should that lifetime ever vary, this is to be the longest one ever given.
 #[must_use]
 pub fn compute_oldest_live_opening(now: OffsetDateTime) -> OffsetDateTime {
     now - SESSION_LIFETIME
@@ -182,15 +182,84 @@ pub struct Session {
     pub expires_at: OffsetDateTime,
 }
 
+/// Since when a person holds each kind of second factor. `None`: she holds
+/// none of that kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldFactors {
+    /// When her authenticator application was confirmed.
+    pub application_since: Option<OffsetDateTime>,
+    /// When the oldest of her security keys was set up.
+    pub keys_since: Option<OffsetDateTime>,
+}
+
+impl HeldFactors {
+    pub(crate) fn holds_any(&self) -> bool {
+        self.application_since.is_some() || self.keys_since.is_some()
+    }
+
+    /// Whether `method` still proves a session opened at `opened_at`: a
+    /// factor does while one of its kind is held, set up no later.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn still_proves(&self, method: AuthenticationMethod, opened_at: OffsetDateTime) -> bool {
+        let since = match method {
+            AuthenticationMethod::Password => return true,
+            AuthenticationMethod::OneTimeCode => self.application_since,
+            AuthenticationMethod::SecurityKey => self.keys_since,
+        };
+        since.is_some_and(|since| since <= opened_at)
+    }
+
+    /// The kinds held, as the events of a factor name them.
+    pub(crate) fn name_kinds(&self) -> Vec<&'static str> {
+        [
+            (self.application_since, "totp"),
+            (self.keys_since, "security_key"),
+        ]
+        .into_iter()
+        .filter_map(|(since, kind)| since.map(|_| kind))
+        .collect()
+    }
+}
+
+/// The second factor that served a sign-in, told from any other of its
+/// person. Never shown: it carries what is sealed.
+pub enum ServedFactor {
+    /// The application whose secret is sealed so.
+    Application { sealed_secret: Vec<u8> },
+    /// The security key of that credential.
+    SecurityKey { credential_id: Vec<u8> },
+}
+
 /// A session as it is read, with what its person holds at that instant:
-/// what tells whether a session of the password alone still answers.
+/// what tells whether the session still answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadSession {
     pub session: Session,
-    /// A confirmed authenticator application, or a security key. Read with
-    /// the session, in the same statement.
-    pub person_holds_factor: bool,
+    /// Read with the session, in the same statement.
+    pub held: HeldFactors,
     pub policy: SignInPolicy,
+}
+
+impl ReadSession {
+    /// Whether a factor that proved the session is held no more, or was set
+    /// up again since: the session answers nothing, whatever else is held.
+    pub(crate) fn has_lapsed(&self) -> bool {
+        has_lapsed(
+            &self.session.methods,
+            self.session.authenticated_at,
+            &self.held,
+        )
+    }
+}
+
+fn has_lapsed(
+    methods: &[AuthenticationMethod],
+    opened_at: OffsetDateTime,
+    held: &HeldFactors,
+) -> bool {
+    methods
+        .iter()
+        .any(|method| !held.still_proves(*method, opened_at))
 }
 
 /// What the browser holds: the identifier of the session and its secret.
@@ -235,7 +304,8 @@ pub struct EndedPast {
     pub announced: Announced,
 }
 
-/// Opens a session for a person who just proved who they are. Past
+/// Opens a session for a person who just proved who they are: by their
+/// password, and by `served` when they owed a second factor. Past
 /// [`MOST_BROWSER_SESSIONS`] of them, the oldest end with every refresh token
 /// they gave, their clients told as [`announce_ended_browser_sessions`] does,
 /// every token signed later by a node: a sign-in never waits for a place to
@@ -245,38 +315,39 @@ pub struct EndedPast {
 ///
 /// Returns [`ErrorCode::SecondFactorNowRequired`] when the password alone
 /// proved it and the person holds a factor now, set up since her factors
-/// were read: nothing is written. Returns [`ErrorCode::RandomUnavailable`] or
-/// the storage failure.
+/// were read, and [`ErrorCode::CodeRejected`] or [`ErrorCode::KeyRejected`]
+/// when she no longer holds the application or the key that served: nothing
+/// is written. Returns [`ErrorCode::RandomUnavailable`] or the storage failure.
 pub async fn open_session(
     app: &App,
     work: &mut dyn UnitOfWork,
     person: Uuid,
-    methods: &[AuthenticationMethod],
+    served: Option<ServedFactor>,
 ) -> Result<(Session, SessionTicket, EndedPast), Failure> {
     let mut secret = vec![0_u8; 32];
     app.random
         .fill(&mut secret)
         .map_err(|_| Failure::new(ErrorCode::RandomUnavailable))?;
     let now = app.now();
-    let session = Session {
-        id: mint_id(app)?,
-        person,
-        secret_digest: app.digester.sha256(&secret).to_vec(),
-        state: SessionState::Active,
-        kind: SessionKind::Browser,
-        methods: methods.to_vec(),
-        authenticated_at: now,
-        expires_at: now + SESSION_LIFETIME,
-    };
+    let id = mint_id(app)?;
     // The person is locked before her factors are read again: a factor set
     // up or taken away holds her from the first statement of the unit that
     // writes it, so it committed before this read, or finds this session.
     let sessions = work
-        .end_browser_sessions_past(person, session.id, MOST_BROWSER_SESSIONS, now)
+        .end_browser_sessions_past(person, id, MOST_BROWSER_SESSIONS, now)
         .await?;
-    if !proves_second_factor(&session) && work.holds_second_factor(person).await? {
-        return Err(Failure::new(ErrorCode::SecondFactorNowRequired));
-    }
+    let (methods, held_since) = read_proof_again(work, person, served).await?;
+    let session = Session {
+        id,
+        person,
+        secret_digest: app.digester.sha256(&secret).to_vec(),
+        state: SessionState::Active,
+        kind: SessionKind::Browser,
+        methods,
+        // No earlier than its factor: it lasts no longer for that.
+        authenticated_at: held_since.map_or(now, |since| now.max(since)),
+        expires_at: now + SESSION_LIFETIME,
+    };
     work.insert_session(&session).await?;
     let ticket = SessionTicket {
         session: session.id,
@@ -306,6 +377,44 @@ pub async fn open_session(
     ))
 }
 
+/// What proved a sign-in, read again while its person is locked: the methods
+/// of its session, and since when the kind of factor that served is held.
+async fn read_proof_again(
+    work: &mut dyn UnitOfWork,
+    person: Uuid,
+    served: Option<ServedFactor>,
+) -> Result<(Vec<AuthenticationMethod>, Option<OffsetDateTime>), Failure> {
+    let password = AuthenticationMethod::Password;
+    match served {
+        None => {
+            if work.read_held_factors(person).await?.holds_any() {
+                return Err(Failure::new(ErrorCode::SecondFactorNowRequired));
+            }
+            Ok((vec![password], None))
+        }
+        Some(ServedFactor::Application { sealed_secret }) => {
+            let known = work.read_totp(person).await?;
+            let since = known
+                .filter(|known| known.sealed_secret == sealed_secret)
+                .and_then(|known| known.confirmed_at)
+                .ok_or(Failure::new(ErrorCode::CodeRejected))?;
+            Ok((
+                vec![password, AuthenticationMethod::OneTimeCode],
+                Some(since),
+            ))
+        }
+        Some(ServedFactor::SecurityKey { credential_id }) => {
+            let keys = work.list_security_keys(person).await?;
+            if !keys.iter().any(|key| key.credential_id == credential_id) {
+                return Err(Failure::new(ErrorCode::KeyRejected));
+            }
+            // Listed from the oldest: since when she holds a key at all.
+            let since = keys.first().map(|key| key.created_at);
+            Ok((vec![password, AuthenticationMethod::SecurityKey], since))
+        }
+    }
+}
+
 /// Opens the offline session of one grant, from the session the person
 /// signed in with. It keeps what they proved and when: it never says more
 /// than the sign-in behind it. Its digest is empty, and nothing hashes to it.
@@ -328,8 +437,8 @@ pub(crate) async fn open_offline_session(
     Ok(session)
 }
 
-/// As [`find_live_session`], with whether its person holds a factor: what
-/// tells whether the session still answers for them.
+/// As [`find_live_session`], with the factors its person holds: what tells
+/// whether the session still answers for them.
 pub(crate) async fn read_proven_session(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -387,11 +496,14 @@ pub(crate) fn proves_second_factor_by(methods: &[AuthenticationMethod]) -> bool 
 /// Whether a session still answers for its person. One the password alone
 /// opened stops answering once the person holds a second factor, whenever
 /// it was opened and whoever kept it: the password alone would not open it
-/// any more. Nor does it answer where the realm asks two factors.
+/// any more. Nor does it answer where the realm asks two factors. One a
+/// factor proved answers only while the person holds a factor of that kind,
+/// set up no later than the session was opened.
 pub(crate) fn answers_for_its_person(read: &ReadSession) -> bool {
     answers_with(
         &read.session.methods,
-        read.person_holds_factor,
+        read.session.authenticated_at,
+        &read.held,
         read.policy.second_factor,
     )
 }
@@ -400,10 +512,13 @@ pub(crate) fn answers_for_its_person(read: &ReadSession) -> bool {
 /// the realm. One place for the rule: every reader that judges calls it.
 pub(crate) fn answers_with(
     methods: &[AuthenticationMethod],
-    person_holds_factor: bool,
+    opened_at: OffsetDateTime,
+    held: &HeldFactors,
     rule: SecondFactorRule,
 ) -> bool {
-    proves_second_factor_by(methods) || (!person_holds_factor && rule == SecondFactorRule::Optional)
+    !has_lapsed(methods, opened_at, held)
+        && (proves_second_factor_by(methods)
+            || (!held.holds_any() && rule == SecondFactorRule::Optional))
 }
 
 /// Finds the live session a ticket proves, when it still answers for its
@@ -442,7 +557,8 @@ pub(crate) enum SignedInStanding {
     /// The person holds a factor the session does not prove.
     OwesSecondFactor,
     /// Ended, by a sign-out, past the most sessions a person keeps or from
-    /// elsewhere, or expired since it opened.
+    /// elsewhere, or expired since it opened, or proved by a factor its
+    /// person no longer holds.
     Gone,
 }
 
@@ -453,12 +569,13 @@ pub(crate) async fn judge_signed_in_session(
     work: &mut dyn UnitOfWork,
     ticket: &SessionTicket,
 ) -> Result<SignedInStanding, Failure> {
-    let Some(read) = read_proven_session(app, work, ticket).await? else {
+    let read = read_proven_session(app, work, ticket).await?;
+    let Some(read) = read.filter(|read| !read.has_lapsed()) else {
         return Ok(SignedInStanding::Gone);
     };
     let standing = if answers_for_its_person(&read) {
         SignedInStanding::Answers
-    } else if !read.person_holds_factor {
+    } else if !read.held.holds_any() {
         SignedInStanding::OwesSetUp
     } else {
         SignedInStanding::OwesSecondFactor
@@ -945,7 +1062,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        AuthenticationMethod, Session, SessionKind, SessionState, SessionTicket, answers_with,
+        AuthenticationMethod, HeldFactors, Session, SessionKind, SessionState, SessionTicket,
+        answers_with,
     };
     use crate::login::assurance::Assurance;
     use crate::login::policy::SecondFactorRule;
@@ -1267,20 +1385,58 @@ mod tests {
     }
 
     #[test]
-    fn a_session_of_one_class_reaches_one_and_answers_nothing_where_the_realm_asks_two() {
+    fn a_session_of_one_class_reaches_one_factor() {
         use AuthenticationMethod::{OneTimeCode, Password, SecurityKey};
 
         for methods in [&[OneTimeCode][..], &[OneTimeCode, SecurityKey]] {
             let session = open_by(methods);
             assert_eq!(Assurance::reached_by(&session), Assurance::OneFactor);
-            for holds in [false, true] {
-                let rule = SecondFactorRule::Required;
-                assert!(!answers_with(methods, holds, rule), "{methods:?}");
-            }
         }
-        let two = [Password, OneTimeCode];
-        assert_eq!(Assurance::reached_by(&open_by(&two)), Assurance::TwoFactors);
-        assert!(answers_with(&two, true, SecondFactorRule::Required));
+        let two = open_by(&[Password, OneTimeCode]);
+        assert_eq!(Assurance::reached_by(&two), Assurance::TwoFactors);
+    }
+
+    /// Whether a session answers, where the realm asks nothing more, then
+    /// where it asks two factors, by what proved it and what is held since.
+    #[test]
+    fn a_session_answers_while_each_factor_that_proved_it_is_held_since_it_opened() {
+        use AuthenticationMethod::{OneTimeCode, Password, SecurityKey};
+
+        let opened = time::OffsetDateTime::UNIX_EPOCH;
+        let (before, at) = (Some(opened - time::Duration::MICROSECOND), Some(opened));
+        let after = Some(opened + time::Duration::MICROSECOND);
+        let every = [Password, OneTimeCode, SecurityKey];
+        for (methods, application_since, keys_since, answers) in [
+            (&[Password][..], None, None, [true, false]),
+            (&[Password], before, None, [false; 2]),
+            (&[Password], None, after, [false; 2]),
+            (&[Password, OneTimeCode], before, None, [true; 2]),
+            (&[Password, OneTimeCode], at, after, [true; 2]),
+            (&[Password, OneTimeCode], after, before, [false; 2]),
+            (&[Password, OneTimeCode], None, before, [false; 2]),
+            (&[Password, OneTimeCode], None, None, [false; 2]),
+            (&[Password, SecurityKey], None, before, [true; 2]),
+            (&[Password, SecurityKey], after, at, [true; 2]),
+            (&[Password, SecurityKey], before, after, [false; 2]),
+            (&[Password, SecurityKey], before, None, [false; 2]),
+            (&[Password, SecurityKey], None, None, [false; 2]),
+            (&every, before, before, [true; 2]),
+            (&every, before, None, [false; 2]),
+            // Of one class: one factor, whatever is held.
+            (&[OneTimeCode], before, None, [false; 2]),
+            (&[OneTimeCode, SecurityKey], before, before, [false; 2]),
+        ] {
+            let held = HeldFactors {
+                application_since,
+                keys_since,
+            };
+            let rules = [SecondFactorRule::Optional, SecondFactorRule::Required];
+            assert_eq!(
+                rules.map(|rule| answers_with(methods, opened, &held, rule)),
+                answers,
+                "{methods:?} {held:?}"
+            );
+        }
     }
 
     #[test]

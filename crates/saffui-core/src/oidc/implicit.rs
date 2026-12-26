@@ -1603,8 +1603,8 @@ mod tests {
 
     /// An administrator ends the session between its opening and its answer,
     /// and the end of its row still waits: the sign-in leaves it to that end.
-    /// The password alone is judged again before the answer; two factors find
-    /// the session ended as the answer records its client.
+    /// By the password alone or by two factors, the session is judged again
+    /// before the answer.
     #[test]
     fn a_session_ended_from_elsewhere_before_its_answer_is_said_ended_once() {
         for coded in [false, true] {
@@ -1647,13 +1647,8 @@ mod tests {
                 finished = scenario.answer_on_the_page(&waiting, SignInAnswer::Code(&code));
             }
 
-            let refusal = if coded {
-                ErrorCode::SessionRequired
-            } else {
-                ErrorCode::AuthorizationRequestExpired
-            };
             let finished = finished.map(|_| ()).map_err(|failure| failure.code);
-            assert_eq!(finished, Err(refusal));
+            assert_eq!(finished, Err(ErrorCode::AuthorizationRequestExpired));
             let mut ended = storage.read_audit_envelopes(realm);
             ended.retain(|event| event["kind"] == "session.ended");
             assert_eq!(ended.len(), 1, "{ended:?}");

@@ -16,7 +16,7 @@ use saffui_core::login::enroll::{
     remove_security_keys, remove_totp,
 };
 use saffui_core::login::session::{
-    AuthenticationMethod, SessionState, SessionTicket, open_session,
+    AuthenticationMethod, ServedFactor, Session, SessionState, SessionTicket, open_session,
 };
 use saffui_core::secret::Secret;
 use saffui_core::tenancy::RealmScope;
@@ -143,8 +143,7 @@ async fn a_factor_set_up_while_a_sign_in_opens_a_session_waits_for_it_then_ends_
     let owner = sign_in(&app).await;
     let code = begin_application(&app, &owner).await;
     let mut opening = app.storage.begin(scope).await.expect("a unit of work");
-    let methods = [AuthenticationMethod::Password];
-    let opened = open_session(&app, opening.as_mut(), person, &methods).await;
+    let opened = open_session(&app, opening.as_mut(), person, None).await;
     let (born, _, _) = opened.expect("a session");
     let app = Arc::new(app);
     let setting_up = {
@@ -180,8 +179,7 @@ async fn a_key_set_up_while_a_sign_in_opens_a_session_waits_for_it_then_ends_it(
     let owner = sign_in(&app).await;
     let answer = begin_key(&app, &owner).await;
     let mut opening = app.storage.begin(scope).await.expect("a unit of work");
-    let methods = [AuthenticationMethod::Password];
-    let opened = open_session(&app, opening.as_mut(), person, &methods).await;
+    let opened = open_session(&app, opening.as_mut(), person, None).await;
     let (born, _, _) = opened.expect("a session");
     let app = Arc::new(app);
     let setting_up = {
@@ -330,7 +328,7 @@ async fn a_removal_that_waits_too_long_for_a_session_takes_nothing_away() {
 
 /// Writes a session of `person` the password alone opened, and returns it.
 async fn write_password_session(app: &App, scope: RealmScope, person: Uuid) -> Uuid {
-    use saffui_core::login::session::{Session, SessionKind};
+    use saffui_core::login::session::SessionKind;
 
     let now = app.now();
     let session = Session {
@@ -349,20 +347,38 @@ async fn write_password_session(app: &App, scope: RealmScope, person: Uuid) -> U
     session.id
 }
 
-/// Sets up the application of `ada`, then a key from a session her code
-/// proved, and returns a session the password alone opened, written since.
-async fn set_up_both_factors(app: &App, scope: RealmScope, person: Uuid) -> Uuid {
+/// Signs `ada` in and sets up her application, and returns the secret it is
+/// told by, sealed.
+async fn set_up_application(app: &App, scope: RealmScope, person: Uuid) -> Vec<u8> {
     let owner = sign_in(app).await;
     let code = begin_application(app, &owner).await;
     assert_eq!(confirm_application(app, &owner, &code).await, Ok(()));
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    let methods = [
-        AuthenticationMethod::Password,
-        AuthenticationMethod::OneTimeCode,
-    ];
-    let opened = open_session(app, work.as_mut(), person, &methods).await;
-    let (_, proven, _) = opened.expect("a session her code proved");
+    let known = work.read_totp(person).await.expect("a read");
+    known.expect("the application").sealed_secret
+}
+
+/// Opens the session of `person` that `served` proved.
+async fn open_by(
+    app: &App,
+    scope: RealmScope,
+    person: Uuid,
+    served: ServedFactor,
+) -> Result<(Session, SessionTicket), ErrorCode> {
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let opened = open_session(app, work.as_mut(), person, Some(served)).await;
+    let (session, ticket, _) = opened.map_err(|failure| failure.code)?;
     work.commit().await.expect("a commit");
+    Ok((session, ticket))
+}
+
+/// Sets up the application of `ada`, then a key from a session her code
+/// proved, and returns a session the password alone opened, written since.
+async fn set_up_both_factors(app: &App, scope: RealmScope, person: Uuid) -> Uuid {
+    let sealed_secret = set_up_application(app, scope, person).await;
+    let served = ServedFactor::Application { sealed_secret };
+    let opened = open_by(app, scope, person, served).await;
+    let (_, proven) = opened.expect("a session her code proved");
     let answer = begin_key(app, &proven).await;
     assert_eq!(finish_key(app, &proven, &answer).await, Ok(()));
     write_password_session(app, scope, person).await
@@ -437,6 +453,79 @@ async fn the_removal_of_the_application_waits_for_the_person_and_ends_what_the_p
     );
 }
 
+/// A unit holds the person and takes her application away: the key begun
+/// from a session the application proved waits for it, then is not kept.
+#[tokio::test]
+async fn a_key_is_kept_only_while_the_session_that_began_it_answers() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, person, _) = prepare(&app).await;
+    let sealed_secret = set_up_application(&app, scope, person).await;
+    let served = ServedFactor::Application { sealed_secret };
+    let opened = open_by(&app, scope, person, served).await;
+    let (_, proven) = opened.expect("a session her code proved");
+    let answer = begin_key(&app, &proven).await;
+    let mut holder = app.storage.begin(scope).await.expect("a unit of work");
+    let held = holder.lock_person_sessions(person).await;
+    held.expect("the person held");
+    assert_eq!(holder.delete_totp(person).await, Ok(true));
+    let app = Arc::new(app);
+    let setting_up = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move { finish_key(&app, &proven, &answer).await })
+    };
+
+    let observer = connect(&database, APP_ROLE).await;
+    let waited = wait_for_waiter(&observer, ON_A_ROW, &setting_up).await;
+    holder.commit().await.expect("the application taken away");
+    let set_up = setting_up.await.expect("the setting up");
+
+    assert!(waited, "the setting up waits for the person");
+    assert_eq!(set_up, Err(ErrorCode::KeyRejected));
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let keys = work.list_security_keys(person).await.expect("a read");
+    assert!(keys.is_empty(), "no key is kept");
+}
+
+/// The factor that served a sign-in is taken away, then another of its kind
+/// is set up in its place, each committed before the session opens: none
+/// does. The applications carry one date, the clock standing still.
+#[tokio::test]
+async fn a_sign_in_opens_its_session_only_while_its_factor_is_held() {
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, person, caller) = prepare(&app).await;
+    let served = set_up_application(&app, scope, person).await;
+    let read_since = async || {
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        work.read_held_factors(person).await.expect("a read")
+    };
+    let open = async |sealed_secret: &[u8]| {
+        let sealed_secret = sealed_secret.to_vec();
+        let served = ServedFactor::Application { sealed_secret };
+        open_by(&app, scope, person, served).await.map(|_| ())
+    };
+    let since = read_since().await;
+    let mut held = served.clone();
+    for _ in 0..2 {
+        remove_totp(&app, &caller, person).await.expect("removed");
+        assert_eq!(open(&served).await, Err(ErrorCode::CodeRejected));
+        held = set_up_application(&app, scope, person).await;
+        assert_eq!(read_since().await, since, "one date");
+        assert_eq!(open(&served).await, Err(ErrorCode::CodeRejected));
+    }
+    assert_eq!(open(&held).await, Ok(()), "the one she holds");
+
+    remove_totp(&app, &caller, person).await.expect("removed");
+    let owner = sign_in(&app).await;
+    let answer = begin_key(&app, &owner).await;
+    assert_eq!(finish_key(&app, &owner, &answer).await, Ok(()));
+    for (name, expected) in [("k1", Ok(())), ("k2", Err(ErrorCode::KeyRejected))] {
+        let credential_id = name.as_bytes().to_vec();
+        let served = ServedFactor::SecurityKey { credential_id };
+        let opened = open_by(&app, scope, person, served).await;
+        assert_eq!(opened.map(|_| ()), expected, "{name}");
+    }
+}
+
 /// A factor committed after the password of a sign-in was read: the session
 /// the password alone would open is refused, and nothing of it is written.
 #[tokio::test]
@@ -448,8 +537,7 @@ async fn a_session_the_password_alone_proves_is_not_opened_once_a_factor_committ
     assert_eq!(confirm_application(&app, &owner, &code).await, Ok(()));
 
     let mut opening = app.storage.begin(scope).await.expect("a unit of work");
-    let methods = [AuthenticationMethod::Password];
-    let opened = open_session(&app, opening.as_mut(), person, &methods).await;
+    let opened = open_session(&app, opening.as_mut(), person, None).await;
     drop(opening);
 
     assert_eq!(
@@ -471,7 +559,7 @@ async fn a_session_the_password_alone_proves_is_not_opened_once_a_factor_committ
 /// written.
 #[tokio::test]
 async fn the_factors_read_again_see_one_committed_since_the_session_was_written() {
-    use saffui_core::login::session::{MOST_BROWSER_SESSIONS, Session, SessionKind};
+    use saffui_core::login::session::{HeldFactors, MOST_BROWSER_SESSIONS, SessionKind};
 
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
     let (scope, person, _) = prepare(&app).await;
@@ -490,7 +578,8 @@ async fn the_factors_read_again_see_one_committed_since_the_session_was_written(
     };
     let mut opening = app.storage.begin(scope).await.expect("a unit of work");
     opening.insert_session(&born).await.expect("a session");
-    assert_eq!(opening.holds_second_factor(person).await, Ok(false));
+    let before = opening.read_held_factors(person).await;
+    assert_eq!(before, Ok(HeldFactors::default()));
 
     assert_eq!(confirm_application(&app, &owner, &code).await, Ok(()));
     let locked = opening
@@ -498,7 +587,8 @@ async fn the_factors_read_again_see_one_committed_since_the_session_was_written(
         .await;
 
     assert!(locked.is_ok(), "the person is locked");
-    assert_eq!(opening.holds_second_factor(person).await, Ok(true));
+    let after = opening.read_held_factors(person).await.expect("a read");
+    assert!(after.application_since.is_some());
 }
 
 /// The statement of the version before that took a challenge, word for word.

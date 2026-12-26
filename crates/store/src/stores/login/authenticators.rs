@@ -2,7 +2,7 @@
 //! a session for their first code, in constant SQL.
 
 use async_trait::async_trait;
-use saffui_core::login::session::SessionState;
+use saffui_core::login::session::{HeldFactors, SessionState};
 use saffui_core::login::store::{
     AuthenticatorStore, PendingTotp, TotpAuthenticator, TotpConfirmation, TotpStanding,
 };
@@ -14,9 +14,11 @@ use crate::work::PgUnitOfWork;
 
 /// Constant SQL: removes the secret `$5` that waits in the session `$3` of
 /// the person `$4` while the session, hers, is `$8`, and keeps it as her
-/// application, confirmed at `$7` with the step `$6`, unless she holds one.
-/// Answers whether it waited, and whether it was kept.
-const CONFIRM_TOTP: &str = "
+/// application, confirmed at `$7`, or just after her last session when that
+/// is later, with the step `$6`, unless she holds one. Answers whether it
+/// waited, and whether it was kept.
+const CONFIRM_TOTP: &str = concat!(
+    "
     WITH taken AS (
         DELETE FROM totp_enrollments
         WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND person_id = $4
@@ -29,10 +31,13 @@ const CONFIRM_TOTP: &str = "
     kept AS (
         INSERT INTO totp_authenticators
             (tenant_id, realm_id, person_id, sealed_secret, confirmed_at, last_step, created_at)
-        SELECT $1, $2, $4, $5, $7, $6, created_at FROM taken
+        SELECT $1, $2, $4, $5, ",
+    factor_date!("$7", "$4"),
+    ", $6, created_at FROM taken
         ON CONFLICT (tenant_id, realm_id, person_id) DO NOTHING
         RETURNING 1)
-    SELECT EXISTS (SELECT 1 FROM taken), EXISTS (SELECT 1 FROM kept)";
+    SELECT EXISTS (SELECT 1 FROM taken), EXISTS (SELECT 1 FROM kept)"
+);
 
 #[async_trait]
 impl AuthenticatorStore for PgUnitOfWork {
@@ -247,18 +252,18 @@ impl AuthenticatorStore for PgUnitOfWork {
         .map(|_| ())
     }
 
-    async fn holds_second_factor(&mut self, person: Uuid) -> Result<bool, StorageError> {
+    async fn read_held_factors(&mut self, person: Uuid) -> Result<HeldFactors, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let rows = self
             .read_raw(
-                "SELECT EXISTS (SELECT 1 FROM totp_authenticators
-                                WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-                                  AND confirmed_at IS NOT NULL)
-                        OR EXISTS (SELECT 1 FROM security_keys
-                                   WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3)",
+                concat!("SELECT ", held_since!("$3")),
                 &[&tenant, &realm, &person],
             )
             .await?;
-        Ok(rows.first().ok_or(StorageError::Failed)?.get(0))
+        let row = rows.first().ok_or(StorageError::Failed)?;
+        Ok(HeldFactors {
+            application_since: row.get(0),
+            keys_since: row.get(1),
+        })
     }
 }

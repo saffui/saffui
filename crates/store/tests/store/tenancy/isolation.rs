@@ -663,7 +663,7 @@ async fn a_statement_under_one_scope_removes_no_consent_of_another_realm() {
 #[expect(clippy::too_many_lines, reason = "two realms, then each statement")]
 async fn a_statement_under_one_scope_reaches_no_challenge_of_another_realm() {
     use saffui_core::directory::email::EmailChallenge;
-    use saffui_core::login::session::{AuthenticationMethod, open_session};
+    use saffui_core::login::session::open_session;
     use saffui_core::tenancy::RealmScope;
     use saffui_core::testkit::fixtures::{create_person, create_realm};
 
@@ -676,8 +676,7 @@ async fn a_statement_under_one_scope_reaches_no_challenge_of_another_realm() {
         let mut work = app.storage.begin(scope).await.expect("a unit of work");
         let mut sessions = Vec::new();
         for _ in 0..2 {
-            let methods = [AuthenticationMethod::Password];
-            let opened = open_session(&app, work.as_mut(), person.id, &methods).await;
+            let opened = open_session(&app, work.as_mut(), person.id, None).await;
             sessions.push(opened.expect("a session").0.id);
         }
         let challenge = EmailChallenge {

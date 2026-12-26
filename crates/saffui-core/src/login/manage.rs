@@ -365,6 +365,7 @@ mod tests {
     };
     use crate::authz::capability::Capability;
     use crate::error::ErrorCode;
+    use crate::login::enroll::remove_totp;
     use crate::login::policy::{SecondFactorRule, SignInPolicy};
     use crate::login::session::{
         SESSION_LIFETIME, SessionState, SessionTicket, compute_oldest_live_opening,
@@ -492,6 +493,33 @@ mod tests {
         let ended = end_other(&scenario, &coded, first.session, Some(PASSWORD));
         assert_eq!(ended, Ok(OtherSessionEnd::Ended));
         assert_eq!(read_state(&scenario, first.session), SessionState::Ended);
+    }
+
+    /// Once the factor that proved a session is taken away, both lists still
+    /// show it, and the person ends it from another.
+    #[test]
+    fn a_session_whose_factor_is_gone_is_listed_and_ended_from_another() {
+        let scenario = Scenario::start();
+        let typed = scenario.enroll_authenticator(&scenario.sign_in("openid").ticket);
+        scenario.clock.advance(std::time::Duration::from_mins(1));
+        let coded = scenario.sign_in_with_code(&typed);
+        let operator = scenario.name_operator(&[Capability::UserRead, Capability::UserWrite]);
+        let (app, ada) = (&scenario.app, scenario.find_ada());
+        complete(remove_totp(app, &operator, ada)).expect("removed");
+        scenario.clock.advance(std::time::Duration::from_mins(1));
+        let next = scenario.sign_in("openid").ticket;
+        assert_eq!(list(&scenario, &coded), Err(ErrorCode::SessionRequired));
+
+        let hers = list(&scenario, &next).expect("a list");
+        let seen = complete(list_person_sessions(app, &operator, ada)).expect("a list");
+
+        let hers: Vec<Uuid> = hers.iter().map(|listed| listed.session.id).collect();
+        assert_eq!(hers, vec![next.session, coded.session], "her page");
+        let seen: Vec<Uuid> = seen.iter().map(|session| session.id).collect();
+        assert_eq!(seen, hers, "the administrator");
+        let ended = end_other(&scenario, &next, coded.session, Some(PASSWORD));
+        assert_eq!(ended, Ok(OtherSessionEnd::Ended));
+        assert_eq!(read_state(&scenario, coded.session), SessionState::Ended);
     }
 
     /// A session the password alone opened answers for nobody once the
@@ -772,10 +800,11 @@ mod tests {
         );
     }
 
-    /// A session lasts its lifetime from its sign-in: the oldest a live one
-    /// was opened is read from that.
+    /// A session lasts its lifetime at most from its sign-in, all of it when
+    /// the password alone opened it: the oldest a live one was opened is read
+    /// from that.
     #[test]
-    fn a_session_is_born_to_expire_its_lifetime_after_its_sign_in() {
+    fn a_session_is_born_to_expire_its_lifetime_after_its_sign_in_at_most() {
         let scenario = Scenario::start();
         let signed_in = scenario.sign_in("openid");
         let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");

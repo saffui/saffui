@@ -31,6 +31,11 @@ impl FixedClock {
         *self.ran.lock().unwrap_or_else(PoisonError::into_inner) += by;
     }
 
+    /// Sets the time of day back.
+    pub fn set_back(&self, by: Duration) {
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) -= by;
+    }
+
     /// Lets `by` pass while the time of day is set back as much: it reads
     /// the same as before.
     pub fn pass_while_set_back(&self, by: Duration) {

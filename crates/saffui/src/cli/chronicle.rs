@@ -1,0 +1,171 @@
+//! `saffui chronicle verify`: check a copy of the audit chain of a realm,
+//! with no database, no network and no setting of saffui.
+
+use std::fmt::Write as _;
+use std::fs::{File, TryLockError};
+use std::io::{self, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use clap::{Args, Subcommand};
+use saffui_core::chronicle::record::{CopyFailure, CopyHeader, CopyReader};
+use saffui_core::chronicle::walk::{BreakReason, ChronicleVerdict, NamedHead, verify_copy};
+use saffui_core::instant::write_instant;
+
+use crate::cli::output::neutralize;
+use crate::wiring::{WiringError, wire_verification};
+
+#[derive(Args)]
+pub(crate) struct ChronicleCommand {
+    #[command(subcommand)]
+    action: ChronicleAction,
+}
+
+#[derive(Subcommand)]
+enum ChronicleAction {
+    /// Verify a copy of an audit chain, offline.
+    Verify(VerifyOptions),
+}
+
+#[derive(Args)]
+#[command(
+    after_help = "holds: a node signed this history. It does not say that it signed no other.\n\
+    unfinished: what follows the last signed head is not covered by one.\n\
+    broken: the file is not what a node signed, is not under a key you named, or lacks an event of KEPT.\n\
+    compared: how many events of KEPT are in the file. Under holds, 0 proves nothing.\n\
+    Exit codes: 0 holds, 1 unfinished or not read to its end, 2 an option written wrong, or a file that is absent, held by another command or not a copy of the chain, 4 broken."
+)]
+struct VerifyOptions {
+    /// The copy to verify.
+    file: PathBuf,
+    /// The kid of a key that may have signed the end of the file, noted
+    /// elsewhere than in it. Repeat it for each one.
+    #[arg(long = "key", value_name = "KID", required = true)]
+    #[arg(allow_hyphen_values = true, value_parser = read_key_id)]
+    keys: Vec<String>,
+    /// An older copy: also check that the file holds each of its events.
+    #[arg(long, value_name = "KEPT")]
+    continues: Option<PathBuf>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum VerifyError {
+    #[error("{}: {}", neutralize(&.0.to_string_lossy()), .1)]
+    Unopened(PathBuf, io::Error),
+    #[error("{}: another command holds this file", neutralize(&.0.to_string_lossy()))]
+    Held(PathBuf),
+    #[error("{}: {}", neutralize(&.0.to_string_lossy()), .1)]
+    Unreadable(PathBuf, CopyFailure),
+    #[error(transparent)]
+    Copy(#[from] CopyFailure),
+    #[error(transparent)]
+    Wiring(#[from] WiringError),
+}
+
+impl VerifyError {
+    /// The exit code: 1 for what may read another time, 2 for what was not
+    /// a copy to verify.
+    fn exit_status(&self) -> u8 {
+        match self {
+            Self::Wiring(_)
+            | Self::Unreadable(_, CopyFailure::Read(_))
+            | Self::Copy(CopyFailure::Read(_)) => 1,
+            Self::Unopened(..) | Self::Held(_) | Self::Unreadable(..) | Self::Copy(_) => 2,
+        }
+    }
+}
+
+/// Runs `chronicle` to its end and returns the exit code of the process.
+pub(crate) fn run_command(command: &ChronicleCommand) -> ExitCode {
+    let ChronicleAction::Verify(options) = &command.action;
+    let (header, verdict, compared) = match verify_file(options) {
+        Ok(read) => read,
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "error: {error}");
+            return ExitCode::from(error.exit_status());
+        }
+    };
+    let told = io::stdout().write_all(tell_verdict(&header, &verdict, compared).as_bytes());
+    match verdict {
+        ChronicleVerdict::Holds(_) if told.is_ok() => ExitCode::SUCCESS,
+        ChronicleVerdict::Holds(_) | ChronicleVerdict::Unfinished { .. } => ExitCode::FAILURE,
+        ChronicleVerdict::Broken(found) => {
+            let (rank, reason) = (found.at_seq, found.reason);
+            let _ = writeln!(io::stderr(), "error: at rank {rank}: {reason}");
+            ExitCode::from(4)
+        }
+    }
+}
+
+/// The verdict, and with a kept copy how many of its events the file holds.
+fn verify_file(
+    options: &VerifyOptions,
+) -> Result<(CopyHeader, ChronicleVerdict, Option<i64>), VerifyError> {
+    let mut copy = open_copy(&options.file)?;
+    let mut kept = options.continues.as_deref().map(open_copy).transpose()?;
+    let (digester, signer) = wire_verification()?;
+    let (verdict, compared) =
+        verify_copy(&mut copy, kept.as_mut(), &options.keys, &digester, &signer)?;
+    Ok((copy.header().clone(), verdict, kept.map(|_| compared)))
+}
+
+/// Opens a copy under a shared lock, kept as long as it is read.
+fn open_copy(path: &Path) -> Result<CopyReader<BufReader<File>>, VerifyError> {
+    let file = File::open(path).map_err(|error| VerifyError::Unopened(path.to_owned(), error))?;
+    match file.try_lock_shared() {
+        Err(TryLockError::WouldBlock) => return Err(VerifyError::Held(path.to_owned())),
+        // A file system that has no locks is read all the same.
+        Ok(()) | Err(TryLockError::Error(_)) => {}
+    }
+    CopyReader::open(BufReader::new(file))
+        .map_err(|failure| VerifyError::Unreadable(path.to_owned(), failure))
+}
+
+/// A `kid` as saffui makes them: 32 bytes in base64url.
+fn read_key_id(text: &str) -> Result<String, &'static str> {
+    match URL_SAFE_NO_PAD.decode(text) {
+        Ok(thumbprint) if thumbprint.len() == 32 => Ok(text.to_owned()),
+        Ok(_) | Err(_) => Err("not the kid of a key of saffui"),
+    }
+}
+
+/// One pair a line. What comes from the file is escaped: it adds no line.
+fn tell_verdict(header: &CopyHeader, verdict: &ChronicleVerdict, compared: Option<i64>) -> String {
+    let mut told = String::new();
+    let mut tell = |name: &str, value: &str| {
+        let _ = writeln!(told, "{name} {}", neutralize(value));
+    };
+    let mut tell_walked = |verdict: &str, events: i64, signed: Option<&NamedHead>| {
+        tell("verdict", verdict);
+        tell("tenant_id", &header.tenant_id);
+        tell("realm_id", &header.realm_id);
+        tell("events", &events.to_string());
+        let signed_to = signed.map_or(0, |head| head.seq);
+        tell("signed_to", &signed_to.to_string());
+        if let Some(head) = signed {
+            tell("kid", &head.key_id);
+            tell("signed_at", &write_instant(head.signed_at));
+        }
+    };
+    match verdict {
+        ChronicleVerdict::Holds(head) => tell_walked("holds", head.seq, Some(head)),
+        ChronicleVerdict::Unfinished { events, signed } => {
+            tell_walked("unfinished", *events, signed.as_ref());
+        }
+        ChronicleVerdict::Broken(found) => {
+            tell("verdict", "broken");
+            tell("reason", found.reason.name());
+            tell("at_seq", &found.at_seq.to_string());
+            tell("signed_to", &found.signed_to.to_string());
+            if let BreakReason::KeyNotNamed { key_id } = &found.reason {
+                tell("kid", key_id);
+            }
+        }
+    }
+    if let Some(compared) = compared {
+        tell("compared", &compared.to_string());
+    }
+    told
+}

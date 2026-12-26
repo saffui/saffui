@@ -1,4 +1,5 @@
 mod admin;
+mod chronicle;
 mod files;
 mod migrate;
 mod serve;

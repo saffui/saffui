@@ -32,6 +32,8 @@ pub struct FirstClient<'a> {
 pub struct Provisioned {
     pub tenant: Tenant,
     pub realm: Realm,
+    /// Of the `ES256` key that signs its audit heads, as it was made.
+    pub kid: String,
 }
 
 /// Creates a tenant and its first realm, both or neither. The creation is
@@ -88,6 +90,7 @@ pub async fn provision_realm_with_client(
     };
 
     let first_keys = generate_first_keys(app).await?;
+    let kid = first_keys[0].key_id.clone();
 
     let mut work = app
         .storage
@@ -120,7 +123,7 @@ pub async fn provision_realm_with_client(
         None => None,
     };
     work.commit().await?;
-    Ok((Provisioned { tenant, realm }, secret))
+    Ok((Provisioned { tenant, realm, kid }, secret))
 }
 
 #[cfg(test)]

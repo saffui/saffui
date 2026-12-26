@@ -31,6 +31,8 @@ const URL: &str = "https://Hooks.saffui.github.io:8443/in/T0KEN-of-the-path?key=
 pub(crate) struct Bootstrapped {
     pub(crate) tenant: String,
     pub(crate) realm: String,
+    /// The key that signs the heads of its audit chain.
+    pub(crate) kid: String,
     pub(crate) secret: String,
 }
 
@@ -57,6 +59,7 @@ pub(crate) fn bootstrap_realm(database: &TestDatabase, realm: &str) -> Bootstrap
     Bootstrapped {
         tenant: read("tenant "),
         realm: read("realm "),
+        kid: read("kid "),
         secret: read("client_secret "),
     }
 }

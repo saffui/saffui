@@ -823,6 +823,7 @@ signs, can sign a head at any date.
 
 A copy proves something in the hands of whoever took it. Given by the owner of
 the tables, a file that verifies says nothing of what they removed.
+[Copies of an audit chain](audit-export.md) says how to keep and verify one.
 
 The node signs no head its last event does not match: one changed, missing,
 or followed by another. It answers 409 with `realm.audit_chain_broken`, as it

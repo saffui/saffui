@@ -13,9 +13,9 @@ use crate::ports::crypto::{
 use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
 
-/// The keys a realm is born with. ES256 signs its access tokens, and RS256
-/// is the one algorithm every relying party reads (OpenID Connect Core,
-/// section 15.1).
+/// The keys a realm is born with. ES256, the first, signs its access tokens
+/// and its audit heads, and RS256 is the one algorithm every relying party
+/// reads (OpenID Connect Core, section 15.1).
 pub const FIRST_ALGORITHMS: [SignatureAlgorithm; 2] =
     [SignatureAlgorithm::Es256, SignatureAlgorithm::Rs256];
 

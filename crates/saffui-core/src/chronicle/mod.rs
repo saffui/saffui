@@ -4,6 +4,8 @@
 
 pub mod head;
 pub mod page;
+pub mod record;
+pub mod walk;
 
 use crate::error::{ErrorCode, Failure};
 use crate::tenancy::RealmScope;

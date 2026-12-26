@@ -55,7 +55,7 @@ use crate::login::flow::{
 };
 use crate::login::policy::is_recent_enough;
 use crate::login::session::{
-    Session, SessionTicket, SignedInStanding, close_session, judge_signed_in_session,
+    Session, SessionState, SessionTicket, SignedInStanding, close_session, judge_signed_in_session,
     read_answering_session,
 };
 use crate::login::store::ServedRecord;
@@ -2042,13 +2042,15 @@ async fn is_consent_owed_after_sign_in(
 }
 
 /// Ends the session of a submission that lost its request to another, or
-/// whose request was answered nothing. A failure goes to the journal and no
-/// further: the caller tells its own refusal, and the session ends when it
-/// expires.
+/// whose request was answered nothing. One that reads as ended was ended, or
+/// asked to end, meanwhile: it is left to that end, which says it once. A
+/// failure goes to the journal and no further: the caller tells its own
+/// refusal, and the session ends at the latest when it expires.
 async fn end_orphan_session(app: &App, realm: &RealmName, scope: RealmScope, session: Uuid) {
     let ended = async {
         let mut work = app.storage.begin(scope).await?;
-        if let Some(orphan) = work.read_session(session).await? {
+        let read = work.read_session(session).await?;
+        if let Some(orphan) = read.filter(|read| read.session.state == SessionState::Active) {
             // It answered nothing: no client it served is told.
             let issuer = name_issuer(&app.settings, realm);
             close_session(app, work.as_mut(), &orphan.session, &issuer).await?;
@@ -2062,7 +2064,7 @@ async fn end_orphan_session(app: &App, realm: &RealmName, scope: RealmScope, ses
             code = failure.code.slug(),
             detail = failure.detail.as_deref(),
             %session,
-            "a session opened for a request answered nothing stays open until it expires"
+            "a session opened for a request answered nothing was not ended here"
         );
     }
 }

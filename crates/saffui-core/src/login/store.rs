@@ -107,6 +107,19 @@ pub struct ClientAllowances {
     pub named: Vec<(String, u32)>,
 }
 
+/// A browser session as the list of the sessions of its person shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveBrowserSession {
+    pub id: Uuid,
+    pub methods: Vec<AuthenticationMethod>,
+    pub authenticated_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+    /// The first clients it served, in the order of their identifiers.
+    pub first_clients: Vec<String>,
+    /// How many clients it served, counted no further than asked.
+    pub clients_counted: u32,
+}
+
 /// The sessions of a person a factor ended, and those another request held
 /// at that instant, passed over; each with its kind.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,11 +138,13 @@ pub struct EndedOrHeld {
 /// 4. the counters of her codes;
 /// 5. the counters of the brake, the day of the name first;
 /// 6. her known browsers;
-/// 7. her sessions, then their refresh tokens;
+/// 7. the mark of a session asked to end, then her sessions, then their
+///    refresh tokens;
 /// 8. the head of the chain, last, with the event.
 ///
-/// The removal of the last factor, and the end of the sessions a setup leaves
-/// behind, wait for several sessions in the order of their identifiers.
+/// The removal of the last factor, the end of the sessions a setup leaves
+/// behind and that of the sessions asked to end wait for several sessions in
+/// the order of their identifiers.
 /// A lock a row takes on the key of another, as an insertion takes, is not
 /// taken here.
 ///
@@ -153,7 +168,8 @@ pub trait SessionStore {
     async fn insert_session(&mut self, session: &Session) -> Result<(), StorageError>;
 
     /// Reads a session and, in the same operation, whether its person holds
-    /// a second factor now and the sign-in policy of its realm.
+    /// a second factor now and the sign-in policy of its realm. A session
+    /// asked to end is read as ended.
     async fn read_session(&mut self, id: Uuid) -> Result<Option<ReadSession>, StorageError>;
 
     /// As [`SessionStore::read_session`], and in the same operation the
@@ -228,7 +244,8 @@ pub trait SessionStore {
     /// Ends the active browser sessions of a person but `opened` past the
     /// `kept` latest of them all, the oldest first, and returns their
     /// identifiers: `opened` is always kept, written yet or not, and so is
-    /// one another request holds at that instant, for the next sign-in. It
+    /// one another request holds at that instant, for the next sign-in. Each
+    /// asked to end is ended too, and none of them counts among `kept`. It
     /// takes first a lock of the person held until the commit, or is refused
     /// as busy while another holds it: two sign-ins at once leave `kept`
     /// sessions at most, and those held.
@@ -241,11 +258,11 @@ pub trait SessionStore {
     ) -> Result<Vec<Uuid>, StorageError>;
 
     /// Records, once, that `session` served `client_id`, in one statement:
-    /// only while the session is active and not expired at `now`, read under
-    /// a lock shared until the commit, so that an ending in flight is waited
-    /// for and the session read as it committed. The line lives as long as
-    /// its session. A line of a client that moved its back-channel address
-    /// since it was written is written again, at `now`.
+    /// only while the session is active, not expired at `now` and not asked
+    /// to end, read under a lock shared until the commit, so that an ending
+    /// in flight is waited for and the session read as it committed. The
+    /// line lives as long as its session. A line of a client that moved its
+    /// back-channel address since it was written is written again, at `now`.
     async fn record_served_client(
         &mut self,
         session: Uuid,
@@ -314,6 +331,49 @@ pub trait SessionStore {
         allowed: &ClientAllowances,
         now: OffsetDateTime,
     ) -> Result<DeferredPairs, StorageError>;
+
+    /// Marks the browser session `session` of `person`, active and unexpired at
+    /// `now`, as asked to end, while `asking`, when it is named, is active,
+    /// unexpired and not asked to end itself; and tells whether it marked it.
+    /// From the commit on, every read that decides an answer reads the session
+    /// as ended. It waits for no answer, only for another mark of the same
+    /// session being written.
+    async fn mark_session_ending(
+        &mut self,
+        person: Uuid,
+        session: Uuid,
+        asking: Option<Uuid>,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError>;
+
+    /// Ends those of `sessions` that are active, unexpired at `now` and asked
+    /// to end, and returns them, in the order of their identifiers.
+    ///
+    /// Ending a session from elsewhere takes no person, in two units, each in
+    /// the order this trait says. The first writes the mark of the session,
+    /// which waits for no answer, then revokes its refresh tokens and takes,
+    /// last, the head of the chain with the event. The second takes the
+    /// sessions it ends, waiting only for the answers decided before their
+    /// mark, then the pairs kept for their clients.
+    async fn end_marked_sessions(
+        &mut self,
+        sessions: &[Uuid],
+        now: OffsetDateTime,
+    ) -> Result<Vec<Uuid>, StorageError>;
+
+    /// The `most` browser sessions of `person` opened last that are active,
+    /// unexpired at `now` and not asked to end; each with the first `first`
+    /// clients it served, in the order of their identifiers, and how many it
+    /// served, counted to `counted_to` at most. Whether one still answers for
+    /// her is not judged. One statement, which locks nothing.
+    async fn list_live_browser_sessions(
+        &mut self,
+        person: Uuid,
+        now: OffsetDateTime,
+        most: u32,
+        first: u32,
+        counted_to: u32,
+    ) -> Result<Vec<LiveBrowserSession>, StorageError>;
 }
 
 #[async_trait]

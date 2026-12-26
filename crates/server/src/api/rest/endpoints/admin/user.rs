@@ -9,6 +9,7 @@ use saffui_core::directory::create::{NewPerson, create_person};
 use saffui_core::directory::list::list_persons;
 use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::login::enroll::{remove_security_keys, remove_totp, resume_codes};
+use saffui_core::login::manage::{end_person_session, list_person_sessions};
 use saffui_core::login::unlock::unlock_person;
 use saffui_core::secret::Secret;
 
@@ -17,7 +18,7 @@ use super::listing::{
     answer_items, answer_page, bound_window, is_counted, read_order, refuse_order,
     translate_person_order,
 };
-use super::views::{show_consent, show_grant, show_held_role, show_user};
+use super::views::{show_consent, show_grant, show_held_role, show_session, show_user};
 use crate::error::render_failure;
 use crate::extract::admin::Caller;
 use crate::middleware::admin_guard::RequireCapability;
@@ -272,6 +273,65 @@ pub async fn withdraw_user_consent(
         return render_failure(&Failure::new(ErrorCode::ConsentNotFound));
     };
     match withdraw_person_consent(&product, &caller, person, &client_id).await {
+        Ok(()) => HttpResponse::NoContent().finish(),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+/// The browser sessions of a person still open, a hundred at most: never
+/// the clients they served.
+#[get(
+    "/admin/v1/realms/{realm}/users/{person}/sessions",
+    wrap = "RequireCapability(Capability::UserRead)"
+)]
+pub async fn list_user_sessions(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let (_realm, person) = path.into_inner();
+    let Ok(person) = uuid::Uuid::parse_str(&person) else {
+        return render_failure(&Failure::new(ErrorCode::PersonNotFound));
+    };
+    match list_person_sessions(&product, &caller, person).await {
+        Ok(listed) => answer_items(listed.iter().map(show_session).collect()),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+/// Ends a browser session of a person in their place: no answer is decided
+/// for it from the answer on.
+#[delete(
+    "/admin/v1/realms/{realm}/users/{person}/sessions/{session}",
+    wrap = "RequireCapability(Capability::UserWrite)"
+)]
+pub async fn end_user_session(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String, String)>,
+) -> HttpResponse {
+    let (_realm, person, session) = path.into_inner();
+    let (Ok(person), Ok(session)) = (
+        uuid::Uuid::parse_str(&person),
+        uuid::Uuid::parse_str(&session),
+    ) else {
+        return render_failure(&Failure::new(ErrorCode::SessionNotFound));
+    };
+    // A task of its own, holding the places of the call: one cut meanwhile
+    // still ends the row, and tells the clients, once the end is accepted.
+    let (app, caller) = (web::Data::clone(&product), (*caller).clone());
+    let ended =
+        actix_web::rt::spawn(
+            async move { end_person_session(&app, &caller, person, session).await },
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Failure::with_detail(
+                ErrorCode::Internal,
+                "the end of a session ended unanswered",
+            ))
+        });
+    match ended {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }

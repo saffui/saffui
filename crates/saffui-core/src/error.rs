@@ -135,6 +135,8 @@ pub enum ErrorCode {
     SecondFactorNowRequired = 414,
     AdminRequestsTooFrequent = 415,
     AdminBusy = 416,
+    SessionNotFound = 417,
+    SessionIsCurrent = 418,
     TokenInvalid = 500,
     GrantInvalid = 501,
     TokenScopeInsufficient = 502,
@@ -165,7 +167,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 127] = [
+    pub const ALL: [Self; 129] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -293,6 +295,8 @@ impl ErrorCode {
         Self::WebhookReplaysWaiting,
         Self::SessionFrameLimitReached,
         Self::PushesTooFrequent,
+        Self::SessionNotFound,
+        Self::SessionIsCurrent,
     ];
 
     #[must_use]
@@ -347,6 +351,7 @@ impl ErrorCode {
             | Self::WebhookReplaysWaiting
             | Self::SessionFrameLimitReached
             | Self::ConsentPageOutdated
+            | Self::SessionIsCurrent
             | Self::ClientHasNoSecret => ErrorKind::Conflict,
             Self::RealmNotFound
             | Self::RouteUnknown
@@ -362,6 +367,7 @@ impl ErrorCode {
             | Self::RelationNotFound
             | Self::PolicyNotFound
             | Self::ConsentNotFound
+            | Self::SessionNotFound
             | Self::MapperNotFound
             | Self::InitialTokenNotFound
             | Self::WebhookNotFound
@@ -535,6 +541,8 @@ impl ErrorCode {
             Self::SecondFactorNowRequired => "auth.second_factor_now_required",
             Self::AdminRequestsTooFrequent => "auth.admin_requests_too_frequent",
             Self::AdminBusy => "auth.admin_busy",
+            Self::SessionNotFound => "auth.session_not_found",
+            Self::SessionIsCurrent => "auth.session_is_current",
             Self::SecurityKeyNotFound => "user.security_key_not_found",
             Self::AttributesInvalid => "user.attributes_invalid",
             Self::EmailMissing => "user.email_missing",
@@ -635,6 +643,8 @@ impl ErrorCode {
             }
             Self::SecurityKeyNotFound => "This person has no security key.",
             Self::ConsentNotFound => "This person gave that client no consent.",
+            Self::SessionNotFound => "No such session is open.",
+            Self::SessionIsCurrent => "This is the session in use: sign out to end it.",
             Self::ConsentPageOutdated => {
                 "The application changed since this page was shown. Read it again before you answer."
             }
@@ -1048,6 +1058,8 @@ mod tests {
         WebhookReplaysWaiting => 124,
         SessionFrameLimitReached => 125,
         PushesTooFrequent => 126,
+        SessionNotFound => 127,
+        SessionIsCurrent => 128,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

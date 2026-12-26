@@ -15,12 +15,13 @@ use crate::directory::store::{PersonOrder, PersonStore};
 use crate::login::policy::{SignInPolicy, check_sign_in_policy};
 use crate::login::session::{
     AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
+    compute_oldest_live_opening,
 };
 use crate::login::store::{
     AuthenticatorStore, ClientAllowances, DeferredPair, DeferredPairs, EndedOrHeld, EndingClients,
-    Keeping, KnownBrowser, KnownBrowserStore, PendingTotp, SecurityKey, SecurityKeyStore,
-    ServedClient, ServedClients, ServedRecord, SessionStore, ThrottleStore, TotpAuthenticator,
-    TotpConfirmation, TotpStanding,
+    Keeping, KnownBrowser, KnownBrowserStore, LiveBrowserSession, PendingTotp, SecurityKey,
+    SecurityKeyStore, ServedClient, ServedClients, ServedRecord, SessionStore, ThrottleStore,
+    TotpAuthenticator, TotpConfirmation, TotpStanding,
 };
 use crate::oidc::code::{
     AuthorizationCode, CodeStore, PendingAuthorization, PendingKeyProof, PushedRequest,
@@ -121,6 +122,19 @@ impl MemoryUnitOfWork {
                     && known.expires_at > now
             })
         })
+    }
+
+    /// Whether `session` of the realm is asked to end.
+    fn is_marked(&self, session: Uuid) -> bool {
+        let realm = self.scope.realm().as_uuid();
+        let marks = self.working.session_endings.get(&realm);
+        marks.is_some_and(|marks| marks.contains(&session))
+    }
+
+    /// Whether `session` of the realm is a session of `person`, active,
+    /// unexpired at `now` and not asked to end.
+    fn is_session_markable(&self, session: Uuid, person: Uuid, now: OffsetDateTime) -> bool {
+        self.is_session_active(session, person, now) && !self.is_marked(session)
     }
 
     fn keep_password(&mut self, person: Uuid, phc: &str) -> Result<(), StorageError> {
@@ -328,7 +342,13 @@ impl SessionStore for MemoryUnitOfWork {
             .sessions
             .get(&self.scope.realm().as_uuid())
             .and_then(|sessions| sessions.iter().find(|session| session.id == id))
-            .cloned();
+            .cloned()
+            .map(|mut session| {
+                if self.is_marked(session.id) {
+                    session.state = SessionState::Ended;
+                }
+                session
+            });
         let policy = self.read_policy_of_the_realm();
         Ok(session.map(|session| ReadSession {
             person_holds_factor: self.holds_factor(session.person),
@@ -501,7 +521,7 @@ impl SessionStore for MemoryUnitOfWork {
                 known.id == session && known.state == SessionState::Active && known.expires_at > now
             })
         });
-        if !live {
+        if !live || self.is_marked(session) {
             return Ok(ServedRecord::SessionEnded);
         }
         let moved = self
@@ -765,27 +785,149 @@ impl SessionStore for MemoryUnitOfWork {
         self.record_refusal(outcome)?;
         self.give_key_at_lock(person);
         let realm = self.scope.realm().as_uuid();
+        let marks = self.working.session_endings.get(&realm).cloned();
+        let is_marked = |session: &Session| marks.as_ref().is_some_and(|m| m.contains(&session.id));
+        let opened_after = compute_oldest_live_opening(now);
         let Some(sessions) = self.working.sessions.get_mut(&realm) else {
             return Ok(Vec::new());
         };
-        let mut open: Vec<&mut Session> = sessions
+        let (mut asked, mut open): (Vec<&mut Session>, Vec<&mut Session>) = sessions
             .iter_mut()
             .filter(|session| {
                 session.person == person
                     && session.state == SessionState::Active
                     && session.kind == SessionKind::Browser
+                    && session.authenticated_at > opened_after
                     && session.expires_at > now
                     && session.id != opened
             })
-            .collect();
+            .partition(|session| is_marked(session));
         open.sort_by_key(|session| std::cmp::Reverse((session.authenticated_at, session.id)));
-        let mut ended = Vec::new();
         let others = usize::try_from(kept.saturating_sub(1)).unwrap_or(usize::MAX);
-        for session in open.into_iter().skip(others) {
+        asked.extend(open.into_iter().skip(others));
+        let mut ended = Vec::new();
+        for session in asked {
             session.state = SessionState::Ended;
             ended.push(session.id);
         }
         Ok(ended)
+    }
+
+    async fn mark_session_ending(
+        &mut self,
+        person: Uuid,
+        session: Uuid,
+        asking: Option<Uuid>,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        let browser = self.working.sessions.get(&realm).is_some_and(|sessions| {
+            sessions
+                .iter()
+                .any(|known| known.id == session && known.kind == SessionKind::Browser)
+        });
+        let asked_by_live =
+            asking.is_none_or(|asking| self.is_session_markable(asking, person, now));
+        if !browser || !self.is_session_markable(session, person, now) || !asked_by_live {
+            return Ok(false);
+        }
+        let marks = self.working.session_endings.entry(realm).or_default();
+        Ok(marks.insert(session))
+    }
+
+    async fn end_marked_sessions(
+        &mut self,
+        sessions: &[Uuid],
+        now: OffsetDateTime,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        super::HeldReads::wait_while(&self.held_reads, |reads| reads.marked_endings).await;
+        let failure = {
+            let mut failures = lock(&self.marked_ending_failures);
+            (!failures.is_empty()).then(|| failures.remove(0))
+        };
+        if let Some(reason) = failure {
+            return self.record_refusal(Err(StorageError::Unavailable(reason)));
+        }
+        let realm = self.scope.realm().as_uuid();
+        let marks = self
+            .working
+            .session_endings
+            .get(&realm)
+            .cloned()
+            .unwrap_or_default();
+        let mut ended = Vec::new();
+        if let Some(kept) = self.working.sessions.get_mut(&realm) {
+            for session in kept.iter_mut().filter(|session| {
+                sessions.contains(&session.id)
+                    && marks.contains(&session.id)
+                    && session.state == SessionState::Active
+                    && session.expires_at > now
+            }) {
+                session.state = SessionState::Ended;
+                ended.push(session.id);
+            }
+        }
+        ended.sort_unstable();
+        Ok(ended)
+    }
+
+    async fn list_live_browser_sessions(
+        &mut self,
+        person: Uuid,
+        now: OffsetDateTime,
+        most: u32,
+        first: u32,
+        counted_to: u32,
+    ) -> Result<Vec<LiveBrowserSession>, StorageError> {
+        self.reads.sessions.fetch_add(1, Ordering::Relaxed);
+        let realm = self.scope.realm().as_uuid();
+        let opened_after = compute_oldest_live_opening(now);
+        let mut live: Vec<&Session> = self
+            .working
+            .sessions
+            .get(&realm)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(|session| {
+                session.person == person
+                    && session.state == SessionState::Active
+                    && session.kind == SessionKind::Browser
+                    && session.authenticated_at > opened_after
+                    && session.expires_at > now
+                    && !self.is_marked(session.id)
+            })
+            .collect();
+        live.sort_by_key(|session| std::cmp::Reverse((session.authenticated_at, session.id)));
+        let lines = self.working.served_clients.get(&realm);
+        Ok(live
+            .into_iter()
+            .take(usize::try_from(most).unwrap_or(usize::MAX))
+            .map(|session| {
+                let mut served: Vec<&str> = lines
+                    .into_iter()
+                    .flatten()
+                    .filter(|line| line.session == session.id)
+                    .map(|line| line.client_id.as_str())
+                    .collect();
+                served.sort_unstable();
+                let counted = served
+                    .len()
+                    .min(usize::try_from(counted_to).unwrap_or(usize::MAX));
+                served.truncate(usize::try_from(first).unwrap_or(usize::MAX));
+                LiveBrowserSession {
+                    id: session.id,
+                    methods: session.methods.clone(),
+                    authenticated_at: session.authenticated_at,
+                    expires_at: session.expires_at,
+                    first_clients: served.into_iter().map(str::to_owned).collect(),
+                    clients_counted: u32::try_from(counted).unwrap_or(u32::MAX),
+                }
+            })
+            .collect())
     }
 }
 

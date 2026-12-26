@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{%- block body -%}
+<h1>Your sessions</h1>
+{%- match shown -%}
+    {%- when Shown::Refusal with { message } -%}
+        <p class="error">{{ message }}</p>
+    {%- when Shown::Listed with { realm, listed } -%}
+        <p>The browsers signed in to your account. The applications of each are the first by their identifier.</p>{# -#}
+        <ul>
+        {%- for session in listed -%}
+            <li>
+                {%- if session.in_use -%}<strong>This browser</strong>: {% endif -%}
+                signed in at {{ session.opened }} with {{ session.methods }}, until {{ session.expires }}.{# -#}
+                <br>Applications: {{ session.counted }}
+                {%- for client in session.clients -%}
+                    {%- if loop.first %}: {% else %}, {% endif -%}
+                    {{ client }}
+                {%- endfor -%}
+                {%- if !session.in_use -%}
+                    <form method="post" action="/realms/{{ realm }}/account/sessions/end">{# -#}
+                        <input type="hidden" name="session" value="{{ session.id }}">{# -#}
+                        <button type="submit">End session</button>{# -#}
+                    </form>
+                {%- endif -%}
+            </li>
+        {%- endfor -%}
+        </ul>
+    {%- when Shown::Password with { realm, session, message } -%}
+        {%- if !message.is_empty() -%}
+            <p class="error">{{ message }}</p>
+        {%- endif -%}
+        <p>Enter your password to end this session.</p>{# -#}
+        <form method="post" action="/realms/{{ realm }}/account/sessions/end">{# -#}
+            <input type="hidden" name="session" value="{{ session }}">{# -#}
+            <label>Your password<input name="password" type="password" {# -#}
+                autocomplete="current-password" required></label>{# -#}
+            <button type="submit">End session</button>{# -#}
+        </form>
+{%- endmatch -%}
+{%- endblock %}

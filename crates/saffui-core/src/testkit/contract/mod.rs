@@ -3491,6 +3491,284 @@ pub async fn check_browser_sessions_past_contract(app: &App) {
     drop(work);
 }
 
+/// What any storage owes to a browser session asked to end: the mark is
+/// written once, of an active and unexpired browser session of the person,
+/// asked by none or by a live session of hers not asked to end itself. From
+/// then on the session reads as ended and serves no client; the end of its
+/// row takes only a session marked and unexpired; a sign-in past the most
+/// ends it and does not count it; the list leaves it out, names the first
+/// clients by their identifier and stops counting where asked. A snapshot
+/// writes no mark.
+///
+/// # Panics
+///
+/// Panics when the storage breaks the contract.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario, read from top to bottom"
+)]
+pub async fn check_session_endings_contract(app: &App) {
+    use time::Duration;
+
+    use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+    use crate::login::store::ServedRecord;
+    use crate::ports::storage::UnitOfWork;
+    use crate::testkit::fixtures::{
+        Application, create_person, create_realm, register_application,
+    };
+
+    let scope = create_realm(app, "contract-session-endings").await;
+    let ada = create_person(app, scope, "ada", "correct horse battery").await;
+    let bob = create_person(app, scope, "bob", "correct horse battery").await;
+    let now = app.now();
+    let open = |id: u128, person: Uuid, opened: i64, kind| Session {
+        id: Uuid::from_u128(id),
+        person,
+        secret_digest: if kind == SessionKind::Offline {
+            Vec::new()
+        } else {
+            vec![5; 32]
+        },
+        state: SessionState::Active,
+        kind,
+        methods: vec![AuthenticationMethod::Password],
+        authenticated_at: now - Duration::minutes(60 - opened),
+        expires_at: now + Duration::hours(1),
+    };
+    let browser = SessionKind::Browser;
+    let (target, asker, spare) = (
+        open(1, ada.id, 1, browser),
+        open(2, ada.id, 2, browser),
+        open(3, ada.id, 3, browser),
+    );
+    let offline = open(4, ada.id, 4, SessionKind::Offline);
+    let mut ended = open(5, ada.id, 5, browser);
+    ended.state = SessionState::Ended;
+    let mut expired = open(6, ada.id, 6, browser);
+    expired.expires_at = now;
+    let mut short = open(7, ada.id, 7, browser);
+    short.expires_at = now + Duration::minutes(1);
+    let of_bob = open(8, bob.id, 8, browser);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for session in [
+        &target, &asker, &spare, &offline, &ended, &expired, &short, &of_bob,
+    ] {
+        work.insert_session(session).await.expect("a session");
+    }
+    work.commit().await.expect("a commit");
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let mark =
+        async |work: &mut Box<dyn UnitOfWork>, session: &Session, asking: Option<&Session>| {
+            work.mark_session_ending(ada.id, session.id, asking.map(|asking| asking.id), now)
+                .await
+                .expect("a mark")
+        };
+    for (session, why) in [
+        (&of_bob, "of another person"),
+        (&offline, "offline"),
+        (&ended, "ended"),
+        (&expired, "expired"),
+    ] {
+        assert!(
+            !mark(&mut work, session, None).await,
+            "a session {why} is not marked"
+        );
+    }
+    let unknown = work
+        .mark_session_ending(ada.id, Uuid::from_u128(99), None, now)
+        .await;
+    assert_eq!(unknown, Ok(false), "an unknown session is not marked");
+    assert!(mark(&mut work, &target, Some(&asker)).await, "marked once");
+    assert!(
+        !mark(&mut work, &target, Some(&asker)).await,
+        "and not twice"
+    );
+    for (asking, why) in [
+        (&of_bob, "of another person"),
+        (&target, "asked to end"),
+        (&ended, "ended"),
+        (&expired, "expired"),
+    ] {
+        assert!(
+            !mark(&mut work, &spare, Some(asking)).await,
+            "a session {why} asks nothing"
+        );
+    }
+    assert!(
+        mark(&mut work, &short, None).await,
+        "asked by nobody, as an administrator"
+    );
+    work.commit().await.expect("a commit");
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let read = work.read_session(target.id).await.expect("a read");
+    assert_eq!(
+        read.map(|read| read.session.state),
+        Some(SessionState::Ended)
+    );
+    let read = work.read_session(spare.id).await.expect("a read");
+    assert_eq!(
+        read.map(|read| read.session.state),
+        Some(SessionState::Active),
+        "a refused mark writes nothing"
+    );
+    let served = work
+        .record_served_client(target.id, "contract-a", now)
+        .await;
+    assert_eq!(served, Ok(ServedRecord::SessionEnded));
+    let none = work.end_marked_sessions(&[spare.id, asker.id], now).await;
+    assert_eq!(none, Ok(Vec::new()), "a session not marked is not ended");
+    let later = work
+        .end_marked_sessions(&[short.id], now + Duration::minutes(2))
+        .await;
+    assert_eq!(
+        later,
+        Ok(Vec::new()),
+        "a session expired since its mark is not ended"
+    );
+    let taken = work.end_marked_sessions(&[target.id, short.id], now).await;
+    let mut both = vec![target.id, short.id];
+    both.sort_unstable();
+    assert_eq!(taken, Ok(both), "in the order of their identifiers");
+    let again = work.end_marked_sessions(&[target.id], now).await;
+    assert_eq!(again, Ok(Vec::new()), "ended once");
+    work.commit().await.expect("a commit");
+
+    // A sign-in past the most ends the session asked to end and counts the others alone.
+    let carol = create_person(app, scope, "carol", "correct horse battery").await;
+    let (newest, middle, oldest) = (
+        open(13, carol.id, 13, browser),
+        open(12, carol.id, 12, browser),
+        open(11, carol.id, 11, browser),
+    );
+    let marked_one = open(14, carol.id, 14, browser);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for session in [&newest, &middle, &oldest, &marked_one] {
+        work.insert_session(session).await.expect("a session");
+    }
+    let marked = work
+        .mark_session_ending(carol.id, marked_one.id, None, now)
+        .await;
+    assert_eq!(marked, Ok(true));
+    let mut past = work
+        .end_browser_sessions_past(carol.id, Uuid::from_u128(15), 3, now)
+        .await
+        .expect("the sessions past the most");
+    past.sort_unstable();
+    let mut wanted = vec![marked_one.id, oldest.id];
+    wanted.sort_unstable();
+    assert_eq!(
+        past, wanted,
+        "two of the others kept, the one asked to end ended"
+    );
+    work.commit().await.expect("a commit");
+
+    // The list, in a snapshot: neither a session asked to end nor one that is not live.
+    let dan = create_person(app, scope, "dan", "correct horse battery").await;
+    let (listed_first, listed_second) =
+        (open(21, dan.id, 21, browser), open(22, dan.id, 20, browser));
+    let hidden = open(23, dan.id, 22, browser);
+    let offline = open(24, dan.id, 23, SessionKind::Offline);
+    let mut expired = open(25, dan.id, 24, browser);
+    expired.expires_at = now;
+    let mut ended = open(26, dan.id, 25, browser);
+    ended.state = SessionState::Ended;
+    let served_first = [
+        "contract-e",
+        "contract-b",
+        "contract-d",
+        "contract-a",
+        "contract-c",
+    ];
+    for client_id in served_first {
+        let application = Application {
+            client_id,
+            redirect_uri: "https://app.example.org/cb",
+            post_logout_redirect_uri: None,
+            public: true,
+            requires_consent: false,
+        };
+        register_application(app, scope, application).await;
+    }
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for session in [
+        &listed_first,
+        &listed_second,
+        &hidden,
+        &offline,
+        &expired,
+        &ended,
+    ] {
+        work.insert_session(session).await.expect("a session");
+    }
+    for (minute, client_id) in (0..).zip(served_first) {
+        let served = work
+            .record_served_client(
+                listed_first.id,
+                client_id,
+                now - Duration::minutes(10 - minute),
+            )
+            .await;
+        assert_eq!(served, Ok(ServedRecord::Written));
+    }
+    for client_id in ["contract-d", "contract-c"] {
+        let served = work
+            .record_served_client(listed_second.id, client_id, now)
+            .await;
+        assert_eq!(served, Ok(ServedRecord::Written));
+    }
+    let marked = work.mark_session_ending(dan.id, hidden.id, None, now).await;
+    assert_eq!(marked, Ok(true));
+    work.commit().await.expect("a commit");
+    let mut snapshot = app.storage.begin_snapshot(scope).await.expect("a snapshot");
+    let listed = snapshot
+        .list_live_browser_sessions(dan.id, now, 100, 3, 4)
+        .await
+        .expect("a list");
+    let shown: Vec<(Uuid, Vec<String>, u32)> = listed
+        .into_iter()
+        .map(|session| (session.id, session.first_clients, session.clients_counted))
+        .collect();
+    let named = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    assert_eq!(
+        shown,
+        vec![
+            (
+                listed_first.id,
+                named(&["contract-a", "contract-b", "contract-c"]),
+                4
+            ),
+            (listed_second.id, named(&["contract-c", "contract-d"]), 2),
+        ],
+        "opened last first, the first clients by their identifier, counted to four"
+    );
+    let latest = snapshot
+        .list_live_browser_sessions(dan.id, now, 1, 0, 0)
+        .await;
+    let latest = latest.expect("a list");
+    assert_eq!(
+        latest
+            .iter()
+            .map(|session| (
+                session.id,
+                session.first_clients.len(),
+                session.clients_counted
+            ))
+            .collect::<Vec<_>>(),
+        vec![(listed_first.id, 0, 0)],
+        "the one opened last, no client read"
+    );
+    let refused = snapshot
+        .mark_session_ending(dan.id, listed_first.id, None, now)
+        .await;
+    assert_eq!(
+        refused,
+        Err(StorageError::Failed),
+        "a snapshot writes no mark"
+    );
+}
+
 /// What any storage owes to the sessions of a person a factor ends: every
 /// active one proven by exactly the methods named ends in one go, but the one
 /// kept, and their refresh tokens with them; no other, nor any of another realm.

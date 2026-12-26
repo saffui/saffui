@@ -64,6 +64,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     RoleView,
     RotatedSecret,
     SchemaFaultView,
+    SessionView,
     SignInPolicyView,
     UserView,
     WebhookProgress,
@@ -518,8 +519,8 @@ fn an_instant_and_a_secret_are_told_by_their_format() {
         .as_object()
         .expect("schemas");
     let instants = name_all(
-        "created_at expires_at granted_at next_attempt_at stepped_at until valid_from valid_until \
-         written_at",
+        "authenticated_at created_at expires_at granted_at next_attempt_at stepped_at until \
+         valid_from valid_until written_at",
     );
     let secrets = name_all("client_secret initial_access_token password secret");
     let (mut told, mut hidden) = (0, 0);
@@ -660,9 +661,10 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         name_all(
             "add_group_member add_mapper change_client_auth_method create_policy create_role \
              delete_group delete_guard delete_initial_token delete_policy delete_relation \
-             delete_role delete_webhook enable_webhook end_registration grant_group_role \
-             grant_user_role list_mappers list_policies list_user_consents list_user_roles \
-             read_client read_user_attributes remove_authenticator remove_group_member \
+             delete_role delete_webhook enable_webhook end_registration end_user_session \
+             grant_group_role grant_user_role list_mappers list_policies list_user_consents \
+             list_user_roles list_user_sessions read_client read_user_attributes \
+             remove_authenticator remove_group_member \
              remove_key remove_mapper remove_user_security_keys replace_user_attributes \
              replay_webhook resume_person_codes revoke_group_role revoke_user_role \
              rotate_client_secret unlock_user withdraw_user_consent write_guard"
@@ -685,7 +687,8 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
             .collect::<BTreeSet<_>>(),
         name_all(
             "delete_group delete_guard delete_initial_token delete_policy delete_relation \
-             delete_role delete_webhook enable_webhook end_registration read_client read_realm \
+             delete_role delete_webhook enable_webhook end_registration end_user_session \
+             list_user_sessions read_client read_realm \
              read_schema read_settings read_sign_in_settings read_user_attributes \
              remove_authenticator remove_group_member remove_key remove_mapper remove_user_security_keys \
              resume_person_codes revoke_group_role revoke_user_role rotate_client_secret \

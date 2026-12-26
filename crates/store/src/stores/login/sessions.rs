@@ -5,10 +5,11 @@ use saffui_core::clients::subject::SubjectType;
 use saffui_core::login::policy::{SecondFactorRule, SignInPolicy, check_sign_in_policy};
 use saffui_core::login::session::{
     AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
+    compute_oldest_live_opening,
 };
 use saffui_core::login::store::{
     ClientAllowances, DeferredPair, DeferredPairs, EndedOrHeld, EndingClients, Keeping,
-    ServedClient, ServedClients, ServedRecord, SessionStore,
+    LiveBrowserSession, ServedClient, ServedClients, ServedRecord, SessionStore,
 };
 use saffui_core::ports::crypto::SignatureAlgorithm;
 use saffui_core::ports::storage::StorageError;
@@ -29,7 +30,7 @@ use crate::work::PgUnitOfWork;
 /// moved its back-channel address since the session last served it takes
 /// the instant of this service, which the person allowed: its instant is the
 /// latest service that counts, and a line that stays as it was is not
-/// locked.
+/// locked. A session asked to end is not live, and is not locked.
 macro_rules! served_record {
     () => {
         "
@@ -37,6 +38,9 @@ macro_rules! served_record {
         SELECT session_id, expires_at FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3
           AND state = $6 AND expires_at > $5
+          AND NOT EXISTS (SELECT 1 FROM session_endings AS asked
+                          WHERE asked.tenant_id = $1 AND asked.realm_id = $2
+                            AND asked.session_id = $3)
         FOR SHARE),
     inserted AS (
         INSERT INTO session_clients
@@ -106,7 +110,8 @@ const READ_CLIENT_SID: &str = "
 /// A session as [`read_session_row`] reads it and, in the same statement,
 /// whether its person holds a second factor now and what the realm asks of
 /// every sign-in: both asked at each use of a session, at no trip of their
-/// own. The policy is probed once, ahead of the session.
+/// own. The policy is probed once, ahead of the session. A session asked to
+/// end is read as ended.
 macro_rules! session_read {
     ($rest:literal) => {
         concat!(
@@ -115,7 +120,13 @@ macro_rules! session_read {
         SELECT p.second_factor_required, p.max_authentication_age
         FROM sign_in_policies AS p
         WHERE p.tenant_id = $1 AND p.realm_id = $2)
-    SELECT s.person_id, s.secret_digest, s.state, s.authenticated_at, s.expires_at,
+    SELECT s.person_id, s.secret_digest,
+           CASE WHEN EXISTS (SELECT 1 FROM session_endings AS asked
+                             WHERE asked.tenant_id = s.tenant_id
+                               AND asked.realm_id = s.realm_id
+                               AND asked.session_id = s.session_id)
+                THEN 'ended' ELSE s.state END,
+           s.authenticated_at, s.expires_at,
            s.methods, s.kind,
            EXISTS (SELECT 1 FROM totp_authenticators AS t
                    WHERE t.tenant_id = $1 AND t.realm_id = $2
@@ -431,22 +442,99 @@ const WAIT_FOR_PERSON_SESSIONS: &str = "
     FOR NO KEY UPDATE";
 
 /// Constant SQL: ends the active browser sessions of the person `$3` but
-/// `$9`, unexpired at `$7`, past the `$6` opened last of them, and returns
-/// them.
+/// `$9`, opened after `$10` and unexpired at `$7`: each asked to end, and
+/// those past the `$6` opened last of the others. Returns them. The mark of
+/// each open session is looked up by its key, and the sessions chosen are
+/// taken by theirs.
 const END_BROWSER_SESSIONS_PAST: &str = "
     UPDATE sessions SET state = $5
     WHERE tenant_id = $1 AND realm_id = $2
       AND session_id IN (
           SELECT session_id FROM sessions
           WHERE tenant_id = $1 AND realm_id = $2 AND state = $4
-            AND session_id IN (
-                SELECT session_id FROM sessions
-                WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-                  AND state = $4 AND kind = $8 AND expires_at > $7 AND session_id <> $9
-                ORDER BY authenticated_at DESC, session_id DESC
-                OFFSET $6)
+            AND session_id = ANY (ARRAY(
+                SELECT open.session_id FROM (
+                    SELECT probed.session_id, probed.asked,
+                           row_number() OVER (PARTITION BY probed.asked
+                                              ORDER BY probed.authenticated_at DESC,
+                                                       probed.session_id DESC) AS place
+                    FROM (
+                        SELECT s.session_id, s.authenticated_at,
+                               (SELECT true FROM session_endings AS asked
+                                WHERE asked.tenant_id = s.tenant_id
+                                  AND asked.realm_id = s.realm_id
+                                  AND asked.session_id = s.session_id) IS NOT NULL AS asked
+                        FROM sessions AS s
+                        WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.person_id = $3
+                          AND s.state = $4 AND s.kind = $8 AND s.authenticated_at > $10
+                          AND s.expires_at > $7 AND s.session_id <> $9) AS probed) AS open
+                WHERE open.asked OR open.place > $6))
           FOR NO KEY UPDATE SKIP LOCKED)
     RETURNING session_id";
+
+/// Constant SQL: marks the session `$3` of the person `$4`, of the kind `$5`,
+/// `$6` and unexpired at `$7`, as asked to end, while `$8`, when it is named,
+/// is a session of that person `$6`, unexpired and not asked to end itself.
+/// Returns it when it marked it. The key to the session takes it in FOR KEY
+/// SHARE, which no answer waits for.
+const MARK_SESSION_ENDING: &str = "
+    INSERT INTO session_endings (tenant_id, realm_id, session_id)
+    SELECT s.tenant_id, s.realm_id, s.session_id FROM sessions AS s
+    WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.session_id = $3
+      AND s.person_id = $4 AND s.kind = $5 AND s.state = $6 AND s.expires_at > $7
+      AND ($8::uuid IS NULL OR EXISTS (
+          SELECT 1 FROM sessions AS asking
+          WHERE asking.tenant_id = $1 AND asking.realm_id = $2 AND asking.session_id = $8
+            AND asking.person_id = $4 AND asking.state = $6 AND asking.expires_at > $7
+            AND NOT EXISTS (SELECT 1 FROM session_endings AS asked
+                            WHERE asked.tenant_id = $1 AND asked.realm_id = $2
+                              AND asked.session_id = $8)))
+    ON CONFLICT DO NOTHING
+    RETURNING session_id";
+
+/// Constant SQL: ends those of the sessions `$3` that are `$5`, unexpired at
+/// `$6` and asked to end, and returns them. Their rows are locked in the
+/// order of their identifiers, each another request holds waited for.
+const END_MARKED_SESSIONS: &str = "
+    WITH taken AS (
+        SELECT s.session_id FROM sessions AS s
+        WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.session_id = ANY ($3)
+          AND s.state = $5 AND s.expires_at > $6
+          AND EXISTS (SELECT 1 FROM session_endings AS asked
+                      WHERE asked.tenant_id = s.tenant_id AND asked.realm_id = s.realm_id
+                        AND asked.session_id = s.session_id)
+        ORDER BY s.session_id
+        FOR NO KEY UPDATE)
+    UPDATE sessions AS s SET state = $4
+    FROM taken
+    WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.session_id = taken.session_id
+    RETURNING s.session_id";
+
+/// Constant SQL: the `$8` browser sessions of the person `$3` opened last
+/// that are `$4`, opened after `$6`, unexpired at `$7` and not asked to end;
+/// each with the first `$9` clients it served by their identifier, and how
+/// many it served, counted to `$10` at most: both read on the key of its
+/// lines, which stops where asked.
+const LIST_LIVE_BROWSER_SESSIONS: &str = "
+    SELECT s.session_id, s.methods, s.authenticated_at, s.expires_at,
+           ARRAY(SELECT line.client_id FROM session_clients AS line
+                 WHERE line.tenant_id = s.tenant_id AND line.realm_id = s.realm_id
+                   AND line.session_id = s.session_id
+                 ORDER BY line.client_id LIMIT $9),
+           (SELECT count(*) FROM (
+                SELECT 1 FROM session_clients AS line
+                WHERE line.tenant_id = s.tenant_id AND line.realm_id = s.realm_id
+                  AND line.session_id = s.session_id
+                LIMIT $10) AS counted)
+    FROM sessions AS s
+    WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.person_id = $3
+      AND s.state = $4 AND s.kind = $5
+      AND s.authenticated_at > $6 AND s.expires_at > $7
+      AND NOT EXISTS (SELECT 1 FROM session_endings AS asked
+                      WHERE asked.tenant_id = s.tenant_id AND asked.realm_id = s.realm_id
+                        AND asked.session_id = s.session_id)
+    ORDER BY s.authenticated_at DESC, s.session_id DESC
+    LIMIT $8";
 
 fn read_served_record(row: &Row) -> ServedRecord {
     match (row.get(0), row.get(1)) {
@@ -915,15 +1003,112 @@ impl SessionStore for PgUnitOfWork {
         let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
         let browser = SessionKind::Browser.name();
         let others = i64::from(kept.saturating_sub(1));
+        let opened_after = compute_oldest_live_opening(now);
         let rows = self
             .read_raw(
                 END_BROWSER_SESSIONS_PAST,
                 &[
-                    &tenant, &realm, &person, &active, &ended, &others, &now, &browser, &opened,
+                    &tenant,
+                    &realm,
+                    &person,
+                    &active,
+                    &ended,
+                    &others,
+                    &now,
+                    &browser,
+                    &opened,
+                    &opened_after,
                 ],
             )
             .await?;
         Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn mark_session_ending(
+        &mut self,
+        person: Uuid,
+        session: Uuid,
+        asking: Option<Uuid>,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let (browser, active) = (SessionKind::Browser.name(), SessionState::Active.name());
+        let rows = self
+            .read_raw(
+                MARK_SESSION_ENDING,
+                &[
+                    &tenant, &realm, &session, &person, &browser, &active, &now, &asking,
+                ],
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    async fn end_marked_sessions(
+        &mut self,
+        sessions: &[Uuid],
+        now: OffsetDateTime,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
+        let rows = self
+            .read_raw(
+                END_MARKED_SESSIONS,
+                &[&tenant, &realm, &sessions, &ended, &active, &now],
+            )
+            .await?;
+        let mut ended: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
+        ended.sort_unstable();
+        Ok(ended)
+    }
+
+    async fn list_live_browser_sessions(
+        &mut self,
+        person: Uuid,
+        now: OffsetDateTime,
+        most: u32,
+        first: u32,
+        counted_to: u32,
+    ) -> Result<Vec<LiveBrowserSession>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let (active, browser) = (SessionState::Active.name(), SessionKind::Browser.name());
+        let opened_after = compute_oldest_live_opening(now);
+        let (most, first, counted_to) = (i64::from(most), i64::from(first), i64::from(counted_to));
+        let rows = self
+            .read_raw(
+                LIST_LIVE_BROWSER_SESSIONS,
+                &[
+                    &tenant,
+                    &realm,
+                    &person,
+                    &active,
+                    &browser,
+                    &opened_after,
+                    &now,
+                    &most,
+                    &first,
+                    &counted_to,
+                ],
+            )
+            .await?;
+        let mut listed = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let methods: Vec<String> = row.get(1);
+            let counted: i64 = row.get(5);
+            listed.push(LiveBrowserSession {
+                id: row.get(0),
+                // The schema holds the same list: a name unknown here was not written by this binary.
+                methods: methods
+                    .iter()
+                    .map(|name| AuthenticationMethod::parse(name).ok_or(StorageError::Failed))
+                    .collect::<Result<_, _>>()?,
+                authenticated_at: row.get(2),
+                expires_at: row.get(3),
+                first_clients: row.get(4),
+                clients_counted: u32::try_from(counted).map_err(|_| StorageError::Failed)?,
+            });
+        }
+        Ok(listed)
     }
 }
 
@@ -933,12 +1118,17 @@ mod tests {
     use pgcore::migrate::EMBEDDED;
     use pgcore::testkit::TestDatabase;
     use serde_json::Value;
+    use time::OffsetDateTime;
     use uuid::Uuid;
 
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
     use super::{
-        END_BROWSER_SESSIONS_PAST, END_EVERY_SESSION_PROVEN_ONLY_BY, END_SESSIONS,
-        FIND_SESSION_OF_CLIENT_SID, LOCK_PERSON_SESSIONS, READ_SESSION, READ_SESSION_SEEN_BY,
-        SESSION_READ_COLUMNS,
+        END_BROWSER_SESSIONS_PAST, END_EVERY_SESSION_PROVEN_ONLY_BY, END_MARKED_SESSIONS,
+        END_SESSIONS, FIND_SESSION_OF_CLIENT_SID, LIST_LIVE_BROWSER_SESSIONS, LOCK_PERSON_SESSIONS,
+        MARK_SESSION_ENDING, READ_SESSION, READ_SESSION_SEEN_BY, RECORD_SERVED_CLIENT,
+        RECORD_SERVED_CLIENT_AND_SID, SESSION_READ_COLUMNS, compute_oldest_live_opening,
     };
 
     const SESSION_READS: [&str; 3] = [
@@ -977,6 +1167,312 @@ mod tests {
         }
         let read = SESSION_READ_COLUMNS;
         assert_eq!(columns, [read, read + 1, read]);
+    }
+
+    /// What a statement that names the sessions does with a session asked to
+    /// end. Each that decides an answer for a session reads its mark in the
+    /// statement itself; each that ends or chooses sessions without answering
+    /// for them ends one marked as any other; each that checks a session again
+    /// runs in a unit whose read of it read the mark.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Reading {
+        DecidesAnswer,
+        EndsOrChooses,
+        ChecksAgain,
+    }
+
+    /// Every statement out of tests that names the sessions, by file under
+    /// `src` and element: the constant, macro or function it is written in.
+    const READ_MARKS: &[(&str, &str, Reading)] = {
+        use Reading::{ChecksAgain, DecidesAnswer, EndsOrChooses};
+        &[
+            ("retention.rs", "PURGES", EndsOrChooses),
+            (
+                "stores/directory/persons.rs",
+                "COUNT_EMAIL_ATTEMPT",
+                ChecksAgain,
+            ),
+            (
+                "stores/directory/persons.rs",
+                "SPEND_EMAIL_CHALLENGE",
+                ChecksAgain,
+            ),
+            (
+                "stores/login/authenticators.rs",
+                "CONFIRM_TOTP",
+                ChecksAgain,
+            ),
+            (
+                "stores/login/sessions.rs",
+                "END_BROWSER_SESSIONS_PAST",
+                DecidesAnswer,
+            ),
+            (
+                "stores/login/sessions.rs",
+                "END_EVERY_SESSION_PROVEN_ONLY_BY",
+                EndsOrChooses,
+            ),
+            (
+                "stores/login/sessions.rs",
+                "END_MARKED_SESSIONS",
+                DecidesAnswer,
+            ),
+            ("stores/login/sessions.rs", "END_SESSION", EndsOrChooses),
+            ("stores/login/sessions.rs", "END_SESSIONS", EndsOrChooses),
+            (
+                "stores/login/sessions.rs",
+                "END_SESSIONS_PROVEN_ONLY_BY",
+                EndsOrChooses,
+            ),
+            (
+                "stores/login/sessions.rs",
+                "FIND_SESSION_OF_CLIENT_SID",
+                DecidesAnswer,
+            ),
+            (
+                "stores/login/sessions.rs",
+                "LIST_LIVE_BROWSER_SESSIONS",
+                DecidesAnswer,
+            ),
+            (
+                "stores/login/sessions.rs",
+                "MARK_SESSION_ENDING",
+                DecidesAnswer,
+            ),
+            ("stores/login/sessions.rs", "READ_SESSION", DecidesAnswer),
+            (
+                "stores/login/sessions.rs",
+                "READ_SESSION_SEEN_BY",
+                DecidesAnswer,
+            ),
+            ("stores/login/sessions.rs", "insert_session", EndsOrChooses),
+            ("stores/login/sessions.rs", "served_record", DecidesAnswer),
+            (
+                "stores/tokens/mod.rs",
+                "END_OFFLINE_SESSIONS_OF_CLIENT",
+                EndsOrChooses,
+            ),
+            (
+                "stores/tokens/mod.rs",
+                "END_OFFLINE_SESSIONS_OF_EVERY_PERSON",
+                EndsOrChooses,
+            ),
+            (
+                "stores/tokens/mod.rs",
+                "END_OFFLINE_SESSION_OF_FAMILY",
+                EndsOrChooses,
+            ),
+            (
+                "stores/tokens/mod.rs",
+                "END_OLDEST_OFFLINE_SESSIONS",
+                EndsOrChooses,
+            ),
+            (
+                "stores/tokens/mod.rs",
+                "REVOKE_FAMILIES_OF_CLIENT",
+                EndsOrChooses,
+            ),
+        ]
+    };
+
+    // Inventory of SQL spellings in source, not a parser: quoted identifiers
+    // and names assembled across strings or by expansion need manual review.
+    fn names_sessions_table(source: &str) -> bool {
+        let line = source
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let after_keyword = ["from ", "join ", "update ", "into ", "using ", ", "]
+            .iter()
+            .any(|keyword| {
+                line.match_indices(keyword).any(|(at, _)| {
+                    let rest = &line[at + keyword.len()..];
+                    let rest = rest.strip_prefix("public.").unwrap_or(rest);
+                    rest.strip_prefix("sessions").is_some_and(|after| {
+                        !after.starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
+                    })
+                })
+            });
+        after_keyword || line.contains("sessions::table")
+    }
+
+    /// The constant, macro or function a line opens, if it opens one.
+    fn name_opened_element(line: &str) -> Option<String> {
+        let line = line.trim_start();
+        let line = line
+            .strip_prefix("pub(crate) ")
+            .or_else(|| line.strip_prefix("pub "))
+            .unwrap_or(line);
+        let line = line.strip_prefix("async ").unwrap_or(line);
+        ["const ", "macro_rules! ", "fn "]
+            .iter()
+            .find_map(|opener| {
+                let rest = line.strip_prefix(opener)?;
+                let name: String = rest
+                    .chars()
+                    .take_while(|next| next.is_ascii_alphanumeric() || *next == '_')
+                    .collect();
+                Some(name)
+            })
+    }
+
+    /// Calls `seen` with the file under `root`, the element and the line, for
+    /// each line of `directory` out of tests. The module of the schema names
+    /// every table and runs nothing.
+    fn walk_sources(root: &Path, directory: &Path, seen: &mut impl FnMut(&str, &str, &str)) {
+        for entry in std::fs::read_dir(directory).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                if !path.ends_with("schema") {
+                    walk_sources(root, &path, seen);
+                }
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let file = path.strip_prefix(root).expect("under src");
+            let file = file.to_string_lossy().replace('\\', "/");
+            let text = std::fs::read_to_string(&path).expect("a source");
+            let code = text.split("cfg(test)]").next().unwrap_or_default();
+            let mut element = String::new();
+            for line in code.lines() {
+                if let Some(opened) = name_opened_element(line) {
+                    element = opened;
+                }
+                seen(&file, &element, line);
+            }
+        }
+    }
+
+    fn source_names_sessions(source: &str) -> bool {
+        source.contains("sessions::TABLE")
+            || source
+                .split('"')
+                .skip(1)
+                .step_by(2)
+                .any(names_sessions_table)
+    }
+
+    /// The elements of `store/src` whose statements name the sessions.
+    fn list_session_statements() -> BTreeSet<(String, String)> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = BTreeSet::new();
+        let mut source = String::new();
+        let mut key = (String::new(), String::new());
+        walk_sources(&root, &root, &mut |file, element, line| {
+            if key.0 != file || key.1 != element {
+                if source_names_sessions(&source) {
+                    found.insert(key.clone());
+                }
+                key = (file.to_owned(), element.to_owned());
+                source.clear();
+            }
+            source.push_str(line);
+            source.push(' ');
+        });
+        if source_names_sessions(&source) {
+            found.insert(key);
+        }
+        found
+    }
+
+    #[test]
+    fn every_statement_that_names_the_sessions_is_classed_by_what_it_does_with_a_mark() {
+        let found = list_session_statements();
+        let classed: BTreeSet<(String, String)> = READ_MARKS
+            .iter()
+            .map(|(file, element, _)| ((*file).to_owned(), (*element).to_owned()))
+            .collect();
+
+        let unclassed: Vec<_> = found.difference(&classed).collect();
+        let gone: Vec<_> = classed.difference(&found).collect();
+        assert!(
+            unclassed.is_empty(),
+            "class these statements: {unclassed:?}"
+        );
+        assert!(gone.is_empty(), "these statements are gone: {gone:?}");
+    }
+
+    /// Each line form a statement names the sessions in is found, and no
+    /// other table whose name begins the same.
+    #[test]
+    fn a_statement_naming_the_sessions_is_found_in_each_form() {
+        for named in [
+            "FROM sessions AS s",
+            "JOIN sessions AS s ON",
+            "UPDATE sessions SET state = $5",
+            "INSERT INTO sessions VALUES",
+            "DELETE FROM public.sessions AS session",
+            "FROM public.sessions",
+            "sessions::TABLE,",
+            "from\n  sessions as s",
+            "USING sessions",
+            "FROM persons AS p, sessions AS s",
+        ] {
+            assert!(names_sessions_table(named), "{named}");
+        }
+        for other in [
+            "FROM session_clients",
+            "JOIN sessions_open_of_person",
+            "INTO session_endings",
+            "sessions are ended",
+        ] {
+            assert!(!names_sessions_table(other), "{other}");
+        }
+    }
+
+    /// The value of each statement that decides an answer names the marks,
+    /// macros expanded; the constants checked are those the source shows
+    /// deciding an answer, written alone or on a macro that does.
+    #[test]
+    fn every_statement_that_decides_an_answer_reads_the_marks() {
+        let values = [
+            ("END_BROWSER_SESSIONS_PAST", END_BROWSER_SESSIONS_PAST),
+            ("END_MARKED_SESSIONS", END_MARKED_SESSIONS),
+            ("FIND_SESSION_OF_CLIENT_SID", FIND_SESSION_OF_CLIENT_SID),
+            ("LIST_LIVE_BROWSER_SESSIONS", LIST_LIVE_BROWSER_SESSIONS),
+            ("MARK_SESSION_ENDING", MARK_SESSION_ENDING),
+            ("READ_SESSION", READ_SESSION),
+            ("READ_SESSION_SEEN_BY", READ_SESSION_SEEN_BY),
+            ("RECORD_SERVED_CLIENT", RECORD_SERVED_CLIENT),
+            ("RECORD_SERVED_CLIENT_AND_SID", RECORD_SERVED_CLIENT_AND_SID),
+        ];
+        let deciding: Vec<&str> = READ_MARKS
+            .iter()
+            .filter(|(_, _, reading)| *reading == Reading::DecidesAnswer)
+            .map(|(_, element, _)| *element)
+            .collect();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut expected = BTreeSet::new();
+        walk_sources(&root, &root, &mut |_, element, line| {
+            let on_macro = deciding
+                .iter()
+                .any(|named| line.contains(&format!("{named}!(")));
+            let constant = element.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+            if constant && (deciding.contains(&element) || on_macro) {
+                expected.insert(element.to_owned());
+            }
+        });
+
+        let checked: BTreeSet<String> = values.iter().map(|(name, _)| (*name).to_owned()).collect();
+        assert_eq!(checked, expected);
+        for (name, value) in values {
+            assert!(value.contains("session_endings"), "{name} reads no mark");
+        }
+    }
+
+    /// The end of the sessions asked to end locks them in the order of
+    /// their identifiers: no plan is trusted with it.
+    #[test]
+    fn the_sessions_asked_to_end_are_locked_in_the_order_of_their_identifiers() {
+        let words: Vec<&str> = END_MARKED_SESSIONS.split_whitespace().collect();
+        let statement = words.join(" ");
+        assert!(
+            statement.contains("ORDER BY s.session_id FOR NO KEY UPDATE)"),
+            "{statement}"
+        );
     }
 
     /// The removal of the last factor locks the sessions it waits for in the
@@ -1043,15 +1539,18 @@ mod tests {
         }
     }
 
-    /// A person with forty-nine sessions open and ten thousand ended: the
-    /// sessions past the most a person keeps are found by an index that
-    /// leads to the open ones, fifty rows read at most, however many ended,
-    /// as the statement is planned once for any person.
-    #[tokio::test]
-    async fn the_sessions_past_the_most_are_found_among_the_open_ones_alone() {
-        let database = TestDatabase::create(EMBEDDED).await;
-        let (tenant, realm) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let person = Uuid::from_u128(3);
+    /// The tenant, realm and person of the plans, filled by [`fill_person`].
+    const PLANNED: (Uuid, Uuid, Uuid) =
+        (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+
+    /// A person with forty-nine sessions open, three of them asked to end,
+    /// each that served twenty clients but two that served 2 000; one opened
+    /// just after the oldest a live session can be; two hundred expired and
+    /// still active; ten thousand ended, two thousand of them asked to end;
+    /// and two thousand other people, with three ended each. The tables are
+    /// vacuumed as they are kept.
+    async fn fill_person(database: &TestDatabase, now: OffsetDateTime) -> tokio_postgres::Client {
+        let (tenant, realm, person) = PLANNED;
         let owner = database
             .plan("saffui_owner")
             .connect_directly()
@@ -1062,24 +1561,51 @@ mod tests {
                 "BEGIN;
                  SELECT set_config('saffui.tenant', '{tenant}', true),
                         set_config('saffui.realm', '{realm}', true);
-                 INSERT INTO tenants VALUES ('{tenant}', 'acme', now());
-                 INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
+                 INSERT INTO tenants VALUES ('{tenant}', 'acme', '{now}'::timestamptz);
+                 INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, '{now}'::timestamptz);
                  INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified,
                                       enabled, created_at, attributes)
-                 VALUES ('{tenant}', '{realm}', '{person}', 'ada', false, true, now(), '{{}}');
+                 VALUES ('{tenant}', '{realm}', '{person}', 'ada', false, true, '{now}'::timestamptz, '{{}}');
                  INSERT INTO sessions (tenant_id, realm_id, session_id, person_id, secret_digest,
                                        state, authenticated_at, expires_at, methods, kind)
-                 SELECT '{tenant}', '{realm}', gen_random_uuid(), '{person}', '\\x00',
-                        CASE WHEN g <= 49 THEN 'active' ELSE 'ended' END,
-                        now() - g * interval '100 milliseconds',
-                        now() + interval '12 hours' - g * interval '100 milliseconds',
+                 SELECT '{tenant}', '{realm}', uuid_in(lpad(to_hex(g), 32, '0')::cstring),
+                        '{person}', '\\x00',
+                        CASE WHEN g <= 49 OR g > 10049 THEN 'active' ELSE 'ended' END,
+                        CASE WHEN g > 10049 THEN '{now}'::timestamptz - interval '13 hours'
+                             WHEN g = 49 THEN '{now}'::timestamptz - interval '12 hours' + interval '10 seconds'
+                             ELSE '{now}'::timestamptz - g * interval '100 milliseconds' END,
+                        CASE WHEN g > 10049 THEN '{now}'::timestamptz - interval '1 hour'
+                             WHEN g = 49 THEN '{now}'::timestamptz + interval '10 seconds'
+                             ELSE '{now}'::timestamptz + interval '12 hours' - g * interval '100 milliseconds' END,
                         '{{pwd}}', 'browser'
-                 FROM generate_series(1, 10049) AS g;
-                 COMMIT;
-                 ANALYZE sessions;"
+                 FROM generate_series(1, 10249) AS g;
+                 INSERT INTO session_endings
+                 SELECT tenant_id, realm_id, session_id FROM sessions
+                 WHERE session_id <= '00000000-0000-0000-0000-000000000003'
+                    OR session_id BETWEEN '00000000-0000-0000-0000-000000000100'
+                                      AND '00000000-0000-0000-0000-0000000008cf';
+                 INSERT INTO session_clients
+                 SELECT tenant_id, realm_id, session_id, 'client-' || c, '{now}'::timestamptz, expires_at
+                 FROM sessions CROSS JOIN generate_series(1, 2000) AS c
+                 WHERE session_id IN ('00000000-0000-0000-0000-000000000004',
+                                      '00000000-0000-0000-0000-000000000005')
+                    OR session_id <= '00000000-0000-0000-0000-000000000031' AND c <= 20;
+                 INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified, enabled, created_at, attributes)
+                 SELECT '{tenant}', '{realm}', md5('person-' || g)::uuid, 'person-' || g, false, true, '{now}'::timestamptz, '{{}}'
+                 FROM generate_series(1, 2000) AS g;
+                 INSERT INTO sessions (tenant_id, realm_id, session_id, person_id, secret_digest,
+                                       state, authenticated_at, expires_at, methods, kind)
+                 SELECT tenant_id, realm_id, md5(person_id::text || g)::uuid, person_id, '\\x00',
+                        'ended', '{now}'::timestamptz, '{now}'::timestamptz + interval '12 hours', '{{pwd}}', 'browser'
+                 FROM persons CROSS JOIN generate_series(1, 3) AS g WHERE person_id <> '{person}';
+                 COMMIT;"
             ))
             .await
             .expect("the sessions of a person");
+        owner
+            .batch_execute("VACUUM (ANALYZE) sessions, session_endings, session_clients")
+            .await
+            .expect("statistics");
         let app = database
             .plan(APP_ROLE)
             .connect_directly()
@@ -1088,29 +1614,49 @@ mod tests {
         app.batch_execute(&format!(
             "BEGIN;
              SELECT set_config('saffui.tenant', '{tenant}', true),
-                    set_config('saffui.realm', '{realm}', true);
-             SET LOCAL plan_cache_mode = force_generic_plan;"
+                    set_config('saffui.realm', '{realm}', true);"
         ))
         .await
         .expect("a scope");
-        let statement = format!("EXPLAIN (ANALYZE, FORMAT JSON) {END_BROWSER_SESSIONS_PAST}");
-        let (active, ended) = ("active", "ended");
-        let (kept, browser, opened) = (49_i64, "browser", Uuid::from_u128(9));
-        let now = time::OffsetDateTime::now_utc();
-        let rows = app
-            .query(
-                &statement,
-                &[
-                    &tenant, &realm, &person, &active, &ended, &kept, &now, &browser, &opened,
-                ],
-            )
-            .await
-            .expect("the plan");
-        app.batch_execute("ROLLBACK").await.expect("a rollback");
+        app
+    }
 
+    /// Every scan of the plan of `statement`, made for `parameters` and run
+    /// with them.
+    async fn plan_scans(
+        app: &tokio_postgres::Client,
+        statement: &str,
+        parameters: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Vec<Scan> {
+        let explained = format!("EXPLAIN (ANALYZE, FORMAT JSON) {statement}");
+        let rows = app.query(&explained, parameters).await.expect("the plan");
         let plan: Value = rows[0].get(0);
         let mut scans = Vec::new();
         list_scans(&plan[0]["Plan"], &mut scans);
+        scans
+    }
+
+    /// A mark is looked up by its key, never read whole.
+    fn assert_marks_found_by_key(scans: &[Scan]) {
+        let of_marks: Vec<&Scan> = scans
+            .iter()
+            .filter(|(_, table, index, _)| {
+                table == "session_endings" || index.starts_with("session_endings")
+            })
+            .collect();
+        assert!(!of_marks.is_empty(), "{scans:?}");
+        assert!(
+            of_marks
+                .iter()
+                .all(|(kind, _, index, _)| kind != "Seq Scan" && index == "session_endings_pkey"),
+            "{scans:?}"
+        );
+    }
+
+    /// The sessions are found by an index that leads to the open ones of the
+    /// person opened since the oldest a live one can be, fifty rows read at
+    /// most, however many ended, expired or are asked to end.
+    fn assert_open_sessions_read_alone(scans: &[Scan]) {
         let of_sessions: Vec<&Scan> = scans
             .iter()
             .filter(|(_, table, index, _)| table == "sessions" || index.starts_with("sessions"))
@@ -1127,5 +1673,144 @@ mod tests {
                 .all(|(kind, _, _, rows)| kind != "Seq Scan" && *rows <= 50),
             "{scans:?}"
         );
+        assert_marks_found_by_key(scans);
+    }
+
+    /// The end of the sessions past the most a person keeps, planned for the
+    /// values given, reads her open ones alone.
+    async fn assert_eviction_reads_only_open_sessions(
+        app: &tokio_postgres::Client,
+        now: OffsetDateTime,
+    ) {
+        app.batch_execute("SAVEPOINT eviction")
+            .await
+            .expect("a savepoint");
+        let (tenant, realm, person) = PLANNED;
+        let (active, ended) = ("active", "ended");
+        let (kept, browser, opened) = (49_i64, "browser", Uuid::from_u128(u128::MAX));
+        let opened_after = compute_oldest_live_opening(now);
+        let scans = plan_scans(
+            app,
+            END_BROWSER_SESSIONS_PAST,
+            &[
+                &tenant,
+                &realm,
+                &person,
+                &active,
+                &ended,
+                &kept,
+                &now,
+                &browser,
+                &opened,
+                &opened_after,
+            ],
+        )
+        .await;
+        app.batch_execute("ROLLBACK TO eviction")
+            .await
+            .expect("a rollback");
+        assert_open_sessions_read_alone(&scans);
+    }
+
+    /// The list reads the open sessions opened since the oldest a live one
+    /// can be, a hundred and one at most, and of each three lines and a
+    /// hundred and one at most, by the key of the lines alone: the session
+    /// opened just after that instant is listed, those asked to end are not.
+    /// The end of those past the most reads the open ones alone, planned for
+    /// its values or for any; the read of a session and the record of a
+    /// client it served look its mark up by its key.
+    #[tokio::test]
+    async fn the_statements_over_the_sessions_of_a_person_read_the_open_ones_and_find_marks_by_key()
+    {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let now = time::OffsetDateTime::now_utc();
+        let app = fill_person(&database, now).await;
+        let (tenant, realm, person) = PLANNED;
+        let opened_after = compute_oldest_live_opening(now);
+        let (most, first, counted_to) = (100_i64, 3_i64, 101_i64);
+        let parameters: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
+            &tenant,
+            &realm,
+            &person,
+            &"active",
+            &"browser",
+            &opened_after,
+            &now,
+            &most,
+            &first,
+            &counted_to,
+        ];
+        let scans = plan_scans(&app, LIST_LIVE_BROWSER_SESSIONS, &parameters).await;
+        let rows = app
+            .query(LIST_LIVE_BROWSER_SESSIONS, &parameters)
+            .await
+            .expect("a list");
+        assert_eviction_reads_only_open_sessions(&app, now).await;
+        app.batch_execute(&format!(
+            "SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE eviction (uuid, uuid, uuid, text, text, bigint, timestamptz, text, uuid, timestamptz)
+             AS {END_BROWSER_SESSIONS_PAST}"
+        )).await.expect("a statement prepared for any values");
+        let generic = plan_scans(
+            &app,
+            &format!(
+                "EXECUTE eviction ('{tenant}', '{realm}', '{person}', 'active', 'ended', 49,
+              '{now}', 'browser', '{}', '{opened_after}')",
+                Uuid::from_u128(u128::MAX)
+            ),
+            &[],
+        )
+        .await;
+        app.batch_execute("DEALLOCATE eviction; SET LOCAL plan_cache_mode = auto;")
+            .await
+            .expect("the statement closed");
+        assert_open_sessions_read_alone(&generic);
+        let marked = Uuid::from_u128(1);
+        let read = plan_scans(&app, READ_SESSION, &[&tenant, &realm, &marked]).await;
+        let served = plan_scans(
+            &app,
+            RECORD_SERVED_CLIENT,
+            &[&tenant, &realm, &marked, &"portal", &now, &"active"],
+        )
+        .await;
+        assert_marks_found_by_key(&read);
+        assert_marks_found_by_key(&served);
+        app.batch_execute("ROLLBACK").await.expect("a rollback");
+
+        let listed: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
+        assert_eq!(listed.len(), 46, "forty-nine open, three asked to end");
+        assert!(
+            listed.contains(&Uuid::from_u128(49)),
+            "opened just after the oldest"
+        );
+        let counted: Vec<(Vec<String>, i64)> = rows
+            .iter()
+            .filter(|row| [Uuid::from_u128(4), Uuid::from_u128(5)].contains(&row.get(0)))
+            .map(|row| (row.get(4), row.get(5)))
+            .collect();
+        let first_three = vec![
+            "client-1".to_owned(),
+            "client-10".to_owned(),
+            "client-100".to_owned(),
+        ];
+        assert_eq!(
+            counted,
+            vec![(first_three.clone(), 101), (first_three, 101)]
+        );
+        for (kind, table, index, read) in &scans {
+            if table == "session_clients" || index.starts_with("session_clients") {
+                assert_eq!(
+                    (kind.as_str(), index.as_str()),
+                    ("Index Only Scan", "session_clients_pkey"),
+                    "{scans:?}"
+                );
+                assert!(*read <= 101, "{scans:?}");
+            }
+            if table == "sessions" || index.starts_with("sessions") {
+                assert_eq!(index, "sessions_open_of_person", "{scans:?}");
+                assert!(*read <= 101, "{scans:?}");
+            }
+        }
+        assert_marks_found_by_key(&scans);
     }
 }

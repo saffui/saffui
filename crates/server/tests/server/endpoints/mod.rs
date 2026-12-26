@@ -23,6 +23,7 @@ mod registration;
 mod roles;
 mod second_factor;
 mod session_management;
+mod sessions;
 mod sign_in;
 mod token;
 mod webhooks;

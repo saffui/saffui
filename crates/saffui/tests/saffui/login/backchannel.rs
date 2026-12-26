@@ -2,7 +2,8 @@
 //! each client it served that registered a back-channel address, posted from
 //! server to server over TLS a logout token the realm signed. A client that
 //! refuses it is told once; one that does not answer is posted the same token
-//! again. A node that sends no mail posts all the same.
+//! again. A node that sends no mail posts all the same. A session ended from
+//! another, or by an administrator, is told as well.
 
 use std::net::SocketAddr;
 use std::process::Command;
@@ -16,8 +17,9 @@ use pgcore::testkit::TestDatabase;
 use serde_json::{Value, json};
 
 use super::{
-    FORM, PASSWORD, TOKEN, VERIFIER, ask_operator_token, prepare_realm_with_operator, send_json,
-    set_up_authenticator, sign_in_through, verify_with_published_keys,
+    FORM, PASSWORD, TOKEN, VERIFIER, ask_operator_token, ask_user_info, find_only_person,
+    introspect, prepare_realm_with_operator, send_json, set_up_authenticator, sign_in_through,
+    verify_with_published_keys,
 };
 use crate::support::http::{read_header, read_parameter};
 use crate::support::jws::decode_part;
@@ -121,6 +123,13 @@ fn sign_in_posted(node: &node::Node, operator: &str, address: &str) -> (String, 
 
 /// Signs `ada` in through `posted` once more, in a session of her own.
 fn sign_in_again(node: &node::Node) -> (String, String) {
+    let (session, granted) = sign_in_for_tokens(node);
+    let identity = granted["id_token"].as_str().expect("an identity token");
+    (session, identity.to_owned())
+}
+
+/// The same, with every token the code gave.
+fn sign_in_for_tokens(node: &node::Node) -> (String, Value) {
     // Of the verifier of these journeys (RFC 7636, appendix B).
     let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
     let asking = format!(
@@ -145,11 +154,7 @@ fn sign_in_again(node: &node::Node) -> (String, String) {
     )
     .expect("an answer");
     assert_eq!(granted.status, 200, "{}", granted.body);
-    let identity = read_json(&granted.body)["id_token"]
-        .as_str()
-        .expect("an identity token")
-        .to_owned();
-    (session.expect("a session"), identity)
+    (session.expect("a session"), read_json(&granted.body))
 }
 
 fn sign_out(node: &node::Node, session: &str, identity: &str) {
@@ -353,4 +358,128 @@ fn two_nodes_that_relay_post_a_logout_token_once() {
         (given["sid"].clone(), given["sub"].clone())
     );
     client.take_nothing_for(Duration::from_secs(10));
+}
+
+/// Asks the page of the account, in the session `cookie`, to end another
+/// session with `form`.
+fn ask_end(node: &node::Node, cookie: &str, form: &str) -> http::Answer {
+    let head = [FORM, ("Cookie", cookie), ("Origin", node::PUBLIC_ORIGIN)];
+    let path = "/realms/acme/account/sessions/end";
+    http::send_request(node.data, "POST", path, &head, form).expect("an answer")
+}
+
+/// Checks that the session `cookie`, which `posted` was granted `granted`
+/// in, answers nothing: neither a silent sign-in, nor its tokens.
+fn assert_answers_nothing(node: &node::Node, operator: &str, cookie: &str, granted: &Value) {
+    let silent = http::send_request(
+        node.data,
+        "GET",
+        "/realms/acme/oauth2/authorize?response_type=code&client_id=posted\
+         &redirect_uri=https%3A%2F%2Fapp.example.test%2Fcallback&scope=openid&prompt=none\
+         &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256",
+        &[("Cookie", cookie)],
+        "",
+    )
+    .expect("an answer");
+    assert_eq!(
+        read_header(&silent, "location").and_then(|location| read_parameter(location, "error")),
+        Some("login_required".to_owned())
+    );
+    let access = granted["access_token"].as_str().expect("an access token");
+    assert_eq!(introspect(node, operator, access)["active"], false);
+    assert_eq!(ask_user_info(node, access).status, 401);
+    let refresh = granted["refresh_token"].as_str().expect("a refresh token");
+    let refused = http::send_request(
+        node.data,
+        "POST",
+        TOKEN,
+        &[FORM],
+        &format!("grant_type=refresh_token&client_id=posted&refresh_token={refresh}"),
+    )
+    .expect("an answer");
+    assert_eq!(refused.status, 400, "{}", refused.body);
+}
+
+/// A person ends another of her sessions on the page of her account with
+/// her password: it answers nothing from then on, and its client is told.
+/// An administrator then ends the one in use.
+#[test]
+fn a_session_ended_from_another_or_by_an_administrator_answers_nothing_and_is_told() {
+    let database = database::create_database(EMBEDDED);
+    let client = Client::start(200);
+    let (node, operator) = prepare_realm_with_operator(&database, client.write_command(&database));
+    let (kept, _) = sign_in_posted(&node, &operator, &client.write_url());
+    let (ended, granted) = sign_in_for_tokens(&node);
+    let given = decode_part(
+        granted["id_token"]
+            .as_str()
+            .expect("a token")
+            .split('.')
+            .nth(1)
+            .expect("claims"),
+    );
+    let listed = http::send_request(
+        node.data,
+        "GET",
+        "/realms/acme/account/sessions",
+        &[("Cookie", &kept)],
+        "",
+    )
+    .expect("an answer");
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let other = listed
+        .body
+        .split_once("name=\"session\" value=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(id, _)| id.to_owned())
+        .expect("the other session, to end");
+
+    let password = PASSWORD.replace(' ', "+");
+    let done = ask_end(
+        &node,
+        &kept,
+        &format!("session={other}&password={password}"),
+    );
+    assert_eq!(done.status, 303, "{}", done.body);
+
+    let (_, request) = client.take();
+    assert_eq!(
+        read_ended(&node, &request),
+        (given["sid"].clone(), given["sub"].clone())
+    );
+    assert_answers_nothing(&node, &operator, &ended, &granted);
+
+    let bearer = ask_operator_token(&node, &operator);
+    let person = find_only_person(&node, &bearer);
+    let sessions = format!("/admin/v1/realms/acme/users/{person}/sessions");
+    let read = || {
+        http::send_request(
+            node.data,
+            "GET",
+            &sessions,
+            &[("Authorization", bearer.as_str())],
+            "",
+        )
+    };
+    let left = read_json(&read().expect("an answer").body);
+    let in_use = left["items"][0]["id"]
+        .as_str()
+        .expect("the session kept")
+        .to_owned();
+    assert_eq!(left["items"].as_array().map(Vec::len), Some(1), "{left}");
+    let path = format!("{sessions}/{in_use}");
+    let gone = http::send_request(
+        node.data,
+        "DELETE",
+        &path,
+        &[("Authorization", bearer.as_str())],
+        "",
+    )
+    .expect("an answer");
+    assert_eq!(gone.status, 204, "{}", gone.body);
+    client.take();
+    assert_eq!(
+        read_json(&read().expect("an answer").body)["items"],
+        json!([])
+    );
 }

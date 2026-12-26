@@ -35,6 +35,14 @@ use crate::tokens::mint::{
 /// How long a session lasts, whatever is done with it.
 pub const SESSION_LIFETIME: Duration = Duration::hours(12);
 
+/// The instant at or before which no browser session still live at `now`
+/// was opened: each expires [`SESSION_LIFETIME`] after its sign-in. Should
+/// that lifetime ever vary, this is to be the longest one ever given.
+#[must_use]
+pub fn compute_oldest_live_opening(now: OffsetDateTime) -> OffsetDateTime {
+    now - SESSION_LIFETIME
+}
+
 /// How long an offline session lasts, whatever is done with it.
 pub const OFFLINE_SESSION_LIFETIME: Duration = Duration::days(90);
 
@@ -433,8 +441,8 @@ pub(crate) enum SignedInStanding {
     OwesSetUp,
     /// The person holds a factor the session does not prove.
     OwesSecondFactor,
-    /// Ended, by a sign-out or past the most sessions a person keeps, or
-    /// expired since it opened.
+    /// Ended, by a sign-out, past the most sessions a person keeps or from
+    /// elsewhere, or expired since it opened.
     Gone,
 }
 
@@ -557,9 +565,10 @@ fn is_live(known: &ReadSession, now: OffsetDateTime) -> bool {
 
 /// Ends a browser session, and with it every refresh token it gave, tells
 /// the clients it served as [`announce_ended_browser_sessions`] does, and
-/// returns what it told. A session another request ended meanwhile is left
-/// to it: it was said ended once, and `None` is returned. One another request
-/// is ending or answering now is refused as busy.
+/// returns what it told. A session whose row another request ended meanwhile
+/// is left to it, and `None` is returned. One asked to end from elsewhere
+/// since `session` was read ends here, its row still active: it is said ended
+/// twice. One another request is ending or answering now is refused as busy.
 ///
 /// # Errors
 ///
@@ -668,8 +677,8 @@ pub(crate) struct Telling {
 /// itself and moved its address since to another host. Every end of a
 /// browser session reaches its clients through here, whoever ends it: a
 /// sign-out, the setting up of a factor, the removal of the last one and a
-/// sign-in past the most sessions of a person do, and so must an
-/// administrator who ends a session, a device taken away, or a new sign-in
+/// sign-in past the most sessions of a person do, as does an end asked
+/// from elsewhere, and so must a device taken away, or a new sign-in
 /// in the same browser.
 ///
 /// A few statements whatever the number of sessions and clients: one read of
@@ -969,6 +978,7 @@ mod tests {
                     || line.contains(".end_sessions_proven_only_by(")
                     || line.contains(".end_every_session_proven_only_by(")
                     || line.contains(".end_browser_sessions_past(")
+                    || line.contains(".end_marked_sessions(")
                 {
                     let file = path
                         .file_name()
@@ -1001,6 +1011,10 @@ mod tests {
                     "close_sessions_without_factor".to_owned()
                 ),
                 ("enroll.rs".to_owned(), "end_held_sessions".to_owned()),
+                (
+                    "manage.rs".to_owned(),
+                    "try_ending_marked_session".to_owned()
+                ),
                 ("session.rs".to_owned(), "close_session".to_owned()),
                 ("session.rs".to_owned(), "open_session".to_owned()),
             ]
@@ -1022,7 +1036,7 @@ mod tests {
     /// What reads a session without judging whether it answers for its
     /// person, and the only functions that call it. A new caller judges what
     /// it reads, or is added here with why it need not.
-    const UNJUDGED_READERS: [(&str, &[(&str, &str)]); 6] = [
+    const UNJUDGED_READERS: [(&str, &[(&str, &str)]); 7] = [
         (
             "read_proven_session(",
             &[
@@ -1061,6 +1075,13 @@ mod tests {
         (
             ".find_session_of_client_sid(",
             &[("saffui-core/src/login/session.rs", "read_token_subject")],
+        ),
+        (
+            ".list_live_browser_sessions(",
+            &[
+                ("saffui-core/src/login/manage.rs", "list_my_sessions"),
+                ("saffui-core/src/login/manage.rs", "list_person_sessions"),
+            ],
         ),
         (
             "judge_signed_in_session(",

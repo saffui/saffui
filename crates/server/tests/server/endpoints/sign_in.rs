@@ -11,6 +11,7 @@ use saffui_core::testkit::fixtures::{
 };
 use saffui_core::testkit::memory::MemoryStorage;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::admin::{Answer, call};
 use super::login::{get, post};
@@ -183,10 +184,15 @@ async fn a_session_held_to_setting_a_factor_up_answers_none_of_the_other_account
     for elsewhere in [
         "/realms/acme/account/consents",
         "/realms/acme/account/email",
+        "/realms/acme/account/sessions",
     ] {
         let held = get(&node.product, elsewhere, &cookie).await;
         let unknown = get(&node.product, elsewhere, &[]).await;
         assert_eq!(held.status, unknown.status, "{elsewhere}");
         assert_eq!(held.location, unknown.location, "{elsewhere}");
     }
+    let end = "/realms/acme/account/sessions/end";
+    let form = format!("session={}&password=correct+horse+battery", Uuid::nil());
+    let held = post(&node.product, end, &cookie, &form).await;
+    assert_eq!(held.status, StatusCode::UNAUTHORIZED, "{}", held.body);
 }

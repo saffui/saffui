@@ -145,6 +145,13 @@ async fn postgres_passes_the_browser_sessions_past_contract() {
 }
 
 #[tokio::test]
+async fn postgres_passes_the_session_endings_contract() {
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
+
+    saffui_core::testkit::contract::check_session_endings_contract(&app).await;
+}
+
+#[tokio::test]
 async fn postgres_passes_the_served_clients_contract() {
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
 

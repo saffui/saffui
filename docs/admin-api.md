@@ -897,7 +897,11 @@ how many tokens were written (`backchannel_notices_queued`), kept to be
 signed after, and left untold, and `authenticator.enrolled` and
 `authenticator.removed` the same of the sessions they ended, by the same
 rules, which they count (`sessions_ended`) and name (`ended_session_ids`),
-with the refresh tokens revoked (`refresh_tokens_revoked`). A sign-in signs
+with the refresh tokens revoked (`refresh_tokens_revoked`). An end asked from
+another session of the person, or by an administrator, tells too. Its event
+`session.ended` is written as the end is accepted, before its clients are
+told: it names who asked (`actor`) and counts the refresh tokens revoked
+(`refresh_tokens_revoked`), and says nothing of the clients. A sign-in signs
 nothing: every pair of the sessions it ends is kept for a node to sign,
 their refresh tokens are revoked, and `session.opened` counts those sessions
 (`ended_sessions`), names a hundred of them at most (`ended_session_ids`),
@@ -967,6 +971,52 @@ These are never told:
 
 An application with no server of its own, a native one, cannot be told: it
 has no address a node can reach.
+
+### The sessions of a person
+
+A person who is signed in sees her browser sessions on the page
+`/realms/{realm}/account/sessions`: when each was opened and until when it
+lasts, how it was proven, up to three of the clients it served, the first by
+their identifier, how many it served, "100 or more" past a hundred, and
+which one is in use. One that ended, expired or was asked to end is not
+shown. One that answers no client is, for her to end it: one the password
+alone opened while she holds a second factor, the one she set it up in among
+them, or one the realm holds to setting a second factor up (see [Sign-in
+policy](#sign-in-policy)). None of these reaches the page.
+
+Ending another session asks for the password again. A wrong password is
+refused as at a sign-in, and counted with the attempts on her name; a form
+sent without one is shown again and counts nothing. The session in use is
+not ended there: signing out ends it.
+
+Ending a session from another session, or as an administrator, takes effect
+once the end is accepted: no answer is decided for the session from then on,
+its refresh tokens are revoked, and the event `session.ended` is written
+then, naming who asked (`actor`). An answer decided before is completed, and
+may still give a code or a token. An access token of the session is told
+inactive at introspection and refused at userinfo; a server that checks its
+signature alone takes it until it expires, five minutes at most. The session
+then ends, and its clients with a back-channel address are told; one without,
+even with a front-channel address, is not: its own session goes on. Should
+that end fail, the session still answers nothing, the journal of the node
+says so unless the node stops first, and its clients are told when a later
+sign-in of the person ends it; should she not sign in again before it
+expires, they are not told.
+
+An end does not change the password: whoever can sign in as the person opens
+another session. Nor does it end an offline session a client obtained while
+the session was in use: withdrawing the consent of that client does. End the
+sessions first, then withdraw the consents, for an open session can consent
+again.
+
+An administrator lists the browser sessions of a person still open with
+`user:read`, at `GET /admin/v1/realms/{realm}/users/{person}/sessions`,
+without their clients, and ends one with `user:write`, at
+`DELETE .../sessions/{session}`. The list holds what the page of the person
+shows, those that answer no client among them. A session that is unknown, of
+another person, ended, expired or already asked to end is told
+`auth.session_not_found` (404); a person who is unknown is told
+`user.not_found` at the list.
 
 ## Pairwise subjects
 

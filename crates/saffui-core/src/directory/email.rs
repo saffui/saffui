@@ -399,7 +399,7 @@ mod tests {
     };
     use crate::audit::EventKind;
     use crate::error::{ErrorCode, Failure};
-    use crate::login::session::{AuthenticationMethod, SessionTicket, open_session};
+    use crate::login::session::{SessionTicket, open_session};
     use crate::oidc::scenario::Scenario;
     use crate::ports::crypto::{CryptoFailure, Digester};
     use crate::ports::delivery::{Mail, MailBody, MailLanguage};
@@ -1223,8 +1223,7 @@ mod tests {
         let person = complete(create_person(app, scope, name, "a password")).id;
         complete(async {
             let mut work = app.storage.begin(scope).await?;
-            let methods = [AuthenticationMethod::Password];
-            let (_, ticket, _) = open_session(app, work.as_mut(), person, &methods).await?;
+            let (_, ticket, _) = open_session(app, work.as_mut(), person, None).await?;
             work.commit().await?;
             Ok::<_, Failure>(ticket)
         })
@@ -1271,8 +1270,7 @@ mod tests {
         let ticket = complete(async {
             let app = &scene.scenario.app;
             let mut work = app.storage.begin(globex).await?;
-            let methods = [AuthenticationMethod::Password];
-            let (_, ticket, _) = open_session(app, work.as_mut(), person, &methods).await?;
+            let (_, ticket, _) = open_session(app, work.as_mut(), person, None).await?;
             work.commit().await?;
             Ok::<_, Failure>(ticket)
         })

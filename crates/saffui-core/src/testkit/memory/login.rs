@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::outbox::read_clock;
@@ -14,7 +14,7 @@ use crate::directory::email::{EmailChallenge, EmailProof};
 use crate::directory::store::{PersonOrder, PersonStore};
 use crate::login::policy::{SignInPolicy, check_sign_in_policy};
 use crate::login::session::{
-    AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
+    AuthenticationMethod, HeldFactors, ReadSession, Session, SessionKind, SessionState,
     compute_oldest_live_opening,
 };
 use crate::login::store::{
@@ -85,18 +85,27 @@ impl MemoryUnitOfWork {
         policy.copied().unwrap_or_default()
     }
 
-    fn holds_factor(&self, person: Uuid) -> bool {
+    fn read_factors_held(&self, person: Uuid) -> HeldFactors {
         let realm = self.scope.realm().as_uuid();
-        let code = self
-            .working
-            .totp
-            .get(&(realm, person))
-            .is_some_and(|known| known.confirmed_at.is_some());
-        code || self
-            .working
-            .security_keys
-            .get(&realm)
-            .is_some_and(|keys| keys.iter().any(|key| key.person == person))
+        let application = self.working.totp.get(&(realm, person));
+        let keys = self.working.security_keys.get(&realm).into_iter().flatten();
+        let hers = keys.filter(|key| key.person == person);
+        HeldFactors {
+            application_since: application.and_then(|known| known.confirmed_at),
+            keys_since: hers.map(|key| key.created_at).min(),
+        }
+    }
+
+    /// The date of a factor `person` sets up at `now`: past every session of
+    /// hers the realm keeps, whatever its state.
+    fn date_factor(&self, person: Uuid, now: OffsetDateTime) -> OffsetDateTime {
+        let sessions = self.working.sessions.get(&self.scope.realm().as_uuid());
+        let hers = sessions.into_iter().flatten();
+        let last = hers
+            .filter(|session| session.person == person)
+            .map(|session| session.authenticated_at + Duration::MICROSECOND)
+            .max();
+        last.map_or(now, |last| last.max(now))
     }
 
     /// As the foreign key does: a secret shown, or a code sent, waits in a
@@ -351,7 +360,7 @@ impl SessionStore for MemoryUnitOfWork {
             });
         let policy = self.read_policy_of_the_realm();
         Ok(session.map(|session| ReadSession {
-            person_holds_factor: self.holds_factor(session.person),
+            held: self.read_factors_held(session.person),
             session,
             policy,
         }))
@@ -1468,7 +1477,7 @@ impl AuthenticatorStore for MemoryUnitOfWork {
         let confirmed = TotpAuthenticator {
             person: taken.person,
             sealed_secret: taken.sealed_secret,
-            confirmed_at: Some(now),
+            confirmed_at: Some(self.date_factor(taken.person, now)),
             last_step: Some(step),
             created_at: taken.created_at,
         };
@@ -1577,8 +1586,8 @@ impl AuthenticatorStore for MemoryUnitOfWork {
         Ok(())
     }
 
-    async fn holds_second_factor(&mut self, person: Uuid) -> Result<bool, StorageError> {
-        Ok(self.holds_factor(person))
+    async fn read_held_factors(&mut self, person: Uuid) -> Result<HeldFactors, StorageError> {
+        Ok(self.read_factors_held(person))
     }
 }
 
@@ -1587,6 +1596,7 @@ impl SecurityKeyStore for MemoryUnitOfWork {
     async fn insert_security_key(&mut self, key: &SecurityKey) -> Result<bool, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
+        let created_at = self.date_factor(key.person, key.created_at);
         let keys = self
             .working
             .security_keys
@@ -1598,7 +1608,10 @@ impl SecurityKeyStore for MemoryUnitOfWork {
         {
             return Ok(false);
         }
-        keys.push(key.clone());
+        keys.push(SecurityKey {
+            created_at,
+            ..key.clone()
+        });
         Ok(true)
     }
 

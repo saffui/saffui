@@ -9,9 +9,7 @@ use uuid::Uuid;
 
 use super::assurance::Assurance;
 use super::device::{DeviceMark, MOST_BROWSERS_PER_PERSON, issue_device_mark};
-use super::session::{
-    AuthenticationMethod, MOST_NAMED_ENDED_SESSIONS, SessionTicket, open_session,
-};
+use super::session::{MOST_NAMED_ENDED_SESSIONS, ServedFactor, SessionTicket, open_session};
 use super::steps::password::{ProvenPassword, verify_password};
 use super::steps::totp::verify_code;
 use super::steps::webauthn::{KeyProofStart, start_key_proof, verify_key};
@@ -78,7 +76,7 @@ async fn open_session_for(
     person: Person,
     typed: &str,
     brake: &Brake,
-    methods: &[AuthenticationMethod],
+    served: Option<ServedFactor>,
 ) -> Result<SignedIn, Failure> {
     let mut work = app.storage.begin(scope).await?;
     brake.forget_browser_failures(work.as_mut()).await?;
@@ -91,8 +89,8 @@ async fn open_session_for(
     };
     work.remember_browser(&browser, MOST_BROWSERS_PER_PERSON)
         .await?;
-    let (session, ticket, past) = open_session(app, work.as_mut(), person.id, methods).await?;
-    let names: Vec<&str> = methods.iter().map(|method| method.name()).collect();
+    let (session, ticket, past) = open_session(app, work.as_mut(), person.id, served).await?;
+    let names: Vec<&str> = session.methods.iter().map(|method| method.name()).collect();
     let mut opened = json!({
         "methods": names,
         "person_id": person.id.to_string(),
@@ -162,8 +160,7 @@ pub async fn sign_in_with_password(
             key,
         }));
     }
-    let methods = [AuthenticationMethod::Password];
-    open_session_for(app, scope, person, &typed, &brake, &methods)
+    open_session_for(app, scope, person, &typed, &brake, None)
         .await
         .map(FirstStep::SignedIn)
 }
@@ -188,7 +185,8 @@ async fn read_person_who_owes(
 /// # Errors
 ///
 /// Returns [`ErrorCode::KeyRejected`] when the person is gone or disabled
-/// since their password, and otherwise as [`verify_key`].
+/// since their password, or no longer holds the key that answered, and
+/// otherwise as [`verify_key`].
 pub async fn finish_sign_in_with_key(
     app: &App,
     scope: RealmScope,
@@ -199,13 +197,10 @@ pub async fn finish_sign_in_with_key(
     known_browsers: &[DeviceMark],
 ) -> Result<SignedIn, Failure> {
     let person = read_person_who_owes(app, scope, person, ErrorCode::KeyRejected).await?;
-    let brake = verify_key(app, scope, &person, state, answer, caller, known_browsers).await?;
+    let (brake, served) =
+        verify_key(app, scope, &person, state, answer, caller, known_browsers).await?;
     let typed = person.username.clone();
-    let methods = [
-        AuthenticationMethod::Password,
-        AuthenticationMethod::SecurityKey,
-    ];
-    open_session_for(app, scope, person, &typed, &brake, &methods).await
+    open_session_for(app, scope, person, &typed, &brake, Some(served)).await
 }
 
 /// Takes the code a person owes after their password, and signs them in.
@@ -213,7 +208,8 @@ pub async fn finish_sign_in_with_key(
 /// # Errors
 ///
 /// Returns [`ErrorCode::CodeRejected`] when the person is gone or disabled
-/// since their password, and otherwise as [`verify_code`].
+/// since their password, or no longer holds the application that made the
+/// code, and otherwise as [`verify_code`].
 pub async fn finish_sign_in_with_code(
     app: &App,
     scope: RealmScope,
@@ -223,13 +219,9 @@ pub async fn finish_sign_in_with_code(
     known_browsers: &[DeviceMark],
 ) -> Result<SignedIn, Failure> {
     let person = read_person_who_owes(app, scope, person, ErrorCode::CodeRejected).await?;
-    let brake = verify_code(app, scope, &person, code, caller, known_browsers).await?;
+    let (brake, served) = verify_code(app, scope, &person, code, caller, known_browsers).await?;
     let typed = person.username.clone();
-    let methods = [
-        AuthenticationMethod::Password,
-        AuthenticationMethod::OneTimeCode,
-    ];
-    open_session_for(app, scope, person, &typed, &brake, &methods).await
+    open_session_for(app, scope, person, &typed, &brake, Some(served)).await
 }
 
 #[cfg(test)]
@@ -244,9 +236,13 @@ mod tests {
         FirstStep, SignedIn, finish_sign_in_with_code, finish_sign_in_with_key,
         sign_in_with_password,
     };
-    use crate::error::ErrorCode;
+    use crate::error::{ErrorCode, Failure};
     use crate::login::device::DeviceMark;
-    use crate::login::session::AuthenticationMethod;
+    use crate::login::session::{
+        AuthenticationMethod, ReadSession, SESSION_LIFETIME, ServedFactor, answers_for_its_person,
+        open_session,
+    };
+    use crate::login::steps::webauthn::{KeyProofStart, start_key_proof, verify_key};
     use crate::oidc::scenario::{PASSWORD, Scenario};
     use crate::ports::crypto::{
         CryptoFailure, KeyCeremony, OneTimeCodes, SealPlace, Sealer, TotpEnrollmentText,
@@ -408,6 +404,163 @@ mod tests {
             matches!(next, FirstStep::SecondFactorRequired(_)),
             "{next:?}"
         );
+    }
+
+    /// The application `ada` holds now, as a code of it serves a sign-in.
+    fn name_application(scenario: &Scenario) -> ServedFactor {
+        let ada = scenario.find_ada();
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let known = complete(work.read_totp(ada)).expect("a read");
+        let sealed_secret = known.expect("an application").sealed_secret;
+        ServedFactor::Application { sealed_secret }
+    }
+
+    fn name_key(credential_id: &str) -> ServedFactor {
+        let credential_id = credential_id.as_bytes().to_vec();
+        ServedFactor::SecurityKey { credential_id }
+    }
+
+    /// Opens the session of `ada` that `served` proved, and tells how it
+    /// reads, or why none is opened: her active sessions are then the same.
+    fn open_by(scenario: &Scenario, served: ServedFactor) -> Result<ReadSession, ErrorCode> {
+        let ada = scenario.find_ada();
+        let before = scenario.storage.count_active_sessions(ada);
+        let opened = complete(async {
+            let mut work = scenario.app.storage.begin(scenario.scope).await?;
+            let (session, _, _) =
+                open_session(&scenario.app, work.as_mut(), ada, Some(served)).await?;
+            let read = work.read_session(session.id).await?;
+            work.commit().await?;
+            Ok::<_, Failure>(read.expect("the session"))
+        });
+        let active = scenario.storage.count_active_sessions(ada);
+        assert_eq!(active, before + usize::from(opened.is_ok()));
+        opened.map_err(|failure| failure.code)
+    }
+
+    /// The factor that served is taken away before the session opens, then
+    /// another of its kind is set up in its place, twice while the clock
+    /// stands still: the applications carry one date, and are told apart.
+    #[test]
+    fn a_sign_in_opens_its_session_only_while_its_factor_is_held() {
+        use crate::authz::capability::Capability;
+        use crate::login::enroll::{remove_security_keys, remove_totp};
+
+        let scenario = Scenario::start();
+        let (app, ada) = (&scenario.app, scenario.find_ada());
+        let caller = scenario.name_operator(&[Capability::UserWrite]);
+        let set_up = || {
+            let owner = scenario.sign_in("openid").ticket;
+            scenario.enroll_authenticator(&owner);
+            scenario.clock.set_back(Duration::from_secs(30));
+            let mut work = complete(app.storage.begin(scenario.scope)).expect("a unit");
+            complete(work.read_held_factors(ada)).expect("the date of the application")
+        };
+        let since = set_up();
+        let ServedFactor::Application { sealed_secret } = name_application(&scenario) else {
+            unreachable!("the application");
+        };
+        let refused = || {
+            let sealed_secret = sealed_secret.clone();
+            let opened = open_by(&scenario, ServedFactor::Application { sealed_secret });
+            opened.map(|_| ())
+        };
+        for _ in 0..2 {
+            complete(remove_totp(app, &caller, ada)).expect("removed");
+            assert_eq!(refused(), Err(ErrorCode::CodeRejected), "taken away");
+            assert_eq!(set_up(), since, "the date tells them apart no more");
+            assert_eq!(refused(), Err(ErrorCode::CodeRejected), "another one");
+        }
+        let opened = open_by(&scenario, name_application(&scenario)).expect("the one held");
+        assert!(answers_for_its_person(&opened));
+
+        complete(remove_totp(app, &caller, ada)).expect("removed");
+        let refused = || open_by(&scenario, name_key("k1")).map(|_| ());
+        assert_eq!(refused(), Err(ErrorCode::KeyRejected), "no key held");
+        for (name, expected) in [("k1", Ok(())), ("k2", Err(ErrorCode::KeyRejected))] {
+            let owner = scenario.sign_in("openid").ticket;
+            scenario.enroll_security_key(&owner, name);
+            assert_eq!(refused(), expected, "{name} held");
+            complete(remove_security_keys(app, &caller, ada)).expect("removed");
+        }
+    }
+
+    /// The second key is dated ten minutes after the sign-in it proves: the
+    /// session is dated now, a key being held since before.
+    #[test]
+    fn a_sign_in_by_the_second_of_two_keys_opens_a_session_that_answers() {
+        let scenario = Scenario::start();
+        let owner = scenario.sign_in("openid").ticket;
+        scenario.enroll_security_key(&owner, "k1");
+        scenario.clock.advance(Duration::from_mins(1));
+        let first = scenario.sign_in_with_key("k1", 1);
+        scenario.clock.advance(Duration::from_mins(10));
+        scenario.enroll_security_key(&first, "k2");
+        scenario.clock.set_back(Duration::from_mins(10));
+
+        let second = scenario.sign_in_with_key("k2", 1);
+
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let read = complete(work.read_session(second.session)).expect("a read");
+        let read = read.expect("the session");
+        assert_eq!(read.session.authenticated_at, scenario.app.now());
+        assert!(answers_for_its_person(&read));
+    }
+
+    /// Of two keys held, what opens the session is the one that answered.
+    #[test]
+    fn the_proof_of_a_key_names_the_key_that_answered() {
+        let scenario = Scenario::start();
+        let (app, scope) = (&scenario.app, scenario.scope);
+        let owner = scenario.sign_in("openid").ticket;
+        scenario.enroll_security_key(&owner, "k1");
+        scenario.clock.advance(Duration::from_mins(1));
+        let first = scenario.sign_in_with_key("k1", 1);
+        scenario.enroll_security_key(&first, "k2");
+        for name in ["k2", "k1"] {
+            let mut work = complete(app.storage.begin(scope)).expect("a unit");
+            let read = complete(work.read_person(scenario.find_ada())).expect("a read");
+            let ada = read.expect("ada");
+            let started = complete(start_key_proof(app, work.as_mut(), ada.id));
+            drop(work);
+            let Ok(KeyProofStart::Started(asked)) = started else {
+                unreachable!("she holds two keys");
+            };
+            let answer = TrustingKeys::answer_proof(&asked.options, name, 2);
+            let verified = verify_key(app, scope, &ada, &asked.state, &answer, None, &[]);
+            let (_, served) = complete(verified).expect("a right answer");
+            let ServedFactor::SecurityKey { credential_id } = served else {
+                unreachable!("a key served");
+            };
+            assert_eq!(credential_id, name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_session_is_dated_no_earlier_than_the_factor_that_proved_it() {
+        for by_key in [false, true] {
+            let scenario = Scenario::start();
+            let owner = scenario.sign_in("openid").ticket;
+            scenario.clock.advance(Duration::from_mins(10));
+            let since = scenario.app.now();
+            let mut ahead = Duration::from_mins(10);
+            let served = if by_key {
+                scenario.enroll_security_key(&owner, "k1");
+                name_key("k1")
+            } else {
+                scenario.enroll_authenticator(&owner);
+                ahead += Duration::from_secs(30);
+                name_application(&scenario)
+            };
+            scenario.clock.set_back(ahead);
+
+            let opened = open_by(&scenario, served).expect("a session");
+
+            assert_eq!(opened.session.authenticated_at, since);
+            let expiry = scenario.app.now() + SESSION_LIFETIME;
+            assert_eq!(opened.session.expires_at, expiry, "no longer for that");
+            assert!(answers_for_its_person(&opened));
+        }
     }
 
     #[test]

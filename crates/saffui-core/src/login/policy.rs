@@ -133,7 +133,8 @@ pub(crate) fn is_recent_enough(
     asked_seconds: Option<i64>,
     allowed: Option<Duration>,
 ) -> bool {
-    let age = (now - authenticated_at).whole_seconds();
+    // Never negative: `max_age=0` asks for a sign-in whatever the session.
+    let age = (now - authenticated_at).whole_seconds().max(0);
     asked_seconds.is_none_or(|asked| age < asked)
         && allowed.is_none_or(|allowed| age < allowed.whole_seconds())
 }
@@ -327,6 +328,8 @@ mod tests {
             (at(599), None, minutes(10), true),
             (at(600), None, minutes(10), false),
             (at(59), Some(60), minutes(10), true),
+            // Dated after `now`: of no age, never of a negative one.
+            (at(-600), Some(0), None, false),
         ] {
             assert_eq!(
                 is_recent_enough(signed_in, now, asked, allowed),
@@ -717,20 +720,45 @@ mod tests {
                 "{policy:?}"
             );
         }
-        // Two factors are not read again: the answer finds the session ended.
-        let scenario = Scenario::start();
-        let owner = scenario.sign_in("openid");
-        let typed = scenario.enroll_authenticator(&owner.ticket);
-        let waiting = wait_for_sign_in(&scenario, "webapp");
-        let step = scenario.answer_on_the_page(&waiting, password(PASSWORD));
-        assert!(matches!(step, Ok(SignInStep::SecondFactorRequired(_))));
-        let storage = &scenario.storage;
-        storage.change_after_commit_recording(SessionOpened, end_every_session);
-        let code = scenario.read_code_now(&typed);
-        assert_eq!(
-            refused(&scenario, &waiting, SignInAnswer::Code(&code)),
-            Err(ErrorCode::SessionRequired)
-        );
+    }
+
+    /// A session two factors opened is read again as any other: ended since,
+    /// or its application taken away, whether a key is left or nothing.
+    #[test]
+    fn a_sign_in_by_two_factors_whose_session_stops_standing_starts_again() {
+        use crate::audit::EventKind::SessionOpened;
+        use crate::testkit::memory::State;
+
+        let losses: [fn(&mut State); 3] = [
+            end_every_session,
+            |state| state.totp.clear(),
+            |state| {
+                state.totp.clear();
+                state.security_keys.clear();
+            },
+        ];
+        for policy in [SignInPolicy::default(), required()] {
+            for (loss, lose) in losses.into_iter().enumerate() {
+                let scenario = Scenario::start();
+                let owner = scenario.sign_in("openid").ticket;
+                let typed = scenario.enroll_authenticator(&owner);
+                let proved = scenario.sign_in_with_code(&typed);
+                scenario.enroll_security_key(&proved, "k1");
+                scenario.clock.advance(Elapsed::from_secs(30));
+                scenario.ask_sign_in_policy(policy);
+                let waiting = wait_for_sign_in(&scenario, "webapp");
+                let step = scenario.answer_on_the_page(&waiting, password(PASSWORD));
+                assert!(matches!(step, Ok(SignInStep::SecondFactorRequired(_))));
+                let storage = &scenario.storage;
+                storage.change_after_commit_recording(SessionOpened, lose);
+                let code = scenario.read_code_now(&typed);
+                assert_eq!(
+                    refused(&scenario, &waiting, SignInAnswer::Code(&code)),
+                    Err(ErrorCode::AuthorizationRequestExpired),
+                    "{loss} {policy:?}"
+                );
+            }
+        }
     }
 
     /// A request of `partner` that waits for the consent of `ada`, signed in

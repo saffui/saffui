@@ -1912,16 +1912,14 @@ async fn answer_signed_in(
     let expired = || Failure::new(ErrorCode::AuthorizationRequestExpired);
     let mut work = app.storage.begin(scope).await?;
     // Read again in the unit that would answer: what the realm asks may have
-    // changed since the password was proven, and the session may have ended.
-    // A sign-in with two factors answers under any policy.
-    if signed_in.reached == Assurance::OneFactor {
-        match judge_signed_in_session(app, work.as_mut(), &signed_in.ticket).await? {
-            SignedInStanding::Gone => return Err(expired()),
-            SignedInStanding::Answers => {}
-            SignedInStanding::OwesSetUp => return Ok(ask_second_factor_set_up(app, signed_in)),
-            SignedInStanding::OwesSecondFactor => {
-                return Err(Failure::new(ErrorCode::SecondFactorNowRequired));
-            }
+    // changed since the password was proven, and the session may have ended,
+    // or the factor that proved it been taken away.
+    match judge_signed_in_session(app, work.as_mut(), &signed_in.ticket).await? {
+        SignedInStanding::Gone => return Err(expired()),
+        SignedInStanding::Answers => {}
+        SignedInStanding::OwesSetUp => return Ok(ask_second_factor_set_up(app, signed_in)),
+        SignedInStanding::OwesSecondFactor => {
+            return Err(Failure::new(ErrorCode::SecondFactorNowRequired));
         }
     }
     let known = read_named_subject(app, work.as_mut(), pending, signed_in.person.id).await?;

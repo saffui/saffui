@@ -23,7 +23,7 @@ use saffui_core::directory::email::{
     confirm_email_code, describe_email, send_email_code,
 };
 use saffui_core::error::ErrorCode;
-use saffui_core::login::session::{AuthenticationMethod, SessionTicket, open_session};
+use saffui_core::login::session::{SessionTicket, open_session};
 use saffui_core::ports::crypto::{CryptoFailure, Digester};
 use saffui_core::ports::delivery::{MailBody, MailLanguage};
 use saffui_core::secret::Secret;
@@ -61,8 +61,7 @@ impl Scene {
             .await
             .id;
         let mut work = app.storage.begin(scope).await.expect("a unit of work");
-        let methods = [AuthenticationMethod::Password];
-        let (_, ticket, _) = open_session(&app, work.as_mut(), person, &methods)
+        let (_, ticket, _) = open_session(&app, work.as_mut(), person, None)
             .await
             .expect("a session");
         work.commit().await.expect("a commit");
@@ -90,8 +89,7 @@ impl Scene {
     /// Opens another session of `person`.
     async fn sign_in_as(&self, person: Uuid) -> Arc<SessionTicket> {
         let mut work = (self.app.storage.begin(self.scope).await).expect("a unit of work");
-        let methods = [AuthenticationMethod::Password];
-        let (_, ticket, _) = open_session(&self.app, work.as_mut(), person, &methods)
+        let (_, ticket, _) = open_session(&self.app, work.as_mut(), person, None)
             .await
             .expect("a session");
         work.commit().await.expect("a commit");

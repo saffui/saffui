@@ -621,13 +621,12 @@ async fn a_row_the_relay_cannot_decode_stops_no_pass() {
 /// A code nobody typed back goes with its person, by her sessions.
 #[tokio::test]
 async fn the_challenge_of_a_person_goes_with_them() {
-    use saffui_core::login::session::{AuthenticationMethod, open_session};
+    use saffui_core::login::session::open_session;
 
     let (app, database, scope) = prepare(0).await;
     let ada = create_person(&app, scope, "ada", "correct horse battery").await;
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    let methods = [AuthenticationMethod::Password];
-    let opened = open_session(&app, work.as_mut(), ada.id, &methods).await;
+    let opened = open_session(&app, work.as_mut(), ada.id, None).await;
     let now = app.now();
     let challenge = EmailChallenge {
         session: opened.expect("a session").0.id,

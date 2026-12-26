@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use saffui_core::clients::subject::SubjectType;
 use saffui_core::login::policy::{SecondFactorRule, SignInPolicy, check_sign_in_policy};
 use saffui_core::login::session::{
-    AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
+    AuthenticationMethod, HeldFactors, ReadSession, Session, SessionKind, SessionState,
     compute_oldest_live_opening,
 };
 use saffui_core::login::store::{
@@ -108,10 +108,10 @@ const READ_CLIENT_SID: &str = "
     WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND client_id = $4";
 
 /// A session as [`read_session_row`] reads it and, in the same statement,
-/// whether its person holds a second factor now and what the realm asks of
-/// every sign-in: both asked at each use of a session, at no trip of their
-/// own. The policy is probed once, ahead of the session. A session asked to
-/// end is read as ended.
+/// since when its person holds each kind of second factor and what the realm
+/// asks of every sign-in: both asked at each use of a session, at no trip of
+/// their own. The policy is probed once, ahead of the session. A session
+/// asked to end is read as ended.
 macro_rules! session_read {
     ($rest:literal) => {
         concat!(
@@ -128,12 +128,9 @@ macro_rules! session_read {
                 THEN 'ended' ELSE s.state END,
            s.authenticated_at, s.expires_at,
            s.methods, s.kind,
-           EXISTS (SELECT 1 FROM totp_authenticators AS t
-                   WHERE t.tenant_id = $1 AND t.realm_id = $2
-                     AND t.person_id = s.person_id AND t.confirmed_at IS NOT NULL)
-           OR EXISTS (SELECT 1 FROM security_keys AS k
-                      WHERE k.tenant_id = $1 AND k.realm_id = $2
-                        AND k.person_id = s.person_id),
+           ",
+            held_since!("s.person_id"),
+            ",
            s.session_id,
            coalesce((SELECT second_factor_required FROM policy), false),
            (SELECT max_authentication_age FROM policy)",
@@ -143,7 +140,7 @@ macro_rules! session_read {
 }
 
 /// The columns `session_read!` reads, ahead of those of its `$rest`.
-const SESSION_READ_COLUMNS: usize = 11;
+const SESSION_READ_COLUMNS: usize = 12;
 
 /// Constant SQL: the session `$3`.
 const READ_SESSION: &str = session_read!(
@@ -588,7 +585,7 @@ fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
     let methods: Vec<String> = row.get(5);
     let kind: String = row.get(6);
     let session = Session {
-        id: row.get(8),
+        id: row.get(9),
         person: row.get(0),
         secret_digest: row.get(1),
         // The schema holds the same list: a name unknown here was not written by this binary.
@@ -603,8 +600,11 @@ fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
     };
     Ok(ReadSession {
         session,
-        person_holds_factor: row.get(7),
-        policy: read_policy_columns(row, 9)?,
+        held: HeldFactors {
+            application_since: row.get(7),
+            keys_since: row.get(8),
+        },
+        policy: read_policy_columns(row, 10)?,
     })
 }
 
@@ -1172,8 +1172,9 @@ mod tests {
     /// What a statement that names the sessions does with a session asked to
     /// end. Each that decides an answer for a session reads its mark in the
     /// statement itself; each that ends or chooses sessions without answering
-    /// for them ends one marked as any other; each that checks a session again
-    /// runs in a unit whose read of it read the mark.
+    /// for them, or dates a factor after them, takes one marked as any other;
+    /// each that checks a session again runs in a unit whose read of it read
+    /// the mark.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum Reading {
         DecidesAnswer,
@@ -1202,6 +1203,7 @@ mod tests {
                 "CONFIRM_TOTP",
                 ChecksAgain,
             ),
+            ("stores/login/mod.rs", "factor_date", EndsOrChooses),
             (
                 "stores/login/sessions.rs",
                 "END_BROWSER_SESSIONS_PAST",

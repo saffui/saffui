@@ -201,7 +201,7 @@ fn unlock_user() {}
     delete,
     path = "/admin/v1/realms/{realm}/users/{person}/authenticator",
     security(("admin_token" = ["user:write"])),
-    responses((status = 204, description = "The authenticator application of the person is taken away."), NotFound)
+    responses((status = 204, description = "The authenticator application of the person is taken away. Her security keys are not."), NotFound)
 )]
 fn remove_authenticator() {}
 
@@ -217,7 +217,7 @@ fn resume_person_codes() {}
     delete,
     path = "/admin/v1/realms/{realm}/users/{person}/security-keys",
     security(("admin_token" = ["user:write"])),
-    responses((status = 204, description = "Every security key of the person is taken away."), NotFound)
+    responses((status = 204, description = "Every security key of the person is taken away. Her authenticator application is not."), NotFound)
 )]
 fn remove_user_security_keys() {}
 

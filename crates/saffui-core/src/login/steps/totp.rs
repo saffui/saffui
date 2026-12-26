@@ -14,6 +14,7 @@ use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::keys::generations::read_sealing_key;
 use crate::login::device::{DeviceMark, find_known_browser, prove_device_marks};
+use crate::login::session::ServedFactor;
 use crate::login::store::PendingTotp;
 use crate::login::throttle::Brake;
 use crate::ports::crypto::{SealPlace, WrappedDataKey};
@@ -132,7 +133,8 @@ async fn record_refusal(
 }
 
 /// Proves that a person holds their authenticator application, and gives
-/// back the brake the code was counted under, for the flow to clear.
+/// back the brake the code was counted under, for the flow to clear, and the
+/// application that served.
 ///
 /// The code is counted under the name, with the guesses of the password: a
 /// person who knows the password gets no fresh allowance for the code. A
@@ -163,7 +165,7 @@ pub(crate) async fn verify_code(
     code: &str,
     caller: Option<IpAddr>,
     known_browsers: &[DeviceMark],
-) -> Result<Brake, Failure> {
+) -> Result<(Brake, ServedFactor), Failure> {
     let rejected = || Failure::new(ErrorCode::CodeRejected);
     // The name of a person is written as the brake counts what is typed.
     let typed = person.username.as_str();
@@ -231,5 +233,9 @@ pub(crate) async fn verify_code(
         record_refusal(app, work.as_mut(), &brake, person.id, counted, now).await?;
     }
     work.commit().await?;
-    if accepted { Ok(brake) } else { Err(rejected()) }
+    if !accepted {
+        return Err(rejected());
+    }
+    let sealed_secret = known.sealed_secret;
+    Ok((brake, ServedFactor::Application { sealed_secret }))
 }

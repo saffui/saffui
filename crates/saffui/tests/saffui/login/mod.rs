@@ -727,6 +727,7 @@ fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_i
     let (_, identity) =
         verify_with_published_keys(&node, tokens["id_token"].as_str().expect("an ID token"));
     assert_eq!(identity["amr"], json!(["pwd", "otp", "mfa"]));
+    let proved = read_cookie(&signed_in, "saffui_session_acme=").expect("a session cookie");
 
     // The person lost the device: an administrator takes it away.
     let granted = http::send_request(
@@ -760,8 +761,11 @@ fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_i
     .expect("an answer");
     assert_eq!(removed.status, 204, "{}", removed.body);
     // The session that set the application up proved none: it ended with
-    // the last factor, and its browser is asked to sign in again.
+    // the last factor, and its browser is asked to sign in again. So is
+    // that of the session a code proved, whose refresh token gives nothing.
     assert_sent_to_sign_in(&node, &session);
+    assert_sent_to_sign_in(&node, &proved);
+    assert_refresh_refused(&node, &tokens);
 
     let (back, _) = sign_in(&node, PASSWORD);
     assert_eq!(
@@ -777,8 +781,15 @@ fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_i
     assert_eq!(identity["amr"], json!(["pwd"]));
 }
 
-/// Asks for a code with the cookie of `session`: a session that ended sends
-/// its browser to sign in again.
+fn assert_refresh_refused(node: &node::Node, tokens: &Value) {
+    let refresh_token = tokens["refresh_token"].as_str().expect("a refresh token");
+    let refused = refresh(node, refresh_token);
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(read_json(&refused.body)["error"], "invalid_grant");
+}
+
+/// Asks for a code with the cookie of `session`: a session that ended, or
+/// whose factor is gone, sends its browser to sign in again.
 fn assert_sent_to_sign_in(node: &node::Node, session: &str) {
     let asked = http::send_request(
         node.data,
@@ -1003,11 +1014,16 @@ fn give_key_answer(node: &node::Node, request: &str, flow: &str, answer: &Value)
     .expect("an answer")
 }
 
-/// Reads how the person of an ID token signed in, once its code is exchanged.
-fn read_methods(node: &node::Node, signed_in: &http::Answer) -> Value {
+/// The tokens the client is given for the code of a sign-in.
+fn exchange_code_of(node: &node::Node, signed_in: &http::Answer) -> Value {
     let location = read_header(signed_in, "location").expect("a location");
     let code = read_parameter(location, "code").expect("a code");
-    let tokens = read_json(&exchange_code(node, &code, VERIFIER).body);
+    read_json(&exchange_code(node, &code, VERIFIER).body)
+}
+
+/// Reads how the person of an ID token signed in, once its code is exchanged.
+fn read_methods(node: &node::Node, signed_in: &http::Answer) -> Value {
+    let tokens = exchange_code_of(node, signed_in);
     let (_, identity) =
         verify_with_published_keys(node, tokens["id_token"].as_str().expect("an ID token"));
     identity["amr"].clone()
@@ -1101,6 +1117,8 @@ fn a_person_adds_a_security_key_owes_its_answer_and_an_administrator_takes_it_aw
         &key.answer(&options, node::PUBLIC_ORIGIN),
     );
     assert_eq!(signed_in.status, 303, "{}", signed_in.body);
+    let proved = read_cookie(&signed_in, "saffui_session_acme=").expect("a session cookie");
+    let tokens = exchange_code_of(&node, &signed_in);
 
     // The person lost the key: an administrator takes it away.
     let bearer = ask_operator_token(&node, &operator);
@@ -1114,8 +1132,10 @@ fn a_person_adds_a_security_key_owes_its_answer_and_an_administrator_takes_it_aw
     )
     .expect("an answer");
     assert_eq!(removed.status, 204, "{}", removed.body);
-    // So did the session that set the key up.
+    // Neither the session that set the key up nor the one it proved answers.
     assert_sent_to_sign_in(&node, &session);
+    assert_sent_to_sign_in(&node, &proved);
+    assert_refresh_refused(&node, &tokens);
 
     let (back, _) = sign_in(&node, PASSWORD);
     assert_eq!(

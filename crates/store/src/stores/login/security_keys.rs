@@ -16,10 +16,14 @@ impl SecurityKeyStore for PgUnitOfWork {
         // A credential enrolled already, for anyone, writes nothing.
         let written = self
             .execute_raw(
-                "INSERT INTO security_keys
-                     (tenant_id, realm_id, credential_id, person_id, record, created_at, last_used_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (tenant_id, realm_id, credential_id) DO NOTHING",
+                concat!(
+                    "INSERT INTO security_keys
+                         (tenant_id, realm_id, credential_id, person_id, record, created_at, last_used_at)
+                     VALUES ($1, $2, $3, $4, $5, ",
+                    factor_date!("$6", "$4"),
+                    ", $7)
+                     ON CONFLICT (tenant_id, realm_id, credential_id) DO NOTHING"
+                ),
                 &[
                     &tenant,
                     &realm,

@@ -1,3 +1,40 @@
+/// Constant SQL: since when `$person` holds each kind of second factor, a
+/// column each: her application, then the oldest of her keys.
+macro_rules! held_since {
+    ($person:literal) => {
+        concat!(
+            "(SELECT t.confirmed_at FROM totp_authenticators AS t
+              WHERE t.tenant_id = $1 AND t.realm_id = $2 AND t.person_id = ",
+            $person,
+            "),
+             (SELECT k.created_at FROM security_keys AS k
+              WHERE k.tenant_id = $1 AND k.realm_id = $2 AND k.person_id = ",
+            $person,
+            " ORDER BY k.created_at LIMIT 1)"
+        )
+    };
+}
+
+/// Constant SQL: the date of a factor `$person` sets up at `$now`. A session
+/// opened before `$now` moves nothing and is passed over: the date is past
+/// every session of hers the realm keeps, whatever its state.
+macro_rules! factor_date {
+    ($now:literal, $person:literal) => {
+        concat!(
+            "greatest(",
+            $now,
+            "::timestamptz,
+                      (SELECT s.authenticated_at + interval '1 microsecond' FROM sessions AS s
+                       WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.person_id = ",
+            $person,
+            " AND s.authenticated_at >= ",
+            $now,
+            "::timestamptz
+                       ORDER BY s.authenticated_at DESC LIMIT 1))"
+        )
+    };
+}
+
 mod authenticators;
 mod browsers;
 mod security_keys;

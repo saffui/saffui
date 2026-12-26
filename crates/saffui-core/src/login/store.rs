@@ -3,7 +3,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::policy::SignInPolicy;
-use super::session::{AuthenticationMethod, ReadSession, Session, SessionKind};
+use super::session::{AuthenticationMethod, HeldFactors, ReadSession, Session, SessionKind};
 use crate::clients::subject::SubjectType;
 use crate::ports::crypto::SignatureAlgorithm;
 use crate::ports::storage::StorageError;
@@ -167,9 +167,9 @@ pub struct EndedOrHeld {
 pub trait SessionStore {
     async fn insert_session(&mut self, session: &Session) -> Result<(), StorageError>;
 
-    /// Reads a session and, in the same operation, whether its person holds
-    /// a second factor now and the sign-in policy of its realm. A session
-    /// asked to end is read as ended.
+    /// Reads a session and, in the same operation, since when its person
+    /// holds each kind of second factor and the sign-in policy of its realm.
+    /// A session asked to end is read as ended.
     async fn read_session(&mut self, id: Uuid) -> Result<Option<ReadSession>, StorageError>;
 
     /// As [`SessionStore::read_session`], and in the same operation the
@@ -476,7 +476,9 @@ pub trait AuthenticatorStore {
     /// `step`, the step of that code, in one operation: removes it from its
     /// session as long as it is the one that waits there and the session is
     /// active, and keeps it as the application of its person unless she
-    /// holds one. Of two confirmations of one secret, one finds it.
+    /// holds one. Of two confirmations of one secret, one finds it. Dated at
+    /// `now`, or just after the last session of the person, whichever is
+    /// later.
     async fn confirm_totp(
         &mut self,
         judged: &PendingTotp,
@@ -531,9 +533,9 @@ pub trait AuthenticatorStore {
         bound: u32,
     ) -> Result<(), StorageError>;
 
-    /// Whether a person holds a second factor: a confirmed authenticator
-    /// application, or a security key. One operation.
-    async fn holds_second_factor(&mut self, person: Uuid) -> Result<bool, StorageError>;
+    /// Since when a person holds a confirmed application, and a security
+    /// key. One operation.
+    async fn read_held_factors(&mut self, person: Uuid) -> Result<HeldFactors, StorageError>;
 }
 
 /// A browser a person signed in from, as the realm keeps it.
@@ -579,7 +581,9 @@ pub struct SecurityKey {
 #[async_trait]
 pub trait SecurityKeyStore {
     /// Keeps a key. Answers whether it was kept: a key is enrolled once in a
-    /// realm, and the same credential a second time is kept for nobody.
+    /// realm, and the same credential a second time is kept for nobody. Dated
+    /// at `created_at`, or just after the last session of the person,
+    /// whichever is later.
     async fn insert_security_key(&mut self, key: &SecurityKey) -> Result<bool, StorageError>;
 
     /// The keys of a person, oldest first.

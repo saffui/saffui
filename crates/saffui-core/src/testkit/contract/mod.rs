@@ -1496,7 +1496,7 @@ pub async fn check_sign_in_contract(app: &App) {
 
     use crate::login::policy::{SecondFactorRule, SignInPolicy};
     use crate::login::session::{
-        AuthenticationMethod, ReadSession, Session, SessionKind, SessionState,
+        AuthenticationMethod, HeldFactors, ReadSession, Session, SessionKind, SessionState,
     };
     use crate::testkit::fixtures::{create_person, create_realm};
 
@@ -1535,7 +1535,7 @@ pub async fn check_sign_in_contract(app: &App) {
             work.read_session(kept.id).await,
             Ok(Some(ReadSession {
                 session: kept.clone(),
-                person_holds_factor: false,
+                held: HeldFactors::default(),
                 policy: SignInPolicy::default(),
             }))
         );
@@ -2580,30 +2580,30 @@ async fn write_password_session(
     session.id
 }
 
-/// Asks twice whether `person` holds a second factor: alone, and with a
-/// session of theirs written in `work` and read back.
-async fn ask_whether_holder(
+/// Asks twice since when `person` holds each kind of second factor: alone,
+/// and with a session of theirs written in `work` and read back.
+async fn ask_held_factors(
     app: &App,
     work: &mut dyn crate::ports::storage::UnitOfWork,
     person: Uuid,
-) -> [bool; 2] {
+) -> [crate::login::session::HeldFactors; 2] {
     let session = write_password_session(app, work, person).await;
     let read = work
         .read_session(session)
         .await
         .expect("a read")
         .expect("the session");
-    let alone = work.holds_second_factor(person).await.expect("an answer");
-    [alone, read.person_holds_factor]
+    let alone = work.read_held_factors(person).await.expect("an answer");
+    [alone, read.held]
 }
 
 /// What any storage owes to the authenticator of a person: a secret waits in
 /// the session it was shown to, replaced there and nowhere else, and is
 /// confirmed once, from that session while it is active and for its person
-/// alone; one that waits for a person who holds an application is removed as
-/// it is confirmed. A time step is accepted once and never one before it, the
-/// application is a second factor, and nothing of it is reachable from
-/// another realm.
+/// alone, dated after her last session; one that waits for a person who holds
+/// an application is removed as it is confirmed. A time step is accepted once
+/// and never one before it, the application is a second factor, and nothing
+/// of it is reachable from another realm.
 ///
 /// # Panics
 ///
@@ -2613,6 +2613,7 @@ async fn ask_whether_holder(
     reason = "one scenario, read from top to bottom"
 )]
 pub async fn check_authenticators_contract(app: &App) {
+    use crate::login::session::HeldFactors;
     use crate::login::store::{PendingTotp, TotpConfirmation, TotpStanding};
     use crate::testkit::fixtures::{create_person, create_realm};
 
@@ -2676,8 +2677,8 @@ pub async fn check_authenticators_contract(app: &App) {
     let read = work.read_totp_standing(ada.id, third).await;
     assert_eq!(read, standing(false, false));
     assert_eq!(
-        ask_whether_holder(app, work.as_mut(), ada.id).await,
-        [false; 2],
+        ask_held_factors(app, work.as_mut(), ada.id).await,
+        [HeldFactors::default(); 2],
         "a secret nobody confirmed is no factor"
     );
     work.commit().await.expect("a commit");
@@ -2749,17 +2750,23 @@ pub async fn check_authenticators_contract(app: &App) {
         .await
         .expect("a read")
         .expect("the authenticator");
+    // Her sessions were opened at the instant of the first code.
+    let dated = Some(now + time::Duration::MICROSECOND);
     assert_eq!(
         (kept.sealed_secret, kept.confirmed_at, kept.last_step),
-        (vec![2; 24], Some(now), Some(10)),
-        "the secret judged, at the instant and the step of its first code"
+        (vec![2; 24], dated, Some(10)),
+        "the secret judged, just after her last session, at the step of its first code"
     );
     check_that_a_step_is_accepted_once(work.as_mut(), ada.id, &[2; 24]).await;
     let read = work.read_totp_standing(ada.id, second).await;
     assert_eq!(read, standing(true, true), "confirmed by another session");
+    let application = HeldFactors {
+        application_since: dated,
+        keys_since: None,
+    };
     assert_eq!(
-        ask_whether_holder(app, work.as_mut(), ada.id).await,
-        [true; 2]
+        ask_held_factors(app, work.as_mut(), ada.id).await,
+        [application; 2]
     );
 
     // She holds one: no secret is kept for her, and one that waited goes.
@@ -3531,7 +3538,11 @@ pub async fn check_session_endings_contract(app: &App) {
         },
         state: SessionState::Active,
         kind,
-        methods: vec![AuthenticationMethod::Password],
+        // By a factor none of them holds: neither a mark nor a list weighs it.
+        methods: vec![
+            AuthenticationMethod::Password,
+            AuthenticationMethod::OneTimeCode,
+        ],
         authenticated_at: now - Duration::minutes(60 - opened),
         expires_at: now + Duration::hours(1),
     };
@@ -3949,21 +3960,126 @@ async fn check_that_a_key_is_a_factor_of_its_person(
     app: &App,
     work: &mut dyn crate::ports::storage::UnitOfWork,
     holder: Uuid,
+    oldest: time::OffsetDateTime,
     other: Uuid,
 ) {
-    assert_eq!(ask_whether_holder(app, work, holder).await, [true; 2]);
+    use crate::login::session::HeldFactors;
+
+    let keys = HeldFactors {
+        application_since: None,
+        keys_since: Some(oldest),
+    };
+    assert_eq!(ask_held_factors(app, work, holder).await, [keys; 2]);
     assert_eq!(
-        ask_whether_holder(app, work, other).await,
-        [false; 2],
+        ask_held_factors(app, work, other).await,
+        [HeldFactors::default(); 2],
         "the keys of someone else are no factor"
     );
 }
 
+/// A factor is dated just after the last session of its person, whatever
+/// proved it and whether it ended, when it is later than the setting up. No
+/// session of someone else, nor of hers in another realm, moves it.
+async fn check_that_a_factor_is_dated_after_every_session_of_its_person(
+    app: &App,
+    (scope, other): (crate::tenancy::RealmScope, crate::tenancy::RealmScope),
+) {
+    use time::Duration;
+
+    use crate::login::session::AuthenticationMethod::{OneTimeCode, Password, SecurityKey};
+    use crate::login::session::{Session, SessionKind, SessionState};
+    use crate::login::store::{PendingTotp, TotpConfirmation};
+    use crate::testkit::fixtures::create_person;
+
+    let eve = create_person(app, scope, "eve", "correct horse battery").await;
+    let mallory = create_person(app, scope, "mallory", "correct horse battery").await;
+    let now = app.now();
+    let open = |person: Uuid, minutes: i64, state, kind, methods: &[_]| Session {
+        id: mint_id(app).expect("an identifier"),
+        person,
+        secret_digest: match kind {
+            SessionKind::Browser => vec![8; 32],
+            SessionKind::Offline => Vec::new(),
+        },
+        state,
+        kind,
+        methods: methods.to_vec(),
+        authenticated_at: now + Duration::minutes(minutes),
+        expires_at: now + Duration::hours(2),
+    };
+    let (active, browser) = (SessionState::Active, SessionKind::Browser);
+    let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
+    elsewhere.insert_person(&eve).await.expect("the same");
+    let hers = open(eve.id, 60, active, browser, &[Password]);
+    elsewhere.insert_session(&hers).await.expect("a session");
+    elsewhere.commit().await.expect("a commit");
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let of_mallory = open(mallory.id, 60, active, browser, &[Password, SecurityKey]);
+    work.insert_session(&of_mallory).await.expect("a session");
+    let last = open(eve.id, 30, active, browser, &[Password]);
+    let mut dated = vec![now];
+    for (rank, session) in [
+        None,
+        Some(open(eve.id, -5, active, browser, &[Password, SecurityKey])),
+        Some(open(eve.id, 0, active, browser, &[Password])),
+        Some(open(
+            eve.id,
+            10,
+            SessionState::Ended,
+            browser,
+            &[Password, OneTimeCode],
+        )),
+        Some(open(
+            eve.id,
+            20,
+            active,
+            SessionKind::Offline,
+            &[Password, SecurityKey],
+        )),
+        Some(last.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(session) = session {
+            work.insert_session(&session).await.expect("a session");
+            dated.push(now.max(session.authenticated_at + Duration::MICROSECOND));
+        }
+        let key = crate::login::store::SecurityKey {
+            credential_id: vec![40 + u8::try_from(rank).expect("a rank"); 16],
+            person: eve.id,
+            record: Vec::new(),
+            created_at: now,
+            last_used_at: None,
+        };
+        assert_eq!(work.insert_security_key(&key).await, Ok(true));
+        let keys = work.list_security_keys(eve.id).await.expect("a list");
+        let read: Vec<_> = keys.iter().map(|key| key.created_at).collect();
+        assert_eq!(read, dated);
+    }
+    let shown = PendingTotp {
+        session: last.id,
+        person: eve.id,
+        sealed_secret: vec![4; 24],
+        created_at: now,
+    };
+    assert_eq!(work.write_pending_totp(&shown).await, Ok(true));
+    let confirmed = work.confirm_totp(&shown, 10, now).await;
+    assert_eq!(confirmed, Ok(TotpConfirmation::Confirmed));
+    let held = work.read_held_factors(eve.id).await.expect("an answer");
+    assert_eq!(
+        (held.application_since, held.keys_since),
+        (dated.last().copied(), Some(now))
+    );
+    work.commit().await.expect("a commit");
+}
+
 /// What any storage owes to the security keys of a person: a key is enrolled
-/// once in a realm and is a second factor of its person only, a use is kept
-/// only against the record it was judged with, an enrollment is the one of
-/// its session, taken once and not after it expired, and nothing of it is
-/// reachable from another realm.
+/// once in a realm, dated after the last session of its person, and is a
+/// second factor of hers only, a use is kept only against the record it was
+/// judged with, an enrollment is the one of its session, taken once and not
+/// after it expired, and nothing of it is reachable from another realm.
 ///
 /// # Panics
 ///
@@ -4005,7 +4121,7 @@ pub async fn check_security_keys_contract(app: &App) {
         "the oldest first"
     );
     assert_eq!(work.list_security_keys(bob.id).await, Ok(vec![]));
-    check_that_a_key_is_a_factor_of_its_person(app, work.as_mut(), ada.id, bob.id).await;
+    check_that_a_key_is_a_factor_of_its_person(app, work.as_mut(), ada.id, now, bob.id).await;
 
     // A use is kept against the key as it was read, once.
     let moved = [1_u8, 1];
@@ -4055,7 +4171,8 @@ pub async fn check_security_keys_contract(app: &App) {
 
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(elsewhere.list_security_keys(ada.id).await, Ok(vec![]));
-    assert_eq!(elsewhere.holds_second_factor(ada.id).await, Ok(false));
+    let nothing = Ok(crate::login::session::HeldFactors::default());
+    assert_eq!(elsewhere.read_held_factors(ada.id).await, nothing);
     assert_eq!(elsewhere.delete_security_keys(ada.id).await, Ok(0));
     drop(elsewhere);
 
@@ -4092,8 +4209,10 @@ pub async fn check_security_keys_contract(app: &App) {
     );
     assert_eq!(work.delete_security_keys(ada.id).await, Ok(2));
     assert_eq!(work.list_security_keys(ada.id).await, Ok(vec![]));
-    assert_eq!(work.holds_second_factor(ada.id).await, Ok(false));
+    assert_eq!(work.read_held_factors(ada.id).await, nothing);
     work.commit().await.expect("a commit");
+
+    check_that_a_factor_is_dated_after_every_session_of_its_person(app, (scope, other)).await;
 }
 
 /// What any storage owes to roles and groups: a name is taken once per

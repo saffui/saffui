@@ -22,7 +22,7 @@ async fn postgres_passes_the_audit_contract() {
     check_audit_contract(&app).await;
 }
 
-async fn append_event(app: &App, scope: RealmScope, payload: serde_json::Value) {
+pub(crate) async fn append_event(app: &App, scope: RealmScope, payload: serde_json::Value) {
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     record_event(app, work.as_mut(), EventKind::RealmCreated, payload)
         .await

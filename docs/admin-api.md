@@ -71,6 +71,7 @@ The statuses:
   path or a method the node does not serve;
 - 409 when the request contradicts what is kept: a name taken, a thing in
   use, a bound of the realm reached other than the policies of a client;
+  and for [an audit chain that does not hold](#the-audit-chain);
 - 413 for a body larger than the route reads, 64 KiB but for the schema of
   relations;
 - 415 for a body not sent in a JSON media type: one whose subtype is `json`
@@ -572,6 +573,71 @@ not 32, 40, 48, 56, 64 or 96 bits long, that is outside `2000::/3`,
 A node refuses its origin by its name and its port alone, and itself only at
 a public address of its own interface, which a node behind a load balancer
 or an address translation does not have.
+
+## The audit chain
+
+A client that holds `audit:read` reads the audit chain of its realm: every
+event whole, and its head, signed. Neither call writes an event. An event
+says what was done in the realm, whichever capability guards it elsewhere:
+when and how a person signed in and which clients she reached, as well as the
+settings of the realm, the source of a schema of relations or the conditions
+of a policy.
+
+`GET .../audit/events` answers the events that follow the rank `after`, 0
+when left out and refused under it, in their order: `max` of them at most,
+100 when left out, lowered to 500 past it and one at 0, and about 1 MiB of
+them at once, but for a larger one alone. A page shorter than `max` may not be
+the last: read until one is empty, or up to the `seq` of the head.
+
+```json
+{ "items": [{ "seq": 1, "hash": "...", "envelope": "{\"id\":\"...\"}" }] }
+```
+
+`envelope` is a JSON object given as the very text that was hashed: hash the
+bytes of the text once it is decoded, never those of the object written again.
+`hash`, in base64url, is the SHA-256 of the previous hash, the rank on 8
+bytes, most significant first, then the text of the envelope; the first event
+follows 32 zero bytes.
+
+`GET .../audit/head` signs the rank and the hash of the last event each time
+it is asked. `head` is a compact JWS that says `iat`, `tenant_id`, `realm_id`,
+`seq` and `hash`, and `key` the public key that verifies it. Whoever copies
+the events, checks each link and keeps the copy where the owner of the tables
+cannot write can tell that the chain was hashed again over what was copied.
+
+To check a head, accept `ES256` and the `typ` `audit-head+jwt` alone: the same
+key signs the tokens of the realm. Compute the thumbprint of `key` yourself
+(RFC 7638) and check that it is the one you noted and keep out of the
+database: the `kid` written in `key` is only what `key` says, and the keys a
+realm publishes come from the same database as its chain. `GET .../keys`
+(`key:read`) gives this thumbprint as the `kid` of the active `ES256` key: note
+it as the realm is opened, for one noted later is trusted as it is found. A key
+turned over gives another `kid`: note the one its author was answered, never
+one read from the database.
+
+Check that `iat` is recent: whoever answers in place of the node can show an
+old head again. Then hash the events yourself, and compare with `hash` at
+`seq`. A head whose `seq` is under a rank you held before you asked for it says
+that events were taken away. Keep `key` beside `head`: a key that was removed
+is no longer published.
+
+Ask for the head first. An empty page says that nothing follows the rank you
+gave, not that you hold the whole chain: a database restored to an earlier
+state answers the same.
+
+A signed head does not say that the events are true, that none is missing, or
+that the chain holds before the last one. A database can show one history,
+have it signed, then show another: two heads of one rank with two hashes prove
+it, to whoever kept both. Whoever holds the root key, or the private key that
+signs, can sign a head at any date.
+
+A copy proves something in the hands of whoever took it. Given by the owner of
+the tables, a file that verifies says nothing of what they removed.
+
+The node signs no head its last event does not match: one changed, missing,
+or followed by another. It answers 409 with `realm.audit_chain_broken`, as it
+does for a page that holds an envelope that is not text, and writes an error
+that names the realm in its journal.
 
 ## Keys and requests a client publishes
 

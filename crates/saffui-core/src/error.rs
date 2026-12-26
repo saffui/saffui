@@ -63,6 +63,7 @@ pub enum ErrorCode {
     RealmSettingsUnreadable = 140,
     WebhookReplaysWaiting = 141,
     WebhookPassInvalid = 142,
+    AuditChainBroken = 144,
     UsernameInvalid = 200,
     UsernameTaken = 201,
     EmailInvalid = 202,
@@ -168,7 +169,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 130] = [
+    pub const ALL: [Self; 131] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -299,6 +300,7 @@ impl ErrorCode {
         Self::SessionNotFound,
         Self::SessionIsCurrent,
         Self::WebhookPassInvalid,
+        Self::AuditChainBroken,
     ];
 
     #[must_use]
@@ -353,6 +355,7 @@ impl ErrorCode {
             | Self::WebhookReplaysWaiting
             | Self::SessionFrameLimitReached
             | Self::WebhookPassInvalid
+            | Self::AuditChainBroken
             | Self::ConsentPageOutdated
             | Self::SessionIsCurrent
             | Self::ClientHasNoSecret => ErrorKind::Conflict,
@@ -478,6 +481,7 @@ impl ErrorCode {
             Self::WebhookReplayInvalid => "realm.webhook_replay_invalid",
             Self::WebhookReplaysWaiting => "realm.webhook_replays_waiting",
             Self::WebhookPassInvalid => "realm.webhook_pass_invalid",
+            Self::AuditChainBroken => "realm.audit_chain_broken",
             Self::UsernameInvalid => "user.username_invalid",
             Self::UsernameTaken => "user.username_taken",
             Self::EmailInvalid => "user.email_invalid",
@@ -825,6 +829,9 @@ impl ErrorCode {
                 "This webhook has 64 replays waiting; ask again once a node has taken them."
             }
             Self::WebhookPassInvalid => "This rank cannot be passed now.",
+            Self::AuditChainBroken => {
+                "The audit chain of this realm does not hold where it was read."
+            }
         }
     }
 }
@@ -1066,6 +1073,7 @@ mod tests {
         SessionNotFound => 127,
         SessionIsCurrent => 128,
         WebhookPassInvalid => 129,
+        AuditChainBroken => 130,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

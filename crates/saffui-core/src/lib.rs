@@ -4,6 +4,7 @@
 pub mod app;
 pub mod audit;
 pub mod authz;
+pub mod chronicle;
 pub mod claims;
 pub mod clients;
 pub mod consent;

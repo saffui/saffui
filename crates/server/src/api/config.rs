@@ -140,6 +140,8 @@ pub fn register_data_plane(
                     .service(admin::mapper::add_mapper)
                     .service(admin::mapper::remove_mapper)
                     .service(admin::audit::verify_audit_chain)
+                    .service(admin::audit::read_audit_head)
+                    .service(admin::audit::list_audit_events)
                     .service(admin::webhook::list_webhooks)
                     .service(admin::webhook::create_webhook)
                     .service(admin::webhook::delete_webhook)

@@ -67,6 +67,7 @@ impl AuditStore for MemoryUnitOfWork {
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<ChainedEvent>, StorageError> {
+        lock(&self.reads.events).push(limit);
         let chain = self.working.audit.get(&self.scope.realm().as_uuid());
         Ok(chain
             .into_iter()

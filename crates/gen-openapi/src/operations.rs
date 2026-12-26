@@ -9,14 +9,15 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use api::{
-    AttributesView, ChainReport, ClientSortKey, ClientView, ConsentView, CreatedClient,
-    CreatedInitialToken, CreatedWebhook, GrantTerms, GrantView, GroupSortKey, GroupView,
-    HeldRoleView, InitialTokenSortKey, InitialTokenView, Items, KeyView, ListParameters,
-    MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey,
-    NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings, NewRelationSchema,
-    NewRole, NewSignInPolicy, NewUser, NewWebhook, Page, PolicyView, RealmSettingsView, RealmView,
-    RelationSchemaView, RoleSortKey, RoleView, RotatedSecret, SessionView, SignInPolicyView,
-    SortKey, UserSortKey, UserView, WebhookPass, WebhookReplay, WebhookView, WrittenRelationSchema,
+    AttributesView, AuditEvents, AuditHead, ChainReport, ClientSortKey, ClientView, ConsentView,
+    CreatedClient, CreatedInitialToken, CreatedWebhook, EventParameters, GrantTerms, GrantView,
+    GroupSortKey, GroupView, HeldRoleView, InitialTokenSortKey, InitialTokenView, Items, KeyView,
+    ListParameters, MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken,
+    NewKey, NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings,
+    NewRelationSchema, NewRole, NewSignInPolicy, NewUser, NewWebhook, Page, PolicyView,
+    RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView, RotatedSecret,
+    SessionView, SignInPolicyView, SortKey, UserSortKey, UserView, WebhookPass, WebhookReplay,
+    WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -616,6 +617,23 @@ fn remove_mapper() {}
     responses((status = 200, description = "The verdict on the audit chain of the realm.", body = ChainReport))
 )]
 fn verify_audit_chain() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/audit/head",
+    security(("admin_token" = ["audit:read"])),
+    responses((status = 200, description = "The rank and the hash of the last event of the chain, signed now. It says what the database shows, and nothing of what was rewritten before.", body = AuditHead), Conflict)
+)]
+fn read_audit_head() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/audit/events",
+    security(("admin_token" = ["audit:read"])),
+    params(EventParameters),
+    responses((status = 200, description = "The events that follow the rank, each as the text that was hashed.", body = AuditEvents), Conflict)
+)]
+fn list_audit_events() {}
 
 #[utoipa::path(
     get,

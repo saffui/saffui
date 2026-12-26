@@ -11,6 +11,7 @@ use pgcore::{APP_ROLE, MAINTENANCE_ROLE};
 use saffui_core::app::App;
 use saffui_core::authz::admin::authorize_admin_call;
 use saffui_core::authz::capability::Capability;
+use saffui_core::chronicle::page::list_events;
 use saffui_core::clients::subject::{SubjectType, WantedSubject};
 use saffui_core::error::ErrorCode;
 use saffui_core::ports::storage::{StorageError, StorageUnavailable};
@@ -506,6 +507,14 @@ async fn a_unit_of_work_abandoned_and_awaited_is_rolled_back_and_in_the_pool_whe
         ),
         (Some(ErrorCode::AdminAuthenticationFailed), 1),
         "a check gives its connection back before it answers"
+    );
+
+    let events = list_events(&app, scope, None, None).await.expect("a page");
+    assert!(!events.is_empty());
+    assert_eq!(
+        pool.status().available,
+        1,
+        "and a page of the chain before it is written out"
     );
 }
 

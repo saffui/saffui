@@ -3,7 +3,7 @@
 
 use pgcore::RELAY_ROLE;
 use pgcore::pool::PoolSettings;
-use saffui_core::consent::{Allowance, ConsentHold};
+use saffui_core::consent::Allowance;
 use saffui_core::testkit::contract::deliveries::{
     Deliveries, check_deliveries_contract,
     check_that_no_order_of_two_nodes_loses_or_reorders_an_event,
@@ -709,15 +709,16 @@ async fn refresh_as_webapp(
         .map_err(|failure| failure.error)
 }
 
-async fn exchange_as_webapp(
+async fn exchange_as(
     app: &saffui_core::app::App,
+    client_id: &str,
     code: &str,
 ) -> Result<(), saffui_core::oidc::errors::OAuthError> {
     use saffui_core::oidc::token::{TokenRequest, grant_token};
 
     let request = TokenRequest {
         grant_type: Some("authorization_code"),
-        client_id: Some("webapp"),
+        client_id: Some(client_id),
         code: Some(code),
         redirect_uri: Some(CALLBACK),
         code_verifier: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
@@ -771,7 +772,7 @@ async fn a_family_taken_back_is_not_written_again_however_often_it_comes_back() 
     let taken_back = Err(OAuthError::InvalidGrant);
     assert_eq!(refresh_as_webapp(&app, &first).await, taken_back);
     assert_eq!(
-        exchange_as_webapp(&app, &signed_in.code).await,
+        exchange_as(&app, "webapp", &signed_in.code).await,
         Err(OAuthError::InvalidGrant),
         "the code presented again"
     );
@@ -792,7 +793,7 @@ async fn a_family_taken_back_is_not_written_again_however_often_it_comes_back() 
         .expect("a trigger that refuses every revocation");
 
     assert_eq!(
-        exchange_as_webapp(&app, &signed_in.code).await,
+        exchange_as(&app, "webapp", &signed_in.code).await,
         Err(OAuthError::InvalidGrant),
         "the code presented once more"
     );
@@ -1048,9 +1049,7 @@ async fn a_withdrawal_waits_for_an_exchange_that_holds_the_consent_then_ends_its
     // The second unit of work of an exchange, up to its commit.
     let mut exchange = app.storage.begin(scope).await.expect("a unit of work");
     assert_eq!(
-        exchange
-            .hold_consent(ada.id, "partner", ConsentHold::Shared)
-            .await,
+        exchange.hold_consent(ada.id, "partner").await,
         Ok(Some(Allowance {
             scopes: vec!["openid".to_owned()],
             claims: Vec::new(),
@@ -1104,8 +1103,7 @@ async fn an_exchange_that_comes_during_a_withdrawal_finds_no_consent_to_hold() {
         let app = app.clone();
         tokio::spawn(async move {
             let mut work = app.storage.begin(scope).await.expect("a unit of work");
-            work.hold_consent(ada.id, "partner", ConsentHold::Shared)
-                .await
+            work.hold_consent(ada.id, "partner").await
         })
     };
     assert!(
@@ -1523,8 +1521,8 @@ async fn setting_up_a_factor_writes_a_row_or_two_for_an_offline_family_of_thousa
 }
 
 /// Two exchanges that open an offline grant for one person and one client at
-/// once take turns on what the person allowed: the second counts the grant
-/// of the first, and the bound holds.
+/// once take turns: the second counts the grant of the first, and the bound
+/// holds.
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "one race, read from top to bottom")]
 async fn two_offline_exchanges_at_once_leave_no_more_grants_than_the_bound() {
@@ -1582,7 +1580,7 @@ async fn two_offline_exchanges_at_once_leave_no_more_grants_than_the_bound() {
         })
     };
 
-    // What ada allowed is held, so that both exchanges come to wait on it.
+    // What ada allowed is held: the first waits on it, the second for its turn.
     let mut owner = database
         .plan("saffui_owner")
         .connect_directly()
@@ -1644,4 +1642,113 @@ async fn two_offline_exchanges_at_once_leave_no_more_grants_than_the_bound() {
         i64::from(MOST_OFFLINE_GRANTS_PER_CLIENT),
         "the bound holds when two exchanges come at once"
     );
+}
+
+/// Three offline exchanges of one person, each of another client, come as
+/// their oldest grant and the browser the third comes from are being ended.
+/// Each takes its turn first in its unit of work, before it reads the session
+/// or holds a row: a hundred stand, each ends what is past the bound as it
+/// finds it, and nobody else waits.
+#[tokio::test]
+async fn offline_exchanges_of_one_person_take_turns_whichever_clients_they_are_of() {
+    use saffui_core::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+    use saffui_core::oidc::errors::OAuthError;
+    use saffui_core::oidc::token::MOST_OFFLINE_GRANTS_PER_PERSON;
+    use saffui_core::testkit::fixtures::{
+        Application, CodeFlow, allow_consented_code, create_person, create_realm,
+        register_application,
+    };
+    use time::Duration;
+    use uuid::Uuid;
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let observer = support::connect(&database, pgcore::APP_ROLE).await;
+    let scope = create_realm(&app, "acme").await;
+    let ada = create_person(&app, scope, "ada", "correct horse battery").await;
+    create_person(&app, scope, "bob", "correct horse battery").await;
+    for client_id in ["partner", "webapp", "portal"] {
+        let asking = Application {
+            client_id,
+            redirect_uri: CALLBACK,
+            post_logout_redirect_uri: None,
+            public: true,
+            requires_consent: true,
+        };
+        register_application(&app, scope, asking).await;
+    }
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for rank in 1..=MOST_OFFLINE_GRANTS_PER_PERSON {
+        let held = Session {
+            id: Uuid::from_u128(rank.into()),
+            person: ada.id,
+            secret_digest: Vec::new(),
+            state: SessionState::Active,
+            kind: SessionKind::Offline,
+            methods: vec![AuthenticationMethod::Password],
+            authenticated_at: app.now(),
+            expires_at: app.now() + Duration::minutes(rank.into()),
+        };
+        work.insert_session(&held).await.expect("a session");
+    }
+    work.commit().await.expect("a commit");
+    let offline = "openid offline_access";
+    let allow = async |username: &str, client_id: &str, scope: &str| {
+        let flow = CodeFlow {
+            realm: "acme",
+            client_id,
+            client_secret: None,
+            redirect_uri: CALLBACK,
+            scope,
+            username,
+            password: "correct horse battery",
+        };
+        allow_consented_code(&app, &flow).await
+    };
+    let exchange = |client_id: &'static str, code: String| {
+        let app = app.clone();
+        tokio::spawn(async move { exchange_as(&app, client_id, &code).await })
+    };
+    let (first, _) = allow("ada", "partner", offline).await;
+    let (online, _) = allow("ada", "partner", "openid").await;
+    let (second, _) = allow("ada", "webapp", offline).await;
+    let (third, browser) = allow("ada", "portal", offline).await;
+    let (apart, _) = allow("bob", "webapp", offline).await;
+
+    let mut ending = app.storage.begin(scope).await.expect("a unit of work");
+    let gone = [Uuid::from_u128(1), browser.session];
+    let ended = ending.end_sessions(&gone).await.expect("an ending");
+    assert_eq!(ended.len(), 2, "the oldest grant and the browser");
+    let first = exchange("partner", first);
+    assert!(wait_for_waiters(&observer, &first, 1).await, "on a row");
+    let second = exchange("webapp", second);
+    assert!(wait_for_waiters(&observer, &second, 2).await);
+    let third = exchange("portal", third);
+    assert!(wait_for_waiters(&observer, &third, 3).await);
+    let turns = support::locks::count_waiters(&observer, &["advisory"]).await;
+    assert_eq!(turns, 2, "the others wait for their turn");
+    let apart = exchange("webapp", apart).await.expect("an exchange");
+    assert_eq!(apart, Ok(()), "another person has a turn of their own");
+    // They sign in, and allow again the client whose exchange waits.
+    allow("ada", "webapp", offline).await;
+    let online = exchange("partner", online).await.expect("an exchange");
+    assert_eq!(online, Ok(()), "beside the first, on the same consent");
+    ending.commit().await.expect("a commit");
+
+    assert_eq!(first.await.expect("the first exchange"), Ok(()));
+    assert_eq!(second.await.expect("the second exchange"), Ok(()));
+    let third = third.await.expect("the third exchange");
+    assert_eq!(third, Err(OAuthError::InvalidGrant), "its session ended");
+    let reader = support::connect(&database, pgcore::MAINTENANCE_ROLE).await;
+    let standing = "SELECT count(*) FROM sessions
+                    WHERE person_id = $1 AND kind = 'offline' AND state = 'active'";
+    let standing = reader.query_one(standing, &[&ada.id]).await;
+    let standing: i64 = standing.expect("a count").get(0);
+    assert_eq!(standing, i64::from(MOST_OFFLINE_GRANTS_PER_PERSON));
+    let told = "SELECT convert_from(envelope, 'UTF8')::jsonb
+                    #>> '{payload,offline_sessions_ended}'
+                FROM audit_events WHERE kind = 'token.issued' ORDER BY seq";
+    let told = reader.query(told, &[]).await.expect("the exchanges");
+    let told: Vec<String> = told.iter().map(|row| row.get(0)).collect();
+    let next = format!("[\"{}\"]", Uuid::from_u128(2));
+    assert_eq!(told, ["[]", "[]", "[]", &next], "as they passed");
 }

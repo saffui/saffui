@@ -21,7 +21,7 @@ use crate::clients::authenticate::{
 };
 use crate::clients::subject::{SubjectType, choose_client_sid, name_seen_by};
 use crate::clients::{Client, check_scope_token};
-use crate::consent::{Allowance, ConsentHold, ConsentTerms, grant_to_client, is_consent_owed};
+use crate::consent::{Allowance, ConsentTerms, grant_to_client, is_consent_owed};
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
@@ -44,6 +44,10 @@ pub const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
 /// How many grants a person keeps offline with one client: one for each
 /// device they use it on, and room to spare. Past it, the oldest gives way.
 pub const MOST_OFFLINE_GRANTS_PER_CLIENT: u32 = 10;
+
+/// How many grants a person keeps offline, across all clients. Past it, the
+/// oldest gives way, whichever client holds it.
+pub const MOST_OFFLINE_GRANTS_PER_PERSON: u32 = 100;
 
 /// What a client sent to the token endpoint, already read from the request.
 #[derive(Default)]
@@ -271,14 +275,15 @@ async fn exchange_code(
     }
 
     let mut work = app.storage.begin(scope).await.map_err(Failure::from)?;
+    // Whatever the code carries, a client that requires no consent is
+    // granted nothing offline.
+    let scopes = grant_to_client(client, &code.scopes);
+    take_offline_grant_turn_for(work.as_mut(), code.person, &scopes).await?;
     let (session, person, client_sid) =
         read_live_subject_for(app, work.as_mut(), code.session, &client.client_id)
             .await?
             .filter(|(_, person, _)| person.id == code.person)
             .ok_or_else(invalid)?;
-    // Whatever the code carries, a client that requires no consent is
-    // granted nothing offline.
-    let scopes = grant_to_client(client, &code.scopes);
     let allowed = match hold_consent_for(work.as_mut(), client, person.id, &scopes).await? {
         HeldConsent::NotRequired => None,
         HeldConsent::Allowed(allowance) => Some(allowance),
@@ -354,12 +359,23 @@ pub(super) enum HeldConsent {
     Short,
 }
 
+/// First in the unit of work, before the session is read or a row held, and
+/// for `offline_access` alone: whoever waits here then reads it as it stands.
+async fn take_offline_grant_turn_for(
+    work: &mut dyn UnitOfWork,
+    person: Uuid,
+    scopes: &[String],
+) -> Result<(), Failure> {
+    if scopes.iter().any(|scope| scope == OFFLINE_ACCESS_SCOPE) {
+        work.take_offline_grant_turn(person).await?;
+    }
+    Ok(())
+}
+
 /// Holds what the person allowed a client that requires consent, until the
-/// commit and before anything is locked: a withdrawal that comes meanwhile
-/// waits, then revokes the family this opens; one that came first left
-/// nothing to hold. An exchange that opens an offline grant holds it alone:
-/// two of them for one person take turns, and the second counts the grant of
-/// the first against the bound.
+/// commit: a withdrawal that comes meanwhile waits, then revokes the family
+/// this opens; one that came first left nothing to hold. Exchanges hold it
+/// side by side: their turn, not this, orders the offline grants.
 pub(super) async fn hold_consent_for(
     work: &mut dyn UnitOfWork,
     client: &Client,
@@ -369,14 +385,9 @@ pub(super) async fn hold_consent_for(
     if !client.requires_consent {
         return Ok(HeldConsent::NotRequired);
     }
-    let hold = if scopes.iter().any(|scope| scope == OFFLINE_ACCESS_SCOPE) {
-        ConsentHold::Exclusive
-    } else {
-        ConsentHold::Shared
-    };
     let terms = ConsentTerms {
         requires_consent: true,
-        allowed: work.hold_consent(person, &client.client_id, hold).await?,
+        allowed: work.hold_consent(person, &client.client_id).await?,
         client_scopes: client.scopes.clone(),
     };
     // The claims named one by one are weighed where each token is written.
@@ -390,9 +401,10 @@ pub(super) async fn hold_consent_for(
 /// granted `offline_access`: only when the person allowed it on the page of
 /// its request, to a client that requires consent. Opened from the session
 /// they signed in with, it holds the grant from its first token, and the end
-/// of that session leaves it standing. The oldest of theirs with this client
-/// past the bound gives way first, with its tokens: the sessions before the
-/// tokens, as everywhere. Returns it, and those that gave way.
+/// of that session leaves it standing. The oldest of theirs past either bound
+/// gives way first, with its tokens: the sessions before the tokens, as
+/// everywhere. The caller has the turn of the person: no grant is opened
+/// between the count and the commit. Returns it, and those that gave way.
 async fn open_offline_grant(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -408,6 +420,7 @@ async fn open_offline_grant(
             from.person,
             client_id,
             MOST_OFFLINE_GRANTS_PER_CLIENT - 1,
+            MOST_OFFLINE_GRANTS_PER_PERSON - 1,
             app.now(),
         )
         .await?;

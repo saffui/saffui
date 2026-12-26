@@ -436,6 +436,7 @@ async fn read_proof_again(
 /// Opens the offline session of one grant, from the session the person
 /// signed in with. It keeps what they proved and when: it never says more
 /// than the sign-in behind it. Its digest is empty, and nothing hashes to it.
+/// It weighs no bound: a grant opens it through `open_offline_grant`.
 pub(crate) async fn open_offline_session(
     app: &App,
     work: &mut dyn UnitOfWork,

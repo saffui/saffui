@@ -113,7 +113,7 @@ async fn several_tokens_or_offline_sessions_are_waited_for_in_one_order_whatever
                     revoked.await.map(drop)
                 }
                 Taking::OldestSessions => {
-                    let ended = work.end_oldest_offline_sessions(person, "webapp", 0, now);
+                    let ended = work.end_oldest_offline_sessions(person, "webapp", 0, 0, now);
                     ended.await.map(drop)
                 }
             };

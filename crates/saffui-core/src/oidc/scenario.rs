@@ -116,17 +116,21 @@ impl Scenario {
         }
     }
 
-    /// Registers `partner`, a public application that requires the consent
-    /// of each person: the only kind of client a grant offline is given to.
     pub(crate) fn register_partner(&self) {
-        let partner = Application {
-            client_id: "partner",
+        self.register_asking("partner");
+    }
+
+    /// Registers `client_id`, a public application that requires the consent
+    /// of each person: the only kind of client a grant offline is given to.
+    pub(crate) fn register_asking(&self, client_id: &str) {
+        let asking = Application {
+            client_id,
             redirect_uri: CALLBACK,
             post_logout_redirect_uri: None,
             public: true,
             requires_consent: true,
         };
-        complete(register_application(&self.app, self.scope, partner));
+        complete(register_application(&self.app, self.scope, asking));
     }
 
     /// Signs `ada` in for the public client `client_id`, which asks her to

@@ -57,16 +57,6 @@ pub struct ConsentTerms {
     pub client_scopes: Vec<String>,
 }
 
-/// How an exchange holds what the person allowed, until it commits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConsentHold {
-    /// Against a withdrawal alone: other exchanges hold it beside.
-    Shared,
-    /// Against other exchanges too, which wait their turn: one that opens an
-    /// offline grant counts those the person holds with the client.
-    Exclusive,
-}
-
 /// What a client may be granted of the scopes a person allowed: all of them
 /// to a client that requires consent; to another, all but `offline_access`,
 /// which would outlive any consent the person could withdraw. It is left out

@@ -157,14 +157,21 @@ pub trait RefreshStore {
         most: u32,
     ) -> Result<RevokedClientGrants, StorageError>;
 
-    /// Ends the active offline sessions a client holds tokens in for a
-    /// person, but the `kept` that expire last, in one statement on the
-    /// sessions alone, and returns those it ended. Expired at `now`, a
-    /// session is not counted.
+    /// Takes the turn to open an offline grant for a person, until the
+    /// commit, waiting for whoever has it. First in its unit, as
+    /// [`crate::login::store::SessionStore`] says.
+    async fn take_offline_grant_turn(&mut self, person: Uuid) -> Result<(), StorageError>;
+
+    /// Ends the active offline sessions of a person past two bounds, in one
+    /// statement on the sessions alone, and returns those it ended: of those
+    /// `client_id` holds a token in, all but the `kept_with_client` that
+    /// expire last; then, of the others, whichever client holds them, all but
+    /// the `kept` that expire last. Expired at `now`, a session is not counted.
     async fn end_oldest_offline_sessions(
         &mut self,
         person: Uuid,
         client_id: &str,
+        kept_with_client: u32,
         kept: u32,
         now: OffsetDateTime,
     ) -> Result<Vec<Uuid>, StorageError>;

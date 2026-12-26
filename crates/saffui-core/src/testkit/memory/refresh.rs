@@ -222,10 +222,15 @@ impl RefreshStore for MemoryUnitOfWork {
             .next())
     }
 
+    async fn take_offline_grant_turn(&mut self, _person: Uuid) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     async fn end_oldest_offline_sessions(
         &mut self,
         person: Uuid,
         client_id: &str,
+        kept_with_client: u32,
         kept: u32,
         now: OffsetDateTime,
     ) -> Result<Vec<Uuid>, StorageError> {
@@ -244,18 +249,21 @@ impl RefreshStore for MemoryUnitOfWork {
                             && session.kind == SessionKind::Offline
                             && session.state == SessionState::Active
                             && session.expires_at > now
-                            && holding.contains(&session.id)
                     })
                     .map(|session| (session.expires_at, session.id))
                     .collect()
             })
             .unwrap_or_default();
         held.sort_by(|one, other| other.0.cmp(&one.0).then(one.1.cmp(&other.1)));
-        let past: BTreeSet<Uuid> = held
-            .into_iter()
-            .skip(usize::try_from(kept).unwrap_or(usize::MAX))
-            .map(|(_, session)| session)
+        let most = |kept: u32| usize::try_from(kept).unwrap_or(usize::MAX);
+        let mut past: BTreeSet<Uuid> = held
+            .iter()
+            .map(|(_, session)| *session)
+            .filter(|session| holding.contains(session))
+            .skip(most(kept_with_client))
             .collect();
+        held.retain(|(_, session)| !past.contains(session));
+        past.extend(held.iter().skip(most(kept)).map(|(_, session)| *session));
         let mut ended = self.end_offline_sessions_where(|session| past.contains(&session.id));
         ended.sort_unstable();
         Ok(ended)

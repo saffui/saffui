@@ -280,3 +280,19 @@ you upgrade. Have the chain copied by a client of its own that holds
 `audit:read` and nothing else.
 
 A node of the version before answers 404 on the two routes that read the chain.
+
+## How many offline grants a person keeps
+
+A person keeps a hundred offline grants (`offline_access`) at most, across all
+clients. One more ends the oldest, or the oldest with that client when it
+already holds ten: the client of the grant that ends is told `invalid_grant` at
+its next refresh, and signs the person in again. A person who holds more as you
+upgrade keeps them until their next offline grant, which leaves a hundred at
+most, itself among them. A node of the version before does not count them: the
+next offline grant given by one of this version does.
+
+The role that serves executes `pg_advisory_xact_lock(bigint)` and
+`hashtextextended(text, bigint)` as it opens an offline grant. PostgreSQL allows
+both to every role. Where you took one from `PUBLIC`, grant it to the role that
+serves before you upgrade: without both, no code granted `offline_access` is
+exchanged.

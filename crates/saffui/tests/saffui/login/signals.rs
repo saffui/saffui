@@ -1,7 +1,7 @@
 //! A journey through the real binary: a session that ends reaches the receiver
 //! of a signal stream, pushed over TLS as a token it checks with the keys the
 //! realm publishes. One it refuses comes again, and one that is passed does
-//! not.
+//! not. An event that says several things is pushed as so many tokens.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use super::backchannel::sign_out;
 use super::{
-    ask_operator_token, prepare_realm_with_operator, sign_in_for_tokens, verify_as_published,
+    ask_operator_token, prepare_realm_with_operator, set_up_authenticator, sign_in_for_tokens,
+    verify_as_published,
 };
 use crate::support::jws::decode_part;
 use crate::support::receiver::TakenRequest;
@@ -135,4 +136,54 @@ fn the_end_of_a_session_reaches_the_receiver_of_a_stream_until_it_takes_it_or_it
             assert_eq!(row, None, "{kept}");
         }
     }
+}
+
+#[test]
+fn a_factor_set_up_is_pushed_as_its_change_then_the_end_of_each_other_session() {
+    let database = database::create_database(EMBEDDED);
+    let receiver = Receiver::start();
+    let (node, operator) =
+        prepare_realm_with_operator(&database, receiver.write_command(&database));
+    let bearer = ask_operator_token(&node, &operator);
+    let admin = Operator {
+        node: &node,
+        realm: "acme",
+        token: bearer.trim_start_matches("Bearer ").to_owned(),
+    };
+    let (url, kinds) = (receiver.write_url("/signals"), ["authenticator.enrolled"]);
+    let wanted = json!({ "url": url, "kinds": kinds, "audience": AUDIENCE });
+    let opened = admin.ask("POST", "signal-streams", &wanted.to_string());
+    assert_eq!(opened.status, 201, "{}", opened.body);
+    let (_, name, _) = read_signal(&node, &receiver.take());
+    assert_eq!(name, "verification");
+    let others = [(); 2].map(|()| {
+        let (tokens, _) = sign_in_for_tokens(&node);
+        let identity = tokens["id_token"].as_str().expect("an identity token");
+        decode_part(identity.split('.').nth(1).expect("claims"))
+    });
+
+    set_up_authenticator(&node);
+
+    let person = json!({ "format": "iss_sub", "iss": others[0]["iss"], "sub": others[0]["sub"] });
+    let (changed, name, event) = read_signal(&node, &receiver.take());
+    assert_eq!(name, "credential-change");
+    assert_eq!(changed["sub_id"], person);
+    assert_eq!(event["change_type"], "create");
+    assert_eq!(event["credential_type"], "app");
+    let mut ended = [(); 2].map(|()| {
+        let (claims, name, event) = read_signal(&node, &receiver.take());
+        assert_eq!(name, "session-revoked");
+        assert_eq!(event["initiating_entity"], "policy");
+        assert_eq!(claims["sub_id"]["user"], person);
+        assert_eq!(claims["txn"], changed["txn"], "of one event");
+        assert_ne!(claims["jti"], changed["jti"], "and each its own");
+        claims["sub_id"]["session"]["id"].to_string()
+    });
+    ended.sort_unstable();
+    let mut expected = others.map(|identity| identity["sid"].to_string());
+    expected.sort_unstable();
+    assert_eq!(ended, expected);
+    receiver.take_nothing();
+    let progress = &admin.show()["progress"];
+    assert_eq!(progress["reached_rank"], progress["head_rank"]);
 }

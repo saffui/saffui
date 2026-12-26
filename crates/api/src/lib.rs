@@ -1045,7 +1045,8 @@ pub struct WebhookProgress {
     pub reached_rank: i64,
     /// The last rank of the chain, read with the rest.
     pub head_rank: i64,
-    /// When `reached_rank` last changed since the upgrade that shows it.
+    /// When `reached_rank` last changed since the upgrade that shows it, or a
+    /// signal of the event after it was taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(format = DateTime, nullable = false))]
     pub stepped_at: Option<String>,

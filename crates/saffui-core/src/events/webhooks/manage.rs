@@ -397,7 +397,9 @@ pub async fn replay_webhook(
 /// at is let go, and never the others: the next claim of a node judges it
 /// again, on what the webhook became since, and drops a pass that applies no
 /// more. Asked again while it waits, it writes nothing. One passed is in the
-/// chain, and a replay that goes back before it has it sent again.
+/// chain, and a replay that goes back before it has it sent again. Of a signal
+/// stream, only the signal that fails is let go, named in the event by its
+/// place among those of its own: the others are sent.
 ///
 /// # Errors
 ///
@@ -423,12 +425,15 @@ pub async fn pass_webhook(
         None if state.admitted => {}
         Some(_) | None => return Err(Failure::new(ErrorCode::WebhookPassInvalid)),
     }
-    let told = json!({
+    let mut told = json!({
         "actor": describe_actor(caller),
         "host": state.host,
         "rank": rank,
         "webhook_id": webhook.to_string(),
     });
+    if let Some(signal) = state.signal {
+        told["signal"] = json!(signal);
+    }
     // As for an enable: the request after its event, and given up with it.
     record_event(app, work.as_mut(), EventKind::WebhookPassed, told).await?;
     match work.request_pass(webhook, rank).await? {

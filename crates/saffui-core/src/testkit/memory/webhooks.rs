@@ -297,6 +297,7 @@ impl WebhookStore for MemoryUnitOfWork {
         Ok(of_it.zip(delivery).map(|(of_it, kept)| PassState {
             host: of_it.host,
             admitted: kept.admits_pass(rank),
+            signal: of_it.audience.map(|_| kept.signals_taken),
             waiting: find_pass(&self.working.list_asked(realm, webhook)),
         }))
     }

@@ -184,7 +184,12 @@ pub(crate) const EXAMINE: Statement = Statement {
 /// rank that fails, and says when: neither past what a replay sends again, nor
 /// past an event it asks for that is before the rank, which a relay that does
 /// not keep it up can leave. That is read only for a pass just removed, `$7`
-/// ranks at most.
+/// ranks at most. Of a signal stream, one that has an audience, a pass lets go
+/// of one signal: the one its event names, as long as it is the one at hand.
+/// Its cursor goes just before the rank and its place one further, and only a
+/// replay from no later than the cursor brings that place back to 0. The rank
+/// that fails goes with a place left so: the signal refused is no more the one
+/// at hand, which nobody refused and no pass may let go of.
 /// The one row it returns tells how many requests were removed to no effect.
 pub(crate) const CLAIM: Statement = Statement {
     text: "
@@ -252,10 +257,11 @@ pub(crate) const CLAIM: Statement = Statement {
     ), asked AS (
         SELECT pg_catalog.bool_or(applied.kind <> 'pass') IS TRUE AS fresh,
                pg_catalog.min(applied.rank) FILTER (WHERE applied.kind = 'replay') AS lowest,
-               pg_catalog.min(applied.rank) FILTER (WHERE applied.kind = 'pass') AS pass
+               pg_catalog.min(applied.rank) FILTER (WHERE applied.kind = 'pass') AS pass,
+               pg_catalog.min(applied.seq) FILTER (WHERE applied.kind = 'pass') AS pass_seq
         FROM applied
     ), turn AS MATERIALIZED (
-        SELECT free.*, head.seq AS head, asked.fresh, asked.lowest, asked.pass,
+        SELECT free.*, head.seq AS head, asked.fresh, asked.lowest, asked.pass, asked.pass_seq,
             least(free.replay_after, asked.lowest) AS after,
             coalesce(least(free.replay_after, asked.lowest) < free.cursor
                      AND free.cursor < free.replay_until, false) AS waits,
@@ -276,18 +282,35 @@ pub(crate) const CLAIM: Statement = Statement {
                         SELECT asking.kinds FROM public.webhooks AS asking
                         WHERE asking.tenant_id = $1 AND asking.realm_id = $2
                           AND asking.webhook_id = $3)::text[]))
+                  AND EXISTS (
+                  SELECT FROM public.webhooks AS stream, public.audit_events AS naming
+                  WHERE stream.tenant_id = $1 AND stream.realm_id = $2 AND stream.webhook_id = $3
+                    AND naming.tenant_id = $1 AND naming.realm_id = $2
+                    AND naming.seq = turn.pass_seq
+                    AND (stream.audience IS NULL
+                         OR pg_catalog.convert_from(naming.envelope, 'UTF8')::jsonb
+                            #> '{payload,signal}' = pg_catalog.to_jsonb(turn.signals_taken)))
               END
     ), claimed AS (
         UPDATE public.webhook_deliveries AS delivery
         SET claimed_until = pg_catalog.now() + pg_catalog.make_interval(secs => $5),
             claim_token = $4,
             cursor = CASE WHEN turn.back THEN turn.after
-                          ELSE coalesce((SELECT passed.rank FROM passed), turn.cursor) END,
+                          ELSE coalesce((SELECT passed.rank FROM passed)
+                              - CASE WHEN webhook.audience IS NULL THEN 0 ELSE 1 END,
+                              turn.cursor) END,
+            signals_taken = CASE
+                WHEN EXISTS (SELECT FROM passed) AND webhook.audience IS NOT NULL
+                    THEN turn.signals_taken + 1
+                WHEN EXISTS (SELECT FROM passed) OR (turn.after <= turn.cursor AND NOT turn.waits)
+                    THEN 0
+                ELSE turn.signals_taken END,
             replay_until = CASE WHEN turn.back THEN turn.head ELSE turn.replay_until END,
             stepped_at = CASE WHEN turn.back OR EXISTS (SELECT FROM passed)
                 THEN pg_catalog.now() ELSE turn.stepped_at END,
             replay_after = CASE WHEN turn.waits THEN turn.after END,
             failing_rank = CASE WHEN NOT turn.back AND NOT EXISTS (SELECT FROM passed)
+                    AND (turn.signals_taken = 0 OR turn.after IS DISTINCT FROM turn.cursor)
                 THEN turn.failing_rank END,
             failures = CASE WHEN turn.fresh OR EXISTS (SELECT FROM passed)
                 THEN 0 ELSE turn.failures END,
@@ -301,7 +324,7 @@ pub(crate) const CLAIM: Statement = Statement {
           AND (turn.cursor < turn.head OR turn.replay_after IS NOT NULL
                OR turn.lowest IS NOT NULL OR turn.fresh)
         RETURNING delivery.cursor, turn.head, realm.name, webhook.sealed_target, webhook.kinds,
-            webhook.audience
+            webhook.audience, delivery.signals_taken
     )
     SELECT (SELECT pg_catalog.count(*) FROM done)
             - (SELECT pg_catalog.count(*) FROM applied WHERE applied.kind <> 'pass')
@@ -349,13 +372,15 @@ pub(crate) const READ_EVENTS: Statement = Statement {
 /// and a replay that waits in the column is kept for it. A cursor that goes to
 /// another rank says when. The rank that fails is told by the attempt that is
 /// settled: none once an event is taken or gone past, that of a failure when
-/// it has one, and the one of before for a webhook given back untried.
+/// it has one, and the one of before for a webhook given back untried. What is
+/// taken or gone past moves the signals taken with the cursor, in one row.
 pub(crate) const TAKE_AND_HOLD: Statement = Statement {
     text: "
     UPDATE public.webhook_deliveries
-    SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
+    SET cursor = $5, signals_taken = $7,
+        stepped_at = CASE WHEN ($5, $7) <> (cursor, signals_taken) THEN now() ELSE stepped_at END,
         failures = 0, last_status = $6, failing_rank = NULL,
-        claimed_until = now() + make_interval(secs => $7)
+        claimed_until = now() + make_interval(secs => $8)
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because",
     types: &[
@@ -365,6 +390,7 @@ pub(crate) const TAKE_AND_HOLD: Statement = Statement {
         Type::UUID,
         Type::INT8,
         Type::INT2,
+        Type::INT4,
         Type::FLOAT8,
     ],
 };
@@ -372,7 +398,8 @@ pub(crate) const TAKE_AND_HOLD: Statement = Statement {
 pub(crate) const TAKE_AND_LET_GO: Statement = Statement {
     text: "
     UPDATE public.webhook_deliveries
-    SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
+    SET cursor = $5, signals_taken = $7,
+        stepped_at = CASE WHEN ($5, $7) <> (cursor, signals_taken) THEN now() ELSE stepped_at END,
         failures = 0, last_status = $6, failing_rank = NULL, due_at = now(),
         claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
@@ -384,6 +411,7 @@ pub(crate) const TAKE_AND_LET_GO: Statement = Statement {
         Type::UUID,
         Type::INT8,
         Type::INT2,
+        Type::INT4,
     ],
 };
 
@@ -391,7 +419,8 @@ pub(crate) const SKIP: Statement = Statement {
     text: "
     UPDATE public.webhook_deliveries
     SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
-        failing_rank = NULL, due_at = now(), claimed_until = NULL, claim_token = NULL
+        signals_taken = 0, failing_rank = NULL, due_at = now(), claimed_until = NULL,
+        claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because",
     types: &[Type::UUID, Type::UUID, Type::UUID, Type::UUID, Type::INT8],
@@ -455,6 +484,27 @@ impl PgWebhookRelay {
         self.link.verify_role().await
     }
 
+    /// Settles what was taken: where the cursor goes, and how many signals of
+    /// the event after it were taken.
+    async fn settle_taken(
+        &self,
+        held: [&(dyn ToSql + Sync); 4],
+        (cursor, signals_taken): (i64, u32),
+        status: u16,
+        held_for: Option<time::Duration>,
+    ) -> Result<Settled, StorageError> {
+        let status = store_status(status)?;
+        let taken = i32::try_from(signals_taken).map_err(|_| StorageError::Failed)?;
+        let values = [&held[..], &[&cursor, &status, &taken]].concat();
+        match held_for.map(time::Duration::as_seconds_f64) {
+            Some(held_for) => {
+                let values = [&values[..], &[&held_for]].concat();
+                self.settle_row(&TAKE_AND_HOLD, &values).await
+            }
+            None => self.settle_row(&TAKE_AND_LET_GO, &values).await,
+        }
+    }
+
     /// Runs a statement that settles one delivery, and tells how it stands.
     async fn settle_row(
         &self,
@@ -477,6 +527,10 @@ impl PgWebhookRelay {
                 .ok_or(StorageError::Failed),
         }
     }
+}
+
+fn store_status(status: u16) -> Result<i16, StorageError> {
+    i16::try_from(status).map_err(|_| StorageError::Failed)
 }
 
 /// Reads the heads a look found. Every column is read as what it may hold,
@@ -630,16 +684,17 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
 fn decode_claimed(row: &Row, claim: &WebhookClaim) -> Result<ClaimedWebhook, &'static str> {
     let read = |row: &Row| -> Result<_, tokio_postgres::Error> {
         let name: String = row.try_get(3)?;
-        let claimed = (row.try_get(1)?, row.try_get(2)?);
+        let claimed = (row.try_get(1)?, row.try_get(2)?, row.try_get::<_, i32>(7)?);
         let sent = (row.try_get(4)?, row.try_get(5)?, row.try_get(6)?);
         Ok((claimed, name, sent))
     };
-    let ((cursor, head), name, (sealed_target, kinds, audience)) =
+    let ((cursor, head, taken), name, (sealed_target, kinds, audience)) =
         read(row).map_err(|_| "a column that does not decode")?;
     Ok(ClaimedWebhook {
         key: claim.key,
         token: claim.token,
         cursor,
+        signals_taken: u32::try_from(taken).map_err(|_| "the signals it took")?,
         head,
         realm_name: RealmName::parse(&name).map_err(|_| "the name of its realm")?,
         sealed_target,
@@ -767,25 +822,20 @@ impl WebhookRelay for PgWebhookRelay {
             webhook,
         } = claimed.key;
         let held: [&(dyn ToSql + Sync); 4] = [&tenant, &realm, &webhook, &claimed.token];
-        let store = |status: u16| i16::try_from(status).map_err(|_| StorageError::Failed);
         match settlement {
             Settlement::Taken {
                 cursor,
                 status,
-                held_for: Some(held_for),
-            } => {
-                let (status, held_for) = (store(status)?, held_for.as_seconds_f64());
-                let values = [&held[..], &[&cursor, &status, &held_for]].concat();
-                self.settle_row(&TAKE_AND_HOLD, &values).await
-            }
-            Settlement::Taken {
+                held_for,
+            } => self.settle_taken(held, (cursor, 0), status, held_for).await,
+            Settlement::PartlyTaken {
                 cursor,
+                signals_taken,
                 status,
-                held_for: None,
+                held_for,
             } => {
-                let status = store(status)?;
-                let values = [&held[..], &[&cursor, &status]].concat();
-                self.settle_row(&TAKE_AND_LET_GO, &values).await
+                let place = (cursor, signals_taken);
+                self.settle_taken(held, place, status, held_for).await
             }
             Settlement::Skipped { cursor } => {
                 let values = [&held[..], &[&cursor]].concat();
@@ -797,7 +847,7 @@ impl WebhookRelay for PgWebhookRelay {
                 gone,
                 rank,
             } => {
-                let status = status.map(store).transpose()?;
+                let status = status.map(store_status).transpose()?;
                 let waits = waits.map(time::Duration::as_seconds_f64).to_vec();
                 let values = [&held[..], &[&status, &waits, &gone, &rank]].concat();
                 self.settle_row(&PUT_OFF, &values).await
@@ -1005,7 +1055,7 @@ mod tests {
             let realm: Uuid = "00000000-0000-0000-0001-000000000017"
                 .parse()
                 .expect("a realm");
-            let (hold, cursor, status) = (75_f64, 5_i64, 204_i16);
+            let (hold, cursor, status, taken) = (75_f64, 5_i64, 204_i16, 3_i32);
             let (none, gone, waits) = (None::<i16>, false, vec![1_f64; 9]);
             let owned: [&(dyn ToSql + Sync); 4] = [&tenant, &realm, &id, &id];
             let (most, window) = (MOST_REPLAYS_READ, WINDOW_RANKS);
@@ -1014,9 +1064,9 @@ mod tests {
             for (statement, more) in [
                 (
                     TAKE_AND_HOLD,
-                    &[&cursor as &(dyn ToSql + Sync), &status, &hold][..],
+                    &[&cursor as &(dyn ToSql + Sync), &status, &taken, &hold][..],
                 ),
-                (TAKE_AND_LET_GO, &[&cursor, &status]),
+                (TAKE_AND_LET_GO, &[&cursor, &status, &taken]),
                 (SKIP, &[&cursor]),
                 (PUT_OFF, &[&none, &waits, &gone, &cursor]),
                 (RETURN, &[]),
@@ -1889,8 +1939,8 @@ mod tests {
         }
     }
 
-    /// The cursor, failures, stop and rank that fails of the one delivery
-    /// after two claims: one that took its snapshot first and waits before it
+    /// The cursor, failures, stop, rank that fails and signals taken of the one
+    /// delivery after two claims: one that took its snapshot first and waits before it
     /// locks the row, as `claim` is, and one that takes the webhook meanwhile
     /// and settles it as `settled`. `asked` plants the requests, by the events
     /// at 19 and 20, of `kinds`.
@@ -1899,7 +1949,7 @@ mod tests {
         (kinds, cursor): ([&str; 2], i64),
         asked: &str,
         settled: &[Settlement],
-    ) -> (i64, i16, Option<String>, Option<i64>) {
+    ) -> (i64, i16, Option<String>, Option<i64>, i32) {
         let [first, second] = kinds;
         let asked = format!(
             "UPDATE audit_events SET envelope = convert_to(
@@ -1971,13 +2021,13 @@ mod tests {
         assert_eq!(claiming.await.expect("the late claim"), 1);
         let row = observer
             .query_one(
-                "SELECT cursor, failures, disabled_because, failing_rank
+                "SELECT cursor, failures, disabled_because, failing_rank, signals_taken
                  FROM public.webhook_deliveries",
                 &[],
             )
             .await
             .expect("the delivery");
-        (row.get(0), row.get(1), row.get(2), row.get(3))
+        (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4))
     }
 
     /// The claim, held between its snapshot and its lock on the row, then the
@@ -2027,7 +2077,7 @@ mod tests {
             race_two_claims(claim, of, asked, &settled).await
         };
         let [paused, read] = pause_the_claim("FROM judged WHERE judged.tied");
-        let once = (4, 1, Some("gone".to_owned()), None);
+        let once = (4, 1, Some("gone".to_owned()), None, 0);
         assert_eq!(race(&paused).await, once);
         assert_ne!(race(&read).await, once, "applied twice");
     }
@@ -2052,7 +2102,30 @@ mod tests {
             "FROM judged LEFT JOIN done USING (seq)
              WHERE judged.tied AND (done.seq IS NOT NULL OR judged.kind = 'pass')",
         );
-        assert_eq!(race(&paused).await, (5, 0, None, Some(7)));
-        assert_eq!(race(&read).await, (7, 0, None, None), "the pass alone");
+        assert_eq!(race(&paused).await, (5, 0, None, Some(7), 0));
+        assert_eq!(race(&read).await, (7, 0, None, None, 0), "the pass alone");
+    }
+
+    /// Two nodes read the pass of the third signal of an event: one lets go of
+    /// it and has the fourth taken, and the other goes on from the fifth.
+    #[tokio::test]
+    async fn a_signal_is_passed_once_by_the_claim_that_removes_its_pass() {
+        let asked = "UPDATE audit_events SET envelope = convert_to(replace(
+                convert_from(envelope, 'UTF8'), '\"rank\":7', '\"rank\":7,\"signal\":2'), 'UTF8')
+                WHERE seq = 20;
+            INSERT INTO webhook_requests
+                SELECT tenant_id, realm_id, webhook_id, 20, 'pass', 7 FROM webhooks;
+            UPDATE webhooks SET audience = 'a-receiver';
+            UPDATE webhook_deliveries SET failures = 3, failing_rank = 7, signals_taken = 2";
+        let settled = [Settlement::PartlyTaken {
+            cursor: 6,
+            signals_taken: 4,
+            status: 202,
+            held_for: None,
+        }];
+        let [paused, _] = pause_the_claim("FROM judged");
+        let of = (["token.issued", "webhook.passed"], 6);
+        let left = race_two_claims(&paused, of, asked, &settled).await;
+        assert_eq!(left, (6, 0, None, None, 4));
     }
 }

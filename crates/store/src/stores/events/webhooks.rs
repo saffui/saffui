@@ -141,12 +141,14 @@ pub(crate) const REQUEST_REPLAY: &str = "
               AND waiting.webhook_id = $3 AND waiting.kind = 'replay'
             LIMIT 64) AS kept) >= 64 AS capped";
 
-/// Constant SQL: its host, whether it fails at the rank and may pass it, and
-/// the pass that waits, in one read.
+/// Constant SQL: its host, whether it fails at the rank and may pass it, the
+/// place of the signal that fails, for a signal stream, and the pass that
+/// waits, in one read.
 pub(crate) const READ_PASS: &str = "
     SELECT webhook.host,
         coalesce(delivery.failing_rank = $4, false) AND delivery.cursor < $4
             AND delivery.disabled_because IS DISTINCT FROM 'gone',
+        CASE WHEN webhook.audience IS NOT NULL THEN delivery.signals_taken END,
         (SELECT waiting.rank FROM public.webhook_requests AS waiting
          WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3
            AND waiting.kind = 'pass')
@@ -400,10 +402,12 @@ impl WebhookStore for PgUnitOfWork {
     ) -> Result<Option<PassState>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let read = |row: &Row| -> Result<PassState, tokio_postgres::Error> {
+            let signal: Option<i32> = row.try_get(2)?;
             Ok(PassState {
                 host: row.try_get(0)?,
                 admitted: row.try_get(1)?,
-                waiting: row.try_get(2)?,
+                signal: signal.and_then(|signal| u32::try_from(signal).ok()),
+                waiting: row.try_get(3)?,
             })
         };
         self.read_raw(READ_PASS, &[&tenant, &realm, &webhook, &rank])
@@ -581,6 +585,7 @@ mod tests {
             read(READ_PASS),
             "SELECT webhook.host, coalesce(delivery.failing_rank = $4, false) AND \
              delivery.cursor < $4 AND delivery.disabled_because IS DISTINCT FROM 'gone', \
+             CASE WHEN webhook.audience IS NOT NULL THEN delivery.signals_taken END, \
              (SELECT waiting.rank FROM public.webhook_requests AS waiting WHERE \
              waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3 AND \
              waiting.kind = 'pass') FROM public.webhook_deliveries AS delivery, public.webhooks \

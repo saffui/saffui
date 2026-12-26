@@ -253,7 +253,7 @@ pub fn write_relay_grants(role: &str) -> String {
          GRANT SELECT ON realm_data_keys TO {role};
          GRANT SELECT, UPDATE (cursor, failures, due_at, claimed_until, claim_token, last_status,
                                disabled_because, replay_after, stepped_at, replay_until,
-                               failing_rank)
+                               failing_rank, signals_taken)
              ON webhook_deliveries TO {role};
          GRANT SELECT (tenant_id, realm_id, webhook_id, seq, kind, rank), DELETE
              ON webhook_requests TO {role};

@@ -182,6 +182,24 @@ pub struct Session {
     pub expires_at: OffsetDateTime,
 }
 
+/// A kind of second factor, as the events of a factor name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FactorKind {
+    Application,
+    SecurityKey,
+}
+
+impl FactorKind {
+    pub(crate) const ALL: [Self; 2] = [Self::Application, Self::SecurityKey];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Application => "totp",
+            Self::SecurityKey => "security_key",
+        }
+    }
+}
+
 /// Since when a person holds each kind of second factor. `None`: she holds
 /// none of that kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,11 +230,11 @@ impl HeldFactors {
     /// The kinds held, as the events of a factor name them.
     pub(crate) fn name_kinds(&self) -> Vec<&'static str> {
         [
-            (self.application_since, "totp"),
-            (self.keys_since, "security_key"),
+            (self.application_since, FactorKind::Application),
+            (self.keys_since, FactorKind::SecurityKey),
         ]
         .into_iter()
-        .filter_map(|(since, kind)| since.map(|_| kind))
+        .filter_map(|(since, kind)| since.map(|_| kind.name()))
         .collect()
     }
 }

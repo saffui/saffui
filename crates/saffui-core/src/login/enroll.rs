@@ -9,8 +9,9 @@ use uuid::Uuid;
 
 use super::device::DeviceMark;
 use super::session::{
-    AuthenticationMethod, Ending, HeldFactors, Session, SessionKind, SessionState, SessionTicket,
-    Signing, announce_ended_browser_sessions, proves_second_factor, read_proven_session,
+    AuthenticationMethod, Ending, FactorKind, HeldFactors, Session, SessionKind, SessionState,
+    SessionTicket, Signing, announce_ended_browser_sessions, proves_second_factor,
+    read_proven_session,
 };
 use super::steps::password::verify_password;
 use super::steps::totp::{judge_first_code, read_secret_place};
@@ -210,7 +211,7 @@ pub async fn confirm_totp_enrollment(
     let closed =
         close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, reach).await?;
     let enrolled = json!({
-        "kind": "totp",
+        "kind": FactorKind::Application.name(),
         "person_id": person.id.to_string(),
         "session_id": session.id.to_string(),
         "ended_session_ids": closed.name_sessions(),
@@ -253,7 +254,7 @@ pub async fn remove_totp(app: &App, caller: &AdminCaller, person: Uuid) -> Resul
     let held = work.read_held_factors(person).await?;
     let closed =
         close_sessions_left_without_factor(app, work.as_mut(), caller, person, &held).await?;
-    let removed = describe_removal(caller, "totp", person, &held, &closed);
+    let removed = describe_removal(caller, FactorKind::Application, person, &held, &closed);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, removed).await?;
     work.commit().await?;
     Ok(())
@@ -417,7 +418,7 @@ pub async fn finish_key_enrollment(
     let closed =
         close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, reach).await?;
     let told = json!({
-        "kind": "security_key",
+        "kind": FactorKind::SecurityKey.name(),
         "person_id": person.id.to_string(),
         "ended_session_ids": closed.name_sessions(),
         "refresh_tokens_revoked": closed.refresh_tokens,
@@ -456,7 +457,7 @@ pub async fn remove_security_keys(
     let held = work.read_held_factors(person).await?;
     let closed =
         close_sessions_left_without_factor(app, work.as_mut(), caller, person, &held).await?;
-    let mut told = describe_removal(caller, "security_key", person, &held, &closed);
+    let mut told = describe_removal(caller, FactorKind::SecurityKey, person, &held, &closed);
     told["keys"] = json!(removed);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, told).await?;
     work.commit().await?;
@@ -634,14 +635,14 @@ async fn close_sessions_left_without_factor(
 /// holds, and what it ended.
 fn describe_removal(
     caller: &AdminCaller,
-    kind: &str,
+    kind: FactorKind,
     person: Uuid,
     held: &HeldFactors,
     closed: &ClosedSessions,
 ) -> serde_json::Value {
     json!({
         "actor": { "client_id": caller.client.client_id },
-        "kind": kind,
+        "kind": kind.name(),
         "factors_left": held.name_kinds(),
         "person_id": person.to_string(),
         "ended_session_ids": closed.name_sessions(),

@@ -72,7 +72,8 @@ pub(crate) fn write_push(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
@@ -83,6 +84,8 @@ mod tests {
 
     use super::{SignalTarget, is_audience, read_stream_kinds};
     use crate::app::App;
+    use crate::audit::EventKind;
+    use crate::audit::append::record_event;
     use crate::authz::admin::{AdminCaller, authorize_admin_call};
     use crate::authz::capability::Capability;
     use crate::authz::decide::{DecisionRequest, decide};
@@ -94,7 +97,7 @@ mod tests {
         replay_webhook,
     };
     use crate::events::webhooks::turns::Lane;
-    use crate::events::webhooks::{NewWebhook, Webhook};
+    use crate::events::webhooks::{NewWebhook, StopReason, Webhook};
     use crate::ids::mint_id;
     use crate::keys::jwks::{open_signing_key, publish_key_set};
     use crate::keys::rotate::rotate_signing_key_as_operator;
@@ -114,7 +117,8 @@ mod tests {
     use crate::testkit::delivery::RecordingCaller;
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::{
-        create_administrator, create_person, create_realm, sign_client_assertion,
+        Application, create_administrator, create_person, create_realm, register_application,
+        sign_client_assertion,
     };
     use crate::testkit::memory::MemoryStorage;
     use crate::tokens::EVENT_TOKEN_TYPE;
@@ -190,6 +194,46 @@ mod tests {
             self.go_round();
             assert_eq!(self.caller.take_posted().len(), 1);
             stream
+        }
+
+        /// As [`Self::open_verified`], for another kind of the people.
+        fn open_for(&self, kind: &str) -> Uuid {
+            let stream = self.try_open(&[kind], AUDIENCE).expect("a stream").id;
+            self.go_round();
+            assert_eq!(self.name_told(), ["verification"]);
+            stream
+        }
+
+        /// Writes the opening of a session that ended those, and tells its
+        /// rank.
+        fn open_ending(&self, ended: Range<u128>) -> i64 {
+            let ended: Vec<Uuid> = ended.map(Uuid::from_u128).collect();
+            let told = json!({ "person_id": Uuid::max(), "ended_session_ids": ended });
+            self.record(EventKind::SessionOpened, told)
+        }
+
+        /// Writes an event of that payload, and tells its rank.
+        fn record(&self, kind: EventKind, told: Value) -> i64 {
+            let (app, scope) = (&self.scenario.app, self.scenario.scope);
+            complete(async {
+                let mut work = app.storage.begin(scope).await.expect("a unit");
+                let recorded = record_event(app, work.as_mut(), kind, told).await;
+                recorded.expect("an event");
+                work.commit().await.expect("a commit");
+            });
+            self.read_head()
+        }
+
+        /// The session each signal sent since says ended, and 0 for one that
+        /// says something else.
+        fn take_ended(&self) -> Vec<u128> {
+            let read = |signal: &ReadSignal| {
+                let session = signal.claims["sub_id"]["session"]["id"].as_str();
+                session.map_or(0, |session| {
+                    Uuid::parse_str(session).expect("an identifier").as_u128()
+                })
+            };
+            self.take_signals().iter().map(read).collect()
         }
 
         /// Signs `ada` in, then out, and tells the rank of the end.
@@ -771,6 +815,289 @@ mod tests {
         assert_eq!(scene.name_told(), ["session-revoked"], "refused");
         let row = scene.read_row(stream);
         assert_eq!((row.cursor, row.failing_rank), (rank - 1, Some(rank)));
+
+        let app = &scene.scenario.app;
+        complete(pass_webhook(app, &scene.operator, stream, rank)).expect("a pass");
+        scene.go_round();
+
+        assert_eq!(scene.name_told(), ["session-revoked", "stream-updated"]);
+        assert_eq!(scene.read_row(stream).cursor, scene.read_head());
+    }
+
+    /// Takes a second to answer its first call, and none for the others.
+    struct SlowOnce {
+        caller: Arc<RecordingCaller>,
+        answered: AtomicBool,
+    }
+
+    #[async_trait]
+    impl WebhookCaller for SlowOnce {
+        fn budget(&self) -> std::time::Duration {
+            self.caller.budget()
+        }
+
+        async fn post_webhook(&self, call: WebhookRequest) -> Result<WebhookAnswer, CallFailure> {
+            if !self.answered.swap(true, Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            self.caller.post_webhook(call).await
+        }
+    }
+
+    /// No other event follows, so that nothing but the place kept has the rest
+    /// of it said.
+    #[test]
+    fn each_session_of_a_long_event_is_said_once_and_another_realm_goes_between_its_parts() {
+        let scene = Scene::start();
+        let app = &scene.scenario.app;
+        let stream = scene.open_for("session.opened");
+        let globex = open_beside(&scene);
+        let rank = scene.open_ending(1..26);
+        complete(create_person(app, globex, "bob", PASSWORD));
+        let slow = SlowOnce {
+            caller: scene.caller.clone(),
+            answered: AtomicBool::default(),
+        };
+        let courier = Courier::new(app.clone(), scene.scenario.storage.clone(), Arc::new(slow));
+        assert_eq!(complete(courier.look(None)), Ok(Looked::Round));
+        let mut said = 0;
+
+        // The quick sender leaves a slow realm at once. Of one that is slow, a
+        // sender signs a signal at a time; of one that is not, a part.
+        for (lane, sent) in [
+            (Lane::Quick, Some(1)),
+            (Lane::Any, None),
+            (Lane::Any, Some(1)),
+            (Lane::Any, Some(8)),
+            (Lane::Any, Some(10)),
+            (Lane::Any, Some(5)),
+        ] {
+            assert_eq!(send_one(&courier, lane), Some(Turn::Taken), "{said}");
+            let Some(sent) = sent else {
+                assert_eq!(scene.caller.take_posted()[0].realm, globex.realm());
+                continue;
+            };
+            let expected: Vec<u128> = (said + 1..=said + sent).collect();
+            assert_eq!(scene.take_ended(), expected);
+            said += sent;
+            let left = i64::from(said < 25);
+            assert_eq!(scene.read_row(stream).cursor, rank - left, "{said}");
+        }
+        assert_eq!(send_one(&courier, Lane::Any), None);
+        assert_eq!(scene.go_round(), [], "once");
+    }
+
+    /// Wherever it stands in its event, a signal is tried ten times, then
+    /// stops its stream. Started again, the stream goes on from it; passed, it
+    /// goes alone, named in the chain, and those after it are said.
+    #[test]
+    fn a_signal_always_refused_stops_its_stream_whatever_its_place_and_is_passed_alone() {
+        let scene = Scene::start();
+        let app = &scene.scenario.app;
+        let stream = scene.open_for("session.opened");
+        let rank = scene.open_ending(1..11);
+        for status in [[202; 6], [500; 6], [500; 6]].concat().iter().take(16) {
+            scene.caller.answer_next(*status);
+        }
+
+        for _ in 0..12 {
+            scene.go_round();
+            scene.advance(200_000);
+        }
+
+        let said = [&[1, 2, 3, 4, 5, 6][..], &[7; 10]].concat();
+        assert_eq!(scene.take_ended(), said);
+        let row = scene.read_row(stream);
+        assert_eq!((row.cursor, row.failures), (rank - 1, 10));
+        assert_eq!(row.stopped, Some(StopReason::Failures));
+
+        scene.caller.answer_next(500);
+        complete(enable_webhook(app, &scene.operator, stream)).expect("a start");
+        scene.go_round();
+        assert_eq!(scene.take_ended(), [7], "no signal taken is said again");
+        complete(pass_webhook(app, &scene.operator, stream, rank)).expect("a pass");
+        let realm = scene.scenario.scope.realm();
+        let written = scene.scenario.storage.read_audit_envelopes(realm);
+        let passed = &written.last().expect("an event")["payload"];
+        assert_eq!(
+            (&passed["rank"], &passed["signal"]),
+            (&json!(rank), &json!(6))
+        );
+        scene.go_round();
+        assert_eq!(scene.take_ended(), [8, 9, 10, 0, 0], "then both gestures");
+        assert_eq!(scene.read_row(stream).cursor, scene.read_head());
+    }
+
+    /// Nothing is left of an event whose last signal was passed: the next is
+    /// said from its first.
+    #[test]
+    fn the_event_after_one_whose_last_signal_was_passed_is_said_whole() {
+        let scene = Scene::start();
+        let app = &scene.scenario.app;
+        let stream = scene.open_for("session.opened");
+        let rank = scene.open_ending(1..3);
+        scene.open_ending(3..5);
+        for status in [202, 500] {
+            scene.caller.answer_next(status);
+        }
+        scene.go_round();
+        assert_eq!(scene.take_ended(), [1, 2]);
+
+        complete(pass_webhook(app, &scene.operator, stream, rank)).expect("a pass");
+        scene.go_round();
+
+        assert_eq!(scene.take_ended(), [3, 4, 0]);
+        assert_eq!(scene.read_row(stream).cursor, scene.read_head());
+    }
+
+    /// Most sessions open without ending one: a hundred of them are gone past
+    /// in the turn of ten calls.
+    #[test]
+    fn the_events_that_say_nothing_before_one_that_does_are_gone_past_at_once() {
+        let scene = Scene::start();
+        scene.open_for("session.opened");
+        for _ in 0..90 {
+            scene.open_ending(0..0);
+        }
+        scene.open_ending(1..2);
+
+        assert_eq!(scene.go_round(), [Turn::Taken; 2], "past them, then a call");
+
+        assert_eq!(scene.take_ended(), [1]);
+    }
+
+    /// A hundred are read to go past those that say nothing. In the middle of
+    /// one, or of a stream that fails, the event at hand has the turn, and the
+    /// rest would be read again.
+    #[test]
+    fn as_many_events_are_read_as_a_turn_may_go_past() {
+        let scene = Scene::start();
+        scene.open_for("session.opened");
+        let _ = scene.scenario.storage.take_event_reads();
+        scene.open_ending(1..13);
+        scene.open_ending(13..14);
+        for status in [&[202; 11][..], &[500, 202, 500]].concat() {
+            scene.caller.answer_next(status);
+        }
+
+        for (said, read) in [
+            ((1..13).collect::<Vec<u128>>(), &[100, 10][..]),
+            (vec![12, 13], &[10, 100]),
+            (vec![13], &[10]),
+        ] {
+            scene.go_round();
+            assert_eq!(scene.take_ended(), said);
+            let storage = &scene.scenario.storage;
+            assert_eq!(storage.take_event_reads(), read, "{said:?}");
+            scene.advance(3_600);
+        }
+    }
+
+    /// The rest of an event half said waits for a node that knows the kind of
+    /// its factor: this one neither goes past it nor counts a failure.
+    #[test]
+    fn a_kind_of_factor_this_node_does_not_know_holds_the_rest_of_its_event() {
+        let scene = Scene::start();
+        let stream = scene.open_for("authenticator.enrolled");
+        let told = json!({
+            "kind": "totp",
+            "person_id": Uuid::max(),
+            "ended_session_ids": [Uuid::from_u128(1)],
+        });
+        let rank = scene.record(EventKind::AuthenticatorEnrolled, told);
+        for status in [202, 500] {
+            scene.caller.answer_next(status);
+        }
+        scene.go_round();
+        assert_eq!(
+            scene.take_ended(),
+            [0, 1],
+            "the factor, taken, then a refusal"
+        );
+        let name_factor = |known: &str, now: &str| {
+            let (storage, realm) = (&scene.scenario.storage, scene.scenario.scope.realm());
+            storage.tamper_with_audit_chain(realm, |chain| {
+                let event = chain.iter_mut().find(|event| event.seq == rank);
+                let envelope = &mut event.expect("the factor").envelope;
+                *envelope = String::from_utf8_lossy(envelope)
+                    .replace(known, now)
+                    .into_bytes();
+            });
+        };
+        name_factor("totp", "of_tomorrow");
+        scene.courier.take_tally();
+        scene.advance(3_600);
+
+        scene.go_round();
+
+        let tally = scene.courier.take_tally();
+        assert_eq!((tally.sent, tally.failed, tally.given_back), (0, 0, 1));
+        let row = scene.read_row(stream);
+        assert_eq!((row.cursor, row.failures), (rank - 1, 1));
+        name_factor("of_tomorrow", "totp");
+        scene.go_round();
+        assert_eq!(scene.take_ended(), [1], "from where it was");
+    }
+
+    /// Ten sessions offline of each of six clients, beside those of the
+    /// browsers: an event names each, and each is said.
+    #[test]
+    fn each_session_offline_a_factor_ends_is_said_after_the_factor() {
+        let scene = Scene::start();
+        let scenario = &scene.scenario;
+        let clients = ["one", "two", "three", "four", "five", "six"];
+        for client_id in clients {
+            let client = Application {
+                client_id,
+                redirect_uri: CALLBACK,
+                post_logout_redirect_uri: None,
+                public: true,
+                requires_consent: true,
+            };
+            complete(register_application(&scenario.app, scenario.scope, client));
+        }
+        let mut offline = Vec::new();
+        for client in clients.repeat(10) {
+            let granted = scenario.sign_in_and_consent(client, "openid offline_access");
+            let identity = granted.tokens.id_token.expect("an identity token");
+            let claims = identity.split('.').nth(1).expect("claims");
+            let claims = URL_SAFE_NO_PAD.decode(claims).expect("base64url");
+            let claims: Value = serde_json::from_slice(&claims).expect("JSON");
+            let session = claims["sid"].as_str().expect("a session");
+            offline.push(Uuid::parse_str(session).expect("an identifier").as_u128());
+        }
+        scene.open_for("authenticator.enrolled");
+
+        scenario.enroll_authenticator(&scenario.sign_in("openid").ticket);
+        scene.go_round();
+
+        let said = scene.take_ended();
+        assert_eq!(said[0], 0, "the factor first");
+        assert!(offline.iter().all(|session| said.contains(session)));
+        let written = scenario
+            .storage
+            .read_audit_envelopes(scenario.scope.realm());
+        let enrolled = &written.last().expect("an event")["payload"];
+        let named = enrolled["ended_session_ids"].as_array().expect("sessions");
+        assert_eq!(enrolled["sessions_ended"], json!(named.len()));
+        assert_eq!(said.len(), 1 + named.len(), "each once");
+    }
+
+    /// Nothing of it was sent, and nothing of it is left once it is passed.
+    #[test]
+    fn an_event_that_cannot_be_read_is_passed_whole() {
+        let scene = Scene::start();
+        let stream = scene.open_verified();
+        let rank = scene.end_a_session();
+        scene.end_a_session();
+        let (storage, realm) = (&scene.scenario.storage, scene.scenario.scope.realm());
+        storage.tamper_with_audit_chain(realm, |chain| {
+            let event = chain.iter_mut().find(|event| event.seq == rank);
+            event.expect("the first").envelope = br#"{"kind":"session.ended"}"#.to_vec();
+        });
+        scene.go_round();
+        assert_eq!(scene.name_told(), [""; 0]);
+        assert_eq!(scene.read_row(stream).failing_rank, Some(rank));
 
         let app = &scene.scenario.app;
         complete(pass_webhook(app, &scene.operator, stream, rank)).expect("a pass");

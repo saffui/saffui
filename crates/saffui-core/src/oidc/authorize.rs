@@ -42,7 +42,7 @@ use crate::clients::{
     AssertionAlgorithm, Client, KeptProof, check_scope_token, is_loopback_host, is_on_origin,
     read_named_client, read_named_client_with_proof, read_redirect_host,
 };
-use crate::consent::{Allowance, ConsentHold, ConsentTerms, is_consent_owed, list_covering_scopes};
+use crate::consent::{Allowance, ConsentTerms, is_consent_owed, list_covering_scopes};
 use crate::error::{ErrorCode, Failure};
 use crate::events::webhooks::target::Destination;
 use crate::features::Feature;
@@ -1297,10 +1297,7 @@ async fn judge_consent(
     let decides = client.requires_consent && !prompted;
     let allowed = match (decides, trusted.response_type.issues_token()) {
         (false, _) => None,
-        (true, true) => {
-            work.hold_consent(person, &client.client_id, ConsentHold::Shared)
-                .await?
-        }
+        (true, true) => work.hold_consent(person, &client.client_id).await?,
         (true, false) => work
             .read_consent(person, &client.client_id)
             .await?

@@ -241,22 +241,39 @@ const REVOKE_FAMILIES_OF_SESSIONS: &str = "
     WHERE tenant_id = $1 AND realm_id = $2 AND revoked_at IS NULL
       AND family_id IN (SELECT family_id FROM revoked)";
 
-/// Constant SQL, on the sessions alone: the offline sessions a client holds
-/// tokens in for a person, newest first, past the `kept` first, end.
+/// Constant SQL: a lock of the transaction on a key hashed from its use, the
+/// scope and the person, which nothing else takes.
+const TAKE_OFFLINE_GRANT_TURN: &str = "
+    SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1::text, 0))";
+
+/// Constant SQL: the offline sessions of a person, newest first, end past the
+/// `$9` first of a client, then, of the others, past the `$10` first of all.
+/// A session is of one client, that of any of its tokens, read off the first
+/// in the order of their index, from the session to itself: `=` lets a plan
+/// read the table whole for a session without any.
 const END_OLDEST_OFFLINE_SESSIONS: &str = "
-    WITH taken AS (
+    WITH held AS MATERIALIZED (
+        SELECT session_id, expires_at, (
+                   SELECT token.client_id FROM refresh_tokens AS token
+                   WHERE token.tenant_id = $1 AND token.realm_id = $2
+                     AND token.session_id BETWEEN sessions.session_id AND sessions.session_id
+                   ORDER BY token.session_id
+                   LIMIT 1) IS NOT DISTINCT FROM $4 AS here
+        FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          AND kind = $7 AND state = $8 AND expires_at > $5),
+    judged AS (
+        SELECT session_id, expires_at, here AND row_number() OVER (
+                   PARTITION BY here ORDER BY expires_at DESC, session_id) > $9 AS past
+        FROM held),
+    ranked AS (
+        SELECT session_id, past, row_number() OVER (
+                   PARTITION BY past ORDER BY expires_at DESC, session_id) AS rank
+        FROM judged),
+    taken AS (
         SELECT session_id FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND state = $8
-          AND session_id = ANY (ARRAY(
-              SELECT held.session_id FROM sessions AS held
-              WHERE held.tenant_id = $1 AND held.realm_id = $2 AND held.person_id = $3
-                AND held.kind = $7 AND held.state = $8 AND held.expires_at > $5
-                AND EXISTS (
-                    SELECT 1 FROM refresh_tokens AS token
-                    WHERE token.tenant_id = $1 AND token.realm_id = $2
-                      AND token.session_id = held.session_id AND token.client_id = $4)
-              ORDER BY held.expires_at DESC, held.session_id
-              OFFSET $9))
+          AND session_id = ANY (ARRAY(SELECT session_id FROM ranked WHERE past OR rank > $10))
         ORDER BY session_id
         FOR NO KEY UPDATE)
     UPDATE sessions SET state = $6
@@ -480,10 +497,19 @@ impl RefreshStore for PgUnitOfWork {
         })
     }
 
+    async fn take_offline_grant_turn(&mut self, person: Uuid) -> Result<(), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let turn = format!("offline-grants/{tenant}/{realm}/{person}");
+        self.execute_raw(TAKE_OFFLINE_GRANT_TURN, &[&turn])
+            .await
+            .map(drop)
+    }
+
     async fn end_oldest_offline_sessions(
         &mut self,
         person: Uuid,
         client_id: &str,
+        kept_with_client: u32,
         kept: u32,
         now: OffsetDateTime,
     ) -> Result<Vec<Uuid>, StorageError> {
@@ -505,6 +531,7 @@ impl RefreshStore for PgUnitOfWork {
                     &ended,
                     &offline,
                     &active,
+                    &i64::from(kept_with_client),
                     &i64::from(kept),
                 ],
             )
@@ -542,8 +569,10 @@ impl RefreshStore for PgUnitOfWork {
 
 #[cfg(test)]
 mod tests {
+    use pgcore::APP_ROLE;
     use pgcore::migrate::EMBEDDED;
     use pgcore::testkit::TestDatabase;
+    use serde_json::Value;
     use time::OffsetDateTime;
     use uuid::Uuid;
 
@@ -572,6 +601,73 @@ mod tests {
             for part in [taken, written] {
                 assert!(words.join(" ").contains(&part), "{part} in {statement}");
             }
+        }
+    }
+
+    /// Twelve offline sessions no client holds a token in, between two of
+    /// another person that hold a thousand: each is looked up once and reads
+    /// none, planned for any values or for these.
+    #[tokio::test]
+    async fn the_client_of_an_offline_session_is_read_off_one_token_at_most() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let owner = database.plan("saffui_owner").connect_directly().await;
+        let owner = owner.expect("a connection");
+        let (tenant, realm) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        // Where a page is dear to reach, the order asked for keeps the index.
+        let scoped = format!(
+            "BEGIN; SELECT set_config('saffui.tenant', '{tenant}', true),
+                           set_config('saffui.realm', '{realm}', true),
+                           set_config('random_page_cost', '25', true);"
+        );
+        let planted = format!(
+            "{scoped}
+             INSERT INTO tenants VALUES ('{tenant}', 'acme', now());
+             INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
+             INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified,
+                                  enabled, created_at)
+                 SELECT '{tenant}', '{realm}', id, id, false, true, now()
+                 FROM unnest(ARRAY['{tenant}', '{realm}']::uuid[]) AS id;
+             INSERT INTO sessions
+                 SELECT '{tenant}', '{realm}', lpad(n::text, 32, '0')::uuid,
+                        CASE WHEN n IN (1, 14) THEN '{tenant}' ELSE '{realm}' END::uuid,
+                        '', 'active', now(), now() + interval '1 day', '{{pwd}}', 'offline'
+                 FROM generate_series(1, 14) AS n;
+             INSERT INTO refresh_tokens
+                 SELECT '{tenant}', '{realm}', int4send(n), gen_random_uuid(), 'webapp', '{tenant}',
+                        lpad(CASE WHEN n > 500 THEN '14' ELSE '1' END, 32, '0')::uuid,
+                        '{{openid}}', now(), now() + interval '1 day'
+                 FROM generate_series(1, 1000) AS n;
+             COMMIT; ANALYZE sessions, refresh_tokens"
+        );
+        let planted = owner.batch_execute(&planted).await;
+        planted.expect("the sessions of two people");
+        let app = database.plan(APP_ROLE).connect_directly().await;
+        let app = app.expect("a connection");
+        let prepared = format!("PREPARE ending AS {END_OLDEST_OFFLINE_SESSIONS}");
+        let prepared = app.batch_execute(&prepared).await;
+        prepared.expect("the statement, prepared");
+        for mode in ["force_generic_plan", "force_custom_plan"] {
+            let begun = format!("{scoped} SET LOCAL plan_cache_mode = {mode}");
+            app.batch_execute(&begun).await.expect("a scope");
+            let explained = format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE ending
+                 ('{tenant}', '{realm}', '{realm}', 'webapp', now(), 'ended', 'offline',
+                  'active', 9, 99)"
+            );
+            let rows = app.query(&explained, &[]).await.expect("a plan");
+            app.batch_execute("ROLLBACK").await.expect("a rollback");
+            let plan: Value = rows[0].get(0);
+            let (mut nodes, mut looked, mut read) = (vec![&plan[0]["Plan"]], 0.0, 0.0);
+            while let Some(node) = nodes.pop() {
+                nodes.extend(node["Plans"].as_array().into_iter().flatten());
+                if node["Relation Name"] == "refresh_tokens" {
+                    let count = |name: &str| node[name].as_f64().unwrap_or_default();
+                    let loops = count("Actual Loops");
+                    looked += loops;
+                    read += (count("Actual Rows") + count("Rows Removed by Filter")) * loops;
+                }
+            }
+            assert_eq!((looked, read), (12.0, 0.0), "{mode}: {plan}");
         }
     }
 

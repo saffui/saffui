@@ -142,6 +142,10 @@ pub struct EndedOrHeld {
 ///    refresh tokens;
 /// 8. the head of the chain, last, with the event.
 ///
+/// The turn to open an offline grant for a person, which no row keeps, comes
+/// before all of these. An exchange alone takes it, first in its unit: what
+/// waits for it holds nothing.
+///
 /// A unit that waits for several of these rows takes sessions before their
 /// refresh tokens, several sessions the browser ones first, then in the order
 /// of their identifiers, and several refresh tokens in that of their digests.

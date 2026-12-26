@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use super::{Allowance, Consent, ConsentHold, ConsentTerms, ListedConsent};
+use super::{Allowance, Consent, ConsentTerms, ListedConsent};
 use crate::clients::store::ListWindow;
 use crate::ports::storage::StorageError;
 
@@ -13,15 +13,13 @@ pub trait ConsentStore {
         client_id: &str,
     ) -> Result<Option<Consent>, StorageError>;
 
-    /// What the person allowed the client, held until the commit as `hold`
-    /// says: a withdrawal waits for the unit of work that holds it, and so
-    /// does another that holds it exclusively. One that came first leaves
+    /// What the person allowed the client, held until the commit: a withdrawal
+    /// waits for the units of work that hold it. One that came first leaves
     /// nothing to hold.
     async fn hold_consent(
         &mut self,
         person: Uuid,
         client_id: &str,
-        hold: ConsentHold,
     ) -> Result<Option<Allowance>, StorageError>;
 
     /// Whether the client requires consent and what the person allowed it,

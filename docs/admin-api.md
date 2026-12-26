@@ -1271,7 +1271,10 @@ These are never told:
 - a session that expires;
 - the end of an offline grant (`offline_access`), which outlives the sign-out
   of the browser that opened it: its identity tokens carry the `sid` of its
-  own session, never told either;
+  own session, never told either. A person keeps ten at most with one client,
+  and a hundred in all: one more ends the oldest with that client past ten, the
+  oldest of all past a hundred. Its refresh tokens are refused, and
+  `token.issued` names it (`offline_sessions_ended`);
 - a new sign-in in the same browser, which leaves the session before it
   standing, until a sign-in of the person finds forty-nine of their sessions
   open that were opened after it.

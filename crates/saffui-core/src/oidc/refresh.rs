@@ -814,6 +814,47 @@ mod tests {
     }
 
     #[test]
+    fn past_the_bound_of_a_person_the_oldest_offline_grant_gives_way_whichever_client_holds_it() {
+        use crate::error::Failure;
+        use crate::login::session::open_offline_session;
+        use crate::oidc::token::MOST_OFFLINE_GRANTS_PER_PERSON;
+
+        let scenario = Scenario::start();
+        let app = &scenario.app;
+        for client_id in ["partner", "portal"] {
+            scenario.register_asking(client_id);
+        }
+        let oldest = scenario.sign_in_and_consent("partner", "openid offline_access");
+        scenario.clock.advance(Duration::from_secs(1));
+        let held = complete(async {
+            let mut work = app.storage.begin(scenario.scope).await?;
+            let read = work.read_session(oldest.ticket.session).await?;
+            let from = read.expect("the session").session;
+            for _ in 1..MOST_OFFLINE_GRANTS_PER_PERSON {
+                open_offline_session(app, work.as_mut(), &from).await?;
+            }
+            Ok::<_, Failure>(work.commit().await?)
+        });
+        held.expect("as many as the bound");
+
+        scenario.sign_in_and_consent("portal", "openid offline_access");
+
+        let token = oldest.tokens.refresh_token.as_deref().expect("a token");
+        let mut work = complete(app.storage.begin(scenario.scope)).expect("a unit of work");
+        let digest = app.digester.sha256(token.as_bytes());
+        let stored = complete(work.read_refresh_token(&digest)).expect("a read");
+        assert!(stored.expect("the token").revoked_at.is_some());
+        let refused = scenario.refresh_as("partner", token, None);
+        assert_eq!(refused.map(|_| ()), Err(OAuthError::InvalidGrant));
+        let realm = scenario.scope.realm();
+        let chain = scenario.storage.read_audit_envelopes(realm);
+        let issued = chain.iter().rfind(|event| event["kind"] == "token.issued");
+        let ended = &issued.expect("the last exchange")["payload"]["offline_sessions_ended"];
+        let identity = read_claims(oldest.tokens.id_token.as_deref().expect("an identity"));
+        assert_eq!(ended, &serde_json::json!([identity["sid"]]));
+    }
+
+    #[test]
     fn a_factor_set_up_ends_the_offline_grant_the_password_alone_proved() {
         let scenario = Scenario::start();
         scenario.register_partner();

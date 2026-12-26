@@ -6,7 +6,7 @@ use uuid::Uuid;
 use super::MemoryUnitOfWork;
 use crate::clients::store::ListWindow;
 use crate::consent::store::ConsentStore;
-use crate::consent::{Allowance, Consent, ConsentHold, ConsentTerms, ListedConsent};
+use crate::consent::{Allowance, Consent, ConsentTerms, ListedConsent};
 use crate::ports::storage::StorageError;
 
 fn read_allowance(held: &Consent) -> Allowance {
@@ -73,10 +73,9 @@ impl ConsentStore for MemoryUnitOfWork {
         &mut self,
         person: Uuid,
         client_id: &str,
-        _hold: ConsentHold,
     ) -> Result<Option<Allowance>, StorageError> {
         // As a read-only transaction refuses a lock. The double serializes
-        // nothing, whatever the hold: what is held is what is read.
+        // nothing: what is held is what is read.
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
         Ok(self.find_consent(person, client_id).map(read_allowance))

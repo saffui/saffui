@@ -2344,6 +2344,7 @@ pub async fn check_refresh_contract(app: &App) {
     );
     drop(work);
     check_that_the_oldest_offline_sessions_give_way(app).await;
+    check_that_a_person_keeps_so_many_offline_sessions_in_all(app).await;
 }
 
 /// Past what a person keeps offline with one client, the oldest of their
@@ -2406,13 +2407,13 @@ async fn check_that_the_oldest_offline_sessions_give_way(app: &App) {
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     assert_eq!(
-        work.end_oldest_offline_sessions(ada.id, "webapp", 2, now)
+        work.end_oldest_offline_sessions(ada.id, "webapp", 2, 4, now)
             .await,
         Ok(vec![held[0].0.id]),
         "the oldest of the three that stand gives way"
     );
     assert_eq!(
-        work.end_oldest_offline_sessions(ada.id, "webapp", 2, now)
+        work.end_oldest_offline_sessions(ada.id, "webapp", 2, 4, now)
             .await,
         Ok(Vec::new()),
         "two stand: none gives way"
@@ -2431,11 +2432,79 @@ async fn check_that_the_oldest_offline_sessions_give_way(app: &App) {
         assert_eq!(read.session.state, state, "session {rank}");
     }
     assert_eq!(
-        work.end_oldest_offline_sessions(ada.id, "portal", 1, now)
+        work.end_oldest_offline_sessions(ada.id, "portal", 1, 4, now)
             .await,
         Ok(vec![held[5].0.id]),
         "the age chooses, not the identifier"
     );
+    work.commit().await.expect("a commit");
+}
+
+/// Past what a person keeps offline in all, the oldest of theirs gives way,
+/// whichever client holds it, and one no client holds a token in counts among
+/// them. A client past its own bound ends one of its own instead. None of
+/// another person, of a browser, ended or expired counts.
+async fn check_that_a_person_keeps_so_many_offline_sessions_in_all(app: &App) {
+    use time::Duration;
+
+    use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+    use crate::testkit::fixtures::{create_person, create_realm};
+    use crate::tokens::store::RefreshToken;
+
+    let scope = create_realm(app, "contract-offline-in-all").await;
+    let ada = create_person(app, scope, "ada", "correct horse battery").await;
+    let bob = create_person(app, scope, "bob", "correct horse battery").await;
+    let now = app.now();
+    let open = |id: u8, hours: i64| Session {
+        id: Uuid::from_u128(id.into()),
+        person: ada.id,
+        secret_digest: Vec::new(),
+        state: SessionState::Active,
+        kind: SessionKind::Offline,
+        methods: vec![AuthenticationMethod::Password],
+        authenticated_at: now,
+        expires_at: now + Duration::hours(hours),
+    };
+    let (mut ended, mut of_bob, mut browser) = (open(31, 99), open(32, 99), open(33, 99));
+    ended.state = SessionState::Ended;
+    of_bob.person = bob.id;
+    (browser.kind, browser.secret_digest) = (SessionKind::Browser, vec![7; 32]);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for session in [open(30, -1), ended, of_bob, browser] {
+        work.insert_session(&session).await.expect("a session");
+    }
+    // Ten without a token, each just before one of `webapp`, which is
+    // younger; the tokens written from the last session to the first.
+    for pair in (1..=10_u8).rev() {
+        let bare = open(2 * pair - 1, pair.into());
+        let held = open(2 * pair, i64::from(pair) + 10);
+        for session in [&bare, &held] {
+            work.insert_session(session).await.expect("a session");
+        }
+        let token = RefreshToken {
+            token_digest: vec![pair; 32],
+            family: held.id,
+            client_id: "webapp".to_owned(),
+            person: ada.id,
+            session: held.id,
+            scopes: vec!["openid".to_owned()],
+            claims: None,
+            issued_at: now,
+            expires_at: held.expires_at,
+        };
+        let written = work.insert_refresh_token(&token).await;
+        written.expect("a token");
+    }
+
+    for (client_id, kept, ended, told) in [
+        ("webapp", 19, vec![2], "a client past nine ends its own"),
+        ("webapp", 19, vec![], "asked again, none gives way"),
+        ("portal", 18, vec![1], "the oldest of all, of no client"),
+    ] {
+        let ended: Vec<Uuid> = ended.into_iter().map(Uuid::from_u128).collect();
+        let past = work.end_oldest_offline_sessions(ada.id, client_id, 9, kept, now);
+        assert_eq!(past.await, Ok(ended), "{told}");
+    }
     work.commit().await.expect("a commit");
 }
 
@@ -5521,7 +5590,7 @@ pub async fn check_consents_contract(app: &App) {
     use time::Duration;
 
     use crate::clients::store::ListWindow;
-    use crate::consent::{Allowance, Consent, ConsentHold, ConsentTerms, ListedConsent};
+    use crate::consent::{Allowance, Consent, ConsentTerms, ListedConsent};
     use crate::testkit::fixtures::{
         Application, create_person, create_realm, register_application,
     };
@@ -5568,11 +5637,7 @@ pub async fn check_consents_contract(app: &App) {
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     assert_eq!(work.read_consent(ada.id, "webapp").await, Ok(None));
-    assert_eq!(
-        work.hold_consent(ada.id, "webapp", ConsentHold::Shared)
-            .await,
-        Ok(None)
-    );
+    assert_eq!(work.hold_consent(ada.id, "webapp").await, Ok(None));
     assert_eq!(
         work.read_consent_terms(ada.id, "webapp").await,
         Ok(Some(terms(true, None))),
@@ -5627,13 +5692,7 @@ pub async fn check_consents_contract(app: &App) {
         scopes: wider.scopes.clone(),
         claims: wider.claims.clone(),
     };
-    for hold in [ConsentHold::Shared, ConsentHold::Exclusive] {
-        assert_eq!(
-            work.hold_consent(ada.id, "webapp", hold).await,
-            Ok(Some(held.clone())),
-            "{hold:?}"
-        );
-    }
+    assert_eq!(work.hold_consent(ada.id, "webapp").await, Ok(Some(held)));
     assert_eq!(
         work.read_consent_terms(ada.id, "webapp").await,
         Ok(Some(terms(
@@ -5671,22 +5730,13 @@ pub async fn check_consents_contract(app: &App) {
     assert_eq!(work.count_consents(bob.id).await, Ok(1));
     work.commit().await.expect("a commit");
 
-    for hold in [ConsentHold::Shared, ConsentHold::Exclusive] {
-        let mut snapshot = app.storage.begin_snapshot(scope).await.expect("a snapshot");
-        assert!(
-            snapshot.hold_consent(ada.id, "webapp", hold).await.is_err(),
-            "a snapshot holds nothing: {hold:?}"
-        );
-    }
+    let mut snapshot = app.storage.begin_snapshot(scope).await.expect("a snapshot");
+    let held = snapshot.hold_consent(ada.id, "webapp").await;
+    assert!(held.is_err(), "a snapshot holds nothing");
 
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(elsewhere.read_consent(ada.id, "webapp").await, Ok(None));
-    assert_eq!(
-        elsewhere
-            .hold_consent(ada.id, "webapp", ConsentHold::Exclusive)
-            .await,
-        Ok(None)
-    );
+    assert_eq!(elsewhere.hold_consent(ada.id, "webapp").await, Ok(None));
     assert_eq!(
         elsewhere.read_consent_terms(ada.id, "webapp").await,
         Ok(None)

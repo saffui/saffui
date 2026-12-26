@@ -4,14 +4,13 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use super::WebhookTarget;
 use super::turns::WebhookKey;
-use crate::audit::canonical::canonicalize;
 use crate::ports::crypto::{CryptoFailure, Digester};
 use crate::ports::delivery::WebhookRequest;
 use crate::secret::Secret;
@@ -25,13 +24,15 @@ pub(super) const KEY_BYTES: usize = 32;
 const CONTENT_TYPE: &str = "application/cloudevents+json; charset=utf-8";
 const USER_AGENT: &str = "saffui";
 
-/// What is read of an envelope: the rest of it stays in the deployment.
+/// What is read of an envelope: its payload is copied, and the rest of it stays
+/// in the deployment.
 #[derive(Deserialize)]
 struct ReadEnvelope {
     id: String,
     kind: String,
     ts: String,
-    payload: Value,
+    #[serde(rename = "payload")]
+    _payload: IgnoredAny,
 }
 
 /// A `CloudEvent` but for its data, its members in the order they are sent in.
@@ -67,6 +68,17 @@ pub(super) struct EventBody {
     body: Vec<u8>,
 }
 
+/// Finds the bytes of the payload of an envelope. After a comma, its name is
+/// that of a member; where no other object was opened, that of the envelope.
+fn find_payload(envelope: &str) -> Option<&str> {
+    let (_, rest) = envelope
+        .split_once(",\"payload\":")
+        .filter(|(before, _)| before.rfind('{') == Some(0))?;
+    let mut values = serde_json::Deserializer::from_str(rest).into_iter::<IgnoredAny>();
+    values.next()?.ok()?;
+    rest.get(..values.byte_offset())
+}
+
 /// Writes the event of rank `seq` of the chain of `issuer`. Its data is the
 /// payload as the chain has it, to the byte.
 pub(super) fn write_event(
@@ -74,7 +86,9 @@ pub(super) fn write_event(
     seq: i64,
     envelope: &[u8],
 ) -> Result<EventBody, Unwritable> {
-    let read: ReadEnvelope = serde_json::from_slice(envelope).map_err(|_| Unwritable::Event)?;
+    let envelope = str::from_utf8(envelope).map_err(|_| Unwritable::Event)?;
+    let read: ReadEnvelope = serde_json::from_str(envelope).map_err(|_| Unwritable::Event)?;
+    let payload = find_payload(envelope).ok_or(Unwritable::Event)?;
     let head = CloudEventHead {
         specversion: "1.0",
         id: &read.id,
@@ -88,7 +102,7 @@ pub(super) fn write_event(
     // Its closing brace: the data comes last.
     body.pop();
     body.extend_from_slice(b",\"data\":");
-    body.extend_from_slice(&canonicalize(&read.payload).map_err(|_| Unwritable::Event)?);
+    body.extend_from_slice(payload.as_bytes());
     body.push(b'}');
     Ok(EventBody { id: read.id, body })
 }
@@ -248,6 +262,37 @@ mod tests {
         }
     }
 
+    /// None of it is written again: a number keeps its digits, and members
+    /// their order.
+    #[test]
+    fn the_data_of_an_event_is_copied_and_not_read() {
+        for payload in ["1.50", "1e999", r#"{"b":[ 1 ],"a":"\u0061"}"#] {
+            let envelope = format!(r#"{{"id":"a","kind":"k","payload":{payload},"ts":"t"}}"#);
+
+            let event = write_event(ISSUER, 1, envelope.as_bytes()).expect("an event");
+
+            let written = format!(r#""chainseq":"1","data":{payload}}}"#);
+            assert!(event.body.ends_with(written.as_bytes()), "{payload}");
+        }
+    }
+
+    #[test]
+    fn a_text_that_holds_the_name_of_the_payload_is_not_taken_for_it() {
+        for text in ["payload", r#""payload":1"#, r#"a","payload":1,"b":""#] {
+            let payload = json!({ "a": 1, "payload": text });
+            let envelope = canonicalize(&json!({
+                "a\"payload": 0, "id": text, "kind": text, "payload": payload, "ts": "t",
+            }))
+            .expect("an envelope");
+
+            let event = write_event(ISSUER, 1, &envelope).expect("an event");
+
+            let read: Value = serde_json::from_slice(&event.body).expect("JSON");
+            assert_eq!((&read["id"], &read["type"]), (&json!(text), &json!(text)));
+            assert_eq!(read["data"], payload);
+        }
+    }
+
     #[test]
     fn what_the_issuer_and_the_envelope_hold_is_escaped_as_text() {
         let envelope = canonicalize(&json!({
@@ -274,10 +319,18 @@ mod tests {
             br#"{"id":"a","kind":"k","ts":"t"}"#,
             br#"{"id":"a","kind":"k","payload":{}}"#,
             br#"{"id":1,"kind":"k","ts":"t","payload":{}}"#,
-            br#"{"id":"a","kind":"k","ts":"t","payload":1.5}"#,
+            br#"{"id":"a","kind":"k","payload" :{},"ts":"t"}"#,
+            br#"{"id":"a","kind":"k","payload":1,"payload":2,"ts":"t"}"#,
+            br#"{"a":{"b":0,"payload":1},"id":"a","kind":"k","payload":2,"ts":"t"}"#,
+            b"{\"id\":\"a\",\"kind\":\"k\",\"payload\":\"\xff\",\"ts\":\"t\"}",
         ] {
             let written = write_event(ISSUER, 1, envelope);
             assert_eq!(written, Err(Unwritable::Event), "{envelope:?}");
+        }
+        let whole = write_envelope(&json!({ "a": [1, "b"] }));
+        for end in 0..whole.len() {
+            let written = write_event(ISSUER, 1, &whole[..end]);
+            assert_eq!(written, Err(Unwritable::Event), "cut at {end}");
         }
     }
 

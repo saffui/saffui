@@ -21,9 +21,9 @@ use crate::work::PgUnitOfWork;
 /// The instant is the one of the database, told back.
 const INSERT_WEBHOOK: &str = "
     INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target, kinds,
-        created_by)
-    SELECT $1, $2, $3, free.place, $4, $5, $6, $7
-    FROM generate_series(1, $8::bigint) AS free (place)
+        audience, created_by)
+    SELECT $1, $2, $3, free.place, $4, $5, $6, $7, $8
+    FROM generate_series(1, $9::bigint) AS free (place)
     WHERE NOT EXISTS (
         SELECT FROM webhooks AS taken
         WHERE taken.tenant_id = $1 AND taken.realm_id = $2 AND taken.place = free.place
@@ -34,14 +34,20 @@ const INSERT_WEBHOOK: &str = "
     RETURNING created_at";
 
 /// Constant SQL: the head this statement sees is the one its own unit of work
-/// wrote last, and holds. The sending starts after it, and so does a replay;
-/// the rank is told back.
+/// wrote last, and holds. The sending starts after it, and so does a replay,
+/// or with it for a webhook that has an audience: which one it is, is read here
+/// from its row. The rank it starts at and the head are told back.
 const START_DELIVERY: &str = "
+    WITH start AS (
+        SELECT head.seq AS head,
+            head.seq - CASE WHEN webhook.audience IS NULL THEN 0 ELSE 1 END AS rank
+        FROM audit_chain_heads AS head, webhooks AS webhook
+        WHERE head.tenant_id = $1 AND head.realm_id = $2
+          AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
+    )
     INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank)
-    SELECT $1, $2, $3, head.seq, head.seq
-    FROM audit_chain_heads AS head
-    WHERE head.tenant_id = $1 AND head.realm_id = $2
-    RETURNING cursor";
+    SELECT $1, $2, $3, start.rank, start.rank FROM start
+    RETURNING cursor, (SELECT start.head FROM start)";
 
 /// Constant SQL: its host, whether it failed, waits or was stopped, and
 /// whether a request waits for it, in one read.
@@ -192,7 +198,8 @@ pub(crate) const LIST_WEBHOOKS: &str = "
         coalesce(asked.waiting, false), delivery.failing_rank,
         coalesce((SELECT true FROM public.webhook_requests AS pass
                   WHERE pass.tenant_id = $1 AND pass.realm_id = $2
-                    AND pass.webhook_id = webhook.webhook_id AND pass.kind = 'pass'), false)
+                    AND pass.webhook_id = webhook.webhook_id AND pass.kind = 'pass'), false),
+        webhook.audience
     FROM webhooks AS webhook
     JOIN webhook_deliveries AS delivery
         ON delivery.tenant_id = $1 AND delivery.realm_id = $2
@@ -236,6 +243,7 @@ fn read_webhook(row: &Row) -> Result<ListedWebhook, StorageError> {
         id: row.try_get(0).map_err(unreadable)?,
         host: row.try_get(1).map_err(unreadable)?,
         kinds: row.try_get(2).map_err(unreadable)?,
+        audience: row.try_get(19).map_err(unreadable)?,
         created_by: row.try_get(3).map_err(unreadable)?,
         created_at: row.try_get(4).map_err(unreadable)?,
         delivery: DeliveryState {
@@ -278,6 +286,7 @@ impl WebhookStore for PgUnitOfWork {
                     &webhook.host,
                     &webhook.sealed_target,
                     &webhook.kinds,
+                    &webhook.audience,
                     &webhook.created_by,
                     &places,
                 ],
@@ -289,13 +298,22 @@ impl WebhookStore for PgUnitOfWork {
             .transpose()
     }
 
-    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<i64, StorageError> {
+    async fn start_webhook_delivery(
+        &mut self,
+        webhook: Uuid,
+    ) -> Result<DeliveryProgress, StorageError> {
         let (tenant, realm) = self.scope_keys();
+        let read = |row: &Row| -> Result<(i64, i64), tokio_postgres::Error> {
+            Ok((row.try_get(0)?, row.try_get(1)?))
+        };
         let written = self
             .read_raw(START_DELIVERY, &[&tenant, &realm, &webhook])
             .await?;
         match written.as_slice() {
-            [row] => row.try_get(0).map_err(|_| StorageError::Failed),
+            [row] => {
+                let (rank, head) = read(row).map_err(|_| StorageError::Failed)?;
+                Ok(DeliveryProgress::start_at(rank, head))
+            }
             _ => Err(StorageError::Failed),
         }
     }
@@ -452,9 +470,9 @@ mod tests {
         assert_eq!(
             read(INSERT_WEBHOOK),
             "INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target, \
-             kinds, created_by) \
-             SELECT $1, $2, $3, free.place, $4, $5, $6, $7 \
-             FROM generate_series(1, $8::bigint) AS free (place) \
+             kinds, audience, created_by) \
+             SELECT $1, $2, $3, free.place, $4, $5, $6, $7, $8 \
+             FROM generate_series(1, $9::bigint) AS free (place) \
              WHERE NOT EXISTS ( SELECT FROM webhooks AS taken \
              WHERE taken.tenant_id = $1 AND taken.realm_id = $2 AND taken.place = free.place ) \
              ORDER BY free.place LIMIT 1 \
@@ -472,7 +490,7 @@ mod tests {
              coalesce(asked.waiting, false), delivery.failing_rank, coalesce((SELECT true \
              FROM public.webhook_requests AS pass WHERE pass.tenant_id = $1 AND \
              pass.realm_id = $2 AND pass.webhook_id = webhook.webhook_id AND pass.kind = \
-             'pass'), false) FROM webhooks AS webhook JOIN \
+             'pass'), false), webhook.audience FROM webhooks AS webhook JOIN \
              webhook_deliveries AS delivery ON delivery.tenant_id = $1 AND \
              delivery.realm_id = $2 AND delivery.webhook_id = webhook.webhook_id LEFT JOIN \
              LATERAL ( SELECT replay.rank AS lowest FROM public.webhook_requests AS replay \
@@ -487,9 +505,14 @@ mod tests {
         );
         assert_eq!(
             read(START_DELIVERY),
-            "INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank) \
-             SELECT $1, $2, $3, head.seq, head.seq FROM audit_chain_heads AS head \
-             WHERE head.tenant_id = $1 AND head.realm_id = $2 RETURNING cursor"
+            "WITH start AS ( SELECT head.seq AS head, \
+             head.seq - CASE WHEN webhook.audience IS NULL THEN 0 ELSE 1 END AS rank \
+             FROM audit_chain_heads AS head, webhooks AS webhook \
+             WHERE head.tenant_id = $1 AND head.realm_id = $2 AND webhook.tenant_id = $1 \
+             AND webhook.realm_id = $2 AND webhook.webhook_id = $3 ) \
+             INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank) \
+             SELECT $1, $2, $3, start.rank, start.rank FROM start \
+             RETURNING cursor, (SELECT start.head FROM start)"
         );
         assert_eq!(
             read(REQUEST_RESUME),

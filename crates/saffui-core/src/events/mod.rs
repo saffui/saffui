@@ -8,6 +8,7 @@ pub mod backchannel;
 pub(crate) mod mail;
 pub mod outbox;
 pub mod relay;
+pub mod signals;
 pub mod store;
 pub mod webhooks;
 

@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use serde::Serialize;
 use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -9,8 +10,8 @@ use super::kinds::read_kinds;
 use super::request::{KEY_BYTES, SECRET_PREFIX};
 use super::target::Destination;
 use super::{
-    DeliveryProgress, DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, PassFound, ProgressReach,
-    RequestFound, Webhook, WebhookTarget, locate_target,
+    DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, PassFound, ProgressReach, RequestFound,
+    Webhook, WebhookTarget, locate_target,
 };
 use crate::app::App;
 use crate::audit::EventKind;
@@ -20,7 +21,11 @@ use crate::authz::capability::{Capability, check_capabilities_held};
 use crate::authz::roles::describe_actor;
 use crate::egress::admits_host;
 use crate::error::{ErrorCode, Failure};
+use crate::events::signals::sign::SIGNAL_ALGORITHM;
+use crate::events::signals::{SignalTarget, is_audience, read_stream_kinds};
 use crate::ids::mint_id;
+use crate::keys::rotate::list_active_algorithms;
+use crate::oidc::discovery::name_issuer;
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
 
@@ -44,7 +49,7 @@ async fn seal_target(
     app: &App,
     work: &mut dyn UnitOfWork,
     webhook: Uuid,
-    target: &WebhookTarget<'_>,
+    target: &impl Serialize,
 ) -> Result<Vec<u8>, Failure> {
     let unavailable = |detail: &str| Failure::with_detail(ErrorCode::CryptoUnavailable, detail);
     let scope = work.scope();
@@ -83,6 +88,17 @@ async fn insert_at_a_place(
     Err(Failure::new(ErrorCode::Conflict))
 }
 
+/// Refuses a URL that leads where this deployment does not call, or to itself.
+fn refuse_address(app: &App, destination: &Destination) -> Result<(), Failure> {
+    let settings = &app.settings;
+    if !admits_host(&destination.host, &settings.egress)
+        || destination.is_of_origin(&settings.public_origin)
+    {
+        return Err(Failure::new(ErrorCode::WebhookAddressRefused));
+    }
+    Ok(())
+}
+
 /// Opens a webhook: the realm is to send the events of `kinds` to `url`.
 /// Returns it with the secret that will sign them: the one time it is shown.
 /// No name is resolved. Asked by an administrator of a tenant, a resolution
@@ -108,53 +124,114 @@ pub async fn create_webhook(
     let (Some(destination), Some(kinds)) = (Destination::parse(url), read_kinds(kinds)) else {
         return Err(Failure::new(ErrorCode::WebhookInvalid));
     };
-    let settings = &app.settings;
-    if !admits_host(&destination.host, &settings.egress)
-        || destination.is_of_origin(&settings.public_origin)
-    {
-        return Err(Failure::new(ErrorCode::WebhookAddressRefused));
-    }
-    let id = mint_id(app)?;
+    refuse_address(app, &destination)?;
     let secret = draw_secret(app)?;
     let shown = std::str::from_utf8(secret.expose())
         .map_err(|_| Failure::with_detail(ErrorCode::Internal, "a secret that is not text"))?;
-    let host = destination.describe();
+    let target = WebhookTarget { url, secret: shown };
+    let opening = Opening {
+        host: destination.describe(),
+        kinds,
+        audience: None,
+    };
+    let webhook = write_opening(app, caller, opening, &target).await?;
+    Ok((webhook, secret))
+}
+
+/// Opens a signal stream: the realm is to push to `url` what the events of
+/// `kinds` say, as security event tokens for `audience`. It asks for the
+/// events of its own life too: its creation has a verification event pushed
+/// first. The issuer of the realm is refused as its audience, for it is that
+/// of its access tokens.
+///
+/// # Errors
+///
+/// As [`create_webhook`]: [`ErrorCode::WebhookInvalid`] for a kind that says
+/// nothing to a stream or an audience that cannot be one too, and
+/// [`ErrorCode::KeyAlgorithmUnavailable`] for a realm that signs nothing in
+/// RS256.
+pub async fn create_signal_stream(
+    app: &App,
+    caller: &AdminCaller,
+    url: &str,
+    kinds: &[String],
+    audience: &str,
+) -> Result<Webhook, Failure> {
+    check_capabilities_held(&caller.client.capabilities, &[Capability::AuditRead])?;
+    let read = (Destination::parse(url), read_stream_kinds(kinds));
+    let (Some(destination), Some(kinds)) = read else {
+        return Err(Failure::new(ErrorCode::WebhookInvalid));
+    };
+    if !is_audience(audience) || audience == name_issuer(&app.settings, &caller.realm) {
+        return Err(Failure::new(ErrorCode::WebhookInvalid));
+    }
+    refuse_address(app, &destination)?;
+    let opening = Opening {
+        host: destination.describe(),
+        kinds,
+        audience: Some(audience),
+    };
+    write_opening(app, caller, opening, &SignalTarget { url }).await
+}
+
+/// What is asked of a webhook or of a signal stream, once it is judged.
+struct Opening<'a> {
+    host: String,
+    kinds: Vec<&'static str>,
+    audience: Option<&'a str>,
+}
+
+/// Writes a webhook with its delivery and its event, its target sealed.
+async fn write_opening(
+    app: &App,
+    caller: &AdminCaller,
+    opening: Opening<'_>,
+    target: &impl Serialize,
+) -> Result<Webhook, Failure> {
+    let id = mint_id(app)?;
     let created_by = caller.client.client_id.as_str();
     let mut work = app.storage.begin(caller.scope).await?;
     refuse_past_the_last(work.as_mut()).await?;
-    let target = WebhookTarget { url, secret: shown };
-    let sealed_target = seal_target(app, work.as_mut(), id, &target).await?;
+    let mut told = json!({
+        "actor": describe_actor(caller),
+        "host": opening.host,
+        "kinds": opening.kinds,
+        "webhook_id": id.to_string(),
+    });
+    if let Some(audience) = opening.audience {
+        let keys = work.list_signing_keys().await?;
+        if !list_active_algorithms(app.signer.as_ref(), &keys).contains(&SIGNAL_ALGORITHM) {
+            return Err(Failure::new(ErrorCode::KeyAlgorithmUnavailable));
+        }
+        told["audience"] = json!(audience);
+    }
+    let sealed_target = seal_target(app, work.as_mut(), id, target).await?;
     let written = NewWebhook {
         id,
-        host: &host,
+        host: &opening.host,
         sealed_target: &sealed_target,
-        kinds: &kinds,
+        kinds: &opening.kinds,
+        audience: opening.audience,
         created_by,
     };
     let created_at = insert_at_a_place(work.as_mut(), &written).await?;
-    let told = json!({
-        "actor": describe_actor(caller),
-        "host": host,
-        "kinds": kinds,
-        "webhook_id": id.to_string(),
-    });
     // Last, but for the one statement that reads what it wrote: the head of
     // the chain stays locked from the event to the commit, and every token of
     // the realm waits for it.
     record_event(app, work.as_mut(), EventKind::WebhookCreated, told).await?;
-    let rank = work.start_webhook_delivery(id).await?;
+    let started = work.start_webhook_delivery(id).await?;
     work.commit().await?;
     let reach = ProgressReach::read_by(&caller.client.capabilities);
-    let webhook = Webhook {
+    Ok(Webhook {
         id,
-        kinds: kinds.into_iter().map(str::to_owned).collect(),
+        kinds: opening.kinds.into_iter().map(str::to_owned).collect(),
+        audience: opening.audience.map(str::to_owned),
         created_by: created_by.to_owned(),
         created_at,
-        host,
+        host: opening.host,
         delivery: DeliveryState::default(),
-        progress: reach.keep(DeliveryProgress::start_at(rank)),
-    };
-    Ok((webhook, secret))
+        progress: reach.keep(started),
+    })
 }
 
 /// Lists the webhooks of the realm of the caller, the oldest first, with how

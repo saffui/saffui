@@ -105,6 +105,9 @@ pub struct Webhook {
     pub host: String,
     /// The names of the kinds it asked for, sorted.
     pub kinds: Vec<String>,
+    /// Whom the tokens it is sent name as their audience, when it is a signal
+    /// stream: a webhook that is none is sent the events themselves.
+    pub audience: Option<String>,
     /// The client of the administration plane that made it.
     pub created_by: String,
     pub created_at: OffsetDateTime,
@@ -135,13 +138,13 @@ pub struct DeliveryProgress {
 }
 
 impl DeliveryProgress {
-    /// Of a delivery that starts at `rank`, the head of its chain.
+    /// Of a delivery that starts at `rank`, its chain being at `head`.
     #[must_use]
-    pub fn start_at(rank: i64) -> Self {
+    pub fn start_at(rank: i64, head: i64) -> Self {
         Self {
             start_rank: rank,
             reached_rank: rank,
-            head_rank: rank,
+            head_rank: head,
             stepped_at: None,
             replay_after: None,
             replaying_until: None,
@@ -257,6 +260,8 @@ pub struct NewWebhook<'a> {
     pub host: &'a str,
     pub sealed_target: &'a [u8],
     pub kinds: &'a [&'static str],
+    /// A signal stream has one.
+    pub audience: Option<&'a str>,
     pub created_by: &'a str,
 }
 
@@ -280,7 +285,7 @@ mod tests {
 
     #[test]
     fn the_progress_is_kept_for_a_caller_who_reads_the_chain_alone() {
-        let progress = DeliveryProgress::start_at(7);
+        let progress = DeliveryProgress::start_at(7, 7);
         for (capabilities, kept) in [
             (&[Capability::EgressWrite][..], None),
             (

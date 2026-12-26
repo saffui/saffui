@@ -363,7 +363,8 @@ mod tests {
                 ("webhook-timestamp", "1767268800"),
                 ("webhook-signature", "v1,c2lnbmF0dXJl"),
             ]
-            .map(|(name, value)| (name, value.to_owned())),
+            .map(|(name, value)| (name, value.to_owned()))
+            .into(),
             body: BODY.as_bytes().to_vec(),
             tenant,
             realm,

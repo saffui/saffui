@@ -300,7 +300,8 @@ pub(crate) const CLAIM: Statement = Statement {
                OR (turn.disabled_because IS NULL AND turn.due_at <= pg_catalog.now()))
           AND (turn.cursor < turn.head OR turn.replay_after IS NOT NULL
                OR turn.lowest IS NOT NULL OR turn.fresh)
-        RETURNING delivery.cursor, turn.head, realm.name, webhook.sealed_target, webhook.kinds
+        RETURNING delivery.cursor, turn.head, realm.name, webhook.sealed_target, webhook.kinds,
+            webhook.audience
     )
     SELECT (SELECT pg_catalog.count(*) FROM done)
             - (SELECT pg_catalog.count(*) FROM applied WHERE applied.kind <> 'pass')
@@ -630,9 +631,10 @@ fn decode_claimed(row: &Row, claim: &WebhookClaim) -> Result<ClaimedWebhook, &'s
     let read = |row: &Row| -> Result<_, tokio_postgres::Error> {
         let name: String = row.try_get(3)?;
         let claimed = (row.try_get(1)?, row.try_get(2)?);
-        Ok((claimed, name, row.try_get(4)?, row.try_get(5)?))
+        let sent = (row.try_get(4)?, row.try_get(5)?, row.try_get(6)?);
+        Ok((claimed, name, sent))
     };
-    let ((cursor, head), name, sealed_target, kinds) =
+    let ((cursor, head), name, (sealed_target, kinds, audience)) =
         read(row).map_err(|_| "a column that does not decode")?;
     Ok(ClaimedWebhook {
         key: claim.key,
@@ -642,6 +644,7 @@ fn decode_claimed(row: &Row, claim: &WebhookClaim) -> Result<ClaimedWebhook, &'s
         realm_name: RealmName::parse(&name).map_err(|_| "the name of its realm")?,
         sealed_target,
         kinds,
+        audience,
     })
 }
 

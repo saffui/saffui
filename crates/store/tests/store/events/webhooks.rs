@@ -25,7 +25,7 @@ use crate::support::{self, connect};
 
 const OWNER: &str = "saffui_owner";
 const URL: &str = "https://hooks.saffui.github.io/in";
-const COLUMNS: [&str; 9] = [
+const COLUMNS: [&str; 10] = [
     "tenant_id",
     "realm_id",
     "webhook_id",
@@ -33,17 +33,19 @@ const COLUMNS: [&str; 9] = [
     "host",
     "sealed_target",
     "kinds",
+    "audience",
     "created_by",
     "created_at",
 ];
 
 /// What sending to a webhook takes of it.
-const READ_BY_THE_RELAY: [&str; 5] = [
+const READ_BY_THE_RELAY: [&str; 6] = [
     "tenant_id",
     "realm_id",
     "webhook_id",
     "sealed_target",
     "kinds",
+    "audience",
 ];
 
 async fn prepare() -> (App, TestDatabase, AdminCaller) {
@@ -333,7 +335,7 @@ async fn a_statement_beyond_what_its_role_holds_is_refused() {
         assert_eq!(outcome, refused, "{statement}");
     }
     for allowed in [
-        "SELECT tenant_id, realm_id, webhook_id, place, host, kinds, created_by, created_at
+        "SELECT tenant_id, realm_id, webhook_id, place, host, kinds, audience, created_by, created_at
          FROM webhooks",
         "SELECT count(*) FROM webhooks",
         "DELETE FROM webhooks RETURNING host",
@@ -512,6 +514,7 @@ async fn write_row(
             "host" => "'hooks.saffui.github.io'",
             "sealed_target" => "'\\x00'",
             "kinds" => "'{person.created}'",
+            "audience" => "'https://signals.example.test'",
             "created_by" => "'operator'",
             _ => "now()",
         };
@@ -570,6 +573,8 @@ async fn no_row_is_larger_than_a_list_of_webhooks_takes() {
         ("kinds", "array_fill(repeat('k', 64), ARRAY[128])"),
         // A word, not what a list lacks.
         ("kinds", "ARRAY['NULL', ' ']"),
+        ("audience", "'!'"),
+        ("audience", "repeat('~', 512)"),
         ("created_by", "'c'"),
         ("created_by", "repeat('c', 64)"),
         ("created_by", "'Az0._-'"),
@@ -601,6 +606,11 @@ async fn no_row_is_larger_than_a_list_of_webhooks_takes() {
             "decode(repeat('00', 4097), 'hex')",
             "webhooks_target_bounded",
         ),
+        ("audience", "''", "webhooks_audience_bounded"),
+        ("audience", "repeat('a', 513)", "webhooks_audience_bounded"),
+        ("audience", "'a b'", "webhooks_audience_bounded"),
+        ("audience", "E'a\\n'", "webhooks_audience_bounded"),
+        ("audience", "chr(233)", "webhooks_audience_bounded"),
         ("created_by", "''", "webhooks_created_by_a_client"),
         (
             "created_by",
@@ -644,12 +654,18 @@ async fn no_row_is_larger_than_a_list_of_webhooks_takes() {
     assert_eq!(stray.code(), Some(&SqlState::FOREIGN_KEY_VIOLATION));
 }
 
+/// Nor its audience, which only a signal stream has.
 #[tokio::test]
 async fn nothing_of_a_webhook_is_left_out_but_its_instant() {
     let (_app, database, caller) = prepare().await;
     let owner = connect(&database, OWNER).await;
 
     for column in COLUMNS {
+        if column == "audience" {
+            let left_out = write_row(&owner, caller.scope, column, "DEFAULT").await;
+            assert_eq!(left_out, None, "a webhook that is no stream");
+            continue;
+        }
         let by_row_security = column == "tenant_id" || column == "realm_id";
         let expected = if by_row_security {
             SqlState::INSUFFICIENT_PRIVILEGE

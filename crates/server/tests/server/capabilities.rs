@@ -66,7 +66,7 @@ fn every_handler_of_the_administration_plane_declares_the_capability_it_requires
 fn every_handler_that_opens_shows_or_closes_a_channel_out_of_a_realm_requires_egress_write() {
     const EGRESS: &str = "wrap = \"RequireCapability(Capability::EgressWrite)\"";
     /// What a path names when it leads to a channel.
-    const CHANNELS: [&str; 1] = ["webhooks"];
+    const CHANNELS: [&str; 2] = ["signal-streams", "webhooks"];
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/rest/endpoints/admin");
     let mut channels = Vec::new();
     for entry in fs::read_dir(&folder).expect("the admin endpoints exist") {
@@ -88,6 +88,7 @@ fn every_handler_that_opens_shows_or_closes_a_channel_out_of_a_realm_requires_eg
     assert_eq!(
         channels,
         [
+            "create_signal_stream",
             "create_webhook",
             "delete_webhook",
             "enable_webhook",

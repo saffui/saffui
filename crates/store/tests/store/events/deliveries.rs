@@ -885,6 +885,57 @@ async fn a_webhook_opened_before_replays_starts_where_its_cursor_was_at_the_upgr
     }
 }
 
+/// A webhook opened before saffui had signal streams is none after the upgrade:
+/// it is claimed where it was, without an audience, and read what it asked for.
+#[tokio::test]
+async fn a_webhook_opened_before_signal_streams_is_sent_its_events_as_before() {
+    let before = EMBEDDED.partition_point(|migration| migration.version < 119);
+    let database = TestDatabase::create(&EMBEDDED[..before]).await;
+    let owner = connect(&database, OWNER).await;
+    owner
+        .batch_execute(
+            "BEGIN;
+             SELECT set_config('saffui.tenant', '00000000-0000-0000-0000-000000000001', true),
+                    set_config('saffui.realm', '00000000-0000-0000-0000-000000000101', true);
+             INSERT INTO tenants VALUES (saffui_current_tenant(), 'Tenant 1', now());
+             INSERT INTO realms VALUES (saffui_current_tenant(), saffui_current_realm(),
+                                        'realm-1', true, now());
+             INSERT INTO audit_chain_heads
+                 VALUES (saffui_current_tenant(), saffui_current_realm(), 7, sha256(''));
+             INSERT INTO audit_events (tenant_id, realm_id, seq, prev_hash, hash, envelope)
+                 SELECT saffui_current_tenant(), saffui_current_realm(), seq, '', '',
+                        convert_to(json_build_object('id', gen_random_uuid(), 'kind', kind,
+                                                     'ts', '2026-12-01T00:00:00Z',
+                                                     'payload', '{}'::json)::text, 'UTF8')
+                 FROM (VALUES (5, 'person.created'), (6, 'person.created'), (7, 'realm.created'))
+                      AS written (seq, kind);
+             INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target,
+                                   kinds, created_by)
+                 VALUES (saffui_current_tenant(), saffui_current_realm(),
+                         '00000000-0000-0000-0000-000000000101', 1, 'h', '', '{person.created}',
+                         'operator');
+             INSERT INTO webhook_deliveries (tenant_id, realm_id, webhook_id, cursor, start_rank)
+                 SELECT tenant_id, realm_id, webhook_id, 5, 3 FROM webhooks;
+             COMMIT",
+        )
+        .await
+        .expect("a webhook, sent up to a rank");
+
+    apply_pending(&database.plan(OWNER), EMBEDDED)
+        .await
+        .expect("the migrations that follow");
+
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+    let claimed = relay.claim_webhook(&claim_planted(1, 9)).await;
+    let Ok(Claimed::Webhook(claimed)) = claimed else {
+        panic!("a webhook that is due: {claimed:?}");
+    };
+    assert_eq!((claimed.cursor, claimed.audience.as_deref()), (5, None));
+    let events = relay.read_events(&claimed, 7, 10).await.expect("events");
+    let ranks: Vec<i64> = events.iter().map(|event| event.seq).collect();
+    assert_eq!(ranks, [6]);
+}
+
 /// Deliveries due at the edges of what the relay writes, planted before the
 /// version that keeps when one is due to the relay: one due past its longest
 /// wait, up to the last year a date holds, is due at once after the upgrade,

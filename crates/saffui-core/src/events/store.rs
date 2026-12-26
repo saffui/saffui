@@ -4,7 +4,8 @@ use uuid::Uuid;
 
 use super::OutboxMessage;
 use super::webhooks::{
-    Enabled, ListedWebhook, NewWebhook, PassFound, PassState, ReplaySpan, RequestFound,
+    DeliveryProgress, Enabled, ListedWebhook, NewWebhook, PassFound, PassState, ReplaySpan,
+    RequestFound,
 };
 use crate::ports::storage::StorageError;
 
@@ -38,9 +39,13 @@ pub trait WebhookStore {
     ) -> Result<Option<OffsetDateTime>, StorageError>;
 
     /// Writes where the sending to a webhook of the realm starts: after the
-    /// head of its chain, as this unit of work sees it, and returns that rank.
-    /// No unit commits a webhook without it.
-    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<i64, StorageError>;
+    /// head of its chain, as this unit of work sees it, or one rank before for
+    /// one that has an audience, which is sent the event that opened it. Tells
+    /// both ranks. No unit commits a webhook without it.
+    async fn start_webhook_delivery(
+        &mut self,
+        webhook: Uuid,
+    ) -> Result<DeliveryProgress, StorageError>;
 
     /// Whether an enable of a webhook of the realm asks anything: its host
     /// when it failed, waits or was stopped and neither a resume nor a replay

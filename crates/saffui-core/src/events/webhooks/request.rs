@@ -150,7 +150,7 @@ pub(super) fn write_request(
         .map_err(|_| Unwritable::Signature)?;
     Ok(WebhookRequest {
         url: Secret::new(target.url.as_bytes().to_vec()),
-        headers: [
+        headers: vec![
             ("content-type", CONTENT_TYPE.to_owned()),
             ("user-agent", USER_AGENT.to_owned()),
             ("webhook-id", event.id.clone()),
@@ -334,7 +334,7 @@ mod tests {
         }
     }
 
-    fn write(secret: &str, now: i64) -> Result<[(&'static str, String); 5], Unwritable> {
+    fn write(secret: &str, now: i64) -> Result<Vec<(&'static str, String)>, Unwritable> {
         let event = write_event(ISSUER, 7, &write_envelope(&json!({}))).expect("an event");
         let target = WebhookTarget {
             url: "https://hooks.saffui.github.io/in?key=T0KEN",

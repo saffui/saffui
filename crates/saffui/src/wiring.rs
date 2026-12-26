@@ -408,7 +408,7 @@ mod tests {
         let url = format!("https://[{address}]/");
         let request = WebhookRequest {
             url: Secret::new(url.as_bytes().to_vec()),
-            headers: std::array::from_fn(|_| ("user-agent", String::new())),
+            headers: Vec::new(),
             body: Vec::new(),
             tenant: TenantId::from_uuid(Uuid::from_u128(1)),
             realm: RealmId::from_uuid(Uuid::from_u128(2)),

@@ -147,7 +147,8 @@ pub fn register_data_plane(
                     .service(admin::webhook::delete_webhook)
                     .service(admin::webhook::enable_webhook)
                     .service(admin::webhook::replay_webhook)
-                    .service(admin::webhook::pass_webhook),
+                    .service(admin::webhook::pass_webhook)
+                    .service(admin::signal_stream::create_signal_stream),
             );
     }
 }

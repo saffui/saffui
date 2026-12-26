@@ -12,7 +12,8 @@ type Reread = fn(Value) -> Result<Value, serde_json::Error>;
 
 /// The operations that ask for a second capability beside the one of their
 /// route: no other does.
-const SECOND_CAPABILITY: [&str; 4] = [
+const SECOND_CAPABILITY: [&str; 5] = [
+    "create_signal_stream",
     "create_webhook",
     "enable_webhook",
     "pass_webhook",
@@ -61,6 +62,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     NewRelationSchema,
     NewRole,
     NewSignInPolicy,
+    NewSignalStream,
     NewUser,
     NewWebhook,
     PolicyView,
@@ -683,10 +685,10 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         list_answering(&description, "409"),
         name_all(
             "add_mapper create_client create_group create_initial_token create_policy \
-             create_role create_user create_webhook delete_group delete_role list_audit_events \
-             list_user_roles pass_webhook read_audit_head read_settings remove_key \
-             replay_webhook rotate_client_secret rotate_key write_mail_settings write_quotas \
-             write_registration_settings write_schema"
+             create_role create_signal_stream create_user create_webhook delete_group \
+             delete_role list_audit_events list_user_roles pass_webhook read_audit_head \
+             read_settings remove_key replay_webhook rotate_client_secret rotate_key \
+             write_mail_settings write_quotas write_registration_settings write_schema"
         )
     );
     // These read neither a body, nor a query string, nor a value that the

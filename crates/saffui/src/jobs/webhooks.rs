@@ -194,6 +194,7 @@ fn say_sent(tally: Tally, stuck: usize) {
             lost = tally.lost,
             missed = tally.missed,
             crowded = tally.crowded,
+            signing = tally.signing,
             stuck,
             "webhook round done"
         );

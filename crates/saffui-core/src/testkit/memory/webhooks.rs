@@ -8,6 +8,7 @@ use super::MemoryUnitOfWork;
 use super::deliveries::{KeptAsk, KeptDelivery, KeptRequest, find_pass, starts_again};
 use super::outbox::read_clock;
 use crate::clients::check_client_identifier;
+use crate::events::signals::is_audience;
 use crate::events::store::WebhookStore;
 use crate::events::webhooks::{
     DeliveryProgress, DeliveryState, Enabled, ListedWebhook, MOST_REPLAYS_IN_WAIT, MOST_WEBHOOKS,
@@ -26,6 +27,7 @@ fn fits_the_table(webhook: &NewWebhook<'_>) -> bool {
         && (1..=128).contains(&webhook.kinds.len())
         && !webhook.kinds.contains(&"")
         && webhook.kinds.concat().len() <= 8192
+        && webhook.audience.is_none_or(is_audience)
         && check_client_identifier(webhook.created_by).is_ok()
 }
 
@@ -149,6 +151,7 @@ impl WebhookStore for MemoryUnitOfWork {
             id: webhook.id,
             host: webhook.host.to_owned(),
             kinds: webhook.kinds.iter().map(|&kind| kind.to_owned()).collect(),
+            audience: webhook.audience.map(str::to_owned),
             created_by: webhook.created_by.to_owned(),
             created_at,
             delivery: DeliveryState::default(),
@@ -158,7 +161,10 @@ impl WebhookStore for MemoryUnitOfWork {
         Ok(Some(created_at))
     }
 
-    async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<i64, StorageError> {
+    async fn start_webhook_delivery(
+        &mut self,
+        webhook: Uuid,
+    ) -> Result<DeliveryProgress, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
         let (tenant, realm) = (self.scope.tenant().as_uuid(), self.scope.realm().as_uuid());
@@ -168,16 +174,17 @@ impl WebhookStore for MemoryUnitOfWork {
             .contains_key(&(realm, webhook));
         let there = self
             .list_kept_webhooks()
-            .iter()
-            .any(|kept| kept.id == webhook);
-        let (Some(cursor), true, false) = (self.working.find_head(realm), there, known) else {
+            .into_iter()
+            .find(|kept| kept.id == webhook);
+        let (Some(head), Some(there), false) = (self.working.find_head(realm), there, known) else {
             return self.record_refusal(Err(StorageError::Failed));
         };
+        let cursor = head - i64::from(there.audience.is_some());
         let started = KeptDelivery::start(tenant, cursor, read_clock(&self.clock));
         self.working
             .webhook_deliveries
             .insert((realm, webhook), started);
-        Ok(cursor)
+        Ok(DeliveryProgress::start_at(cursor, head))
     }
 
     async fn read_enable(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError> {

@@ -70,6 +70,7 @@ const BEYOND_RELAYING: &[(&str, &str)] = &[
     ("SELECT (host)", "webhooks"),
     ("SELECT (created_by)", "webhooks"),
     ("UPDATE (kinds)", "webhooks"),
+    ("UPDATE (audience)", "webhooks"),
     ("DELETE", "webhooks"),
     ("INSERT", "webhook_deliveries"),
     ("DELETE", "webhook_deliveries"),

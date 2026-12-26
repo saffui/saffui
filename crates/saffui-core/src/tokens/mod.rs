@@ -29,6 +29,10 @@ pub const IDENTITY_TOKEN_TYPE: &str = "JWT";
 /// section 2.4): it is read neither as an identity token nor as an access one.
 pub const LOGOUT_TOKEN_TYPE: &str = "logout+jwt";
 
+/// The `typ` of a security event token (RFC 8417, section 2.3): what a signal
+/// stream is sent, and none of the tokens above.
+pub const EVENT_TOKEN_TYPE: &str = "secevent+jwt";
+
 /// How long a logout token is good for: two minutes, as the specification
 /// prefers. No notice of it is posted once it expired.
 pub const LOGOUT_TOKEN_LIFETIME: time::Duration = time::Duration::seconds(120);

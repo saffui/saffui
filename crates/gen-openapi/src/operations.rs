@@ -14,10 +14,10 @@ use api::{
     GroupSortKey, GroupView, HeldRoleView, InitialTokenSortKey, InitialTokenView, Items, KeyView,
     ListParameters, MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken,
     NewKey, NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings,
-    NewRelationSchema, NewRole, NewSignInPolicy, NewUser, NewWebhook, Page, PolicyView,
-    RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView, RotatedSecret,
-    SessionView, SignInPolicyView, SortKey, UserSortKey, UserView, WebhookPass, WebhookReplay,
-    WebhookView, WrittenRelationSchema,
+    NewRelationSchema, NewRole, NewSignInPolicy, NewSignalStream, NewUser, NewWebhook, Page,
+    PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView,
+    RotatedSecret, SessionView, SignInPolicyView, SortKey, UserSortKey, UserView, WebhookPass,
+    WebhookReplay, WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -652,6 +652,16 @@ fn list_webhooks() {}
     responses((status = 201, description = "The webhook, and its secret shown this once. What happens from then on, of the kinds it asks for, is sent to it.", body = CreatedWebhook), Conflict)
 )]
 fn create_webhook() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/signal-streams",
+    request_body = NewSignalStream,
+    description = "Creates a signal stream: a webhook that is pushed security event tokens, signed in RS256 by the realm, in place of the events themselves. The first is a verification event. It is listed, deleted, enabled, replayed and passed as a webhook. It requires `audit:read` beside `egress:write`, as the creation of a webhook does. 400 answers a kind that says nothing to a stream, an audience that is the issuer of the realm, and a realm without an active RS256 key.",
+    security(("admin_token" = ["egress:write", "audit:read"])),
+    responses((status = 201, description = "The stream: it has no secret, and the keys the realm publishes check its tokens.", body = WebhookView), Conflict)
+)]
+fn create_signal_stream() {}
 
 #[utoipa::path(
     delete,

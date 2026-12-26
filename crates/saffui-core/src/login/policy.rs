@@ -454,6 +454,7 @@ mod tests {
         use crate::consent::manage::list_my_consents;
         use crate::directory::email::describe_email;
         use crate::login::enroll::begin_totp_enrollment;
+        use crate::login::manage::{end_my_other_session, list_my_sessions};
 
         let scenario = Scenario::start();
         scenario.register_partner();
@@ -485,7 +486,17 @@ mod tests {
         assert!(set_up.is_ok(), "the session sets a factor up");
         let consents = complete(list_my_consents(&scenario.app, "acme", ticket));
         let email = complete(describe_email(&scenario.app, "acme", ticket));
-        for refused in [consents.map(|_| ()), email.map(|_| ())] {
+        let sessions = complete(list_my_sessions(&scenario.app, "acme", ticket));
+        // Refused before the password is read: a wrong one is not said wrong.
+        let (other, wrong) = (uuid::Uuid::nil(), Some(Secret::new(b"a guess".to_vec())));
+        let end = end_my_other_session(&scenario.app, "acme", ticket, other, wrong, None, &[]);
+        let ended = complete(end).map(|_| ());
+        for refused in [
+            consents.map(|_| ()),
+            email.map(|_| ()),
+            sessions.map(|_| ()),
+            ended,
+        ] {
             assert_eq!(
                 refused.map_err(|failure| failure.code),
                 Err(ErrorCode::SessionRequired)

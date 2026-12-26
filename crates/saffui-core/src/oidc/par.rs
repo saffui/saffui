@@ -354,6 +354,7 @@ mod tests {
         PUSHED_REFERENCE_PREFIX, PushRequest, PushedReference, push_authorization_request,
     };
     use crate::app::App;
+    use crate::authz::capability::Capability;
     use crate::clients::assertion::ASSERTION_TYPE;
     use crate::clients::authenticate::{PresentedProof, PresentedSecret};
     use crate::clients::register::NewClient;
@@ -361,6 +362,7 @@ mod tests {
     use crate::clients::{AssertionAlgorithm, ClientAuthMethod};
     use crate::error::ErrorCode;
     use crate::features::Features;
+    use crate::login::manage::end_person_session;
     use crate::login::policy::{SecondFactorRule, SignInPolicy};
     use crate::oidc::authorize::{
         Authorization, AuthorizationParameters, AuthorizationRefusal, SignInAnswer, TypedSignIn,
@@ -371,6 +373,7 @@ mod tests {
     use crate::oidc::response::ResponseType;
     use crate::oidc::scenario::{CALLBACK, ISSUER, PASSWORD, Scenario, VERIFIER};
     use crate::ports::random::{Random, RandomUnavailable};
+    use crate::ports::storage::StorageUnavailable;
     use crate::secret::Secret;
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::{
@@ -1056,6 +1059,38 @@ mod tests {
             assert_eq!(response.read_parameter("error"), error);
             assert!(response.session_recipient().is_some(), "{error:?}");
         }
+    }
+
+    /// The session is judged as the browser arrives: one an administrator
+    /// asked to end since the push answers nothing, its row still to end.
+    #[test]
+    fn a_pushed_request_is_not_answered_by_a_session_asked_to_end_since() {
+        let pushing = start();
+        let (app, scenario) = (pushing.app(), &pushing.scenario);
+        let (ada, storage) = (scenario.find_ada(), &scenario.storage);
+        let ticket = scenario.sign_in("openid").ticket;
+        let operator = scenario.name_operator(&[Capability::UserWrite]);
+        let silent = AuthorizationParameters {
+            prompt: Some("none"),
+            ..pushing.form()
+        };
+        let pushed = [silent, pushing.form()].map(|form| pushing.push(&form).expect("a push"));
+        storage.fail_marked_endings(&[StorageUnavailable::Unreachable]);
+        let ending = end_person_session(app, &operator, ada, ticket.session);
+        complete(ending).expect("the end accepted");
+        assert_eq!(storage.count_active_sessions(ada), 1, "left to its end");
+
+        let [silent, shown] = pushed.map(|pushed| {
+            let query = AuthorizationParameters {
+                client_id: Some("portal"),
+                request_uri: Some(&pushed.request_uri),
+                ..AuthorizationParameters::default()
+            };
+            complete(begin_authorization(app, "acme", query, Some(&ticket)))
+        });
+
+        assert_eq!(name_outcome(silent), "login_required");
+        assert!(matches!(shown, Ok(Authorization::SignInRequired { .. })));
     }
 
     #[test]

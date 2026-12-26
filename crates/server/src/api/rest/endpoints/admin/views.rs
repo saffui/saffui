@@ -2,8 +2,8 @@
 
 use api::{
     ClientView, ConsentView, GrantView, GroupView, HeldRoleView, InitialTokenView, KeyView,
-    MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, SignInPolicyView, UserView,
-    WebhookProgress, WebhookView,
+    MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, SessionView, SignInPolicyView,
+    UserView, WebhookProgress, WebhookView,
 };
 use saffui_core::authz::grants::{Grant, HeldRole};
 use saffui_core::authz::policy::Policy;
@@ -17,6 +17,7 @@ use saffui_core::events::webhooks::{DeliveryProgress, Webhook};
 use saffui_core::instant::write_instant;
 use saffui_core::keys::SigningKey;
 use saffui_core::login::policy::SignInPolicy;
+use saffui_core::login::store::LiveBrowserSession;
 use saffui_core::settings::SignInPolicySwitch;
 use saffui_core::tenancy::Realm;
 use saffui_core::tenancy::settings::RealmSettings;
@@ -197,6 +198,19 @@ pub(super) fn show_consent(listed: &ListedConsent) -> ConsentView {
         client_id: listed.consent.client_id.clone(),
         scopes: listed.consent.scopes.clone(),
         granted_at: write_instant(listed.consent.granted_at),
+    }
+}
+
+pub(super) fn show_session(session: &LiveBrowserSession) -> SessionView {
+    SessionView {
+        id: session.id.to_string(),
+        methods: session
+            .methods
+            .iter()
+            .map(|method| method.name().to_owned())
+            .collect(),
+        authenticated_at: write_instant(session.authenticated_at),
+        expires_at: write_instant(session.expires_at),
     }
 }
 

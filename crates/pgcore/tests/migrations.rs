@@ -717,6 +717,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0093_pairwise_subjects",
         "0096_registration_parity",
         "0111_sign_in_policies",
+        "0115_session_endings",
     ];
     let first = EMBEDDED
         .iter()

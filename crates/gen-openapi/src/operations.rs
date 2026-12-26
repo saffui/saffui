@@ -15,8 +15,8 @@ use api::{
     MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey,
     NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings, NewRelationSchema,
     NewRole, NewSignInPolicy, NewUser, NewWebhook, Page, PolicyView, RealmSettingsView, RealmView,
-    RelationSchemaView, RoleSortKey, RoleView, RotatedSecret, SignInPolicyView, SortKey,
-    UserSortKey, UserView, WebhookReplay, WebhookView, WrittenRelationSchema,
+    RelationSchemaView, RoleSortKey, RoleView, RotatedSecret, SessionView, SignInPolicyView,
+    SortKey, UserSortKey, UserView, WebhookReplay, WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -262,6 +262,22 @@ fn list_user_consents() {}
     responses((status = 204, description = "The consent is withdrawn: the client loses what it holds for the person."), NotFound)
 )]
 fn withdraw_user_consent() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/users/{person}/sessions",
+    security(("admin_token" = ["user:read"])),
+    responses((status = 200, description = "Every browser session of the person still open, opened last first, those that answer no client among them: a hundred at most, never the clients they served.", body = Items<SessionView>), NotFound)
+)]
+fn list_user_sessions() {}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/users/{person}/sessions/{session}",
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "No answer is decided for the session from now on, and its refresh tokens are revoked. Its clients with a back-channel address are told once it ends."), NotFound)
+)]
+fn end_user_session() {}
 
 #[utoipa::path(
     get,

@@ -760,6 +760,20 @@ pub struct ConsentView {
     pub granted_at: String,
 }
 
+/// A browser session of a person still open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SessionView {
+    pub id: String,
+    /// What the person proved themselves with, in the order they did, as
+    /// `amr` names them.
+    pub methods: Vec<String>,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
+    pub authenticated_at: String,
+    #[cfg_attr(feature = "openapi", schema(format = DateTime))]
+    pub expires_at: String,
+}
+
 /// A role a person holds now, by one way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

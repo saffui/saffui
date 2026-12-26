@@ -95,6 +95,8 @@ pub(crate) struct State {
     pub(crate) passwords: HashMap<Uuid, String>,
     /// The sessions of each realm, by realm.
     pub(crate) sessions: HashMap<Uuid, Vec<Session>>,
+    /// The sessions asked to end, by realm.
+    pub(crate) session_endings: HashMap<Uuid, HashSet<Uuid>>,
     /// The clients each session served, by realm.
     pub(crate) served_clients: HashMap<Uuid, Vec<ServedLine>>,
     /// The pairs of a session and its client kept past the most a request
@@ -264,19 +266,22 @@ pub struct MemoryStorage {
     clock: Arc<FixedClock>,
     /// A person of a realm given a key as a sign-in locks her.
     key_at_lock: Arc<Mutex<Option<(RealmId, Uuid)>>>,
-    after_commit: Arc<Mutex<Option<AfterCommit>>>,
+    /// Why each of the next ends of marked sessions fails, in turn.
+    marked_ending_failures: Arc<Mutex<Vec<StorageUnavailable>>>,
+    /// What runs as a unit of work that records an event of this kind commits.
+    after_commit: Arc<Mutex<Option<(EventKind, Step)>>>,
 }
 
-/// What another request commits once a unit that records an event of a kind
-/// has committed: seen by the units that begin after it.
-type AfterCommit = (EventKind, Box<dyn FnOnce(&mut State) + Send>);
+type Step = Box<dyn FnOnce() + Send>;
 
 /// The reads that wait until they are let go: of the location of `names`,
 /// and of the signing keys while `keys`. A read of keys panics if `panic`.
+/// The ends of sessions asked to end wait too while `marked_endings`.
 #[derive(Default)]
 struct HeldReads {
     names: Vec<String>,
     keys: bool,
+    marked_endings: bool,
     panic: bool,
     waiting: Vec<Waker>,
 }
@@ -318,8 +323,9 @@ pub struct MemoryUnitOfWork {
     lost_places: Arc<AtomicUsize>,
     clock: Arc<FixedClock>,
     key_at_lock: Arc<Mutex<Option<(RealmId, Uuid)>>>,
-    after_commit: Arc<Mutex<Option<AfterCommit>>>,
     held_reads: Arc<Mutex<HeldReads>>,
+    marked_ending_failures: Arc<Mutex<Vec<StorageUnavailable>>>,
+    after_commit: Arc<Mutex<Option<(EventKind, Step)>>>,
 }
 
 impl MemoryUnitOfWork {
@@ -441,10 +447,22 @@ impl MemoryStorage {
         *lock(&self.outage) = Some(reason);
     }
 
+    /// Makes the next ends of marked sessions fail, one for each of
+    /// `reasons`, in turn, as a database that gives up waiting would.
+    pub fn fail_marked_endings(&self, reasons: &[StorageUnavailable]) {
+        lock(&self.marked_ending_failures).extend_from_slice(reasons);
+    }
+
     /// Refuses the commit of every unit of work that records an event of
     /// `kind`, as a database that loses the link at that commit would.
     pub fn refuse_commits_recording(&self, kind: EventKind) {
         *lock(&self.refused_commits) = Some(kind);
+    }
+
+    /// Runs `step` once, as soon as a unit of work that records an event of
+    /// `kind` commits: another request served before the next unit begins.
+    pub fn run_after_commit_recording(&self, kind: EventKind, step: Step) {
+        *lock(&self.after_commit) = Some((kind, step));
     }
 
     /// Commits `change` as another request would, once the next unit that
@@ -455,7 +473,8 @@ impl MemoryStorage {
         kind: EventKind,
         change: impl FnOnce(&mut State) + Send + 'static,
     ) {
-        *lock(&self.after_commit) = Some((kind, Box::new(change)));
+        let state = Arc::clone(&self.state);
+        self.run_after_commit_recording(kind, Box::new(move || change(&mut lock(&state))));
     }
 
     /// Makes the next `count` writes of a webhook find the place they aim at
@@ -498,11 +517,18 @@ impl MemoryStorage {
         lock(&self.held_reads).panic = true;
     }
 
+    /// Makes every end of sessions asked to end wait until
+    /// [`Self::let_reads_go`].
+    pub fn hold_marked_endings(&self) {
+        lock(&self.held_reads).marked_endings = true;
+    }
+
     pub fn let_reads_go(&self) {
         let waiting = {
             let mut held = lock(&self.held_reads);
             held.names.clear();
             held.keys = false;
+            held.marked_endings = false;
             std::mem::take(&mut held.waiting)
         };
         waiting.into_iter().for_each(Waker::wake);
@@ -813,8 +839,9 @@ impl MemoryStorage {
             lost_places: Arc::clone(&self.lost_places),
             clock: Arc::clone(&self.clock),
             key_at_lock: Arc::clone(&self.key_at_lock),
-            after_commit: Arc::clone(&self.after_commit),
             held_reads: Arc::clone(&self.held_reads),
+            marked_ending_failures: Arc::clone(&self.marked_ending_failures),
+            after_commit: Arc::clone(&self.after_commit),
         }))
     }
 
@@ -909,14 +936,7 @@ impl UnitOfWork for MemoryUnitOfWork {
         if refused.is_some_and(|kind| self.records_event(kind)) {
             return Err(StorageError::Unavailable(StorageUnavailable::Unreachable));
         }
-        let armed = lock(&self.after_commit).take();
-        let change = match armed {
-            Some((kind, change)) if self.records_event(kind) => Some(change),
-            armed => {
-                *lock(&self.after_commit) = armed;
-                None
-            }
-        };
+        let after = lock(&self.after_commit).take_if(|(kind, _)| self.records_event(*kind));
         let mut shared = lock(&self.shared);
         let outbox = carry_rows(
             &self.began.0,
@@ -953,8 +973,9 @@ impl UnitOfWork for MemoryUnitOfWork {
         shared.outbox = outbox;
         shared.deferred_pairs = pairs;
         shared.webhook_requests = requests;
-        if let Some(change) = change {
-            change(&mut shared);
+        drop(shared);
+        if let Some((_, step)) = after {
+            step();
         }
         Ok(())
     }
@@ -1063,6 +1084,14 @@ mod tests {
 
         let (app, _storage) = MemoryStorage::wire();
         complete(check_browser_sessions_past_contract(&app));
+    }
+
+    #[test]
+    fn the_double_passes_the_session_endings_contract() {
+        use crate::testkit::contract::check_session_endings_contract;
+
+        let (app, _storage) = MemoryStorage::wire();
+        complete(check_session_endings_contract(&app));
     }
 
     #[test]

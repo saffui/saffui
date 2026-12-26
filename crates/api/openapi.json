@@ -3702,6 +3702,132 @@
         ]
       }
     },
+    "/admin/v1/realms/{realm}/users/{person}/sessions": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "person",
+          "in": "path",
+          "description": "The identifier of a person.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "list_user_sessions",
+        "responses": {
+          "200": {
+            "description": "Every browser session of the person still open, opened last first, those that answer no client among them: a hundred at most, never the clients they served.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Items_SessionView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "user:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/admin/v1/realms/{realm}/users/{person}/sessions/{session}": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "person",
+          "in": "path",
+          "description": "The identifier of a person.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session",
+          "in": "path",
+          "description": "The identifier of a browser session of the person.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "end_user_session",
+        "responses": {
+          "204": {
+            "description": "No answer is decided for the session from now on, and its refresh tokens are revoked. Its clients with a back-channel address are told once it ends."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "user:write"
+            ]
+          }
+        ]
+      }
+    },
     "/admin/v1/realms/{realm}/users/{username}/unlock": {
       "parameters": [
         {
@@ -4579,6 +4705,21 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/PolicyView"
+            }
+          }
+        }
+      },
+      "Items_SessionView": {
+        "type": "object",
+        "description": "A list a bound on writes keeps short: every item, as many at most as the\nbound of the list, never cut and never paged.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionView"
             }
           }
         }
@@ -5752,6 +5893,36 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "SessionView": {
+        "type": "object",
+        "description": "A browser session of a person still open.",
+        "required": [
+          "id",
+          "methods",
+          "authenticated_at",
+          "expires_at"
+        ],
+        "properties": {
+          "authenticated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the person proved themselves with, in the order they did, as\n`amr` names them."
           }
         }
       },

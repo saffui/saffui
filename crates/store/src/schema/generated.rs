@@ -1160,6 +1160,20 @@ pub(crate) mod session_email_challenges {
     ];
 }
 
+pub(crate) mod session_endings {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "session_endings",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const SESSION_ID: Column = Column("session_id");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[SESSION_ID];
+}
+
 pub(crate) mod sessions {
     use super::{Column, ScopeKeys, Table};
 
@@ -1477,6 +1491,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
         session_email_challenges::TABLE,
         session_email_challenges::ALL,
     ),
+    (session_endings::TABLE, session_endings::ALL),
     (sessions::TABLE, sessions::ALL),
     (sign_in_policies::TABLE, sign_in_policies::ALL),
     (signing_keys::TABLE, signing_keys::ALL),

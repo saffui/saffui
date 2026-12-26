@@ -211,6 +211,9 @@ pub(crate) async fn sign_at_authorization(
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::Value;
@@ -225,6 +228,7 @@ mod tests {
     use crate::consent::answer::{ConsentDecision, answer_consent, describe_consent};
     use crate::error::ErrorCode;
     use crate::keys::rotate::rotate_signing_key_as_operator;
+    use crate::login::manage::end_person_session;
     use crate::login::session::SessionTicket;
     use crate::oidc::authorize::{
         Authorization, AuthorizationParameters, AuthorizationRefusal, SignInAnswer, SignInStep,
@@ -1595,6 +1599,68 @@ mod tests {
             1,
             "the ending failed: the session waits for its expiry"
         );
+    }
+
+    /// An administrator ends the session between its opening and its answer,
+    /// and the end of its row still waits: the sign-in leaves it to that end.
+    /// The password alone is judged again before the answer; two factors find
+    /// the session ended as the answer records its client.
+    #[test]
+    fn a_session_ended_from_elsewhere_before_its_answer_is_said_ended_once() {
+        for coded in [false, true] {
+            let scenario = Scenario::start();
+            let typed = coded.then(|| {
+                let owner = scenario.sign_in("openid");
+                scenario.enroll_authenticator(&owner.ticket)
+            });
+            let operator = scenario.name_operator(&[Capability::UserWrite]);
+            let (ada, realm) = (scenario.find_ada(), scenario.scope.realm());
+            let (app, storage) = (scenario.app.clone(), scenario.storage.clone());
+            let end = move || {
+                let opened = storage.read_audit_envelopes(realm).pop().expect("an event");
+                let session = opened["payload"]["session_id"].as_str().expect("a session");
+                let session = session.parse().expect("an identifier");
+                storage.hold_marked_endings();
+                let ending = pin!(end_person_session(&app, &operator, ada, session));
+                let polled = ending.poll(&mut Context::from_waker(Waker::noop()));
+                assert!(polled.is_pending(), "accepted, its row still to end");
+            };
+            let storage = &scenario.storage;
+            let before = storage.count_active_sessions(ada);
+            storage.run_after_commit_recording(EventKind::SessionOpened, Box::new(end));
+
+            let Ok(Authorization::SignInRequired {
+                request,
+                browser_secret,
+            }) = scenario.ask_code("webapp", None, None, None)
+            else {
+                panic!("a sign-in first");
+            };
+            let waiting = (request, browser_secret);
+            let password = SignInAnswer::Password {
+                name: "ada",
+                password: Secret::new(PASSWORD.as_bytes().to_vec()),
+            };
+            let mut finished = scenario.answer_on_the_page(&waiting, password);
+            if let Some(typed) = typed {
+                let code = scenario.read_code_now(&typed);
+                finished = scenario.answer_on_the_page(&waiting, SignInAnswer::Code(&code));
+            }
+
+            let refusal = if coded {
+                ErrorCode::SessionRequired
+            } else {
+                ErrorCode::AuthorizationRequestExpired
+            };
+            let finished = finished.map(|_| ()).map_err(|failure| failure.code);
+            assert_eq!(finished, Err(refusal));
+            let mut ended = storage.read_audit_envelopes(realm);
+            ended.retain(|event| event["kind"] == "session.ended");
+            assert_eq!(ended.len(), 1, "{ended:?}");
+            assert_eq!(ended[0]["payload"]["actor"]["client_id"], "operator");
+            let left = storage.count_active_sessions(ada);
+            assert_eq!(left, before + 1, "left to its end");
+        }
     }
 
     #[test]

@@ -3897,7 +3897,8 @@ async fn check_that_a_late_token_is_left(
 /// kept, and their refresh tokens with them; no other, nor any of another realm.
 /// Each is told with its kind. The removal of a factor ends every one, the
 /// one kept before and the offline ones included, told in the order of their
-/// identifiers.
+/// identifiers; and those one of the methods named proved at least. Neither
+/// takes one past its end.
 ///
 /// # Panics
 ///
@@ -3981,10 +3982,12 @@ pub async fn check_ended_sessions_contract(app: &App) {
     );
     assert_eq!(
         elsewhere
-            .end_every_session_proven_only_by(ada.id, &password)
+            .end_every_session_proven_only_by(ada.id, &password, now)
             .await,
         Ok(Vec::new())
     );
+    let found = elsewhere.end_sessions_proven_with(ada.id, &proven.methods, now);
+    assert_eq!(found.await, Ok(EndedOrHeld::default()));
     drop(elsewhere);
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
@@ -4050,12 +4053,12 @@ pub async fn check_ended_sessions_contract(app: &App) {
         .collect();
     every.sort_unstable_by_key(|(session, _)| *session);
     assert_eq!(
-        work.end_every_session_proven_only_by(ada.id, &password)
+        work.end_every_session_proven_only_by(ada.id, &password, now)
             .await,
         Ok(every)
     );
     assert_eq!(
-        work.end_every_session_proven_only_by(ada.id, &password)
+        work.end_every_session_proven_only_by(ada.id, &password, now)
             .await,
         Ok(Vec::new()),
         "an ended session is not ended twice"
@@ -4066,6 +4069,51 @@ pub async fn check_ended_sessions_contract(app: &App) {
             read.map(|read| read.session.state),
             Some(SessionState::Active)
         );
+    }
+
+    // Those one of the methods named proved: none when none is named.
+    let mut by_key = open(ada.id, &[password[0], AuthenticationMethod::SecurityKey]);
+    by_key.kind = SessionKind::Offline;
+    by_key.secret_digest = Vec::new();
+    let alone = open(ada.id, &password);
+    let mut left = [
+        open(bob.id, &proven.methods),
+        open(ada.id, &proven.methods),
+        open(ada.id, &password),
+    ];
+    for past in &mut left[1..] {
+        past.authenticated_at = now - Duration::hours(1);
+        past.expires_at = now;
+    }
+    for session in left.iter().chain([&by_key, &alone]) {
+        work.insert_session(session).await.expect("a session");
+    }
+    let factors = [
+        AuthenticationMethod::OneTimeCode,
+        AuthenticationMethod::SecurityKey,
+    ];
+    let mut both = vec![(proven.id, proven.kind), (by_key.id, by_key.kind)];
+    both.sort_unstable_by_key(|(session, _)| *session);
+    for (methods, expected) in [
+        (&factors[..0], Vec::new()),
+        (&factors[..], both),
+        (&factors[..], Vec::new()),
+    ] {
+        let found = work.end_sessions_proven_with(ada.id, methods, now).await;
+        let mut found = found.expect("an end");
+        found.ended.sort_unstable_by_key(|(session, _)| *session);
+        assert_eq!(found.ended, expected, "{methods:?}");
+        assert!(found.held.is_empty(), "nothing else holds them");
+    }
+    assert_eq!(
+        work.end_every_session_proven_only_by(ada.id, &password, now)
+            .await,
+        Ok(vec![(alone.id, alone.kind)])
+    );
+    for session in &left {
+        let read = work.read_session(session.id).await.expect("a read");
+        let state = read.map(|read| read.session.state);
+        assert_eq!(state, Some(SessionState::Active), "of bob, or past its end");
     }
     work.commit().await.expect("a commit");
 }

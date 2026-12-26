@@ -280,9 +280,11 @@ type Step = Box<dyn FnOnce() + Send>;
 
 /// The reads that wait until they are let go: of the location of `names`,
 /// and of the signing keys while `keys`. A read of keys panics if `panic`.
-/// The ends of sessions asked to end wait too while `marked_endings`.
+/// The ends of sessions asked to end, or held, wait too while
+/// `marked_endings`. A factor taken away finds `sessions` held.
 #[derive(Default)]
 struct HeldReads {
+    sessions: Vec<Uuid>,
     names: Vec<String>,
     keys: bool,
     marked_endings: bool,
@@ -451,7 +453,13 @@ impl MemoryStorage {
         *lock(&self.outage) = Some(reason);
     }
 
-    /// Makes the next ends of marked sessions fail, one for each of
+    /// Has another request hold `session` as a factor is taken away: it is
+    /// passed over, and its end, asked after, finds it let go.
+    pub fn hold_session(&self, session: Uuid) {
+        lock(&self.held_reads).sessions.push(session);
+    }
+
+    /// Makes the next ends of marked or held sessions fail, one for each of
     /// `reasons`, in turn, as a database that gives up waiting would.
     pub fn fail_marked_endings(&self, reasons: &[StorageUnavailable]) {
         lock(&self.marked_ending_failures).extend_from_slice(reasons);
@@ -521,7 +529,7 @@ impl MemoryStorage {
         lock(&self.held_reads).panic = true;
     }
 
-    /// Makes every end of sessions asked to end wait until
+    /// Makes every end of sessions asked to end, or held, wait until
     /// [`Self::let_reads_go`].
     pub fn hold_marked_endings(&self) {
         lock(&self.held_reads).marked_endings = true;

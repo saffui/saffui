@@ -13,7 +13,8 @@ use crate::clients::subject::WantedSubject;
 use crate::login::enroll::{
     begin_key_enrollment, begin_totp_enrollment, confirm_totp_enrollment, finish_key_enrollment,
 };
-use crate::login::session::{SessionTicket, close_session};
+use crate::login::session::{FactorKind, SessionTicket, close_session};
+use crate::ports::storage::StorageError;
 use crate::secret::Secret;
 use crate::tenancy::RealmScope;
 use crate::testkit::clock::FixedClock;
@@ -412,6 +413,22 @@ impl Scenario {
             &answer,
         ))
         .expect("an enrolled key");
+    }
+
+    /// Erases a factor of `ada` where it is kept, and nothing else: the
+    /// sessions it proved stay as they were.
+    pub(crate) fn erase_factor(&self, kind: FactorKind) {
+        let ada = self.find_ada();
+        let erased = complete(async {
+            let mut work = self.app.storage.begin(self.scope).await?;
+            let erased = match kind {
+                FactorKind::Application => work.delete_totp(ada).await?,
+                FactorKind::SecurityKey => work.delete_security_keys(ada).await? > 0,
+            };
+            work.commit().await?;
+            Ok::<_, StorageError>(erased)
+        });
+        assert_eq!(erased, Ok(true), "the factor held");
     }
 
     /// Signs `ada` in again with her password, then the key `credential_id`

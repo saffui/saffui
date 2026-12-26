@@ -8,6 +8,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::device::DeviceMark;
+use super::manage::Unended;
 use super::session::{
     AuthenticationMethod, Ending, FactorKind, HeldFactors, Session, SessionKind, SessionState,
     SessionTicket, Signing, announce_ended_browser_sessions, proves_second_factor,
@@ -15,7 +16,7 @@ use super::session::{
 };
 use super::steps::password::verify_password;
 use super::steps::totp::{judge_first_code, read_secret_place};
-use super::store::{EndedOrHeld, PendingTotp, SecurityKey, TotpConfirmation, TotpStanding};
+use super::store::{PendingTotp, SecurityKey, TotpConfirmation, TotpStanding};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
@@ -209,7 +210,7 @@ pub async fn confirm_totp_enrollment(
     work.clear_code_attempts(person.id).await?;
     let reach = Reach::FreeBut(session.id);
     let closed =
-        close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, reach).await?;
+        close_sessions_of_factor_change(app, work.as_mut(), &issuer, person.id, reach).await?;
     let enrolled = json!({
         "kind": FactorKind::Application.name(),
         "person_id": person.id.to_string(),
@@ -236,9 +237,9 @@ pub async fn confirm_totp_enrollment(
 }
 
 /// Takes the authenticator of a person away, on behalf of an administrator:
-/// what a person who lost their device asks for. When it was her last
-/// factor, every session the password alone opened ends with it, as
-/// [`close_sessions_left_without_factor`] says.
+/// what a person who lost their device asks for. The sessions it proved end
+/// with it, as [`close_sessions_of_removal`] says. What the commit leaves is
+/// settled after it: a caller that may drop the call runs it as a task.
 ///
 /// # Errors
 ///
@@ -252,11 +253,13 @@ pub async fn remove_totp(app: &App, caller: &AdminCaller, person: Uuid) -> Resul
     }
     work.clear_code_attempts(person).await?;
     let held = work.read_held_factors(person).await?;
+    let proved = [AuthenticationMethod::OneTimeCode];
     let closed =
-        close_sessions_left_without_factor(app, work.as_mut(), caller, person, &held).await?;
+        close_sessions_of_removal(app, work.as_mut(), caller, person, &proved, &held).await?;
     let removed = describe_removal(caller, FactorKind::Application, person, &held, &closed);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, removed).await?;
     work.commit().await?;
+    settle_ended_sessions(app, caller.scope, person, &closed).await;
     Ok(())
 }
 
@@ -416,7 +419,7 @@ pub async fn finish_key_enrollment(
     }
     let reach = Reach::FreeBut(session.id);
     let closed =
-        close_sessions_without_factor(app, work.as_mut(), &issuer, person.id, reach).await?;
+        close_sessions_of_factor_change(app, work.as_mut(), &issuer, person.id, reach).await?;
     let told = json!({
         "kind": FactorKind::SecurityKey.name(),
         "person_id": person.id.to_string(),
@@ -436,9 +439,8 @@ pub async fn finish_key_enrollment(
     Ok(())
 }
 
-/// Takes every security key of a person away, on behalf of an administrator.
-/// When they were her last factor, every session the password alone opened
-/// ends with them, as [`close_sessions_left_without_factor`] says.
+/// Takes every security key of a person away, on behalf of an administrator,
+/// and ends the sessions they proved, as [`remove_totp`] does.
 ///
 /// # Errors
 ///
@@ -455,12 +457,14 @@ pub async fn remove_security_keys(
         return Err(Failure::new(ErrorCode::SecurityKeyNotFound));
     }
     let held = work.read_held_factors(person).await?;
+    let proved = [AuthenticationMethod::SecurityKey];
     let closed =
-        close_sessions_left_without_factor(app, work.as_mut(), caller, person, &held).await?;
+        close_sessions_of_removal(app, work.as_mut(), caller, person, &proved, &held).await?;
     let mut told = describe_removal(caller, FactorKind::SecurityKey, person, &held, &closed);
     told["keys"] = json!(removed);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, told).await?;
     work.commit().await?;
+    settle_ended_sessions(app, caller.scope, person, &closed).await;
     Ok(())
 }
 
@@ -510,12 +514,12 @@ async fn require_factor_proof(
 
 /// What the setting up or the removal of a factor ended, as its event tells
 /// it: the chain names each session, since nothing else keeps when it ended.
-#[derive(Default)]
-struct ClosedSessions {
+pub(crate) struct ClosedSessions {
     sessions: Vec<Uuid>,
-    /// Held by another request at that instant, each with its kind: their
-    /// tokens are revoked here, and they end, and are told, just after.
+    /// Held by another request at that instant, each with its kind: they
+    /// end, and their clients are told, just after.
     held: Vec<(Uuid, SessionKind)>,
+    /// Those revoked in the same unit: a factor set up alone revokes there.
     refresh_tokens: u64,
     /// The logout tokens written for the clients the browser sessions served.
     notices: u32,
@@ -540,55 +544,70 @@ impl ClosedSessions {
     }
 }
 
-/// Which of the sessions the password alone opened an ending reaches.
+/// Which sessions of its person a change of factor ends.
 #[derive(Clone, Copy)]
-enum Reach {
-    /// Each but the one that sets the factor up: one another request holds
-    /// is passed over, and ended once the factor is committed.
+pub(crate) enum Reach<'a> {
+    /// Each the password alone opened, but the one that sets the factor up:
+    /// one another request holds is passed over, and ended once the factor
+    /// is committed.
     FreeBut(Uuid),
-    /// Every one, each another request holds waited for: once the person
-    /// holds no factor, none is left that would answer again.
-    Every,
+    /// Each one of these methods proved, those held passed over as above.
+    ProvenWith(&'a [AuthenticationMethod]),
+    /// As [`Self::ProvenWith`], and every one the password alone opened, each
+    /// another request holds waited for: once the person holds no factor,
+    /// none is left that would answer again.
+    ProvenWithOrPassword(&'a [AuthenticationMethod]),
 }
 
-/// Ends the sessions of a person the password alone opened that `reach`
-/// names, with their refresh tokens: once a factor is set up, the password
-/// alone would not open them. An offline grant the password alone proved
-/// ends too, with its session. Two statements whatever their number, then the
-/// clients each browser session served are told as at a sign-out, in a few
-/// more whatever their number too: an offline session served none, and tells
-/// nobody.
-async fn close_sessions_without_factor(
+/// Ends the sessions of a person `reach` names, offline ones included, then
+/// tells the clients each browser session served as at a sign-out: a few
+/// statements whatever their number. An offline session served none, and
+/// tells nobody. A factor set up revokes their refresh tokens here; one taken
+/// away writes none in this unit, and leaves them to
+/// [`settle_ended_sessions`].
+pub(crate) async fn close_sessions_of_factor_change(
     app: &App,
     work: &mut dyn UnitOfWork,
     issuer: &str,
     person: Uuid,
-    reach: Reach,
+    reach: Reach<'_>,
 ) -> Result<ClosedSessions, Failure> {
     let password = [AuthenticationMethod::Password];
-    let found = match reach {
+    let mut refresh_tokens = 0;
+    let mut found = match reach {
         Reach::FreeBut(kept) => {
-            work.end_sessions_proven_only_by(person, &password, Some(kept))
+            let found = work
+                .end_sessions_proven_only_by(person, &password, Some(kept))
+                .await?;
+            let both = found.ended.iter().chain(&found.held);
+            let both: Vec<Uuid> = both.map(|(session, _)| *session).collect();
+            if !both.is_empty() {
+                refresh_tokens = work
+                    .revoke_refresh_tokens_of_sessions(&both, app.now())
+                    .await?;
+            }
+            found
+        }
+        Reach::ProvenWith(methods) => {
+            work.end_sessions_proven_with(person, methods, app.now())
                 .await?
         }
-        Reach::Every => EndedOrHeld {
-            ended: work
-                .end_every_session_proven_only_by(person, &password)
-                .await?,
-            held: Vec::new(),
-        },
+        // The sessions waited for are taken first, before any other.
+        Reach::ProvenWithOrPassword(methods) => {
+            let alone = work
+                .end_every_session_proven_only_by(person, &password, app.now())
+                .await?;
+            let mut found = work
+                .end_sessions_proven_with(person, methods, app.now())
+                .await?;
+            found.ended.extend(alone);
+            found
+        }
     };
+    found.held.sort_unstable_by_key(|(session, _)| *session);
     let mut ended = found.ended;
     ended.sort_unstable_by_key(|(session, _)| *session);
     let sessions: Vec<Uuid> = ended.iter().map(|(session, _)| *session).collect();
-    let held_ids = found.held.iter().map(|(session, _)| *session);
-    let both: Vec<Uuid> = sessions.iter().copied().chain(held_ids).collect();
-    let refresh_tokens = if both.is_empty() {
-        0
-    } else {
-        work.revoke_refresh_tokens_of_sessions(&both, app.now())
-            .await?
-    };
     let browsers: Vec<Uuid> = ended
         .iter()
         .filter(|(_, kind)| *kind == SessionKind::Browser)
@@ -612,23 +631,27 @@ async fn close_sessions_without_factor(
     })
 }
 
-/// Ends every session of `person` the password alone opened once she holds
-/// no factor, as `held` says: while she held one they answered for nothing,
-/// and they would answer again. One another request holds is waited for, past
-/// which the removal is refused, busy: none is left active, and nothing is
-/// taken away.
-async fn close_sessions_left_without_factor(
+/// Ends the sessions `proved`, the method of the factor taken away, proved.
+/// Once the person holds no factor, as `held` says, every one the password
+/// alone opened ends too: while a factor was held they answered for nothing,
+/// and they would answer again. One of these another request holds is waited
+/// for, past which the removal is refused, busy: none is left active, and
+/// nothing is taken away.
+async fn close_sessions_of_removal(
     app: &App,
     work: &mut dyn UnitOfWork,
     caller: &AdminCaller,
     person: Uuid,
+    proved: &[AuthenticationMethod],
     held: &HeldFactors,
 ) -> Result<ClosedSessions, Failure> {
-    if held.holds_any() {
-        return Ok(ClosedSessions::default());
-    }
+    let reach = if held.holds_any() {
+        Reach::ProvenWith(proved)
+    } else {
+        Reach::ProvenWithOrPassword(proved)
+    };
     let issuer = name_issuer(&app.settings, &caller.realm);
-    close_sessions_without_factor(app, work, &issuer, person, Reach::Every).await
+    close_sessions_of_factor_change(app, work, &issuer, person, reach).await
 }
 
 /// The event of a factor taken away: who took it, what its person still
@@ -646,21 +669,36 @@ fn describe_removal(
         "factors_left": held.name_kinds(),
         "person_id": person.to_string(),
         "ended_session_ids": closed.name_sessions(),
-        "refresh_tokens_revoked": closed.refresh_tokens,
         "sessions_ended": closed.sessions.len(),
+        "sessions_held": closed.held.len(),
+        "held_session_ids": closed.name_held(),
         "backchannel_notices_queued": closed.notices,
         "backchannel_clients_untold": closed.untold,
         "backchannel_notices_deferred": closed.deferred,
     })
 }
 
-/// Ends the sessions a factor found held of `person`, once it is committed,
-/// and tells their clients then, every pair kept for a node: the answer that
-/// held one is done, and the clients it served are read with the others.
-/// None of them answers any more, so that no request takes one again, and
-/// what held them is done in an instant. A failure ends nothing and tells
-/// nobody, said unless the request is dropped first: they answer nothing
-/// while the person keeps a factor.
+/// Settles what a change of factor left at its commit, holding the person no
+/// more: ends the sessions another request held, then revokes the refresh
+/// tokens of all it closed. A failure is said, never answered: none of these
+/// sessions answers any more, nor gives anything for its tokens.
+pub(crate) async fn settle_ended_sessions(
+    app: &App,
+    scope: RealmScope,
+    person: Uuid,
+    closed: &ClosedSessions,
+) {
+    end_held_sessions(app, scope, person, &closed.held).await;
+    revoke_tokens_of_closed_sessions(app, scope, closed).await;
+}
+
+/// Ends the sessions a change of factor found held of `person`, once it is
+/// committed, and tells their clients then, every pair kept for a node: the
+/// answer that held one is done, and the clients it served are read with the
+/// others. None of them answers any more, so that no request takes one
+/// again, and what held them is done in an instant. Tried once more, at once,
+/// when it gave up waiting. A failure ends nothing and tells nobody, said
+/// unless the request is dropped first.
 async fn end_held_sessions(
     app: &App,
     scope: RealmScope,
@@ -671,7 +709,7 @@ async fn end_held_sessions(
         return;
     }
     let ids: Vec<Uuid> = held.iter().map(|(session, _)| *session).collect();
-    let ended = async {
+    let end = || async {
         let mut work = app.storage.begin(scope).await?;
         let ended = work.end_sessions(&ids).await?;
         let browsers: Vec<Uuid> = held
@@ -687,14 +725,42 @@ async fn end_held_sessions(
         };
         announce_ended_browser_sessions(app, work.as_mut(), ending).await?;
         work.commit().await?;
-        Ok::<usize, Failure>(ended.len())
+        Ok::<(), Unended>(())
     };
-    if let Err(failure) = ended.await {
+    let mut tried = end().await;
+    if matches!(tried, Err(Unended::Waited(_))) {
+        tried = end().await;
+    }
+    if let Err(Unended::Waited(failure) | Unended::Failed(failure)) = tried {
         tracing::warn!(
             realm = %scope.realm().as_uuid(),
             sessions = ?ids,
             code = failure.code.slug(),
-            "sessions held at the setting up of a factor are left active, answering nothing"
+            "sessions another request held are left active, answering nothing"
+        );
+    }
+}
+
+/// Revokes, in one try, the refresh tokens of the sessions a factor taken
+/// away closed, those held included.
+async fn revoke_tokens_of_closed_sessions(app: &App, scope: RealmScope, closed: &ClosedSessions) {
+    let held = closed.held.iter().map(|(session, _)| *session);
+    let sessions: Vec<Uuid> = closed.sessions.iter().copied().chain(held).collect();
+    if sessions.is_empty() {
+        return;
+    }
+    let revoked = async {
+        let mut work = app.storage.begin(scope).await?;
+        work.revoke_refresh_tokens_of_sessions(&sessions, app.now())
+            .await?;
+        work.commit().await
+    };
+    if let Err(error) = revoked.await {
+        tracing::warn!(
+            realm = %scope.realm().as_uuid(),
+            sessions = ?sessions,
+            code = Failure::from(error).code.slug(),
+            "the refresh tokens of ended sessions are left unrevoked, refused with them"
         );
     }
 }
@@ -733,13 +799,16 @@ mod tests {
         count_security_keys, describe_enrollment, finish_key_enrollment, remove_security_keys,
         remove_totp, require_factor_proof,
     };
+    use crate::audit::EventKind;
     use crate::authz::capability::Capability;
     use crate::error::{ErrorCode, Failure};
+    use crate::login::manage::tests::Journal;
     use crate::login::session::{
-        MOST_BROWSER_SESSIONS, SessionState, SessionTicket, find_answering_session,
+        FactorKind, MOST_BROWSER_SESSIONS, SessionState, SessionTicket, find_answering_session,
         open_offline_session, read_live_subject,
     };
     use crate::oidc::scenario::{PASSWORD, Scenario};
+    use crate::ports::storage::StorageUnavailable::{PoolExhausted, TimedOut, Unreachable};
     use crate::secret::Secret;
     use crate::testkit::crypto::TrustingKeys;
     use crate::testkit::drive::complete;
@@ -1217,7 +1286,6 @@ mod tests {
         let owner = scenario.sign_in("openid").ticket;
         let secret = scenario.enroll_authenticator(&owner);
         let proved = scenario.sign_in_with_code(&secret).session;
-        let caller = scenario.name_operator(&[Capability::UserWrite]);
         let judge = |ended| {
             let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
             let judged = require_factor_proof(work.as_mut(), proved, scenario.app.now(), ended);
@@ -1226,11 +1294,12 @@ mod tests {
         let refusals = [ErrorCode::CodeRejected, ErrorCode::KeyRejected];
         assert_eq!(refusals.map(judge), [Ok(()), Ok(())]);
 
-        complete(remove_totp(&scenario.app, &caller, scenario.find_ada())).expect("removed");
+        scenario.erase_factor(FactorKind::Application);
 
         assert_eq!(refusals.map(judge), refusals.map(Err));
     }
 
+    /// The session the application proved ends with it.
     #[test]
     fn an_administrator_takes_an_authenticator_away_and_the_chain_says_who() {
         let scenario = Scenario::start();
@@ -1249,6 +1318,10 @@ mod tests {
             ask_state(&scenario, &ticket),
             Err(ErrorCode::SessionRequired),
             "the application proved this session"
+        );
+        assert_eq!(
+            read_state(&scenario, ticket.session),
+            Some(SessionState::Ended)
         );
         let removed = scenario
             .storage
@@ -1533,6 +1606,7 @@ mod tests {
         );
     }
 
+    /// The session a key proved ends with them.
     #[test]
     fn an_administrator_takes_every_key_away_and_the_chain_says_who_and_how_many() {
         let scenario = Scenario::start();
@@ -1554,6 +1628,10 @@ mod tests {
             counted.map_err(|failure| failure.code),
             Err(ErrorCode::SessionRequired),
             "a key proved this session"
+        );
+        assert_eq!(
+            read_state(&scenario, ticket.session),
+            Some(SessionState::Ended)
         );
         let removed = scenario
             .storage
@@ -1797,46 +1875,6 @@ mod tests {
             .expect("the event")
     }
 
-    /// The session that set the application up never proved it: once an
-    /// administrator takes the last factor away, it ends with its refresh
-    /// tokens. One the application proved is not ended, and answers nothing.
-    #[test]
-    fn the_sessions_the_password_alone_opened_end_with_the_last_factor_taken_away() {
-        let scenario = Scenario::start();
-        let owner = scenario.sign_in("openid");
-        let secret = scenario.enroll_authenticator(&owner.ticket);
-        let proved = scenario.sign_in_with_code(&secret);
-        let caller = scenario.name_operator(&[Capability::UserWrite]);
-
-        complete(remove_totp(&scenario.app, &caller, scenario.find_ada())).expect("removed");
-
-        let left = complete(describe_enrollment(
-            &scenario.app,
-            "acme",
-            Some(&owner.ticket),
-        ));
-        assert_eq!(
-            left.map_err(|failure| failure.code),
-            Err(ErrorCode::SessionRequired)
-        );
-        let refresh_token = owner.tokens.refresh_token.expect("a refresh token");
-        assert!(
-            scenario.refresh(&refresh_token).is_err(),
-            "it gives nothing"
-        );
-        let left = ask_state(&scenario, &proved);
-        assert_eq!(left, Err(ErrorCode::SessionRequired));
-        let state = read_state(&scenario, proved.session);
-        assert_eq!(state, Some(SessionState::Active));
-        let removed = read_last_event(&scenario, "authenticator.removed");
-        assert_eq!(removed["payload"]["sessions_ended"], 1);
-        assert_eq!(
-            removed["payload"]["ended_session_ids"],
-            json!([owner.ticket.session.to_string()])
-        );
-        assert_eq!(removed["payload"]["refresh_tokens_revoked"], 1);
-    }
-
     /// The state of `session`, as a unit of work reads it.
     fn read_state(scenario: &Scenario, session: uuid::Uuid) -> Option<SessionState> {
         let read = complete(async {
@@ -1869,30 +1907,6 @@ mod tests {
         });
         written.expect("a session");
         session.id
-    }
-
-    /// A key taken away beside an application leaves the person a factor:
-    /// no session ends. The application taken away after it was the last.
-    #[test]
-    fn a_factor_taken_away_beside_another_ends_no_session() {
-        let scenario = Scenario::start();
-        let owner = scenario.sign_in("openid").ticket;
-        let secret = scenario.enroll_authenticator(&owner);
-        let proved = scenario.sign_in_with_code(&secret);
-        scenario.enroll_security_key(&proved, "k1");
-        let muted = open_muted_session(&scenario);
-        let caller = scenario.name_operator(&[Capability::UserWrite]);
-        let person = scenario.find_ada();
-
-        complete(remove_security_keys(&scenario.app, &caller, person)).expect("removed");
-
-        assert_eq!(read_state(&scenario, muted), Some(SessionState::Active));
-        let removed = read_last_event(&scenario, "authenticator.removed");
-        assert_eq!(removed["payload"]["sessions_ended"], 0);
-        complete(remove_totp(&scenario.app, &caller, person)).expect("removed");
-        assert_eq!(read_state(&scenario, muted), Some(SessionState::Ended));
-        let removed = read_last_event(&scenario, "authenticator.removed");
-        assert_eq!(removed["payload"]["sessions_ended"], 1, "the last one");
     }
 
     /// Opens an offline session from `session`, as the exchange of a code does.
@@ -1955,6 +1969,169 @@ mod tests {
         active
     }
 
+    /// Whether the family of `refresh_token` is revoked where it is kept.
+    fn is_revoked(scenario: &Scenario, refresh_token: &str) -> bool {
+        let digest = scenario.app.digester.sha256(refresh_token.as_bytes());
+        let read = complete(async {
+            let mut work = scenario.app.storage.begin(scenario.scope).await?;
+            work.read_refresh_token(&digest).await
+        });
+        let stored = read.expect("a read").expect("the token");
+        stored.revoked_at.is_some()
+    }
+
+    /// The sessions a factor proved end as it is taken away, the offline one
+    /// too, and no other; with the last factor, those the password alone
+    /// opened end as well. The event names them, their clients are told, and
+    /// their refresh tokens are revoked once the removal answers.
+    #[test]
+    fn the_sessions_a_factor_proved_end_as_it_is_taken_away() {
+        for application_first in [true, false] {
+            let scenario = Scenario::start();
+            scenario.register_posted("posted", "https://rp.saffui.github.io/backchannel", None);
+            let secret = scenario.enroll_authenticator(&scenario.sign_in("openid").ticket);
+            let by_code = use_session(&scenario, scenario.sign_in_with_code(&secret));
+            scenario.enroll_security_key(&by_code.ticket, "k1");
+            let by_key = use_session(&scenario, scenario.sign_in_with_key("k1", 1));
+            for proven in [&by_code, &by_key] {
+                scenario.grant_in_session("posted", "openid", None, &proven.ticket);
+            }
+            let muted = open_muted_session(&scenario);
+            let alone = open_offline(&scenario, muted);
+            let mut taken = [(by_code, "totp"), (by_key, "security_key")];
+            if !application_first {
+                taken.reverse();
+            }
+            let [(first, first_kind), (last, last_kind)] = taken;
+            let (of_first, of_last) = (first.ticket.session, last.ticket.session);
+            let tokens = [first.refresh_token, last.refresh_token];
+            let caller = scenario.name_operator(&[Capability::UserWrite]);
+            let (app, ada) = (&scenario.app, scenario.find_ada());
+
+            for (kind, factors_left, mut ended, active) in [
+                (
+                    first_kind,
+                    json!([last_kind]),
+                    vec![of_first, first.offline],
+                    4,
+                ),
+                (
+                    last_kind,
+                    json!([]),
+                    vec![of_last, last.offline, muted, alone],
+                    0,
+                ),
+            ] {
+                let removed = if kind == "totp" {
+                    complete(remove_totp(app, &caller, ada))
+                } else {
+                    complete(remove_security_keys(app, &caller, ada))
+                };
+                removed.expect("removed");
+
+                let told = read_last_event(&scenario, "authenticator.removed")["payload"].clone();
+                ended.sort_unstable();
+                assert_eq!(told["factors_left"], factors_left);
+                assert_eq!(told["ended_session_ids"], json!(ended));
+                assert_eq!(told["sessions_ended"], ended.len());
+                assert_eq!(told["held_session_ids"], json!([]));
+                assert_eq!(told["sessions_held"], 0);
+                assert_eq!(told.get("refresh_tokens_revoked"), None);
+                assert_eq!(told["backchannel_notices_queued"], 1);
+                assert_eq!(scenario.storage.count_active_sessions(ada), active);
+                let revoked = tokens.each_ref().map(|token| is_revoked(&scenario, token));
+                assert_eq!(revoked, [true, active == 0]);
+            }
+        }
+    }
+
+    /// Another request holds the sessions a factor proved as it is taken
+    /// away: named, they end just after, tried once more when their end gave
+    /// up waiting. A second wait, or any other failure, is said and not tried
+    /// again: their tokens are revoked, and the next sign-in ends the browser
+    /// one.
+    #[test]
+    fn the_sessions_held_as_a_factor_is_taken_away_end_just_after() {
+        for (failures, left) in [
+            (&[TimedOut][..], 0),
+            (&[PoolExhausted], 0),
+            (&[TimedOut, PoolExhausted], 2),
+            (&[Unreachable], 2),
+        ] {
+            let scenario = Scenario::start();
+            scenario.register_posted("posted", "https://rp.saffui.github.io/backchannel", None);
+            let owner = scenario.sign_in("openid");
+            let secret = scenario.enroll_authenticator(&owner.ticket);
+            let proved = use_session(&scenario, scenario.sign_in_with_code(&secret));
+            scenario.grant_in_session("posted", "openid", None, &proved.ticket);
+            let mut held = [proved.ticket.session, proved.offline];
+            held.sort_unstable();
+            for session in held {
+                scenario.storage.hold_session(session);
+            }
+            scenario.storage.fail_marked_endings(failures);
+            let caller = scenario.name_operator(&[Capability::UserWrite]);
+            let (app, ada) = (&scenario.app, scenario.find_ada());
+            let journal = Journal::default();
+            let capture = tracing::subscriber::set_default(journal.clone());
+
+            let removed = complete(remove_totp(app, &caller, ada));
+
+            drop(capture);
+            assert!(removed.is_ok(), "{failures:?}");
+            let told = read_last_event(&scenario, "authenticator.removed")["payload"].clone();
+            assert_eq!(told["ended_session_ids"], json!([owner.ticket.session]));
+            assert_eq!(told["held_session_ids"], json!(held));
+            assert_eq!(told["sessions_held"], 2);
+            let active = scenario.storage.count_active_sessions(ada);
+            assert_eq!(active, left, "{failures:?}");
+            let answers = read_state(&scenario, proved.ticket.session);
+            assert_eq!(answers, Some(SessionState::Ended), "no answer for it");
+            let of_owner = owner.tokens.refresh_token.expect("a refresh token");
+            let revoked =
+                [proved.refresh_token, of_owner].map(|token| is_revoked(&scenario, &token));
+            assert_eq!(revoked, [true, true], "of those held and of those ended");
+            let (said, held) = (
+                journal.0.lock().expect("said"),
+                format!("sessions={held:?}"),
+            );
+            let said = said.iter().filter(|line| line.contains(&held)).count();
+            assert_eq!(said, usize::from(left > 0), "{failures:?}");
+
+            scenario.sign_in("openid");
+            let written = write_deferred_notices(app, scenario.storage.as_ref());
+            assert_eq!(complete(written).expect("a round").written, 1, "told once");
+        }
+    }
+
+    /// The database is lost as the removal commits: the factor is gone, and
+    /// the node says which sessions are left, and of which the tokens are.
+    #[test]
+    fn a_removal_an_outage_follows_is_done_and_what_it_leaves_is_said() {
+        let scenario = Scenario::start();
+        let owner = scenario.sign_in("openid").ticket;
+        let secret = scenario.enroll_authenticator(&owner);
+        let proved = scenario.sign_in_with_code(&secret).session;
+        scenario.storage.hold_session(proved);
+        let caller = scenario.name_operator(&[Capability::UserWrite]);
+        let (ada, storage) = (scenario.find_ada(), scenario.storage.clone());
+        let lose = Box::new(move || storage.fail_with(Unreachable));
+        let (removal, kept) = (EventKind::AuthenticatorRemoved, &scenario.storage);
+        kept.run_after_commit_recording(removal, lose);
+        let journal = Journal::default();
+        let capture = tracing::subscriber::set_default(journal.clone());
+
+        let removed = complete(remove_totp(&scenario.app, &caller, ada));
+
+        drop(capture);
+        assert!(removed.is_ok());
+        let said = journal.0.lock().expect("the journal");
+        let of = |sessions: &[uuid::Uuid]| format!("sessions={sessions:?}");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains(&of(&[proved])), "{said:?}");
+        assert!(said[1].contains(&of(&[owner.session, proved])), "{said:?}");
+    }
+
     #[test]
     fn a_session_answers_only_while_the_factor_that_proved_it_is_held() {
         for application_first in [true, false] {
@@ -1964,28 +2141,20 @@ mod tests {
             let mut by_code = use_session(&scenario, scenario.sign_in_with_code(&secret));
             scenario.enroll_security_key(&by_code.ticket, "k1");
             let mut by_key = use_session(&scenario, scenario.sign_in_with_key("k1", 1));
-            let (app, ada) = (&scenario.app, scenario.find_ada());
-            let caller = scenario.name_operator(&[Capability::UserWrite]);
             let mut ask = || {
                 let by_code = answers(&scenario, &mut by_code);
                 [by_code, answers(&scenario, &mut by_key)]
             };
-            let take = |application: bool| {
-                if application {
-                    complete(remove_totp(app, &caller, ada)).expect("removed");
-                } else {
-                    complete(remove_security_keys(app, &caller, ada)).expect("removed");
-                }
-                let removed = read_last_event(&scenario, "authenticator.removed");
-                removed["payload"]["factors_left"].clone()
-            };
+            let mut kinds = [FactorKind::Application, FactorKind::SecurityKey];
+            if !application_first {
+                kinds.reverse();
+            }
             assert_eq!(ask(), [true, true]);
 
-            let kept = ["totp", "security_key"][usize::from(application_first)];
-            assert_eq!(take(application_first), json!([kept]));
+            scenario.erase_factor(kinds[0]);
             assert_eq!(ask(), [!application_first, application_first]);
 
-            assert_eq!(take(!application_first), json!([]));
+            scenario.erase_factor(kinds[1]);
             assert_eq!(ask(), [false, false], "nor once no factor is held");
         }
     }
@@ -2000,8 +2169,7 @@ mod tests {
             let owner = scenario.sign_in("openid").ticket;
             let secret = scenario.enroll_authenticator(&owner);
             let mut earlier = use_session(&scenario, scenario.sign_in_with_code(&secret));
-            let caller = scenario.name_operator(&[Capability::UserWrite]);
-            complete(remove_totp(&scenario.app, &caller, scenario.find_ada())).expect("removed");
+            scenario.erase_factor(FactorKind::Application);
             if late {
                 scenario.clock.set_back(ten_minutes);
             } else {
@@ -2039,13 +2207,11 @@ mod tests {
         let secret = scenario.enroll_authenticator(&owner);
         let proved = scenario.sign_in_with_code(&secret);
         scenario.enroll_security_key(&proved, "k1");
-        let (app, ada) = (&scenario.app, scenario.find_ada());
-        let caller = scenario.name_operator(&[Capability::UserWrite]);
         let refused = [Err(ErrorCode::SessionRequired); 6];
 
-        complete(remove_totp(app, &caller, ada)).expect("removed");
+        scenario.erase_factor(FactorKind::Application);
         assert_eq!(open_every_page(&scenario, &proved), refused, "a key left");
-        complete(remove_security_keys(app, &caller, ada)).expect("removed");
+        scenario.erase_factor(FactorKind::SecurityKey);
         assert_eq!(open_every_page(&scenario, &proved), refused, "nothing left");
 
         let signed_in = scenario.sign_in("openid").ticket;
@@ -2068,30 +2234,12 @@ mod tests {
         let owner = scenario.sign_in("openid").ticket;
         let secret = scenario.enroll_authenticator(&owner);
         let proved = scenario.sign_in_with_code(&secret);
-        let caller = scenario.name_operator(&[Capability::UserWrite]);
-        complete(remove_totp(&scenario.app, &caller, scenario.find_ada())).expect("removed");
+        scenario.erase_factor(FactorKind::Application);
 
         complete(confirm_logout(&scenario.app, "acme", &proved)).expect("a sign-out");
 
         let state = read_state(&scenario, proved.session);
         assert_eq!(state, Some(SessionState::Ended));
-    }
-
-    /// An offline session the password alone proved, opened from a code
-    /// exchanged beside the setting up, ends with the last factor too.
-    #[test]
-    fn an_offline_session_the_password_alone_proved_ends_with_the_last_factor() {
-        let scenario = Scenario::start();
-        let owner = scenario.sign_in("openid").ticket;
-        scenario.enroll_authenticator(&owner);
-        let offline = open_offline(&scenario, owner.session);
-        let caller = scenario.name_operator(&[Capability::UserWrite]);
-
-        complete(remove_totp(&scenario.app, &caller, scenario.find_ada())).expect("removed");
-
-        assert_eq!(read_state(&scenario, offline), Some(SessionState::Ended));
-        let removed = read_last_event(&scenario, "authenticator.removed");
-        assert_eq!(removed["payload"]["sessions_ended"], 2);
     }
 
     /// A secret shown and never confirmed is no application: there is none

@@ -714,10 +714,10 @@ fn set_up_authenticator(node: &node::Node) -> (String, u64, String) {
 }
 
 #[test]
-fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_it_away() {
+fn a_person_sets_up_an_authenticator_owes_its_codes_and_what_it_proved_answers_while_it_is_held() {
     let database = database::create_database(EMBEDDED);
-    let (node, operator) = prepare_realm_with_operator(&database, support::saffui_command());
-    let (secret, enrolled_at, session) = set_up_authenticator(&node);
+    let node = prepare_realm(&database, support::saffui_command());
+    let (secret, enrolled_at, _) = set_up_authenticator(&node);
     let first_code = compute_code(&secret, enrolled_at);
 
     // Signing in now takes the password, then a code. The code that
@@ -739,41 +739,17 @@ fn a_person_sets_up_an_authenticator_owes_its_codes_and_an_administrator_takes_i
     assert_eq!(identity["amr"], json!(["pwd", "otp", "mfa"]));
     let proved = read_cookie(&signed_in, "saffui_session_acme=").expect("a session cookie");
 
-    // The person lost the device: an administrator takes it away.
-    let granted = http::send_request(
-        node.data,
-        "POST",
-        TOKEN,
-        &[("Authorization", &operator), FORM],
-        "grant_type=client_credentials",
-    )
-    .expect("an answer");
-    let bearer = format!(
-        "Bearer {}",
-        read_json(&granted.body)["access_token"]
-            .as_str()
-            .expect("a token")
-    );
-    let head = [JSON, ("Authorization", bearer.as_str())];
-    let listed = http::send_request(node.data, "GET", "/admin/v1/realms/acme/users", &head, "")
-        .expect("an answer");
-    let person = read_json(&listed.body)["items"][0]["id"]
-        .as_str()
-        .expect("the identifier of ada")
-        .to_owned();
-    let removed = http::send_request(
-        node.data,
-        "DELETE",
-        &format!("/admin/v1/realms/acme/users/{person}/authenticator"),
-        &head,
-        "",
-    )
-    .expect("an answer");
-    assert_eq!(removed.status, 204, "{}", removed.body);
-    // The session that set the application up proved none: it ended with
-    // the last factor, and its browser is asked to sign in again. So is
-    // that of the session a code proved, whose refresh token gives nothing.
-    assert_sent_to_sign_in(&node, &session);
+    // The application is erased, and the session it proved left as it was:
+    // it answers no more, and its refresh token gives nothing.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(async {
+            let owner = hold_chain_of_acme(&database).await;
+            let erasing = owner.batch_execute("DELETE FROM totp_authenticators; COMMIT");
+            erasing.await.expect("the application erased");
+        });
     assert_sent_to_sign_in(&node, &proved);
     assert_refresh_refused(&node, &tokens);
 

@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use actix_web::{HttpResponse, delete, get, post, put, web};
 use api::{AttributesView, ListParameters, NewAttributes, NewUser, NoParameters};
 use saffui_core::app::App as Product;
@@ -107,7 +109,8 @@ pub async fn remove_authenticator(
     let Ok(person) = uuid::Uuid::parse_str(&person) else {
         return render_failure(&Failure::new(ErrorCode::AuthenticatorNotFound));
     };
-    match remove_totp(&product, &caller, person).await {
+    let (app, caller) = (web::Data::clone(&product), (*caller).clone());
+    match end_in_a_task(async move { remove_totp(&app, &caller, person).await }).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }
@@ -149,7 +152,8 @@ pub async fn remove_user_security_keys(
     let Ok(person) = uuid::Uuid::parse_str(&person) else {
         return render_failure(&Failure::new(ErrorCode::SecurityKeyNotFound));
     };
-    match remove_security_keys(&product, &caller, person).await {
+    let (app, caller) = (web::Data::clone(&product), (*caller).clone());
+    match end_in_a_task(async move { remove_security_keys(&app, &caller, person).await }).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }
@@ -317,24 +321,27 @@ pub async fn end_user_session(
     ) else {
         return render_failure(&Failure::new(ErrorCode::SessionNotFound));
     };
-    // A task of its own, holding the places of the call: one cut meanwhile
-    // still ends the row, and tells the clients, once the end is accepted.
     let (app, caller) = (web::Data::clone(&product), (*caller).clone());
-    let ended =
-        actix_web::rt::spawn(
-            async move { end_person_session(&app, &caller, person, session).await },
-        )
+    match end_in_a_task(async move { end_person_session(&app, &caller, person, session).await })
         .await
-        .unwrap_or_else(|_| {
-            Err(Failure::with_detail(
-                ErrorCode::Internal,
-                "the end of a session ended unanswered",
-            ))
-        });
-    match ended {
+    {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }
+}
+
+/// Waits for `ending`, which ends sessions, in a task of its own that holds
+/// the places of the call: one cut meanwhile still ends their rows, and tells
+/// their clients, once the end is accepted.
+async fn end_in_a_task(
+    ending: impl Future<Output = Result<(), Failure>> + 'static,
+) -> Result<(), Failure> {
+    actix_web::rt::spawn(ending).await.unwrap_or_else(|_| {
+        Err(Failure::with_detail(
+            ErrorCode::Internal,
+            "the end of a session ended unanswered",
+        ))
+    })
 }
 
 /// What an administrator wrote of a person beyond their name and address.

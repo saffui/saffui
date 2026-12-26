@@ -17,11 +17,12 @@ use pgcore::testkit::TestDatabase;
 use serde_json::{Value, json};
 
 use super::{
-    FORM, PASSWORD, TOKEN, VERIFIER, ask_operator_token, ask_user_info, find_only_person,
-    introspect, prepare_realm_with_operator, send_json, set_up_authenticator, sign_in_through,
-    verify_with_published_keys,
+    FORM, PASSWORD, TOKEN, VERIFIER, ask_operator_token, ask_user_info, compute_code,
+    find_only_person, give_code, give_password_then_owe_a_code, introspect,
+    prepare_realm_with_operator, send_json, set_up_authenticator, sign_in_through,
+    verify_with_published_keys, write_authorize_path_asking,
 };
-use crate::support::http::{read_header, read_parameter};
+use crate::support::http::{read_cookie, read_header, read_parameter};
 use crate::support::jws::decode_part;
 use crate::support::mail::PrivateFile;
 use crate::support::receiver::{TakenRequest, answer_status, start_receiver};
@@ -338,6 +339,39 @@ fn a_factor_set_up_tells_the_clients_of_the_sessions_it_ends() {
         (given["sid"].clone(), given["sub"].clone())
     );
     client.take_nothing_for(Duration::from_secs(8));
+}
+
+/// An administrator takes the application of a person away: the client a
+/// session it proved served is told of that session.
+#[test]
+fn a_factor_taken_away_tells_the_clients_of_the_sessions_it_proved() {
+    let database = database::create_database(EMBEDDED);
+    let client = Client::start(204);
+    let (node, operator) = prepare_realm_with_operator(&database, client.write_command(&database));
+    sign_in_posted(&node, &operator, &client.write_url());
+    let (secret, enrolled_at, _) = set_up_authenticator(&node);
+    client.take();
+    let (request, flow) = give_password_then_owe_a_code(&node);
+    let next_code = compute_code(&secret, enrolled_at + 30);
+    let signed_in = give_code(&node, &request, &flow, &next_code);
+    let proved = read_cookie(&signed_in, "saffui_session_acme=").expect("a session cookie");
+    let asking =
+        write_authorize_path_asking("openid").replace("client_id=portal", "client_id=posted");
+    let browser = [("Cookie", proved.as_str())];
+    let served = http::send_request(node.data, "GET", &asking, &browser, "").expect("an answer");
+    let code = read_header(&served, "location").and_then(|to| read_parameter(to, "code"));
+    assert!(code.is_some(), "{}", served.body);
+
+    let bearer = ask_operator_token(&node, &operator);
+    let person = find_only_person(&node, &bearer);
+    let path = format!("/admin/v1/realms/acme/users/{person}/authenticator");
+    let removed = send_json(&node, "DELETE", &path, &bearer, &json!({}));
+
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    let (_, request) = client.take();
+    let (session, _) = read_ended(&node, &request);
+    let session = session.as_str().expect("a session");
+    assert!(proved.contains(&format!("={session}.")), "{session}");
 }
 
 /// Two nodes relay: the token is posted by one of them, once.

@@ -3,9 +3,11 @@ use std::time::Duration;
 
 use actix_web::http::header::{AUTHORIZATION, COOKIE, ORIGIN};
 use actix_web::http::{Method, StatusCode};
+use actix_web::rt::time::{sleep, timeout};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use saffui_core::authz::capability::Capability;
+use saffui_core::login::session::SessionTicket;
 use saffui_core::testkit::clock::FixedClock;
 use saffui_core::testkit::crypto::{PredictableCodes, TrustingKeys, UnservedKeys};
 use saffui_core::testkit::fixtures::{
@@ -13,6 +15,7 @@ use saffui_core::testkit::fixtures::{
 };
 use saffui_core::testkit::memory::MemoryStorage;
 
+use super::admin::call;
 use super::login::{Answer, Sent, get, post, send};
 
 const CALLBACK: &str = "https://app.example.test/callback";
@@ -26,6 +29,7 @@ const LOGIN: &str = "/realms/acme/login";
 
 struct Started {
     product: saffui_core::app::App,
+    storage: Arc<MemoryStorage>,
     clock: Arc<FixedClock>,
     /// The session cookie of `ada`, as her browser sends it.
     session: String,
@@ -34,7 +38,7 @@ struct Started {
 
 /// The realm `acme`, and the person `ada` signed in through `portal`.
 async fn start() -> Started {
-    let (product, _storage, clock) = MemoryStorage::wire_with_clock();
+    let (product, storage, clock) = MemoryStorage::wire_with_clock();
     let scope = create_realm(&product, "acme").await;
     create_person(&product, scope, "ada", PASSWORD).await;
     create_application(&product, scope, "portal", CALLBACK, true).await;
@@ -51,6 +55,7 @@ async fn start() -> Started {
     Started {
         session: format!("__Host-saffui_session_acme={}", ticket.write()),
         product,
+        storage,
         clock,
         scope,
     }
@@ -1013,6 +1018,51 @@ async fn an_administrator_takes_the_security_keys_away_and_the_password_is_enoug
         "{}",
         signed_in.body
     );
+}
+
+/// The session a factor proved is held by another request as the factor is
+/// taken away, and the call is cut while its end waits: it ends all the same.
+#[actix_web::test]
+async fn a_removal_whose_call_is_cut_still_ends_the_sessions_held() {
+    for path in ["authenticator", "security-keys"] {
+        let started = start().await;
+        let cookie = if path == "authenticator" {
+            let secret = enroll(&started).await;
+            sign_in_with_code(&started, &secret).await
+        } else {
+            add_key(&started, "k1").await;
+            sign_in_with_key(&started, "k1", 1).await
+        };
+        let (_, ticket) = cookie.split_once('=').expect("a cookie");
+        let held = SessionTicket::parse(ticket).expect("a ticket").session;
+        let Started {
+            product, storage, ..
+        } = &started;
+        let mut work = product.storage.begin(started.scope).await.expect("a unit");
+        let read = work.read_session(held).await.expect("a read");
+        let person = read.expect("the session").session.person;
+        drop(work);
+        let capabilities = [Capability::UserWrite];
+        let operator =
+            create_administrator(product, "acme", started.scope, "operator", &capabilities).await;
+        storage.hold_session(held);
+        storage.hold_marked_endings();
+
+        let path = format!("/admin/v1/realms/acme/users/{person}/{path}");
+        let asked = call(product, Method::DELETE, &path, Some(&operator), None);
+        let cut = timeout(Duration::from_millis(50), asked).await;
+        assert!(cut.is_err(), "{path}: the call was held, then cut");
+        assert_eq!(storage.count_active_sessions(person), 1, "{path}: held");
+
+        storage.let_reads_go();
+        timeout(Duration::from_secs(1), async {
+            while storage.count_active_sessions(person) != 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the session row ends");
+    }
 }
 
 #[actix_web::test]

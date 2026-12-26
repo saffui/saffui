@@ -234,7 +234,7 @@ async fn an_ending_while_an_answer_is_in_flight_is_refused_at_once_and_one_after
 }
 
 /// The tokens `first` and `next` of one family of `session`, to `portal`.
-fn mint_two(app: &App, session: &Session) -> (RefreshToken, RefreshToken) {
+pub(super) fn mint_two(app: &App, session: &Session) -> (RefreshToken, RefreshToken) {
     let now = app.now();
     let family = mint_id(app).expect("an identifier");
     let mint = |digest: u8| RefreshToken {
@@ -253,7 +253,7 @@ fn mint_two(app: &App, session: &Session) -> (RefreshToken, RefreshToken) {
 
 /// Spends `first` and writes `next`, in a unit left open: the row of the
 /// session is held by the lock of the key the new token refers to it by.
-async fn rotate_in_flight(
+pub(super) async fn rotate_in_flight(
     app: &App,
     scope: RealmScope,
     first: &RefreshToken,

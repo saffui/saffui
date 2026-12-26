@@ -276,8 +276,8 @@ async fn end_session_from_elsewhere(
     Ok(())
 }
 
-/// Why the end of a marked session did not commit.
-enum Unended {
+/// Why the end of a marked session, or of one held, did not commit.
+pub(super) enum Unended {
     /// The database gave up waiting, for a row or for a connection.
     Waited(Failure),
     Failed(Failure),
@@ -349,7 +349,7 @@ async fn try_ending_marked_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fmt::{self, Write};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Mutex};
@@ -365,10 +365,9 @@ mod tests {
     };
     use crate::authz::capability::Capability;
     use crate::error::ErrorCode;
-    use crate::login::enroll::remove_totp;
     use crate::login::policy::{SecondFactorRule, SignInPolicy};
     use crate::login::session::{
-        SESSION_LIFETIME, SessionState, SessionTicket, compute_oldest_live_opening,
+        FactorKind, SESSION_LIFETIME, SessionState, SessionTicket, compute_oldest_live_opening,
     };
     use crate::oidc::scenario::{PASSWORD, Scenario};
     use crate::ports::storage::StorageUnavailable::{PoolExhausted, TimedOut, Unreachable};
@@ -495,17 +494,18 @@ mod tests {
         assert_eq!(read_state(&scenario, first.session), SessionState::Ended);
     }
 
-    /// Once the factor that proved a session is taken away, both lists still
-    /// show it, and the person ends it from another.
+    /// Once the factor that proved a session is held no more, both lists
+    /// still show it, and the person ends it from another.
     #[test]
     fn a_session_whose_factor_is_gone_is_listed_and_ended_from_another() {
         let scenario = Scenario::start();
-        let typed = scenario.enroll_authenticator(&scenario.sign_in("openid").ticket);
+        let owner = scenario.sign_in("openid").ticket;
+        let typed = scenario.enroll_authenticator(&owner);
         scenario.clock.advance(std::time::Duration::from_mins(1));
         let coded = scenario.sign_in_with_code(&typed);
         let operator = scenario.name_operator(&[Capability::UserRead, Capability::UserWrite]);
         let (app, ada) = (&scenario.app, scenario.find_ada());
-        complete(remove_totp(app, &operator, ada)).expect("removed");
+        scenario.erase_factor(FactorKind::Application);
         scenario.clock.advance(std::time::Duration::from_mins(1));
         let next = scenario.sign_in("openid").ticket;
         assert_eq!(list(&scenario, &coded), Err(ErrorCode::SessionRequired));
@@ -514,7 +514,8 @@ mod tests {
         let seen = complete(list_person_sessions(app, &operator, ada)).expect("a list");
 
         let hers: Vec<Uuid> = hers.iter().map(|listed| listed.session.id).collect();
-        assert_eq!(hers, vec![next.session, coded.session], "her page");
+        let open = vec![next.session, coded.session, owner.session];
+        assert_eq!(hers, open, "the page of the person");
         let seen: Vec<Uuid> = seen.iter().map(|session| session.id).collect();
         assert_eq!(seen, hers, "the administrator");
         let ended = end_other(&scenario, &next, coded.session, Some(PASSWORD));
@@ -678,8 +679,9 @@ mod tests {
         assert_eq!(read_state(&scenario, target), SessionState::Active);
     }
 
+    /// What the node says while it is captured, a line for each warning.
     #[derive(Clone, Default)]
-    struct Journal(Arc<Mutex<Vec<String>>>);
+    pub(crate) struct Journal(pub(crate) Arc<Mutex<Vec<String>>>);
 
     impl tracing::Subscriber for Journal {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {

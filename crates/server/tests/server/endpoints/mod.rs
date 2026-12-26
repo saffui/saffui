@@ -5,6 +5,7 @@ mod admin;
 mod answers;
 mod authorize;
 mod certs;
+mod chronicle;
 mod claims;
 mod consent;
 mod decisions;

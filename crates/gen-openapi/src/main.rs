@@ -120,6 +120,8 @@ the repository.";
         operations::add_mapper,
         operations::remove_mapper,
         operations::verify_audit_chain,
+        operations::read_audit_head,
+        operations::list_audit_events,
         operations::list_webhooks,
         operations::create_webhook,
         operations::delete_webhook,
@@ -153,7 +155,7 @@ const REFUSALS: [(&str, &str); 10] = [
     ),
     (
         "Conflict",
-        "The request contradicts what is kept: a name taken, a bound of the realm reached, a thing in use, settings stored by a version this one cannot read. `code` says which.",
+        "The request contradicts what is kept: a name taken, a bound of the realm reached, a thing in use, settings stored by a version this one cannot read, an audit chain that does not hold. `code` says which.",
     ),
     (
         "ContentTooLarge",

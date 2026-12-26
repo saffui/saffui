@@ -3,6 +3,7 @@
 //! the tests share.
 
 mod audit;
+mod chronicle;
 mod cli;
 mod clients;
 mod directory;

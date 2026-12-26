@@ -43,7 +43,7 @@ fn choose_status(kind: ErrorKind) -> StatusCode {
 /// How the journal tells a refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Journaled {
-    /// The service failed.
+    /// The service failed, or the chain of a realm was changed behind it.
     AsError,
     /// A client met a bound its own setting reaches, or the node one of its
     /// reads: the detail names it.
@@ -57,7 +57,9 @@ fn choose_journaling(code: ErrorCode) -> Journaled {
             ErrorCode::ClaimsTooLarge | ErrorCode::HeldTooMany | ErrorCode::ClientDocumentsBusy,
             _,
         ) => Journaled::AsWarning,
-        (_, ErrorKind::Unavailable | ErrorKind::Internal) => Journaled::AsError,
+        (ErrorCode::AuditChainBroken, _) | (_, ErrorKind::Unavailable | ErrorKind::Internal) => {
+            Journaled::AsError
+        }
         _ => Journaled::Not,
     }
 }
@@ -307,6 +309,11 @@ mod tests {
             Journaled::AsError
         );
         assert_eq!(choose_journaling(ErrorCode::Internal), Journaled::AsError);
+        assert_eq!(
+            choose_journaling(ErrorCode::AuditChainBroken),
+            Journaled::AsError,
+            "a chain that does not hold is told to whoever runs the node"
+        );
         for bound in [
             ErrorCode::ClaimsTooLarge,
             ErrorCode::HeldTooMany,

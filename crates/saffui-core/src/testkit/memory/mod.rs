@@ -241,6 +241,8 @@ pub(crate) struct CountedReads {
     pub(crate) pages: AtomicUsize,
     /// An attempt counted under a counter of the brake, or refused by it.
     pub(crate) attempts: AtomicUsize,
+    /// The events each read of a chain asked for.
+    pub(crate) events: Mutex<Vec<u32>>,
 }
 
 #[derive(Default)]
@@ -686,6 +688,12 @@ impl MemoryStorage {
         self.reads.pages.load(Ordering::Relaxed)
     }
 
+    /// How many events each statement that read a chain asked for, in turn.
+    #[must_use]
+    pub fn list_event_reads(&self) -> Vec<u32> {
+        lock(&self.reads.events).clone()
+    }
+
     #[must_use]
     pub fn count_tenants(&self) -> usize {
         lock(&self.state).tenants.len()
@@ -993,6 +1001,9 @@ impl Drop for MemoryUnitOfWork {
 #[cfg(test)]
 mod tests {
     use super::MemoryStorage;
+    use crate::testkit::contract::chronicle::{
+        check_event_pages_contract, check_that_an_envelope_that_is_not_text_is_refused,
+    };
     use crate::testkit::contract::deliveries::{
         Deliveries, check_deliveries_contract,
         check_that_no_order_of_two_nodes_loses_or_reorders_an_event,
@@ -1028,6 +1039,16 @@ mod tests {
     fn the_double_passes_the_audit_contract() {
         let (app, _storage) = MemoryStorage::wire();
         complete(check_audit_contract(&app));
+    }
+
+    #[test]
+    fn the_double_passes_the_contract_of_event_pages() {
+        let (app, storage) = MemoryStorage::wire();
+        let scope = complete(check_event_pages_contract(&app));
+        storage.tamper_with_audit_chain(scope.realm(), |chain| chain[1].envelope[0] = 0xff);
+        complete(check_that_an_envelope_that_is_not_text_is_refused(
+            &app, scope, 2,
+        ));
     }
 
     #[test]

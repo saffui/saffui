@@ -29,7 +29,7 @@ const URL: &str = "https://Hooks.saffui.github.io:8443/in/T0KEN-of-the-path?key=
 
 /// What `bootstrap` tells of a realm and its administrator `operator`.
 pub(crate) struct Bootstrapped {
-    tenant: String,
+    pub(crate) tenant: String,
     pub(crate) realm: String,
     pub(crate) secret: String,
 }

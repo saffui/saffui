@@ -532,6 +532,56 @@ pub struct ChainReport {
     pub reason: Option<String>,
 }
 
+/// The head of the audit chain of a realm, signed when it was asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AuditHead {
+    /// A compact JWS in ES256, of the type `audit-head+jwt`. It says `iat`,
+    /// `tenant_id`, `realm_id`, the rank `seq` of the last event, and its
+    /// `hash` in base64url.
+    pub head: String,
+    /// The public key that verifies it, a JWK. By itself it proves nothing:
+    /// its thumbprint is to be known from elsewhere.
+    pub key: serde_json::Value,
+}
+
+/// Which events of the audit chain are read. A parameter this version does
+/// not know is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::IntoParams), into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct EventParameters {
+    /// The rank the events follow: 0 when left out, refused under 0.
+    #[cfg_attr(feature = "openapi", param(default = 0, minimum = 0))]
+    pub after: Option<i64>,
+    /// Events at most: 100 when left out, lowered to 500 past it, one at 0.
+    #[cfg_attr(feature = "openapi", param(default = 100))]
+    pub max: Option<u32>,
+}
+
+/// Events of the audit chain that follow each other, by rank: about 1 MiB of
+/// them at most, but for one larger alone. A page shorter than `max` may not
+/// be the last. An empty one says that nothing follows the rank asked, not
+/// that the reader holds the whole chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AuditEvents {
+    pub items: Vec<AuditEvent>,
+}
+
+/// An event of the audit chain, as it was hashed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AuditEvent {
+    pub seq: i64,
+    /// The SHA-256, in base64url, of the hash of the event before, `seq` on 8
+    /// bytes, most significant first, and the text of `envelope`.
+    pub hash: String,
+    /// The very text that was hashed, itself a JSON object: hash the text
+    /// once decoded, never the object written again.
+    pub envelope: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RoleView {

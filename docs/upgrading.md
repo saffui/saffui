@@ -225,3 +225,40 @@ with their refresh tokens: they answer again until they expire.
 
 A client that holds `user:read` or `user:write` lists or ends the browser
 sessions of people from this version on.
+
+## What `audit:read` opens
+
+A client that holds `audit:read` alone can now read every event of its realm,
+from the first. Before, it gave the verdict on the chain and, beside
+`egress:write`, webhooks to create and how far each was sent. It now also
+gives, whichever capability guards it elsewhere:
+
+- what each person did and when, under her identifier: sign-ins and their
+  methods, sessions, clients reached, tokens issued and revoked, consents,
+  second factors;
+- who holds which role or is in which group, and the reasons written with it;
+- the settings of the realm, in the parts `registration`, `quotas`, `mail` and
+  `sign_in`, and the host of each webhook;
+- the source of every schema of relations written, and the relations;
+- the conditions of every policy created;
+- the definition of every mapper created;
+- the names of the attributes of a person that were written, those under
+  `policy.` included, which are otherwise kept from whoever does not hold
+  `policy:read`: their values are in no event;
+- which roles, groups, clients and keys were made, changed or removed, and by
+  which client, with the scopes, the capabilities and the hosts of each client.
+
+A client that manages webhooks needs `audit:read`: it now reads what happened
+before them too.
+
+Before you upgrade, look for `audit:read` in the capabilities of the clients
+of each realm, as `GET .../clients` lists them. No route takes a capability
+back from a client: turn over the secret of one that should not read all this
+(`POST .../clients/{client}/secret`), keep the new secret to yourself, and
+create another client with the capabilities it needs. One that proves itself
+with a key has no secret to turn over: have its private key destroyed. A token
+either already holds still answers for up to five minutes: let them pass before
+you upgrade. Have the chain copied by a client of its own that holds
+`audit:read` and nothing else.
+
+A node of the version before answers 404 on the two routes that read the chain.

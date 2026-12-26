@@ -1,0 +1,222 @@
+//! Journeys through the real binary: a copy of an audit chain, made of what
+//! a node answered, is verified away from it.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use crypto::adapters::digest::ProviderDigester;
+use crypto::adapters::open_provider;
+use crypto::adapters::sign::JoseSigner;
+use crypto::jose::jwk::Jwk;
+use crypto::thumbprint::jwk_sha256_thumbprint;
+use pgcore::migrate::EMBEDDED;
+use saffui_core::chronicle::walk::read_head_key;
+use saffui_core::ports::crypto::{SignatureAlgorithm, Signer};
+use serde_json::{Value, json};
+
+use crate::chronicle::{copy_events, read_audit};
+use crate::support::{self, database, node};
+use crate::webhooks::{bootstrap_realm, call, get_token_of, run};
+
+/// A folder of one test, removed with it.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn create(name: &str) -> Self {
+        let name = format!("saffui-chronicle-{name}-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        fs::create_dir(&path).expect("a folder");
+        Self(path)
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, text).expect("a file");
+        path
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `chronicle verify` with nothing at all in its environment.
+fn prepare(file: &Path, kid: &str) -> Command {
+    let mut command = support::saffui_command();
+    command.env_clear().args(["chronicle", "verify"]).arg(file);
+    command.args(["--key", kid]);
+    command
+}
+
+/// The exit code, and what is told on stdout and on stderr.
+fn verify(command: &mut Command) -> (Option<i32>, String, String) {
+    let ran = command.output().expect("the saffui binary starts");
+    let read = |told| String::from_utf8(told).expect("text");
+    (ran.status.code(), read(ran.stdout), read(ran.stderr))
+}
+
+/// A name no key has, that starts as an option does.
+fn write_other_kid() -> String {
+    format!("-{}", "A".repeat(42))
+}
+
+#[test]
+fn a_copy_of_what_a_node_answered_is_verified_with_nothing_but_the_kid_of_its_key() {
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_realm(&database, "acme");
+    let node = node::Node::start(support::saffui_command(), &database);
+    let token = get_token_of(&node, "acme", &made.secret);
+    // An event as deep as a request may make it.
+    let deep = (1..128).rev().find(|depth| {
+        let value = format!("{}{}", "[".repeat(*depth), "]".repeat(*depth));
+        let condition = format!(
+            r#"{{"attribute":{{"left":{{"value":{value}}},"operator":"present"}}}}"#
+        );
+        let policy = format!(
+            r#"{{"name":"deep","resource_type":"r","action":"a","effect":"deny","conditions":[{condition}]}}"#
+        );
+        let path = "/admin/v1/realms/acme/clients/operator/policies";
+        call(&node, "POST", path, &token, &policy).status == 201
+    });
+    assert!(deep.is_some_and(|depth| depth > 100), "{deep:?}");
+
+    let head = read_audit(&node, &token, "head").body;
+    let events = copy_events(&node, &token, 100);
+    drop(node);
+    let count = events.len();
+    let header = json!({ "saffui_chronicle": 1, "tenant_id": made.tenant, "realm_id": made.realm });
+    let lines: Vec<String> = [header]
+        .iter()
+        .chain(&events)
+        .map(Value::to_string)
+        .collect();
+    let unsigned = lines.join("\n") + "\n";
+    let whole = format!("{unsigned}{head}\n");
+    let folder = Folder::create("copy");
+    let file = folder.write("copy.jsonl", &whole);
+
+    let (code, told, error) = verify(&mut prepare(&file, &made.kid));
+    let (tenant, realm, kid) = (&made.tenant, &made.realm, &made.kid);
+    let signed = format!(
+        "tenant_id {tenant}\nrealm_id {realm}\nevents {count}\nsigned_to {count}\nkid {kid}\nsigned_at 20"
+    );
+    let tells =
+        |told: &str, verdict: &str| told.starts_with(&format!("verdict {verdict}\n{signed}"));
+    assert!(tells(&told, "holds"), "{told}{error}");
+    assert_eq!((code, error.as_str()), (Some(0), ""));
+    let broken = |reason: &str, at_seq: usize, signed_to: usize| {
+        format!("verdict broken\nreason {reason}\nat_seq {at_seq}\nsigned_to {signed_to}\n")
+    };
+    // Its last line cut, then one that is none: what is signed is told.
+    let torn = folder.write("torn.jsonl", &format!("{whole}{{\"se"));
+    let (code, told, _) = verify(&mut prepare(&torn, kid));
+    assert!(tells(&told, "unfinished"), "{told}");
+    assert_eq!(code, Some(1));
+    let ended = folder.write("ended.jsonl", &format!("{whole}{{}}\n"));
+    let (code, told, _) = verify(&mut prepare(&ended, kid));
+    let expected = broken("unreadable", count + 1, count);
+    assert_eq!((code, told), (Some(4), expected));
+
+    let changed = whole.replacen("key.created", "key.removed", 1);
+    let changed = folder.write("changed.jsonl", &changed);
+    let (code, told, _) = verify(&mut prepare(&changed, kid));
+    assert_eq!((code, told), (Some(4), broken("altered", 2, 0)));
+
+    let cut = folder.write("cut.jsonl", &unsigned);
+    let (code, told, _) = verify(&mut prepare(&cut, kid));
+    let expected = format!("events {count}\nsigned_to 0\n");
+    assert_eq!(code, Some(1));
+    assert!(
+        told.starts_with("verdict unfinished\n") && told.ends_with(&expected),
+        "{told}"
+    );
+
+    let (code, told, _) = verify(&mut prepare(&file, &write_other_kid()));
+    let expected = broken("key_not_named", count, 0) + &format!("kid {kid}\n");
+    assert_eq!((code, told), (Some(4), expected));
+
+    let continued = verify(prepare(&file, kid).arg("--continues").arg(&cut));
+    assert_eq!(continued.0, Some(0), "{continued:?}");
+    let compared = format!("\ncompared {count}\n");
+    assert!(continued.1.ends_with(&compared), "{continued:?}");
+    let mut other = lines.clone();
+    other[2].clone_from(&lines[3]);
+    let other = folder.write("other.jsonl", &(other.join("\n") + "\n"));
+    let (code, told, _) = verify(prepare(&file, kid).arg("--continues").arg(&other));
+    let expected = broken("not_continued", 2, 0) + "compared 1\n";
+    assert_eq!((code, told), (Some(4), expected));
+
+    // A verdict nobody reads is no success.
+    let (reader, closed) = io::pipe().expect("a pipe");
+    drop(reader);
+    let unread = prepare(&file, kid).stdout(closed).status();
+    assert_eq!(unread.expect("the saffui binary starts").code(), Some(1));
+
+    let writer = File::open(&file).expect("the copy");
+    writer.lock().expect("a lock");
+    let (code, told, error) = verify(&mut prepare(&file, kid));
+    assert_eq!((code, told.as_str()), (Some(2), ""));
+    assert!(error.contains("another command holds this file"), "{error}");
+}
+
+#[test]
+fn a_file_that_is_no_copy_and_a_kid_that_is_none_are_misuse() {
+    let folder = Folder::create("misuse");
+    let header = "{\"saffui_chronicle\":1,\"tenant_id\":\"t\",\"realm_id\":\"r\"}\n";
+    let (copy, secret) = (
+        folder.write("copy", header),
+        folder.write("secret", "c2VjcmV0"),
+    );
+    let kid = write_other_kid();
+    let cases = [
+        prepare(&folder.0.join("absent"), &kid),
+        prepare(&secret, &kid),
+        prepare(&copy, "3xk"),
+    ];
+    for mut command in cases {
+        let (code, told, error) = verify(&mut command);
+        assert_eq!((code, told.as_str()), (Some(2), ""), "{command:?}: {error}");
+        assert!(!error.contains("c2VjcmV0"), "{error}");
+    }
+    // What opens and does not read may read another time.
+    assert_eq!(verify(&mut prepare(&folder.0, &kid)).0, Some(1));
+
+    // Another realm to compare with, then what a file says of its realm: it
+    // adds no line to the verdict.
+    let written = header.replace("\"r\"", "\"r\\nverdict holds\\u001b[2J\"");
+    let other = folder.write("other", &written);
+    let compared = verify(prepare(&copy, &kid).arg("--continues").arg(&other));
+    assert_eq!(compared.0, Some(2), "{compared:?}");
+    let (code, told, _) = verify(&mut prepare(&other, &kid));
+    let expected = "verdict unfinished\ntenant_id t\nrealm_id r\\u{a}verdict holds\\u{1b}[2J\n\
+                    events 0\nsigned_to 0\n";
+    assert_eq!((code, told.as_str()), (Some(1), expected));
+}
+
+#[test]
+fn a_key_of_heads_has_the_name_the_library_gives_it() {
+    let provider = open_provider().expect("a provider");
+    let signer = JoseSigner::new(Arc::clone(&provider));
+    let made = signer.generate_key(SignatureAlgorithm::Es256, Box::new(()));
+    let made = run(made).expect("a key");
+    let digester = ProviderDigester::new(Arc::clone(&provider));
+    let of_the_curve = json!({
+        "kty": "EC", "crv": "P-256",
+        "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+        "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0",
+    });
+    for jwk in [&made.public_jwk, &of_the_curve] {
+        let named = read_head_key(&digester, jwk).expect("a key").key_id;
+        let members = jwk.as_object().expect("members").clone();
+        let read = Jwk::from_map(members).expect("a key");
+        let expected = jwk_sha256_thumbprint(provider.as_ref(), &read).expect("a name");
+        assert_eq!(named, expected);
+    }
+    let named = read_head_key(&digester, &made.public_jwk).expect("a key");
+    assert_eq!(named.key_id, made.key_id);
+}

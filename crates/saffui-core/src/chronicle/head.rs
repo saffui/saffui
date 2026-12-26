@@ -3,7 +3,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::refuse_broken_chain;
@@ -31,13 +31,13 @@ pub struct SignedHead {
 /// What a head says, in this order. It never expires, so it names no `iss`:
 /// a server that looked at the issuer and the signature alone would take it
 /// for a token of the realm.
-#[derive(Serialize)]
-struct HeadClaims {
-    iat: i64,
-    tenant_id: String,
-    realm_id: String,
-    seq: i64,
-    hash: String,
+#[derive(Serialize, Deserialize)]
+pub(super) struct HeadClaims {
+    pub(super) iat: i64,
+    pub(super) tenant_id: String,
+    pub(super) realm_id: String,
+    pub(super) seq: i64,
+    pub(super) hash: String,
 }
 
 /// Signs the rank and the hash of the last event of the chain of `scope`,

@@ -155,10 +155,11 @@ fn provision_from_options(options: &BootstrapOptions) -> Result<String, Bootstra
     })?;
 
     let mut told = format!(
-        "tenant {}\nrealm {}\nissuer {}\n",
+        "tenant {}\nrealm {}\nissuer {}\nkid {}\n",
         provisioned.tenant.id.as_uuid(),
         provisioned.realm.id.as_uuid(),
-        name_issuer(&wired.app.settings, &provisioned.realm.name)
+        name_issuer(&wired.app.settings, &provisioned.realm.name),
+        provisioned.kid
     );
     if let (Some(client_id), Some(secret)) = (&options.client, secret) {
         // Shown here and never again: only its digest is kept.

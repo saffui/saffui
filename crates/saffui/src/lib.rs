@@ -30,6 +30,8 @@ enum Command {
     /// Change a realm through the database, as its operator: give a client
     /// capabilities, or the realm a key.
     Operator(cli::operator::OperatorCommand),
+    /// Verify a copy of the audit chain of a realm, away from its database.
+    Chronicle(cli::chronicle::ChronicleCommand),
 }
 
 /// Parses the command line and returns the exit code of the process.
@@ -60,6 +62,7 @@ fn run_parsed_command(command: Command) -> ExitCode {
         Command::Bootstrap(options) => cli::bootstrap::run_command(&options),
         Command::Realm(command) => cli::realm::run_command(&command),
         Command::Operator(command) => cli::operator::run_command(&command),
+        Command::Chronicle(command) => cli::chronicle::run_command(&command),
     }
 }
 

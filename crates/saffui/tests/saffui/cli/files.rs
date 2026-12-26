@@ -12,7 +12,7 @@ use crypto::adapters::soft_server::SoftAuthority;
 use crate::support;
 
 /// Every command, with what it needs to be parsed.
-const COMMANDS: [&[&str]; 5] = [
+const COMMANDS: [&[&str]; 6] = [
     &["serve"],
     &["migrate"],
     &["bootstrap", "--tenant", "acme", "--realm", "acme"],
@@ -27,7 +27,9 @@ const COMMANDS: [&[&str]; 5] = [
         "--capability",
         "key:write",
     ],
+    &["chronicle", "verify", "copy.jsonl", "--key", KID],
 ];
+const KID: &str = "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU";
 
 /// Runs a command to its end, or kills it after ten seconds.
 fn run_bounded(arguments: &[&str], configure: impl FnOnce(&mut Command)) -> (Option<i32>, String) {

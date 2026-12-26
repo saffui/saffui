@@ -153,7 +153,7 @@ fn change_by_hand(database: &TestDatabase, made: &Bootstrapped, sql: &str) {
     });
 }
 
-fn read_audit(node: &node::Node, token: &str, what: &str) -> http::Answer {
+pub(crate) fn read_audit(node: &node::Node, token: &str, what: &str) -> http::Answer {
     call(node, "GET", &format!("{AUDIT}/{what}"), token, "")
 }
 
@@ -251,7 +251,7 @@ fn read_rank(event: &Value) -> i64 {
 
 /// Reads the pages of the chain from its first event, `max` events each,
 /// until one is empty.
-fn copy_events(node: &node::Node, token: &str, max: u32) -> Vec<Value> {
+pub(crate) fn copy_events(node: &node::Node, token: &str, max: u32) -> Vec<Value> {
     let mut copied: Vec<Value> = Vec::new();
     loop {
         let after = copied.last().map_or(0, read_rank);

@@ -130,6 +130,16 @@ pub(crate) enum StartupRefusal {
     RelayRole,
 }
 
+/// What verifies a copy of an audit chain: the library alone, with no
+/// database, no setting and no secret.
+pub(crate) fn wire_verification() -> Result<(ProviderDigester, JoseSigner), WiringError> {
+    let provider = open_provider().map_err(|_| WiringError::Library)?;
+    Ok((
+        ProviderDigester::new(Arc::clone(&provider)),
+        JoseSigner::new(provider),
+    ))
+}
+
 /// Wires the product on its database, its secrets sealed as `sealing` says
 /// and what clients publish read as `reading` says, whether the node relays
 /// or not, serving `features`. No connection is opened yet.

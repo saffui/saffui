@@ -18,10 +18,10 @@ use crate::fitness::{WorkRights, read_fitness};
 
 /// What the relay takes: the rows of the outbox and the deliveries of the
 /// webhooks, what a claim and a settlement change of them, a replay and a
-/// resume they apply, the bound of a replay and when a cursor moved included,
-/// the data keys that open both, of every realm, the events a webhook is
-/// sent, and which realms keep pairs of a session and its client to be
-/// signed later.
+/// resume they apply, the bound of a replay, when a cursor moved and the rank
+/// that fails included, the data keys that open both, of every realm, the
+/// events a webhook is sent, and which realms keep pairs of a session and its
+/// client to be signed later.
 const RELAY_RIGHTS: WorkRights = WorkRights {
     tables: &[
         ("outbox_messages", "SELECT"),
@@ -45,6 +45,7 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
         ("webhook_deliveries", "replay_after", "UPDATE"),
         ("webhook_deliveries", "stepped_at", "UPDATE"),
         ("webhook_deliveries", "replay_until", "UPDATE"),
+        ("webhook_deliveries", "failing_rank", "UPDATE"),
         ("webhook_requests", "tenant_id", "SELECT"),
         ("webhook_requests", "realm_id", "SELECT"),
         ("webhook_requests", "webhook_id", "SELECT"),
@@ -382,8 +383,8 @@ mod tests {
     /// A relay of a version before finds the role holds rights it does not
     /// ask for, or lacks one it asks for, and relays nothing: one that
     /// forgets a resume and reads no request, one that does not say when a
-    /// cursor moved and how far a replay goes, or one that reads a column of
-    /// the requests less.
+    /// cursor moved and how far a replay goes, one that does not keep the rank
+    /// that fails, or one that reads a column of the requests less.
     #[tokio::test]
     async fn a_relay_of_a_version_before_finds_a_right_more_and_is_refused() {
         let database = TestDatabase::create(EMBEDDED).await;
@@ -409,6 +410,10 @@ mod tests {
             tables: RELAY_RIGHTS.tables,
             columns: without(&|_, column| ["stepped_at", "replay_until"].contains(&column)).leak(),
         };
+        let before_passes = WorkRights {
+            tables: RELAY_RIGHTS.tables,
+            columns: without(&|_, column| column == "failing_rank").leak(),
+        };
         let a_column_less = WorkRights {
             tables: RELAY_RIGHTS.tables,
             columns: without(&|table, column| table == "webhook_requests" && column == "rank")
@@ -417,6 +422,7 @@ mod tests {
         for (told, before) in [
             ("a resume in a column", &requests_in_a_column),
             ("before the progress", &before_progress),
+            ("before the passes", &before_passes),
             ("a column of the requests less", &a_column_less),
         ] {
             let (_, fits) = read_fitness(&mut link, before).await.expect("a check");

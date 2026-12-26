@@ -3,7 +3,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::OutboxMessage;
-use super::webhooks::{Enabled, ListedWebhook, NewWebhook, ReplaySpan, RequestFound};
+use super::webhooks::{
+    Enabled, ListedWebhook, NewWebhook, PassFound, PassState, ReplaySpan, RequestFound,
+};
 use crate::ports::storage::StorageError;
 
 #[async_trait]
@@ -41,13 +43,13 @@ pub trait WebhookStore {
     async fn start_webhook_delivery(&mut self, webhook: Uuid) -> Result<i64, StorageError>;
 
     /// Whether an enable of a webhook of the realm asks anything: its host
-    /// when it failed, waits or was stopped and no request waits for it.
-    /// `None` when there is none.
+    /// when it failed, waits or was stopped and neither a resume nor a replay
+    /// waits for it. `None` when there is none.
     async fn read_enable(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError>;
 
     /// Writes an enable of a webhook at the head of the chain, which is the
-    /// event this unit of work wrote last, unless a request waits for it.
-    /// The next claim of a node applies it, once.
+    /// event this unit of work wrote last, unless a resume or a replay waits
+    /// for it. The next claim of a node applies it, once.
     async fn request_resume(&mut self, webhook: Uuid) -> Result<RequestFound, StorageError>;
 
     /// Where a replay of a webhook of the realm after `after` may start: from
@@ -70,6 +72,20 @@ pub trait WebhookStore {
         webhook: Uuid,
         after: i64,
     ) -> Result<RequestFound, StorageError>;
+
+    /// Whether a webhook of the realm fails at `rank` and may pass it, with
+    /// its host and the pass that waits. `None` when there is none.
+    async fn read_pass(
+        &mut self,
+        webhook: Uuid,
+        rank: i64,
+    ) -> Result<Option<PassState>, StorageError>;
+
+    /// Writes that a webhook is to pass `rank` at the head of the chain, which
+    /// is the event this unit of work wrote last, unless a pass waits already,
+    /// it does not fail there any more or a 410 stopped it. The next claim of
+    /// a node judges it again, once.
+    async fn request_pass(&mut self, webhook: Uuid, rank: i64) -> Result<PassFound, StorageError>;
 
     /// Every webhook of the realm, the oldest first, then by identifier, each
     /// with its progress read in the same operation.

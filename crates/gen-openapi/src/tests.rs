@@ -12,7 +12,12 @@ type Reread = fn(Value) -> Result<Value, serde_json::Error>;
 
 /// The operations that ask for a second capability beside the one of their
 /// route: no other does.
-const SECOND_CAPABILITY: [&str; 3] = ["create_webhook", "enable_webhook", "replay_webhook"];
+const SECOND_CAPABILITY: [&str; 4] = [
+    "create_webhook",
+    "enable_webhook",
+    "pass_webhook",
+    "replay_webhook",
+];
 
 /// Each type of the contract, read from JSON and written back.
 macro_rules! list_types {
@@ -67,6 +72,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     SessionView,
     SignInPolicyView,
     UserView,
+    WebhookPass,
     WebhookProgress,
     WebhookReplay,
     WebhookView,
@@ -663,7 +669,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
              delete_group delete_guard delete_initial_token delete_policy delete_relation \
              delete_role delete_webhook enable_webhook end_registration end_user_session \
              grant_group_role grant_user_role list_mappers list_policies list_user_consents \
-             list_user_roles list_user_sessions read_client read_user_attributes \
+             list_user_roles list_user_sessions pass_webhook read_client read_user_attributes \
              remove_authenticator remove_group_member \
              remove_key remove_mapper remove_user_security_keys replace_user_attributes \
              replay_webhook resume_person_codes revoke_group_role revoke_user_role \
@@ -675,7 +681,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         name_all(
             "add_mapper create_client create_group create_initial_token create_policy \
              create_role create_user create_webhook delete_group delete_role list_user_roles \
-             read_settings remove_key replay_webhook rotate_client_secret rotate_key \
+             pass_webhook read_settings remove_key replay_webhook rotate_client_secret rotate_key \
              write_mail_settings write_quotas write_registration_settings write_schema"
         )
     );

@@ -16,7 +16,7 @@ use api::{
     NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings, NewRelationSchema,
     NewRole, NewSignInPolicy, NewUser, NewWebhook, Page, PolicyView, RealmSettingsView, RealmView,
     RelationSchemaView, RoleSortKey, RoleView, RotatedSecret, SessionView, SignInPolicyView,
-    SortKey, UserSortKey, UserView, WebhookReplay, WebhookView, WrittenRelationSchema,
+    SortKey, UserSortKey, UserView, WebhookPass, WebhookReplay, WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -648,7 +648,7 @@ fn delete_webhook() {}
     path = "/admin/v1/realms/{realm}/webhooks/{webhook}/enable",
     description = "Asks that a webhook that was stopped, whose last attempts failed or that waits be sent to again at once, from the event it was at: nothing is lost, and a replay no node took yet still waits. The next claim of a node applies it; an attempt under way is counted as it ends. Until then the list shows the webhook as its last attempt left it. It requires `audit:read` beside `egress:write`, as its creation does.",
     security(("admin_token" = ["egress:write", "audit:read"])),
-    responses((status = 204, description = "The enable is asked for, unless nothing holds it or a request of it waits: what applies it forgets the failures, the stop and the wait."), NotFound)
+    responses((status = 204, description = "The enable is asked for, unless nothing holds it or an enable or a replay of it waits: what applies it forgets the failures, the stop and the wait."), NotFound)
 )]
 fn enable_webhook() {}
 
@@ -661,3 +661,13 @@ fn enable_webhook() {}
     responses((status = 204, description = "The replay is asked for: the claim that takes it starts after the rank, or from where it was if that is before. Of two that no claim took yet, the one that goes back further stays."), NotFound, Conflict)
 )]
 fn replay_webhook() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/webhooks/{webhook}/pass",
+    request_body = WebhookPass,
+    description = "Asks that the event a receiver keeps refusing be let go, so that what follows it is sent. It names the `failing_rank` the list shows: any other is refused with 409, as is one more while another waits, or a webhook a 410 stopped. The next claim of a node judges it again, and passes that rank alone; a replay that covers the rank is applied instead. A webhook its failures stopped starts again, and is sent all that came since; one a 410 stopped does not. An attempt under way may still reach the receiver. It requires `audit:read` beside `egress:write`, as its creation does.",
+    security(("admin_token" = ["egress:write", "audit:read"])),
+    responses((status = 204, description = "The pass is asked for, or one of the same rank waits already: the event itself is passed by the claim that takes it."), NotFound, Conflict)
+)]
+fn pass_webhook() {}

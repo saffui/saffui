@@ -9,7 +9,7 @@ use super::kinds::read_kinds;
 use super::request::{KEY_BYTES, SECRET_PREFIX};
 use super::target::Destination;
 use super::{
-    DeliveryProgress, DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, ProgressReach,
+    DeliveryProgress, DeliveryState, Enabled, MOST_WEBHOOKS, NewWebhook, PassFound, ProgressReach,
     RequestFound, Webhook, WebhookTarget, locate_target,
 };
 use crate::app::App;
@@ -315,6 +315,62 @@ pub async fn replay_webhook(
     Ok(())
 }
 
+/// Asks that a webhook be sent no more the event at `rank`, which its
+/// receiver keeps refusing, so that what follows goes. Only the rank it fails
+/// at is let go, and never the others: the next claim of a node judges it
+/// again, on what the webhook became since, and drops a pass that applies no
+/// more. Asked again while it waits, it writes nothing. One passed is in the
+/// chain, and a replay that goes back before it has it sent again.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read the
+/// chain the webhook sends, [`ErrorCode::WebhookNotFound`],
+/// [`ErrorCode::WebhookPassInvalid`] for a rank the webhook does not fail at,
+/// while another waits or once a 410 stopped it, or the storage failure.
+pub async fn pass_webhook(
+    app: &App,
+    caller: &AdminCaller,
+    webhook: Uuid,
+    rank: i64,
+) -> Result<(), Failure> {
+    check_capabilities_held(&caller.client.capabilities, &[Capability::AuditRead])?;
+    let mut work = app.storage.begin(caller.scope).await?;
+    let state = work
+        .read_pass(webhook, rank)
+        .await?
+        .ok_or_else(|| Failure::new(ErrorCode::WebhookNotFound))?;
+    // Answered before the event, which would take the head of the realm.
+    match state.waiting {
+        Some(waiting) if waiting == rank => return Ok(()),
+        None if state.admitted => {}
+        Some(_) | None => return Err(Failure::new(ErrorCode::WebhookPassInvalid)),
+    }
+    let told = json!({
+        "actor": describe_actor(caller),
+        "host": state.host,
+        "rank": rank,
+        "webhook_id": webhook.to_string(),
+    });
+    // As for an enable: the request after its event, and given up with it.
+    record_event(app, work.as_mut(), EventKind::WebhookPassed, told).await?;
+    match work.request_pass(webhook, rank).await? {
+        PassFound {
+            written: Some(_), ..
+        } => work.commit().await?,
+        PassFound { present: false, .. } => {
+            return Err(Failure::new(ErrorCode::WebhookNotFound));
+        }
+        // Asked meanwhile by another unit, which took the head first.
+        PassFound {
+            waiting: Some(waiting),
+            ..
+        } if waiting == rank => {}
+        PassFound { .. } => return Err(Failure::new(ErrorCode::WebhookPassInvalid)),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -324,14 +380,17 @@ mod tests {
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use super::{create_webhook, delete_webhook, enable_webhook, list_webhooks, replay_webhook};
+    use super::{
+        create_webhook, delete_webhook, enable_webhook, list_webhooks, pass_webhook, replay_webhook,
+    };
     use crate::audit::EventKind;
     use crate::authz::admin::{AdminCaller, authorize_admin_call};
     use crate::authz::capability::Capability;
     use crate::egress::EgressRanges;
     use crate::error::ErrorCode;
     use crate::events::webhooks::deliver::{
-        Claimed, ClaimedWebhook, Courier, Looked, Settlement, Turn, WebhookClaim, WebhookRelay,
+        Claimed, ClaimedWebhook, Courier, Looked, Settled, Settlement, Turn, WebhookClaim,
+        WebhookRelay,
     };
     use crate::events::webhooks::turns::{Lane, WebhookKey};
     use crate::events::webhooks::{MOST_WEBHOOKS, StopReason, Webhook, WebhookTarget};
@@ -725,6 +784,7 @@ mod tests {
                 status: Some(500),
                 waits: [time::Duration::ZERO; 9],
                 gone,
+                rank: (!gone).then_some(claimed.head),
             };
             let settled = scenario.storage.settle_webhook(&claimed, failed).await;
             settled.expect("a settlement");
@@ -1266,5 +1326,116 @@ mod tests {
         let after_ada = go_round();
         assert_eq!(after_ada.len(), 1);
         assert_eq!(after_ada[0].body, first[1].body, "bob alone");
+    }
+
+    fn pass(
+        scenario: &Scenario,
+        caller: &AdminCaller,
+        webhook: Uuid,
+        rank: i64,
+    ) -> Result<(), ErrorCode> {
+        let passed = pass_webhook(&scenario.app, caller, webhook, rank);
+        complete(passed).map_err(|failure| failure.code)
+    }
+
+    /// A webhook that fails at the rank it is told with.
+    fn open_failing(scenario: &Scenario, operator: &AdminCaller) -> (Uuid, i64) {
+        let opened = open(scenario, operator, URL, &["person.created"]);
+        let (webhook, _) = opened.expect("a webhook");
+        fail(scenario, webhook.id, false);
+        (webhook.id, read_head(scenario))
+    }
+
+    #[test]
+    fn the_rank_a_webhook_fails_at_is_passed_and_the_chain_says_by_whom_once() {
+        let (scenario, operator) = start();
+        let (webhook, rank) = open_failing(&scenario, &operator);
+        let events = read_events(&scenario).len();
+
+        assert_eq!(pass(&scenario, &operator, webhook, rank), Ok(()));
+
+        let shown = list(&scenario, &operator)[0].progress.expect("a progress");
+        let asked = (shown.reached_rank, shown.failing_rank, shown.pass_asked);
+        assert_eq!(asked, (rank - 1, Some(rank), true), "for the next claim");
+        assert!(!shown.resume_asked, "nothing else");
+        let written = read_events(&scenario);
+        assert_eq!(written.len(), events + 1);
+        let said = written.last().expect("an event");
+        assert_eq!(said["kind"], "webhook.passed");
+        assert_eq!(
+            said["payload"],
+            json!({
+                "actor": { "client_id": "operator" },
+                "host": "hooks.saffui.github.io:8443",
+                "rank": rank,
+                "webhook_id": webhook.to_string(),
+            })
+        );
+        // It waits: asked again, nothing more is written.
+        assert_eq!(pass(&scenario, &operator, webhook, rank), Ok(()));
+        assert_eq!(read_events(&scenario).len(), events + 1);
+        assert_eq!(claim(&scenario, webhook).cursor, rank);
+    }
+
+    /// A pass that waits is told first, even of a webhook a 410 stopped since,
+    /// and holds the one place there is.
+    #[test]
+    fn a_rank_a_webhook_does_not_fail_at_is_not_passed_and_nothing_is_written() {
+        let (scenario, operator) = start();
+        let (webhook, rank) = open_failing(&scenario, &operator);
+        let refuse = |rank: i64| {
+            let events = read_events(&scenario).len();
+            let refused = pass(&scenario, &operator, webhook, rank);
+            assert_eq!(refused, Err(ErrorCode::WebhookPassInvalid), "{rank}");
+            assert_eq!(read_events(&scenario).len(), events, "{rank}");
+        };
+        for other in [rank - 1, rank + 1, 0, -1, i64::MIN, i64::MAX] {
+            refuse(other);
+        }
+        let claimed = claim(&scenario, webhook);
+        assert_eq!(pass(&scenario, &operator, webhook, rank), Ok(()));
+        refuse(rank + 1);
+        let gone = Settlement::PutOff {
+            status: Some(410),
+            waits: [time::Duration::ZERO; 9],
+            gone: true,
+            rank: None,
+        };
+        let settled = complete(scenario.storage.settle_webhook(&claimed, gone));
+        assert_eq!(settled, Ok(Settled::Stopped(StopReason::Gone)));
+        let events = read_events(&scenario).len();
+        assert_eq!(pass(&scenario, &operator, webhook, rank), Ok(()));
+        assert_eq!(read_events(&scenario).len(), events, "it waits still");
+
+        let (webhook, _) = open(&scenario, &operator, URL, &["person.created"]).expect("a webhook");
+        fail(&scenario, webhook.id, true);
+        let refused = pass(&scenario, &operator, webhook.id, read_head(&scenario));
+        assert_eq!(refused, Err(ErrorCode::WebhookPassInvalid), "gone");
+    }
+
+    /// It names an event of the chain: whoever may not read it passes none,
+    /// and is not told whether the webhook is there.
+    #[test]
+    fn an_event_is_passed_by_whoever_reads_the_chain_with_its_event_and_never_without_it() {
+        let (scenario, operator) = start();
+        let (webhook, rank) = open_failing(&scenario, &operator);
+        let mut blind = operator.clone();
+        blind.client.capabilities = vec![Capability::EgressWrite];
+        for (caller, id, refused) in [
+            (&blind, webhook, ErrorCode::CapabilityMissing),
+            (&blind, Uuid::nil(), ErrorCode::CapabilityMissing),
+            (&operator, Uuid::nil(), ErrorCode::WebhookNotFound),
+        ] {
+            assert_eq!(pass(&scenario, caller, id, rank), Err(refused), "{id}");
+        }
+        scenario
+            .storage
+            .refuse_commits_recording(EventKind::WebhookPassed);
+
+        let refused = pass(&scenario, &operator, webhook, rank);
+
+        assert_eq!(refused, Err(ErrorCode::StorageUnavailable));
+        let shown = list(&scenario, &operator)[0].progress.expect("a progress");
+        assert!(!shown.pass_asked, "nothing asked");
     }
 }

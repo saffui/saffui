@@ -62,6 +62,7 @@ pub enum ErrorCode {
     RealmQuotaReached = 139,
     RealmSettingsUnreadable = 140,
     WebhookReplaysWaiting = 141,
+    WebhookPassInvalid = 142,
     UsernameInvalid = 200,
     UsernameTaken = 201,
     EmailInvalid = 202,
@@ -167,7 +168,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 129] = [
+    pub const ALL: [Self; 130] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -297,6 +298,7 @@ impl ErrorCode {
         Self::PushesTooFrequent,
         Self::SessionNotFound,
         Self::SessionIsCurrent,
+        Self::WebhookPassInvalid,
     ];
 
     #[must_use]
@@ -350,6 +352,7 @@ impl ErrorCode {
             | Self::WebhookLimitReached
             | Self::WebhookReplaysWaiting
             | Self::SessionFrameLimitReached
+            | Self::WebhookPassInvalid
             | Self::ConsentPageOutdated
             | Self::SessionIsCurrent
             | Self::ClientHasNoSecret => ErrorKind::Conflict,
@@ -474,6 +477,7 @@ impl ErrorCode {
             Self::WebhookNotFound => "realm.webhook_not_found",
             Self::WebhookReplayInvalid => "realm.webhook_replay_invalid",
             Self::WebhookReplaysWaiting => "realm.webhook_replays_waiting",
+            Self::WebhookPassInvalid => "realm.webhook_pass_invalid",
             Self::UsernameInvalid => "user.username_invalid",
             Self::UsernameTaken => "user.username_taken",
             Self::EmailInvalid => "user.email_invalid",
@@ -820,6 +824,7 @@ impl ErrorCode {
             Self::WebhookReplaysWaiting => {
                 "This webhook has 64 replays waiting; ask again once a node has taken them."
             }
+            Self::WebhookPassInvalid => "This rank cannot be passed now.",
         }
     }
 }
@@ -1060,6 +1065,7 @@ mod tests {
         PushesTooFrequent => 126,
         SessionNotFound => 127,
         SessionIsCurrent => 128,
+        WebhookPassInvalid => 129,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

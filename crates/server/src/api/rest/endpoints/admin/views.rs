@@ -274,5 +274,7 @@ fn show_progress(progress: &DeliveryProgress) -> WebhookProgress {
         replay_after: progress.replay_after,
         replaying_until: progress.replaying_until,
         resume_asked: progress.resume_asked,
+        failing_rank: progress.failing_rank,
+        pass_asked: progress.pass_asked,
     }
 }

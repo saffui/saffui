@@ -4,8 +4,8 @@
 use async_trait::async_trait;
 use saffui_core::events::store::WebhookStore;
 use saffui_core::events::webhooks::{
-    DeliveryProgress, DeliveryState, Enabled, ListedWebhook, MOST_WEBHOOKS, NewWebhook, ReplaySpan,
-    RequestFound, StopReason, Webhook,
+    DeliveryProgress, DeliveryState, Enabled, ListedWebhook, MOST_WEBHOOKS, NewWebhook, PassFound,
+    PassState, ReplaySpan, RequestFound, StopReason, Webhook,
 };
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
@@ -135,12 +135,53 @@ pub(crate) const REQUEST_REPLAY: &str = "
               AND waiting.webhook_id = $3 AND waiting.kind = 'replay'
             LIMIT 64) AS kept) >= 64 AS capped";
 
+/// Constant SQL: its host, whether it fails at the rank and may pass it, and
+/// the pass that waits, in one read.
+pub(crate) const READ_PASS: &str = "
+    SELECT webhook.host,
+        coalesce(delivery.failing_rank = $4, false) AND delivery.cursor < $4
+            AND delivery.disabled_because IS DISTINCT FROM 'gone',
+        (SELECT waiting.rank FROM public.webhook_requests AS waiting
+         WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3
+           AND waiting.kind = 'pass')
+    FROM public.webhook_deliveries AS delivery, public.webhooks AS webhook
+    WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
+      AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3";
+
+/// Constant SQL: written at the head, which this unit of work holds, when the
+/// webhook fails at the rank still and no pass waits. The index alone would let
+/// in one asked while a claim removes the pass before it, and the trigger,
+/// which runs before the index, would answer with a failure.
+pub(crate) const REQUEST_PASS: &str = "
+    WITH ins AS (
+        INSERT INTO public.webhook_requests (tenant_id, realm_id, webhook_id, seq, kind, rank)
+        SELECT $1, $2, $3, head.seq, 'pass', $4 FROM public.audit_chain_heads AS head
+        WHERE head.tenant_id = $1 AND head.realm_id = $2
+          AND EXISTS (SELECT FROM public.webhook_deliveries AS delivery
+                      WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2
+                        AND delivery.webhook_id = $3
+                        AND delivery.failing_rank = $4 AND delivery.cursor < $4
+                        AND delivery.disabled_because IS DISTINCT FROM 'gone')
+          AND NOT EXISTS (SELECT FROM public.webhook_requests AS waiting
+                          WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2
+                            AND waiting.webhook_id = $3 AND waiting.kind = 'pass')
+        ON CONFLICT (tenant_id, realm_id, webhook_id) WHERE kind = 'pass' DO NOTHING
+        RETURNING seq
+    )
+    SELECT (SELECT ins.seq FROM ins) AS written,
+        EXISTS (SELECT FROM public.webhook_deliveries AS delivery
+                WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2
+                  AND delivery.webhook_id = $3) AS present,
+        (SELECT waiting.rank FROM public.webhook_requests AS waiting
+         WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3
+           AND waiting.kind = 'pass') AS waiting";
+
 /// Constant SQL: a realm holds twenty at most, by the rules of the table, and
 /// each has its delivery, by a rule as well. Whether one is due is judged by
 /// the instant of the snapshot. The head is read once, by its key: a realm
 /// without one is at 0, and none of its webhooks is left out. The requests
 /// that wait for each are read by its key, one row at a time: the lowest
-/// replay, and whether any waits.
+/// replay, whether any replay or resume waits, and whether a pass does.
 pub(crate) const LIST_WEBHOOKS: &str = "
     SELECT webhook.webhook_id, webhook.host, webhook.kinds, webhook.created_by,
         webhook.created_at, delivery.failures, delivery.due_at, delivery.due_at > now(),
@@ -148,7 +189,10 @@ pub(crate) const LIST_WEBHOOKS: &str = "
         coalesce((SELECT head.seq FROM audit_chain_heads AS head
                   WHERE head.tenant_id = $1 AND head.realm_id = $2), 0),
         delivery.stepped_at, LEAST(delivery.replay_after, lowest.lowest), delivery.replay_until,
-        coalesce(asked.waiting, false)
+        coalesce(asked.waiting, false), delivery.failing_rank,
+        coalesce((SELECT true FROM public.webhook_requests AS pass
+                  WHERE pass.tenant_id = $1 AND pass.realm_id = $2
+                    AND pass.webhook_id = webhook.webhook_id AND pass.kind = 'pass'), false)
     FROM webhooks AS webhook
     JOIN webhook_deliveries AS delivery
         ON delivery.tenant_id = $1 AND delivery.realm_id = $2
@@ -210,6 +254,8 @@ fn read_webhook(row: &Row) -> Result<ListedWebhook, StorageError> {
         replay_after: row.try_get(14).map_err(unreadable)?,
         replaying_until: DeliveryProgress::find_replaying_until(reached_rank, replay_until),
         resume_asked: row.try_get(16).map_err(unreadable)?,
+        failing_rank: row.try_get(17).map_err(unreadable)?,
+        pass_asked: row.try_get(18).map_err(unreadable)?,
     };
     Ok(ListedWebhook { webhook, progress })
 }
@@ -329,6 +375,42 @@ impl WebhookStore for PgUnitOfWork {
         read(row).map_err(|_| StorageError::Failed)
     }
 
+    async fn read_pass(
+        &mut self,
+        webhook: Uuid,
+        rank: i64,
+    ) -> Result<Option<PassState>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let read = |row: &Row| -> Result<PassState, tokio_postgres::Error> {
+            Ok(PassState {
+                host: row.try_get(0)?,
+                admitted: row.try_get(1)?,
+                waiting: row.try_get(2)?,
+            })
+        };
+        self.read_raw(READ_PASS, &[&tenant, &realm, &webhook, &rank])
+            .await?
+            .first()
+            .map(|row| read(row).map_err(|_| StorageError::Failed))
+            .transpose()
+    }
+
+    async fn request_pass(&mut self, webhook: Uuid, rank: i64) -> Result<PassFound, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let found = self
+            .read_raw(REQUEST_PASS, &[&tenant, &realm, &webhook, &rank])
+            .await?;
+        let read = |row: &Row| -> Result<PassFound, tokio_postgres::Error> {
+            Ok(PassFound {
+                written: row.try_get(0)?,
+                present: row.try_get(1)?,
+                waiting: row.try_get(2)?,
+            })
+        };
+        let row = found.first().ok_or(StorageError::Failed)?;
+        read(row).map_err(|_| StorageError::Failed)
+    }
+
     async fn list_webhooks(&mut self) -> Result<Vec<ListedWebhook>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         self.read_raw(LIST_WEBHOOKS, &[&tenant, &realm])
@@ -355,8 +437,8 @@ impl WebhookStore for PgUnitOfWork {
 #[cfg(test)]
 mod tests {
     use super::{
-        DELETE_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS, READ_ENABLE, READ_REPLAY_SPAN,
-        REQUEST_REPLAY, REQUEST_RESUME, START_DELIVERY,
+        DELETE_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS, READ_ENABLE, READ_PASS, READ_REPLAY_SPAN,
+        REQUEST_PASS, REQUEST_REPLAY, REQUEST_RESUME, START_DELIVERY,
     };
 
     fn read(statement: &str) -> String {
@@ -366,7 +448,7 @@ mod tests {
     /// Whole: the security of rows would hide a scope left out.
     #[test]
     #[expect(clippy::too_many_lines, reason = "each statement, as it is sent")]
-    fn a_webhook_is_written_started_listed_resumed_replayed_and_removed_inside_the_scope() {
+    fn a_webhook_is_written_started_listed_resumed_replayed_passed_and_removed_inside_the_scope() {
         assert_eq!(
             read(INSERT_WEBHOOK),
             "INSERT INTO webhooks (tenant_id, realm_id, webhook_id, place, host, sealed_target, \
@@ -387,7 +469,10 @@ mod tests {
              delivery.cursor, coalesce((SELECT head.seq FROM audit_chain_heads AS head \
              WHERE head.tenant_id = $1 AND head.realm_id = $2), 0), delivery.stepped_at, \
              LEAST(delivery.replay_after, lowest.lowest), delivery.replay_until, \
-             coalesce(asked.waiting, false) FROM webhooks AS webhook JOIN \
+             coalesce(asked.waiting, false), delivery.failing_rank, coalesce((SELECT true \
+             FROM public.webhook_requests AS pass WHERE pass.tenant_id = $1 AND \
+             pass.realm_id = $2 AND pass.webhook_id = webhook.webhook_id AND pass.kind = \
+             'pass'), false) FROM webhooks AS webhook JOIN \
              webhook_deliveries AS delivery ON delivery.tenant_id = $1 AND \
              delivery.realm_id = $2 AND delivery.webhook_id = webhook.webhook_id LEFT JOIN \
              LATERAL ( SELECT replay.rank AS lowest FROM public.webhook_requests AS replay \
@@ -468,6 +553,36 @@ mod tests {
              delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = \
              $3 AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id \
              = $3"
+        );
+        assert_eq!(
+            read(READ_PASS),
+            "SELECT webhook.host, coalesce(delivery.failing_rank = $4, false) AND \
+             delivery.cursor < $4 AND delivery.disabled_because IS DISTINCT FROM 'gone', \
+             (SELECT waiting.rank FROM public.webhook_requests AS waiting WHERE \
+             waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3 AND \
+             waiting.kind = 'pass') FROM public.webhook_deliveries AS delivery, public.webhooks \
+             AS webhook WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND \
+             delivery.webhook_id = $3 AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND \
+             webhook.webhook_id = $3"
+        );
+        assert_eq!(
+            read(REQUEST_PASS),
+            "WITH ins AS ( INSERT INTO public.webhook_requests (tenant_id, realm_id, \
+             webhook_id, seq, kind, rank) SELECT $1, $2, $3, head.seq, 'pass', $4 FROM \
+             public.audit_chain_heads AS head WHERE head.tenant_id = $1 AND head.realm_id = $2 \
+             AND EXISTS (SELECT FROM public.webhook_deliveries AS delivery WHERE \
+             delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 \
+             AND delivery.failing_rank = $4 AND delivery.cursor < $4 AND \
+             delivery.disabled_because IS DISTINCT FROM 'gone') AND NOT EXISTS (SELECT FROM \
+             public.webhook_requests AS waiting WHERE waiting.tenant_id = $1 AND \
+             waiting.realm_id = $2 AND waiting.webhook_id = $3 AND waiting.kind = 'pass') ON \
+             CONFLICT (tenant_id, realm_id, webhook_id) WHERE kind = 'pass' DO NOTHING \
+             RETURNING seq ) SELECT (SELECT ins.seq FROM ins) AS written, EXISTS (SELECT FROM \
+             public.webhook_deliveries AS delivery WHERE delivery.tenant_id = $1 AND \
+             delivery.realm_id = $2 AND delivery.webhook_id = $3) AS present, (SELECT \
+             waiting.rank FROM public.webhook_requests AS waiting WHERE waiting.tenant_id = $1 \
+             AND waiting.realm_id = $2 AND waiting.webhook_id = $3 AND waiting.kind = 'pass') \
+             AS waiting"
         );
         assert_eq!(
             read(DELETE_WEBHOOK),

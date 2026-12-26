@@ -4,7 +4,7 @@
 
 use actix_web::http::header::{CACHE_CONTROL, PRAGMA};
 use actix_web::{HttpResponse, delete, get, post, web};
-use api::{CreatedWebhook, NewWebhook, NoParameters, WebhookReplay};
+use api::{CreatedWebhook, NewWebhook, NoParameters, WebhookPass, WebhookReplay};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::error::{ErrorCode, Failure};
@@ -112,6 +112,28 @@ pub async fn replay_webhook(
         return render_failure(&Failure::new(ErrorCode::WebhookNotFound));
     };
     match manage::replay_webhook(&product, &caller, webhook, wanted.after).await {
+        Ok(()) => HttpResponse::NoContent().finish(),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+/// Asks that the event a receiver keeps refusing be let go, so that what
+/// follows it is sent.
+#[post(
+    "/admin/v1/realms/{realm}/webhooks/{webhook}/pass",
+    wrap = "RequireCapability(Capability::EgressWrite)"
+)]
+pub async fn pass_webhook(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String)>,
+    wanted: web::Json<WebhookPass>,
+) -> HttpResponse {
+    let (_realm, webhook) = path.into_inner();
+    let Ok(webhook) = Uuid::parse_str(&webhook) else {
+        return render_failure(&Failure::new(ErrorCode::WebhookNotFound));
+    };
+    match manage::pass_webhook(&product, &caller, webhook, wanted.rank).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }

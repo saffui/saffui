@@ -131,9 +131,11 @@ Upgrade the server before you migrate. Keep the clocks of the nodes and of the
 database within ten minutes of each other: beyond that, the administration of
 webhooks refuses to record a request. Turn the relay off just before you run
 the migrations, not long before, and start the new nodes as soon as they end.
-A webhook still stopped after the upgrade is enabled by asking once more. The
-migrations run with no statement timeout, whatever the database or the role
-sets.
+A webhook still stopped after the upgrade is enabled by asking once more. Ask
+for no pass until every node runs this version: a relay of the version before
+drops it to no effect. A webhook made before is made again to be sent
+`webhook.passed`. The migrations run with no statement timeout, whatever
+the database or the role sets.
 
 While the migration that carries over the enables and replays asked before runs,
 the administration of webhooks waits for it: listing, creating, removing,

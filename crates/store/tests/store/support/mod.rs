@@ -192,10 +192,13 @@ impl Ledger for PgLedger {
                 "SELECT cursor, failures, claim_token, coalesce(claimed_until > now(), false),
                         disabled_because,
                         LEAST(replay_after, (SELECT min(rank) FROM webhook_requests AS request
-                                             WHERE request.webhook_id = $1)),
+                                             WHERE request.webhook_id = $1
+                                               AND request.kind = 'replay')),
                         EXISTS (SELECT FROM webhook_requests AS request
-                                WHERE request.webhook_id = $1),
-                        replay_until, stepped_at
+                                WHERE request.webhook_id = $1 AND request.kind <> 'pass'),
+                        replay_until, stepped_at, failing_rank,
+                        EXISTS (SELECT FROM webhook_requests AS request
+                                WHERE request.webhook_id = $1 AND request.kind = 'pass')
                  FROM webhook_deliveries WHERE webhook_id = $1",
                 &[&webhook],
             )
@@ -212,6 +215,8 @@ impl Ledger for PgLedger {
             resume_asked: row.get(6),
             replay_until: row.get(7),
             stepped_at: row.get(8),
+            failing_rank: row.get(9),
+            pass_asked: row.get(10),
         })
     }
 
@@ -247,7 +252,8 @@ pub fn write_relay_grants(role: &str) -> String {
              ON outbox_messages TO {role};
          GRANT SELECT ON realm_data_keys TO {role};
          GRANT SELECT, UPDATE (cursor, failures, due_at, claimed_until, claim_token, last_status,
-                               disabled_because, replay_after, stepped_at, replay_until)
+                               disabled_because, replay_after, stepped_at, replay_until,
+                               failing_rank)
              ON webhook_deliveries TO {role};
          GRANT SELECT (tenant_id, realm_id, webhook_id, seq, kind, rank), DELETE
              ON webhook_requests TO {role};

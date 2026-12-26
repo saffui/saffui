@@ -4078,7 +4078,7 @@
         "operationId": "enable_webhook",
         "responses": {
           "204": {
-            "description": "The enable is asked for, unless nothing holds it or a request of it waits: what applies it forgets the failures, the stop and the wait."
+            "description": "The enable is asked for, unless nothing holds it or an enable or a replay of it waits: what applies it forgets the failures, the stop and the wait."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -4088,6 +4088,85 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "egress:write",
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/admin/v1/realms/{realm}/webhooks/{webhook}/pass": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "webhook",
+          "in": "path",
+          "description": "The identifier of a webhook.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "description": "Asks that the event a receiver keeps refusing be let go, so that what follows it is sent. It names the `failing_rank` the list shows: any other is refused with 409, as is one more while another waits, or a webhook a 410 stopped. The next claim of a node judges it again, and passes that rank alone; a replay that covers the rank is applied instead. A webhook its failures stopped starts again, and is sent all that came since; one a 410 stopped does not. An attempt under way may still reach the receiver. It requires `audit:read` beside `egress:write`, as its creation does.",
+        "operationId": "pass_webhook",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookPass"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The pass is asked for, or one of the same rank waits already: the event itself is passed by the claim that takes it."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/ContentTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -5997,6 +6076,21 @@
           }
         }
       },
+      "WebhookPass": {
+        "type": "object",
+        "description": "Which event a webhook is to be sent no more: the one at the\n`failing_rank` its progress shows, and no other.",
+        "required": [
+          "rank"
+        ],
+        "properties": {
+          "rank": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A rank of the chain, the number `chainseq` writes as text."
+          }
+        },
+        "additionalProperties": false
+      },
       "WebhookProgress": {
         "type": "object",
         "description": "How far the sending to a webhook went, by ranks of the chain of its realm.",
@@ -6004,13 +6098,23 @@
           "start_rank",
           "reached_rank",
           "head_rank",
-          "resume_asked"
+          "resume_asked",
+          "pass_asked"
         ],
         "properties": {
+          "failing_rank": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The rank of the event its last attempt was refused for, or could not read:\nthe one a pass names. An attempt not answered, or a 410, leaves none."
+          },
           "head_rank": {
             "type": "integer",
             "format": "int64",
             "description": "The last rank of the chain, read with the rest."
+          },
+          "pass_asked": {
+            "type": "boolean",
+            "description": "Whether a pass waits, even while a 410 stops the webhook."
           },
           "reached_rank": {
             "type": "integer",
@@ -6085,7 +6189,7 @@
           },
           "enabled": {
             "type": "boolean",
-            "description": "Whether it is sent what it asks for: not once it is stopped, until a\nnode takes the enable that was asked."
+            "description": "Whether it is sent what it asks for: not once it is stopped, until a node\ntakes an enable or a replay, or a pass where its failures stopped it."
           },
           "failures": {
             "type": "integer",

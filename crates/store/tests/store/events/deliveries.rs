@@ -16,19 +16,19 @@ use saffui_core::audit::EventKind;
 use saffui_core::audit::append::record_event;
 use saffui_core::authz::admin::{AdminCaller, authorize_admin_call};
 use saffui_core::authz::capability::Capability;
-use saffui_core::error::ErrorCode;
+use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::events::webhooks::StopReason;
 use saffui_core::events::webhooks::deliver::{
     Claimed, ClaimedWebhook, RealmKey, Settled, Settlement, WebhookClaim, WebhookRelay,
 };
 use saffui_core::events::webhooks::manage::{
-    create_webhook, delete_webhook, enable_webhook, replay_webhook,
+    create_webhook, delete_webhook, enable_webhook, pass_webhook, replay_webhook,
 };
 use saffui_core::events::webhooks::turns::WebhookKey;
 use saffui_core::ids::mint_id;
 use saffui_core::ports::storage::StorageError;
 use saffui_core::tenancy::RealmScope;
-use saffui_core::testkit::contract::deliveries::Ledger;
+use saffui_core::testkit::contract::deliveries::{DeliveryRow, Ledger};
 use saffui_core::testkit::contract::outbox::Passage;
 use saffui_core::testkit::fixtures::{create_administrator, create_realm};
 use store::webhook_relay::PgWebhookRelay;
@@ -36,12 +36,12 @@ use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
-use crate::support::locks::race_two_writers;
+use crate::support::locks::{ON_A_ROW, race_two_writers, wait_for_waiter};
 use crate::support::{self, connect};
 
 const OWNER: &str = "saffui_owner";
 const URL: &str = "https://hooks.saffui.github.io/in";
-const COLUMNS: [&str; 15] = [
+const COLUMNS: [&str; 16] = [
     "tenant_id",
     "realm_id",
     "webhook_id",
@@ -57,6 +57,7 @@ const COLUMNS: [&str; 15] = [
     "resume_asked",
     "stepped_at",
     "replay_until",
+    "failing_rank",
 ];
 
 /// The columns of a request, each of which the role that serves writes once
@@ -366,7 +367,8 @@ async fn a_statement_on_a_delivery_beyond_what_its_role_holds_is_refused() {
     }
     for allowed in [
         "SELECT tenant_id, realm_id, webhook_id, cursor, failures, due_at, last_status,
-             disabled_because, start_rank, replay_after, resume_asked, stepped_at, replay_until
+             disabled_because, start_rank, replay_after, resume_asked, stepped_at, replay_until,
+             failing_rank
          FROM webhook_deliveries",
         // A webhook that goes takes it along, whoever may remove no delivery.
         "DELETE FROM webhooks",
@@ -589,6 +591,9 @@ async fn no_delivery_holds_what_a_relay_or_a_list_does_not_read() {
         "stepped_at = now()",
         "replay_until = start_rank",
         "stepped_at = NULL, replay_until = NULL",
+        // As a relay that does not keep it up may leave it.
+        "failing_rank = cursor",
+        "failing_rank = NULL",
     ] {
         assert_eq!(change(set).await, None, "{set}");
     }
@@ -617,6 +622,7 @@ async fn no_delivery_holds_what_a_relay_or_a_list_does_not_read() {
         ("replay_after = -1", "replay_after_start"),
         ("stepped_at = 'infinity'", "stepped_at_finite"),
         ("replay_until = start_rank - 1", "replay_until_start"),
+        ("failing_rank = -1", "failing_rank_positive"),
     ] {
         let refused = change(set).await;
         let rule = format!("webhook_deliveries_{rule}");
@@ -984,6 +990,7 @@ async fn an_enable_or_a_replay_that_writes_when_a_delivery_is_due_is_refused_to_
         status: Some(410),
         waits: [time::Duration::ZERO; 9],
         gone: true,
+        rank: None,
     };
     let settled = relay.settle_webhook(&claimed, gone).await;
     assert_eq!(settled, Ok(Settled::Stopped(StopReason::Gone)));
@@ -1441,6 +1448,7 @@ async fn of_two_who_enable_one_webhook_at_once_one_does_and_the_chain_says_it_on
         status: Some(410),
         waits: [time::Duration::ZERO; 9],
         gone: true,
+        rank: None,
     };
     relay.settle_webhook(&claimed, gone).await.expect("a stop");
     let enable = || {
@@ -1485,6 +1493,7 @@ async fn a_webhook_closed_while_another_enables_it_is_not_found() {
         status: None,
         waits: [time::Duration::ZERO; 9],
         gone: false,
+        rank: None,
     };
     relay
         .settle_webhook(&claimed, failed)
@@ -1655,6 +1664,7 @@ async fn a_request_stays_until_a_claim_applies_it() {
         status: Some(500),
         waits: [time::Duration::ZERO; 9],
         gone: false,
+        rank: None,
     };
     let taken = |cursor, held_for| Settlement::Taken {
         cursor,
@@ -1722,6 +1732,7 @@ async fn a_delivery_a_hand_left_at_ten_failures_is_stopped_by_the_next() {
         status: Some(500),
         waits: [time::Duration::seconds(5); 9],
         gone: false,
+        rank: None,
     };
     let settled = relay.settle_webhook(&claimed, put_off).await;
 
@@ -2279,6 +2290,265 @@ async fn a_webhook_holds_at_most_sixty_four_replays_in_wait() {
     assert_eq!(replay(start + 1).await, Ok(()), "covered");
 }
 
+fn passed(minutes: i32, rank: &str, webhook: Uuid) -> String {
+    let payload = format!("{{\"rank\": {rank}, \"webhook_id\": \"{webhook}\"}}");
+    record("webhook.passed", minutes, &payload)
+}
+
+#[tokio::test]
+async fn a_pass_is_written_with_the_event_that_names_its_rank_and_no_other() {
+    let (database, scope, [webhook, full], start) = prepare_requests().await;
+    // The rank of the event that asks: the realm had four after the start.
+    let asking = start + 5;
+    let pass = |rank: i64| request(webhook, 0, "pass", &rank.to_string());
+    let named = |rank: i64| passed(0, &rank.to_string(), webhook);
+    let long = format!("0, \"more\": \"{}\"", "x".repeat(4096));
+    let session = connect(&database, APP_ROLE).await;
+    for (statements, refused) in [
+        (pass(start), Some(OF_ITS_EVENT)),
+        (named(start) + &pass(start + 1), Some(OF_ITS_EVENT)),
+        (
+            passed(0, &format!("\"{start}\""), webhook) + &pass(start),
+            Some(OF_ITS_EVENT),
+        ),
+        (
+            passed(0, &start.to_string(), full) + &pass(start),
+            Some(OF_ITS_EVENT),
+        ),
+        (
+            replayed(&start.to_string(), webhook) + &pass(start),
+            Some(OF_ITS_EVENT),
+        ),
+        (passed(0, &long, webhook) + &pass(0), Some(OF_ITS_EVENT)),
+        (named(start - 1) + &pass(start - 1), Some(OF_ITS_EVENT)),
+        (named(asking) + &pass(asking), Some(OF_ITS_EVENT)),
+        (
+            passed(-11, &start.to_string(), webhook) + &pass(start),
+            Some(OF_THE_CLOCK),
+        ),
+        (named(start) + &pass(start), None),
+        (named(asking - 1) + &pass(asking - 1), None),
+    ] {
+        let outcome = ask(&session, scope, &statements).await;
+        let refused = refused.map(str::to_owned).map_or(Ok(()), Err);
+        assert_eq!(outcome, refused, "{statements}");
+    }
+}
+
+/// A webhook sent nothing of the three events it asks for, that fails at the
+/// last as a settlement of the relay leaves it, and that rank.
+async fn open_failing(
+    app: &App,
+    database: &TestDatabase,
+    caller: &AdminCaller,
+) -> (WebhookKey, i64) {
+    let key = open(app, caller).await;
+    write_event(app, caller.scope).await;
+    write_event(app, caller.scope).await;
+    let rank = write_event(app, caller.scope).await;
+    let set = format!("failures = 1, failing_rank = {rank}");
+    change_delivery(database, key, &set).await;
+    (key, rank)
+}
+
+async fn change_delivery(database: &TestDatabase, key: WebhookKey, set: &str) {
+    let changed = connect(database, RELAY_ROLE)
+        .await
+        .execute(
+            &format!("UPDATE webhook_deliveries SET {set} WHERE webhook_id = $1"),
+            &[&key.webhook],
+        )
+        .await;
+    assert_eq!(changed.expect("a delivery changed"), 1);
+}
+
+async fn read_row(database: &TestDatabase, key: WebhookKey) -> DeliveryRow {
+    let ledger = support::PgLedger::open(database).await;
+    ledger.read_row(key.webhook).await.expect("a delivery")
+}
+
+/// Asked at once by two, neither of whom saw the other: the second waits for
+/// the head, and is told that the pass is asked for, by one event.
+#[tokio::test]
+async fn of_two_who_pass_one_rank_at_once_one_does_and_the_chain_says_it_once() {
+    let (app, database, caller) = prepare_on_the_clock().await;
+    let (key, rank) = open_failing(&app, &database, &caller).await;
+    let pass = || {
+        let (app, caller) = (app.clone(), caller.clone());
+        async move { pass_webhook(&app, &caller, key.webhook, rank).await }
+    };
+
+    let (waited, first, second) = race_two_writers(
+        &database,
+        "LOCK TABLE audit_events IN SHARE MODE",
+        pass(),
+        pass(),
+    )
+    .await;
+
+    assert!(waited, "the second waits for the head");
+    assert_eq!((first, second), (Ok(()), Ok(())));
+    assert_eq!(count_requests(&database, caller.scope).await, 1);
+    let owner = connect(&database, OWNER).await;
+    let said = "SELECT seq FROM audit_events WHERE kind = 'webhook.passed'";
+    assert_eq!(run(&owner, caller.scope, said).await, Ok(1));
+}
+
+/// What a pass read before it waited for the head is judged again under it:
+/// its webhook is closed meanwhile, or fails at the rank no more.
+#[tokio::test]
+async fn a_pass_whose_webhook_or_rank_goes_while_it_waits_for_the_head_is_refused() {
+    let forget = "UPDATE webhook_deliveries SET failing_rank = NULL";
+    for (change, refused) in [
+        ("DELETE FROM webhooks", ErrorCode::WebhookNotFound),
+        (forget, ErrorCode::WebhookPassInvalid),
+    ] {
+        let (app, database, caller) = prepare_on_the_clock().await;
+        let (key, rank) = open_failing(&app, &database, &caller).await;
+        let superuser = connect(&database, "postgres").await;
+        let (other, scope) = (app.clone(), caller.scope);
+        let changed = async move {
+            let mut work = other.storage.begin(scope).await.expect("a unit of work");
+            let told = serde_json::json!({});
+            record_event(&other, work.as_mut(), EventKind::PersonCreated, told).await?;
+            superuser.batch_execute(change).await.expect("a change");
+            work.commit().await.map_err(Failure::from)
+        };
+        let pass = async move { pass_webhook(&app, &caller, key.webhook, rank).await };
+
+        let held = "LOCK TABLE audit_events IN SHARE MODE";
+        let (waited, changed, passed) = race_two_writers(&database, held, changed, pass).await;
+
+        assert!(waited, "it waits for the head");
+        assert_eq!((changed, passed), (Ok(()), Err(refused.into())));
+        assert_eq!(count_requests(&database, scope).await, 0, "{change}");
+    }
+}
+
+/// A claim takes the pass that waits while one more of its rank is written.
+/// That one read that a pass waits: it leaves the place freed since, and the
+/// chain says the rank once.
+#[tokio::test]
+async fn a_pass_asked_while_a_claim_takes_the_one_that_waits_is_said_once() {
+    let (app, database, caller) = prepare_on_the_clock().await;
+    let (key, rank) = open_failing(&app, &database, &caller).await;
+    change_delivery(&database, key, "cursor = failing_rank - 1").await;
+    let scope = caller.scope;
+    let first = connect(&database, OWNER).await;
+    let pause = "CREATE FUNCTION pause_an_insert() RETURNS trigger LANGUAGE plpgsql
+            AS 'BEGIN PERFORM pg_advisory_xact_lock(1); RETURN NEW; END';
+        CREATE TRIGGER pause_an_insert BEFORE INSERT ON webhook_requests
+            FOR EACH ROW EXECUTE FUNCTION pause_an_insert();
+        SELECT pg_advisory_lock(1)";
+    first.batch_execute(pause).await.expect("a pause");
+    open_scope(&first, scope).await;
+    let asked = rank.to_string();
+    let asked = passed(0, &asked, key.webhook) + &request(key.webhook, 0, "pass", &asked);
+    first.batch_execute(&asked).await.expect("a pass");
+    let observer = connect(&database, APP_ROLE).await;
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+
+    let (other, asking) = (app.clone(), caller.clone());
+    let second = async move { pass_webhook(&other, &asking, key.webhook, rank).await };
+    let second = tokio::spawn(second);
+    assert!(wait_for_waiter(&observer, ON_A_ROW, &second).await);
+    first.batch_execute("COMMIT").await.expect("a commit");
+    // Until it is answered, or stopped once it read, about to write.
+    wait_for_waiter(&observer, &["advisory"], &second).await;
+    assert_eq!(claim(&app, &relay, key).await.cursor, rank);
+    let resumed = first.batch_execute("SELECT pg_advisory_unlock(1)").await;
+    resumed.expect("no pause");
+
+    assert_eq!(second.await.expect("an answer"), Ok(()));
+    let said = "SELECT FROM audit_events WHERE kind = 'webhook.passed'";
+    assert_eq!(run(&first, scope, said).await, Ok(1));
+}
+
+/// A relay of the version before takes the event, does not say so, and a
+/// replay goes back before the two others: a pass of the rank it left would
+/// let them go with it. The claim sends them, and the rank stays shown.
+#[tokio::test]
+async fn a_rank_an_older_relay_left_is_not_passed_over_the_events_before_it() {
+    let (app, database, caller) = prepare_on_the_clock().await;
+    let (key, rank) = open_failing(&app, &database, &caller).await;
+    let start = read_cursor(&database, key.webhook).await;
+    let passed = pass_webhook(&app, &caller, key.webhook, rank).await;
+    assert_eq!(passed, Ok(()));
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+
+    let claimed = claim(&app, &relay, key).await;
+
+    assert_eq!(claimed.cursor, start);
+    let row = read_row(&database, key).await;
+    let left = (row.failures, row.failing_rank, row.pass_asked);
+    assert_eq!(left, (1, Some(rank), false), "removed to no effect");
+}
+
+/// A 410 clears the rank with the stop. Where a hand left the rank, a pass is
+/// refused, and one asked before waits: it goes with the enable that starts
+/// the webhook, which passes nothing.
+#[tokio::test]
+async fn a_pass_starts_no_webhook_a_410_stopped_and_passes_nothing_once_it_is_enabled() {
+    let (app, database, caller) = prepare_on_the_clock().await;
+    let (key, rank) = open_failing(&app, &database, &caller).await;
+    change_delivery(&database, key, "disabled_because = 'gone'").await;
+    let refused = pass_webhook(&app, &caller, key.webhook, rank).await;
+    assert_eq!(refused, Err(ErrorCode::WebhookPassInvalid.into()));
+    change_delivery(&database, key, "disabled_because = NULL").await;
+    let passed = pass_webhook(&app, &caller, key.webhook, rank).await;
+    assert_eq!(passed, Ok(()));
+    let set = format!("cursor = {rank} - 1, disabled_because = 'gone'");
+    change_delivery(&database, key, &set).await;
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+    let stopped = read_row(&database, key).await;
+
+    let realm = RealmKey {
+        tenant: key.tenant,
+        realm: key.realm,
+    };
+    let examined = relay.examine_realm(realm).await.expect("a look");
+    assert_eq!((examined.due, examined.clean), (vec![], true));
+    assert_eq!(try_claim(&app, &relay, key).await, Claimed::Nothing);
+    assert_eq!(read_row(&database, key).await, stopped);
+    assert!(stopped.pass_asked);
+
+    assert_eq!(enable_webhook(&app, &caller, key.webhook).await, Ok(()));
+    let claimed = claim(&app, &relay, key).await;
+    assert_eq!(claimed.cursor, rank - 1);
+    let row = read_row(&database, key).await;
+    let left = (row.stopped, row.failing_rank, row.pass_asked);
+    assert_eq!(left, (None, Some(rank), false));
+}
+
+/// Each kind the table knows is one its rule ties to an event: a kind one
+/// migration adds is not dropped by another.
+#[tokio::test]
+async fn a_request_of_each_kind_known_is_written_with_its_event() {
+    let (database, scope, [webhook, _], start) = prepare_requests().await;
+    let owner = connect(&database, OWNER).await;
+    let rule: String = owner
+        .query_one(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+             WHERE conname = 'webhook_requests_kind_known'",
+            &[],
+        )
+        .await
+        .expect("the rule")
+        .get(0);
+    let known: Vec<&str> = rule.split('\'').skip(1).step_by(2).collect();
+    assert_eq!(known, ["replay", "resume", "pass"], "{rule}");
+    for kind in known {
+        let (event, rank) = match kind {
+            "resume" => (enabled(0, webhook), "NULL".to_owned()),
+            "replay" => (replayed(&start.to_string(), webhook), start.to_string()),
+            "pass" => (passed(0, &start.to_string(), webhook), start.to_string()),
+            other => panic!("no event is known of {other}"),
+        };
+        let written = event + &request(webhook, 0, kind, &rank);
+        assert_eq!(ask(&owner, scope, &written).await, Ok(()), "{kind}");
+    }
+}
+
 /// A webhook removed by its route takes its requests along: a resume and
 /// three replays.
 #[tokio::test]
@@ -2295,6 +2565,7 @@ async fn the_requests_of_a_delivery_go_with_it() {
         status: Some(500),
         waits: [time::Duration::ZERO; 9],
         gone: false,
+        rank: None,
     };
     relay
         .settle_webhook(&claimed, failed)

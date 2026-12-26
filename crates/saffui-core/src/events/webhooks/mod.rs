@@ -2,8 +2,8 @@
 //! sent. The URL and the secret that sign what goes there are sealed together,
 //! since a URL often carries a token of its own; the host alone is shown and
 //! audited. Each event of a kind a webhook asks for is posted to it, signed,
-//! in the order of the chain, until it is taken: at least once, under one
-//! identifier.
+//! in the order of the chain, under one identifier, until it is taken, at
+//! least once, or passed as an administrator asks.
 
 pub mod deliver;
 pub mod kinds;
@@ -129,6 +129,9 @@ pub struct DeliveryProgress {
     /// The rank a replay under way goes to, while the cursor is short of it.
     pub replaying_until: Option<i64>,
     pub resume_asked: bool,
+    /// The rank its last attempt was refused for, or could not read.
+    pub failing_rank: Option<i64>,
+    pub pass_asked: bool,
 }
 
 impl DeliveryProgress {
@@ -143,6 +146,8 @@ impl DeliveryProgress {
             replay_after: None,
             replaying_until: None,
             resume_asked: false,
+            failing_rank: None,
+            pass_asked: false,
         }
     }
 
@@ -223,6 +228,27 @@ pub struct ReplaySpan {
     /// Whether as many replays wait as the webhook holds, none of them
     /// covering this one.
     pub full: bool,
+}
+
+/// Whether a rank of a webhook may be passed, as one read found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassState {
+    pub host: String,
+    /// Whether the webhook fails at that rank, and no 410 stopped it.
+    pub admitted: bool,
+    /// The rank of the pass that waits, whatever its webhook became since.
+    pub waiting: Option<i64>,
+}
+
+/// What the writing of a pass found, read in the statement that writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassFound {
+    /// The rank of the event it was written at, when it was written.
+    pub written: Option<i64>,
+    /// Whether the webhook is there with its delivery.
+    pub present: bool,
+    /// The rank of the pass that waited already.
+    pub waiting: Option<i64>,
 }
 
 /// A webhook as it is written. Its instant is the storage's own.

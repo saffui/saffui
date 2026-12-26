@@ -63,9 +63,11 @@ pub(crate) const FIND_HEADS: Statement = Statement {
 /// another transaction holds is passed over, and looked at again by the next
 /// look. What a window adds is bounded by the head before it is added. A
 /// request that waits for one has it due, and not stopped, whatever its wait:
-/// each is read by the key of its webhook, one row at most. Each row is told
-/// as it is after, with the requests that wait for it; none of a realm that
-/// is not enabled. A row moved says when.
+/// each is read by the key of its webhook, one row at most, and which it is
+/// only when there is one. A pass alone starts nothing: `passing` says that it
+/// is to be judged, and whether it applies. Each row is told as it is after,
+/// with the requests that wait for it; none of a realm that is not enabled. A
+/// row moved says when, and keeps the rank that fails while it is short of it.
 pub(crate) const EXAMINE: Statement = Statement {
     text: "
     WITH realm AS (
@@ -75,14 +77,19 @@ pub(crate) const EXAMINE: Statement = Statement {
                WHERE realm.tenant_id = $1 AND realm.realm_id = $2)
     ), delivery AS MATERIALIZED (
         SELECT delivery.webhook_id, delivery.cursor, delivery.failures, delivery.due_at,
-            delivery.due_at <= now() OR coalesce(requested.waiting, false) AS due,
+            delivery.due_at <= now() OR coalesce(told.starting, false) AS due,
             delivery.claim_token IS NOT NULL AS claimed,
             coalesce(delivery.claimed_until > now(), false) AS held,
-            delivery.disabled_because IS NOT NULL AND NOT coalesce(requested.waiting, false)
+            delivery.disabled_because IS NOT NULL AND NOT coalesce(told.starting, false)
                 AS stopped,
-            delivery.replay_after, coalesce(requested.waiting, false) AS waiting,
+            delivery.replay_after, coalesce(told.starting, false) AS waiting,
+            CASE WHEN told.pass IS NOT NULL
+                      AND delivery.disabled_because IS DISTINCT FROM 'gone'
+                THEN coalesce(told.pass = delivery.failing_rank, false)
+                     AND delivery.cursor < told.pass
+            END AS passing,
             count(*) FILTER (WHERE delivery.claim_token IS NULL
-                AND (delivery.disabled_because IS NULL OR coalesce(requested.waiting, false))
+                AND (delivery.disabled_because IS NULL OR coalesce(told.starting, false))
                 AND delivery.cursor < realm.head) OVER ()
                 AS behind,
             webhook.kinds, realm.head
@@ -93,6 +100,22 @@ pub(crate) const EXAMINE: Statement = Statement {
               AND request.webhook_id = webhook.webhook_id
             ORDER BY request.seq LIMIT 1
         ) AS requested ON true
+        LEFT JOIN LATERAL (
+            SELECT EXISTS (SELECT FROM public.webhook_requests AS resume
+                           WHERE resume.tenant_id = $1 AND resume.realm_id = $2
+                             AND resume.webhook_id = webhook.webhook_id
+                             AND resume.kind = 'resume')
+                OR coalesce((SELECT true FROM public.webhook_requests AS replay
+                             WHERE replay.tenant_id = $1 AND replay.realm_id = $2
+                               AND replay.webhook_id = webhook.webhook_id
+                               AND replay.kind = 'replay'
+                             ORDER BY replay.rank, replay.seq LIMIT 1), false) AS starting,
+                (SELECT pass.rank FROM public.webhook_requests AS pass
+                 WHERE pass.tenant_id = $1 AND pass.realm_id = $2
+                   AND pass.webhook_id = webhook.webhook_id AND pass.kind = 'pass') AS pass
+            WHERE requested.waiting
+            LIMIT 1
+        ) AS told ON true
         WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2
           AND webhook.tenant_id = $1 AND webhook.realm_id = $2
           AND webhook.webhook_id = delivery.webhook_id
@@ -123,7 +146,10 @@ pub(crate) const EXAMINE: Statement = Statement {
         ORDER BY free.webhook_id
         FOR NO KEY UPDATE OF free SKIP LOCKED
     ), moved AS (
-        UPDATE public.webhook_deliveries AS row SET cursor = judged.window_end, stepped_at = now()
+        UPDATE public.webhook_deliveries AS row
+        SET cursor = judged.window_end, stepped_at = now(),
+            failing_rank = CASE WHEN row.failing_rank > judged.window_end
+                THEN row.failing_rank END
         FROM locked, judged
         WHERE row.tenant_id = $1 AND row.realm_id = $2 AND row.webhook_id = locked.webhook_id
           AND judged.webhook_id = locked.webhook_id
@@ -131,9 +157,10 @@ pub(crate) const EXAMINE: Statement = Statement {
     )
     SELECT judged.webhook_id, coalesce(moved.cursor, judged.cursor), moved.cursor IS NOT NULL,
         judged.head, judged.failures,
-        CASE WHEN judged.waiting THEN now() ELSE judged.due_at END, judged.due,
+        CASE WHEN judged.waiting OR judged.passing IS NOT NULL THEN now() ELSE judged.due_at END,
+        judged.due OR judged.passing IS NOT NULL,
         judged.claimed, judged.held, judged.stopped, judged.asks, judged.replay_after,
-        judged.waiting
+        judged.waiting, judged.passing
     FROM judged LEFT JOIN moved ON moved.webhook_id = judged.webhook_id",
     types: &[Type::UUID, Type::UUID, Type::INT8],
 };
@@ -143,16 +170,21 @@ pub(crate) const EXAMINE: Statement = Statement {
 /// or a change an administrator has not committed, is passed over at once and
 /// taken at a later pass: the link, which every realm shares, waits for none.
 /// The head is the one this statement sees: every rank up to it committed.
-/// The requests of the webhook are read by its key, the resume and the 64
-/// lowest replays, and each is judged against the event at its rank. A claim
-/// removes every request it sees, and applies only those that are tied to
-/// their event and that it removed itself: one another claim removed first
+/// The requests of the webhook are read by its key, the resume, the pass and
+/// the 64 lowest replays, and each is judged against the event at its rank. A
+/// claim removes every request it sees, and applies only those that are tied
+/// to their event and that it removed itself: one another claim removed first
 /// is not applied twice. One it does not take removes only those it read
-/// that are not tied. A request applied forgets the failures, the stop and
-/// the wait. A replay moves the cursor back to the lowest rank asked, never
-/// forward, says when, and is bound by the head read here; it waits in the
-/// column, alone, while one under way has not reached the head it read. One
-/// that moves nothing back is forgotten at once, the bound left as it was.
+/// that are not tied, and a pass alone stays while a 410 stops its webhook. A
+/// request applied forgets the failures, the stop and the wait. A replay moves
+/// the cursor back to the lowest rank asked, never forward, says when, and is
+/// bound by the head read here; it waits in the column, alone, while one under
+/// way has not reached the head it read. One that moves nothing back is
+/// forgotten at once, the bound left as it was. A pass moves the cursor to the
+/// rank that fails, and says when: neither past what a replay sends again, nor
+/// past an event it asks for that is before the rank, which a relay that does
+/// not keep it up can leave. That is read only for a pass just removed, `$7`
+/// ranks at most.
 /// The one row it returns tells how many requests were removed to no effect.
 pub(crate) const CLAIM: Statement = Statement {
     text: "
@@ -176,14 +208,22 @@ pub(crate) const CLAIM: Statement = Statement {
          WHERE replay.tenant_id = $1 AND replay.realm_id = $2 AND replay.webhook_id = $3
            AND replay.kind = 'replay'
          ORDER BY replay.rank, replay.seq LIMIT $6)
+        UNION ALL
+        (SELECT pass.seq, pass.kind, pass.rank FROM public.webhook_requests AS pass
+         WHERE pass.tenant_id = $1 AND pass.realm_id = $2 AND pass.webhook_id = $3
+           AND pass.kind = 'pass'
+         LIMIT 1)
     ), judged AS (
         SELECT read.*, CASE WHEN read.seq <= free.start_rank THEN false ELSE coalesce((
             SELECT event.kind = (CASE read.kind WHEN 'resume' THEN 'webhook.enabled'
-                                                WHEN 'replay' THEN 'webhook.replayed' END)
+                                                WHEN 'replay' THEN 'webhook.replayed'
+                                                WHEN 'pass' THEN 'webhook.passed' END)
                AND body.payload ->> 'webhook_id' = $3::text
-               AND (read.kind <> 'replay'
+               AND (read.kind = 'resume'
                     OR (read.rank >= free.start_rank
-                        AND body.payload -> 'after' = pg_catalog.to_jsonb(read.rank)))
+                        AND body.payload -> (CASE read.kind WHEN 'pass' THEN 'rank'
+                                                            ELSE 'after' END)
+                            = pg_catalog.to_jsonb(read.rank)))
             FROM public.audit_events AS event
             CROSS JOIN LATERAL (
                 SELECT CASE WHEN pg_catalog.octet_length(event.envelope) <= 4096
@@ -202,45 +242,69 @@ pub(crate) const CLAIM: Statement = Statement {
         WHERE request.tenant_id = $1 AND request.realm_id = $2 AND request.webhook_id = $3
           AND EXISTS (SELECT FROM free)
           AND (EXISTS (SELECT FROM open)
+                   AND (request.kind <> 'pass'
+                        OR (SELECT free.disabled_because FROM free) IS DISTINCT FROM 'gone'
+                        OR EXISTS (SELECT FROM judged WHERE judged.tied AND judged.kind <> 'pass'))
                OR request.seq IN (SELECT judged.seq FROM judged WHERE NOT judged.tied))
         RETURNING request.seq
     ), applied AS (
         SELECT judged.* FROM judged JOIN done USING (seq) WHERE judged.tied
     ), asked AS (
-        SELECT pg_catalog.bool_or(true) IS TRUE AS fresh,
-               pg_catalog.min(applied.rank) FILTER (WHERE applied.kind = 'replay') AS lowest
+        SELECT pg_catalog.bool_or(applied.kind <> 'pass') IS TRUE AS fresh,
+               pg_catalog.min(applied.rank) FILTER (WHERE applied.kind = 'replay') AS lowest,
+               pg_catalog.min(applied.rank) FILTER (WHERE applied.kind = 'pass') AS pass
         FROM applied
+    ), turn AS MATERIALIZED (
+        SELECT free.*, head.seq AS head, asked.fresh, asked.lowest, asked.pass,
+            least(free.replay_after, asked.lowest) AS after,
+            coalesce(least(free.replay_after, asked.lowest) < free.cursor
+                     AND free.cursor < free.replay_until, false) AS waits,
+            coalesce(least(free.replay_after, asked.lowest) < free.cursor
+                     AND (free.replay_until IS NULL OR free.cursor >= free.replay_until), false)
+                AS back
+        FROM free, head, asked
+    ), passed AS MATERIALIZED (
+        SELECT turn.pass AS rank FROM turn
+        WHERE turn.pass = turn.failing_rank AND turn.disabled_because IS DISTINCT FROM 'gone'
+          AND turn.pass > turn.cursor AND turn.pass <= least(turn.head, turn.cursor + $7)
+          AND (turn.after IS NULL OR turn.after >= turn.pass OR turn.waits)
+          AND CASE WHEN turn.pass IS NOT NULL THEN NOT EXISTS (
+                  SELECT FROM public.audit_events AS event
+                  WHERE event.tenant_id = $1 AND event.realm_id = $2
+                    AND event.seq > turn.cursor AND event.seq < turn.pass
+                    AND event.kind = ANY ((
+                        SELECT asking.kinds FROM public.webhooks AS asking
+                        WHERE asking.tenant_id = $1 AND asking.realm_id = $2
+                          AND asking.webhook_id = $3)::text[]))
+              END
     ), claimed AS (
         UPDATE public.webhook_deliveries AS delivery
         SET claimed_until = pg_catalog.now() + pg_catalog.make_interval(secs => $5),
             claim_token = $4,
-            cursor = CASE WHEN least(free.replay_after, asked.lowest) < free.cursor
-                               AND (free.replay_until IS NULL OR free.cursor >= free.replay_until)
-                THEN least(free.replay_after, asked.lowest) ELSE free.cursor END,
-            replay_until = CASE WHEN least(free.replay_after, asked.lowest) < free.cursor
-                                     AND (free.replay_until IS NULL
-                                          OR free.cursor >= free.replay_until)
-                THEN head.seq ELSE free.replay_until END,
-            stepped_at = CASE WHEN least(free.replay_after, asked.lowest) < free.cursor
-                                   AND (free.replay_until IS NULL
-                                        OR free.cursor >= free.replay_until)
-                THEN pg_catalog.now() ELSE free.stepped_at END,
-            replay_after = CASE WHEN least(free.replay_after, asked.lowest) < free.cursor
-                                     AND free.cursor < free.replay_until
-                THEN least(free.replay_after, asked.lowest) END,
-            failures = CASE WHEN asked.fresh THEN 0 ELSE free.failures END,
-            due_at = least(free.due_at, pg_catalog.now()), disabled_because = NULL
-        FROM free, head, asked, realm, public.webhooks AS webhook
+            cursor = CASE WHEN turn.back THEN turn.after
+                          ELSE coalesce((SELECT passed.rank FROM passed), turn.cursor) END,
+            replay_until = CASE WHEN turn.back THEN turn.head ELSE turn.replay_until END,
+            stepped_at = CASE WHEN turn.back OR EXISTS (SELECT FROM passed)
+                THEN pg_catalog.now() ELSE turn.stepped_at END,
+            replay_after = CASE WHEN turn.waits THEN turn.after END,
+            failing_rank = CASE WHEN NOT turn.back AND NOT EXISTS (SELECT FROM passed)
+                THEN turn.failing_rank END,
+            failures = CASE WHEN turn.fresh OR EXISTS (SELECT FROM passed)
+                THEN 0 ELSE turn.failures END,
+            due_at = least(turn.due_at, pg_catalog.now()), disabled_because = NULL
+        FROM turn, realm, public.webhooks AS webhook
         WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
           AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3
           AND EXISTS (SELECT FROM open)
-          AND (asked.fresh
-               OR (free.disabled_because IS NULL AND free.due_at <= pg_catalog.now()))
-          AND (free.cursor < head.seq OR free.replay_after IS NOT NULL
-               OR asked.lowest IS NOT NULL OR asked.fresh)
-        RETURNING delivery.cursor, head.seq, realm.name, webhook.sealed_target, webhook.kinds
+          AND (turn.fresh OR EXISTS (SELECT FROM passed)
+               OR (turn.disabled_because IS NULL AND turn.due_at <= pg_catalog.now()))
+          AND (turn.cursor < turn.head OR turn.replay_after IS NOT NULL
+               OR turn.lowest IS NOT NULL OR turn.fresh)
+        RETURNING delivery.cursor, turn.head, realm.name, webhook.sealed_target, webhook.kinds
     )
-    SELECT (SELECT pg_catalog.count(*) FROM done) - (SELECT pg_catalog.count(*) FROM applied),
+    SELECT (SELECT pg_catalog.count(*) FROM done)
+            - (SELECT pg_catalog.count(*) FROM applied WHERE applied.kind <> 'pass')
+            - (SELECT pg_catalog.count(*) FROM passed),
         claimed.*
     FROM (SELECT 1) AS one LEFT JOIN claimed ON true",
     types: &[
@@ -249,6 +313,7 @@ pub(crate) const CLAIM: Statement = Statement {
         Type::UUID,
         Type::UUID,
         Type::FLOAT8,
+        Type::INT8,
         Type::INT8,
     ],
 };
@@ -281,12 +346,14 @@ pub(crate) const READ_EVENTS: Statement = Statement {
 /// Each settles a delivery as long as it is held under the token of the claim,
 /// whether or not it ran out: a request asked since waits for the next claim,
 /// and a replay that waits in the column is kept for it. A cursor that goes to
-/// another rank says when.
+/// another rank says when. The rank that fails is told by the attempt that is
+/// settled: none once an event is taken or gone past, that of a failure when
+/// it has one, and the one of before for a webhook given back untried.
 pub(crate) const TAKE_AND_HOLD: Statement = Statement {
     text: "
     UPDATE public.webhook_deliveries
     SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
-        failures = 0, last_status = $6,
+        failures = 0, last_status = $6, failing_rank = NULL,
         claimed_until = now() + make_interval(secs => $7)
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because",
@@ -305,7 +372,7 @@ pub(crate) const TAKE_AND_LET_GO: Statement = Statement {
     text: "
     UPDATE public.webhook_deliveries
     SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
-        failures = 0, last_status = $6, due_at = now(),
+        failures = 0, last_status = $6, failing_rank = NULL, due_at = now(),
         claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because",
@@ -323,7 +390,7 @@ pub(crate) const SKIP: Statement = Statement {
     text: "
     UPDATE public.webhook_deliveries
     SET cursor = $5, stepped_at = CASE WHEN $5 <> cursor THEN now() ELSE stepped_at END,
-        due_at = now(), claimed_until = NULL, claim_token = NULL
+        failing_rank = NULL, due_at = now(), claimed_until = NULL, claim_token = NULL
     WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3 AND claim_token = $4
     RETURNING due_at, disabled_because",
     types: &[Type::UUID, Type::UUID, Type::UUID, Type::UUID, Type::INT8],
@@ -335,7 +402,7 @@ pub(crate) const PUT_OFF: Statement = Statement {
     text: "
     UPDATE public.webhook_deliveries
     SET failures = LEAST(failures, 9) + 1,
-        last_status = $5,
+        last_status = $5, failing_rank = $8,
         due_at = now() + make_interval(secs => COALESCE(($6::float8[])[failures + 1], 0)),
         disabled_because = CASE WHEN $7 THEN 'gone' WHEN failures >= 9 THEN 'failures' END,
         claimed_until = NULL, claim_token = NULL
@@ -349,6 +416,7 @@ pub(crate) const PUT_OFF: Statement = Statement {
         Type::INT2,
         Type::FLOAT8_ARRAY,
         Type::BOOL,
+        Type::INT8,
     ],
 };
 
@@ -453,8 +521,12 @@ enum Asked {
     Nothing,
     /// A replay alone.
     Replay,
-    /// A resume, with a replay or without.
+    /// A resume or a replay asked, with a pass or without.
     Resume,
+    /// A pass that applies, alone.
+    Pass,
+    /// A pass alone that applies no more, for the claim to remove.
+    StalePass,
 }
 
 /// A delivery as a look left it.
@@ -479,11 +551,14 @@ fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
         (false, true, true) => Hold::Held,
         (false, true, false) => Hold::RanOut,
     };
-    let requests: (Option<i64>, bool) = (row.try_get(11)?, row.try_get(12)?);
+    let requests: (Option<i64>, bool, Option<bool>) =
+        (row.try_get(11)?, row.try_get(12)?, row.try_get(13)?);
     let asked = match requests {
-        (_, true) => Asked::Resume,
-        (Some(_), false) => Asked::Replay,
-        (None, false) => Asked::Nothing,
+        (_, true, _) => Asked::Resume,
+        (_, false, Some(true)) => Asked::Pass,
+        (_, false, Some(false)) => Asked::StalePass,
+        (Some(_), false, None) => Asked::Replay,
+        (None, false, None) => Asked::Nothing,
     };
     Ok(Looked {
         webhook: row.try_get(0)?,
@@ -504,14 +579,17 @@ fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
 /// those whose claim ran out, when they are due; and whether every one that is
 /// not stopped is at the head, held by nobody and has no request waiting. One
 /// a resume was asked of goes as the claim leaves it: failing no more, and
-/// due now.
+/// due now. So does one a pass applies to, even stopped, while a pass that
+/// applies no more is due now to be removed alone.
 fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
     let Some(head) = rows.first().map(|row| row.head) else {
         return Examined::default();
     };
+    let judges_a_pass = |row: &Looked| matches!(row.asked, Asked::Pass | Asked::StalePass);
     let due = rows.iter().filter(|row| {
         let to_send = match row.hold {
-            Hold::Stopped | Hold::Held => false,
+            Hold::Stopped => judges_a_pass(row),
+            Hold::Held => false,
             // Moved and still behind: its claim goes on, window after window.
             Hold::Free => row.asks || row.moved || row.asked != Asked::Nothing,
             // A claim takes it again, and moves past what is not asked for.
@@ -526,7 +604,7 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
                 realm: realm.realm,
                 webhook: row.webhook,
             },
-            failing: row.failures > 0 && row.asked != Asked::Resume,
+            failing: row.failures > 0 && !matches!(row.asked, Asked::Resume | Asked::Pass),
             due_at: row.due_at,
             cursor: row.cursor,
         })
@@ -534,7 +612,8 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
     due.sort_unstable_by_key(|due| due.key);
     let clean = rows.iter().all(|row| {
         let free = row.hold == Hold::Free && row.asked == Asked::Nothing;
-        row.hold == Hold::Stopped || (free && row.cursor == head)
+        let stopped = row.hold == Hold::Stopped && !judges_a_pass(row);
+        stopped || (free && row.cursor == head)
     });
     let moved = rows.iter().filter(|row| row.moved).count();
     Examined {
@@ -613,6 +692,7 @@ impl WebhookRelay for PgWebhookRelay {
                     &claim.token,
                     &held_for,
                     &MOST_REPLAYS_READ,
+                    &WINDOW_RANKS,
                 ],
             )
             .await?;
@@ -712,10 +792,11 @@ impl WebhookRelay for PgWebhookRelay {
                 status,
                 waits,
                 gone,
+                rank,
             } => {
                 let status = status.map(store).transpose()?;
                 let waits = waits.map(time::Duration::as_seconds_f64).to_vec();
-                let values = [&held[..], &[&status, &waits, &gone]].concat();
+                let values = [&held[..], &[&status, &waits, &gone, &rank]].concat();
                 self.settle_row(&PUT_OFF, &values).await
             }
             Settlement::Returned => self.settle_row(&RETURN, &held).await,
@@ -749,14 +830,15 @@ mod tests {
     use uuid::Uuid;
 
     use crate::stores::events::webhooks::{
-        LIST_WEBHOOKS, READ_ENABLE, READ_REPLAY_SPAN, REQUEST_REPLAY, REQUEST_RESUME,
+        LIST_WEBHOOKS, READ_ENABLE, READ_PASS, READ_REPLAY_SPAN, REQUEST_PASS, REQUEST_REPLAY,
+        REQUEST_RESUME,
     };
 
     use super::{
         CLAIM, Claimed, ENVELOPE_MAX_BYTES, EXAMINE, FIND_HEADS, MOST_REPLAYS_READ, PUT_OFF,
         PgWebhookRelay, READ_EVENTS, RETURN, RealmKey, RelayLink, SKIP, Settled, Settlement,
-        Statement, StopReason, StorageError, TAKE_AND_HOLD, TAKE_AND_LET_GO, WINDOW_RANKS,
-        WebhookClaim, WebhookKey, WebhookRelay,
+        Statement, StorageError, TAKE_AND_HOLD, TAKE_AND_LET_GO, WINDOW_RANKS, WebhookClaim,
+        WebhookKey, WebhookRelay,
     };
 
     fn read(statement: &Statement) -> String {
@@ -923,8 +1005,9 @@ mod tests {
             let (hold, cursor, status) = (75_f64, 5_i64, 204_i16);
             let (none, gone, waits) = (None::<i16>, false, vec![1_f64; 9]);
             let owned: [&(dyn ToSql + Sync); 4] = [&tenant, &realm, &id, &id];
-            let most = MOST_REPLAYS_READ;
-            let claim: [&(dyn ToSql + Sync); 6] = [&tenant, &realm, &id, &id, &hold, &most];
+            let (most, window) = (MOST_REPLAYS_READ, WINDOW_RANKS);
+            let claim: [&(dyn ToSql + Sync); 7] =
+                [&tenant, &realm, &id, &id, &hold, &most, &window];
             for (statement, more) in [
                 (
                     TAKE_AND_HOLD,
@@ -932,7 +1015,7 @@ mod tests {
                 ),
                 (TAKE_AND_LET_GO, &[&cursor, &status]),
                 (SKIP, &[&cursor]),
-                (PUT_OFF, &[&none, &waits, &gone]),
+                (PUT_OFF, &[&none, &waits, &gone, &cursor]),
                 (RETURN, &[]),
             ] {
                 let plan = explain(&database, &statement, &[&owned[..], more].concat()).await;
@@ -1583,9 +1666,9 @@ mod tests {
     }
 
     /// Ten thousand requests of no delivery of the realm, as a hand may plant
-    /// them, by twenty deliveries one of which a resume waits for: a look and
-    /// the list read the requests of each delivery by its key, a row at most,
-    /// and tell what they tell without them.
+    /// them, by twenty deliveries, one of which a resume waits for and one a
+    /// pass: a look and the list read the requests of each delivery by its
+    /// key, a row or two at most, and tell what they tell without them.
     #[tokio::test]
     async fn every_read_of_the_requests_goes_by_the_key_of_its_webhook() {
         // On as many webhooks, then all on one, where a row of any webhook
@@ -1598,9 +1681,11 @@ mod tests {
                 "INSERT INTO webhook_requests
                     SELECT tenant_id, realm_id, {webhook}, n, 'replay', 0
                     FROM realms, generate_series(1, 10000) AS n;
-                INSERT INTO webhook_requests (tenant_id, realm_id, webhook_id, seq, kind)
-                    SELECT tenant_id, realm_id, webhook_id, 3, 'resume' FROM webhooks
-                    WHERE place = 1"
+                INSERT INTO webhook_requests
+                    SELECT tenant_id, realm_id, webhook_id, 3,
+                        CASE place WHEN 1 THEN 'resume' ELSE 'pass' END,
+                        CASE place WHEN 2 THEN 4 END
+                    FROM webhooks WHERE place <= 2"
             );
             check_that_a_look_reads_by_key(&planted).await;
         }
@@ -1614,18 +1699,34 @@ mod tests {
             &[&keys[..], &[format!("{WINDOW_RANKS}::int8")]].concat(),
         );
         let list = bind(LIST_WEBHOOKS, &keys);
-        for (role, statement, reads) in [("saffui_relay", &examine, 1), ("saffui_app", &list, 2)] {
+        // A look asks which requests wait only of the two that have one, and
+        // for a replay only of the one no resume waits for.
+        for (role, statement, loops) in [
+            ("saffui_relay", &examine, &[20, 2, 2, 1][..]),
+            ("saffui_app", &list, &[20, 20, 20]),
+        ] {
             let nodes = find_request_reads(&database, role, statement).await;
-            assert_eq!(nodes.len(), reads, "{role}: {nodes:?}");
+            let mut looped: Vec<u64> = nodes
+                .iter()
+                .filter_map(|node| node["Actual Loops"].as_u64())
+                .collect();
+            looped.sort_unstable_by(|a, b| b.cmp(a));
+            assert_eq!(looped, loops, "{role}: {nodes:?}");
             for node in nodes {
                 let kind = node["Node Type"].as_str().unwrap_or_default();
                 assert!(["Index Scan", "Index Only Scan"].contains(&kind), "{node}");
                 let by = node["Index Cond"].as_str().unwrap_or_default();
                 assert!(by.contains("webhook_id"), "{node}");
-                for removed in ["Rows Removed by Filter", "Rows Removed by Index Recheck"] {
-                    assert_eq!(node[removed].as_u64().unwrap_or_default(), 0, "{node}");
+                // The planner may look for a replay by the key of every request
+                // instead of theirs: it then meets the pass that waits there.
+                let most = u64::from(node["Alias"] == "replay");
+                for (removed, most) in [
+                    ("Rows Removed by Filter", most),
+                    ("Rows Removed by Index Recheck", 0),
+                ] {
+                    let removed = node[removed].as_u64().unwrap_or_default();
+                    assert!(removed <= most, "{node}");
                 }
-                assert_eq!(node["Actual Loops"], 20, "{node}");
             }
         }
         // So does each statement of the role that serves on one webhook,
@@ -1639,6 +1740,8 @@ mod tests {
             (REQUEST_RESUME, 1),
             (READ_REPLAY_SPAN, 2),
             (REQUEST_REPLAY, 4),
+            (READ_PASS, 1),
+            (REQUEST_PASS, 2),
         ];
         for (statement, reads) in serving {
             let prepared = format!(
@@ -1678,17 +1781,23 @@ mod tests {
         );
     }
 
-    /// Ten thousand replays wait for a webhook: a claim reads 64 of them, the
-    /// lowest first, removes them all, and goes back once.
+    /// Ten thousand replays wait for a webhook, with a resume and a pass: a
+    /// claim reads those two and 64 replays, the lowest first, removes them
+    /// all, and goes back once, not past the rank the replays send again.
     #[tokio::test]
     async fn a_claim_reads_as_many_requests_as_it_may_apply() {
         let asked = "UPDATE audit_events SET envelope = convert_to(
-                '{\"id\":\"00000000-0000-0000-0000-000000000000\",\"kind\":\"webhook.replayed\",'
-                || '\"ts\":\"2026-01-01T00:00:00Z\",\"payload\":{\"after\":0,\"webhook_id\":\"'
-                || (SELECT webhook_id FROM webhooks) || '\"}}', 'UTF8') WHERE seq > 10;
-            INSERT INTO webhook_requests SELECT tenant_id, realm_id, webhook_id, n, 'replay', 0
-                FROM webhooks, generate_series(11, 10010) AS n";
-        let database = fill_realm(10_010, &[10_010], asked).await;
+                '{\"id\":\"00000000-0000-0000-0000-000000000000\",\"kind\":\"webhook.'
+                || CASE seq WHEN 11 THEN 'enabled' WHEN 12 THEN 'passed' ELSE 'replayed' END
+                || '\",\"ts\":\"2026-01-01T00:00:00Z\",\"payload\":{\"after\":0,\"rank\":7,'
+                || '\"webhook_id\":\"' || (SELECT webhook_id FROM webhooks) || '\"}}', 'UTF8')
+                WHERE seq > 10;
+            INSERT INTO webhook_requests SELECT tenant_id, realm_id, webhook_id, n,
+                    CASE n WHEN 11 THEN 'resume' WHEN 12 THEN 'pass' ELSE 'replay' END,
+                    CASE n WHEN 11 THEN NULL WHEN 12 THEN 7 ELSE 0 END
+                FROM webhooks, generate_series(11, 10012) AS n;
+            UPDATE webhook_deliveries SET failing_rank = 7";
+        let database = fill_realm(10_012, &[6], asked).await;
         let plan = database.plan("saffui_relay");
         let observer = plan.connect_directly().await.expect("a connection");
         let webhook: Uuid = observer
@@ -1703,6 +1812,7 @@ mod tests {
             format!("'{}'::uuid", Uuid::nil()),
             "75::float8".to_owned(),
             format!("{MOST_REPLAYS_READ}::int8"),
+            format!("{WINDOW_RANKS}::int8"),
         ];
         let explained = format!(
             "EXPLAIN (ANALYZE, FORMAT JSON) {}",
@@ -1712,18 +1822,28 @@ mod tests {
         let plan_of: serde_json::Value = serde_json::from_str(&plan_of[0]).expect("a plan");
         let mut found = Vec::new();
         find_nodes(&plan_of[0]["Plan"], &mut found);
-        let read: f64 = found
-            .iter()
-            .filter(|node| node["Alias"] == "replay")
-            .map(|node| {
-                let rows = node["Actual Rows"].as_f64().unwrap_or_default();
-                rows * node["Actual Loops"].as_f64().unwrap_or_default()
-            })
-            .sum();
-        assert!((1.0..=64.0).contains(&read), "{read}");
+        for (kind, most) in [("resume", 1.0), ("pass", 1.0), ("replay", 64.0)] {
+            let read: Vec<_> = found
+                .iter()
+                .filter(|node| node["Alias"] == kind)
+                .map(|node| ["Actual Rows", "Actual Loops"].map(|name| node[name].as_f64()))
+                .collect();
+            assert_eq!(read, [[Some(most), Some(1.0)]], "{kind}");
+        }
 
         let relay = PgWebhookRelay::new(plan, Duration::from_secs(15));
-        let claim = WebhookClaim {
+        let claimed = relay.claim_webhook(&hold(webhook)).await;
+        let Ok(Claimed::Webhook(claimed)) = claimed else {
+            panic!("a webhook sent back");
+        };
+        assert_eq!((claimed.cursor, claimed.head), (0, 10_012));
+        let left = observer.query_one("SELECT count(seq) FROM public.webhook_requests", &[]);
+        assert_eq!(left.await.expect("a count").get::<_, i64>(0), 0);
+    }
+
+    /// The claim of a webhook of the realm `fill_realm` writes.
+    fn hold(webhook: Uuid) -> WebhookClaim {
+        WebhookClaim {
             key: WebhookKey {
                 tenant: TENANT.parse().expect("a tenant"),
                 realm: REALM.parse().expect("a realm"),
@@ -1731,31 +1851,63 @@ mod tests {
             },
             token: Uuid::from_u128(1),
             held_for: time::Duration::seconds(75),
-        };
-        let Ok(Claimed::Webhook(claimed)) = relay.claim_webhook(&claim).await else {
-            panic!("a webhook sent back");
-        };
-        assert_eq!((claimed.cursor, claimed.head), (0, 10_010));
-        let left = observer.query_one("SELECT count(seq) FROM public.webhook_requests", &[]);
-        assert_eq!(left.await.expect("a count").get::<_, i64>(0), 0);
+        }
     }
 
-    /// The cursor, failures and stop of the one delivery after two claims:
-    /// one that took its snapshot first and waits before it locks the row,
-    /// as `claim` is, and one that takes the webhook meanwhile, settles a
-    /// call and is answered 410.
-    async fn race_two_claims(claim: &str) -> (i64, i16, Option<String>) {
+    /// A relay of the version before moves a cursor, back or forth, and leaves
+    /// the rank: its pass goes forward, and by the window a claim reads at
+    /// most, though no event asked for is before it. A pass a hand wrote, whose
+    /// event names another rank, moves nothing.
+    #[tokio::test]
+    async fn a_pass_goes_forward_and_by_a_window_at_most() {
         let asked = "UPDATE audit_events SET envelope = convert_to(
-                '{\"id\":\"00000000-0000-0000-0000-000000000000\",\"kind\":\"'
-                || CASE seq WHEN 19 THEN 'webhook.enabled' ELSE 'webhook.replayed' END
-                || '\",\"ts\":\"2026-01-01T00:00:00Z\",\"payload\":{'
-                || CASE seq WHEN 20 THEN '\"after\":3,' ELSE '' END || '\"webhook_id\":\"'
-                || (SELECT webhook_id FROM webhooks) || '\"}}', 'UTF8') WHERE seq > 18;
+                '{\"id\":\"00000000-0000-0000-0000-000000000000\",\"kind\":\"webhook.passed\",'
+                || '\"ts\":\"2026-01-01T00:00:00Z\",\"payload\":{\"rank\":'
+                || CASE place WHEN 4 THEN 10002 ELSE 10003 END || ',\"webhook_id\":\"'
+                || webhook_id || '\"}}', 'UTF8') FROM webhooks WHERE seq = 10004 + place;
             INSERT INTO webhook_requests
-                SELECT tenant_id, realm_id, webhook_id, 19, 'resume', NULL FROM webhooks
-                UNION ALL SELECT tenant_id, realm_id, webhook_id, 20, 'replay', 3 FROM webhooks;
-            UPDATE webhook_deliveries SET failures = 3, disabled_because = 'failures'";
-        let database = fill_realm(20, &[20], asked).await;
+                SELECT tenant_id, realm_id, webhook_id, 10004 + place, 'pass', 10003 FROM webhooks;
+            UPDATE webhook_deliveries SET failing_rank = 10003";
+        let database = fill_realm(10_008, &[2, 3, 10_004, 3], asked).await;
+        let superuser = database.plan("postgres").connect_directly().await;
+        let webhooks = superuser
+            .expect("a connection")
+            .query("SELECT webhook_id FROM webhooks ORDER BY place", &[])
+            .await
+            .expect("the webhooks");
+        let relay = PgWebhookRelay::new(database.plan("saffui_relay"), Duration::from_secs(15));
+
+        for (webhook, to) in webhooks.iter().zip([2, 10_003, 10_004, 3]) {
+            let claimed = relay.claim_webhook(&hold(webhook.get(0))).await;
+            let Ok(Claimed::Webhook(claimed)) = claimed else {
+                panic!("a webhook, for {to}");
+            };
+            assert_eq!(claimed.cursor, to);
+        }
+    }
+
+    /// The cursor, failures, stop and rank that fails of the one delivery
+    /// after two claims: one that took its snapshot first and waits before it
+    /// locks the row, as `claim` is, and one that takes the webhook meanwhile
+    /// and settles it as `settled`. `asked` plants the requests, by the events
+    /// at 19 and 20, of `kinds`.
+    async fn race_two_claims(
+        claim: &str,
+        (kinds, cursor): ([&str; 2], i64),
+        asked: &str,
+        settled: &[Settlement],
+    ) -> (i64, i16, Option<String>, Option<i64>) {
+        let [first, second] = kinds;
+        let asked = format!(
+            "UPDATE audit_events SET envelope = convert_to(
+                '{{\"id\":\"00000000-0000-0000-0000-000000000000\",\"kind\":\"'
+                || CASE seq WHEN 19 THEN '{first}' ELSE '{second}' END
+                || '\",\"ts\":\"2026-01-01T00:00:00Z\",\"payload\":{{'
+                || '\"after\":3,\"rank\":7,\"webhook_id\":\"'
+                || (SELECT webhook_id FROM webhooks) || '\"}}}}', 'UTF8') WHERE seq > 18;
+            {asked}"
+        );
+        let database = fill_realm(20, &[cursor], &asked).await;
         let plan = database.plan("saffui_relay");
         let observer = plan.connect_directly().await.expect("a connection");
         observer
@@ -1767,11 +1919,8 @@ mod tests {
             .await
             .expect("a webhook")
             .get(0);
-        let key = WebhookKey {
-            tenant: TENANT.parse().expect("a tenant"),
-            realm: REALM.parse().expect("a realm"),
-            webhook,
-        };
+        let first = hold(webhook);
+        let key = first.key;
         let late = plan.connect_directly().await.expect("a connection");
         let pid: i32 = late
             .query_one("SELECT pg_backend_pid()", &[])
@@ -1781,13 +1930,14 @@ mod tests {
         let claim = claim.to_owned();
         let claiming = tokio::spawn(async move {
             let (token, hold) = (Uuid::from_u128(2), 75_f64);
-            let values: [&(dyn ToSql + Sync); 6] = [
+            let values: [&(dyn ToSql + Sync); 7] = [
                 &key.tenant,
                 &key.realm,
                 &key.webhook,
                 &token,
                 &hold,
                 &MOST_REPLAYS_READ,
+                &WINDOW_RANKS,
             ];
             let typed: Vec<_> = values
                 .into_iter()
@@ -1803,31 +1953,14 @@ mod tests {
             "the claim waits"
         );
         let relay = PgWebhookRelay::new(plan.clone(), Duration::from_secs(15));
-        let first = WebhookClaim {
-            key,
-            token: Uuid::from_u128(1),
-            held_for: time::Duration::seconds(75),
-        };
         let Ok(Claimed::Webhook(claimed)) = relay.claim_webhook(&first).await else {
             panic!("a webhook");
         };
-        let taken = Settlement::Taken {
-            cursor: claimed.cursor + 1,
-            status: 204,
-            held_for: Some(time::Duration::seconds(75)),
-        };
-        let settled = relay.settle_webhook(&claimed, taken).await;
-        assert!(
-            matches!(settled, Ok(Settled::Written { .. })),
-            "{settled:?}"
-        );
-        let gone = Settlement::PutOff {
-            status: Some(410),
-            waits: [time::Duration::ZERO; 9],
-            gone: true,
-        };
-        let settled = relay.settle_webhook(&claimed, gone).await;
-        assert_eq!(settled, Ok(Settled::Stopped(StopReason::Gone)));
+        for settlement in settled {
+            let settled = relay.settle_webhook(&claimed, *settlement).await;
+            let held = !matches!(settled, Err(_) | Ok(Settled::ClaimLost));
+            assert!(held, "{settled:?}");
+        }
         observer
             .execute("SELECT pg_advisory_unlock($1)", &[&PAUSE])
             .await
@@ -1835,20 +1968,18 @@ mod tests {
         assert_eq!(claiming.await.expect("the late claim"), 1);
         let row = observer
             .query_one(
-                "SELECT cursor, failures, disabled_because FROM public.webhook_deliveries",
+                "SELECT cursor, failures, disabled_because, failing_rank
+                 FROM public.webhook_deliveries",
                 &[],
             )
             .await
             .expect("the delivery");
-        (row.get(0), row.get(1), row.get(2))
+        (row.get(0), row.get(1), row.get(2), row.get(3))
     }
 
-    /// A claim that waits from its snapshot until another took the webhook, called
-    /// it and was answered 410 applies nothing of what the other removed:
-    /// the cursor went back once, the failures were forgotten once, and the
-    /// stop stands. Applied from what it read, it would apply them again.
-    #[tokio::test]
-    async fn each_request_is_applied_once_by_the_claim_that_removes_it() {
+    /// The claim, held between its snapshot and its lock on the row, then the
+    /// same that applies what it read, whether it removed it or not.
+    fn pause_the_claim(read: &str) -> [String; 2] {
         let anchor = "FOR NO KEY UPDATE SKIP LOCKED";
         assert_eq!(
             CLAIM.text.matches(anchor).count(),
@@ -1858,11 +1989,67 @@ mod tests {
         let pause =
             format!("AND EXISTS (SELECT FROM pg_catalog.pg_advisory_xact_lock_shared({PAUSE}))");
         let paused = CLAIM.text.replace(anchor, &format!("{pause} {anchor}"));
-        let once = (4, 1, Some("gone".to_owned()));
-        assert_eq!(race_two_claims(&paused).await, once);
         let removed = "FROM judged JOIN done USING (seq) WHERE judged.tied";
-        let read = paused.replace(removed, "FROM judged WHERE judged.tied");
+        let read = paused.replace(removed, read);
         assert_ne!(read, paused, "the claim applies what it removed");
-        assert_ne!(race_two_claims(&read).await, once, "applied twice");
+        [paused, read]
+    }
+
+    /// A claim that waits from its snapshot until another took the webhook,
+    /// called it and was answered 410 applies nothing of what the other
+    /// removed: the cursor went back once, the failures were forgotten once,
+    /// and the stop stands. Applied from what it read, it would apply them
+    /// again.
+    #[tokio::test]
+    async fn each_request_is_applied_once_by_the_claim_that_removes_it() {
+        let asked = "INSERT INTO webhook_requests
+                SELECT tenant_id, realm_id, webhook_id, 19, 'resume', NULL FROM webhooks
+                UNION ALL SELECT tenant_id, realm_id, webhook_id, 20, 'replay', 3 FROM webhooks;
+            UPDATE webhook_deliveries SET failures = 3, disabled_because = 'failures'";
+        let settled = [
+            Settlement::Taken {
+                cursor: 4,
+                status: 204,
+                held_for: Some(time::Duration::seconds(75)),
+            },
+            Settlement::PutOff {
+                status: Some(410),
+                waits: [time::Duration::ZERO; 9],
+                gone: true,
+                rank: None,
+            },
+        ];
+        let race = async |claim: &str| {
+            let of = (["webhook.enabled", "webhook.replayed"], 20);
+            race_two_claims(claim, of, asked, &settled).await
+        };
+        let [paused, read] = pause_the_claim("FROM judged WHERE judged.tied");
+        let once = (4, 1, Some("gone".to_owned()), None);
+        assert_eq!(race(&paused).await, once);
+        assert_ne!(race(&read).await, once, "applied twice");
+    }
+
+    /// A pass a replay covers is removed with it by the claim that applies the
+    /// replay, which then gives the webhook back: a claim whose snapshot had
+    /// both passes nothing. From what it read, it would pass the rank alone.
+    #[tokio::test]
+    async fn a_pass_another_claim_removed_passes_nothing() {
+        let asked = "UPDATE audit_events SET envelope = convert_to(replace(
+                convert_from(envelope, 'UTF8'), '\"after\":3', '\"after\":6'), 'UTF8')
+                WHERE seq = 19;
+            INSERT INTO webhook_requests
+                SELECT tenant_id, realm_id, webhook_id, 19, 'replay', 6 FROM webhooks
+                UNION ALL SELECT tenant_id, realm_id, webhook_id, 20, 'pass', 7 FROM webhooks;
+            UPDATE webhook_deliveries SET failures = 3, failing_rank = 7";
+        let race = async |claim: &str| {
+            let of = (["webhook.replayed", "webhook.passed"], 5);
+            race_two_claims(claim, of, asked, &[Settlement::Returned]).await
+        };
+        let [paused, read] = pause_the_claim(
+            "FROM judged LEFT JOIN done USING (seq)
+             WHERE judged.tied AND (done.seq IS NOT NULL OR judged.kind = 'pass')",
+        );
+        assert_eq!(race(&paused).await, (5, 0, None, Some(7)));
+        assert_eq!(race(&read).await, (7, 0, None, None), "the pass alone");
     }
 }

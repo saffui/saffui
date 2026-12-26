@@ -98,6 +98,7 @@ async fn every_route_of_webhooks_asks_for_a_token_and_for_egress_write() {
     let wanted = ask(URL, &["person.created"]).to_string();
     let one = format!("{WEBHOOKS}/0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a69");
     let replay = json!({ "after": 1 }).to_string();
+    let pass = json!({ "rank": 1 }).to_string();
 
     for (method, path, body) in [
         (Method::POST, WEBHOOKS, Some(wanted.as_str())),
@@ -109,6 +110,7 @@ async fn every_route_of_webhooks_asks_for_a_token_and_for_egress_write() {
             &*format!("{one}/replay"),
             Some(replay.as_str()),
         ),
+        (Method::POST, &*format!("{one}/pass"), Some(pass.as_str())),
     ] {
         let anonymous = call(&product, method.clone(), path, None, body).await;
         assert_refused(
@@ -123,9 +125,9 @@ async fn every_route_of_webhooks_asks_for_a_token_and_for_egress_write() {
 }
 
 /// The right to open a channel is not the right to read what it would send,
-/// and what has it sent again has it sent.
+/// and what has it sent again, or names one of its events, needs both.
 #[actix_web::test]
-async fn egress_write_without_audit_read_lists_and_closes_and_neither_opens_enables_nor_replays() {
+async fn egress_write_without_audit_read_lists_and_closes_and_neither_opens_nor_asks_for_more() {
     let (product, token) = start(&[Capability::EgressWrite]).await;
 
     for body in [
@@ -142,10 +144,14 @@ async fn egress_write_without_audit_read_lists_and_closes_and_neither_opens_enab
     let enable = format!("{acme}/enable");
     let enabled = send(&product, &token, Method::POST, &enable, None).await;
     assert_refused(&enabled, StatusCode::FORBIDDEN, "auth.capability_missing");
-    let replay = format!("{acme}/replay");
-    let wanted = json!({ "after": 1 });
-    let replayed = send(&product, &token, Method::POST, &replay, Some(&wanted)).await;
-    assert_refused(&replayed, StatusCode::FORBIDDEN, "auth.capability_missing");
+    for (asked, wanted) in [
+        ("replay", json!({ "after": 1 })),
+        ("pass", json!({ "rank": 1 })),
+    ] {
+        let path = format!("{acme}/{asked}");
+        let refused = send(&product, &token, Method::POST, &path, Some(&wanted)).await;
+        assert_refused(&refused, StatusCode::FORBIDDEN, "auth.capability_missing");
+    }
     let closed = send(&product, &token, Method::DELETE, &acme, None).await;
     assert_refused(&closed, StatusCode::NOT_FOUND, "realm.webhook_not_found");
 }
@@ -249,6 +255,7 @@ async fn how_far_a_webhook_was_sent_is_shown_to_whoever_reads_the_chain_alone() 
         "reached_rank": head,
         "head_rank": head,
         "resume_asked": false,
+        "pass_asked": false,
     });
     assert_eq!(opened.body["progress"], started);
     assert_eq!(shown["progress"], started);
@@ -422,10 +429,14 @@ async fn the_webhooks_of_one_realm_are_none_of_another() {
         let refused = send(&product, &stranger, method, path, None).await;
         assert_refused(&refused, StatusCode::NOT_FOUND, "realm.webhook_not_found");
     }
-    let replay = format!("{path}/replay");
-    let wanted = json!({ "after": 1 });
-    let refused = send(&product, &stranger, Method::POST, &replay, Some(&wanted)).await;
-    assert_refused(&refused, StatusCode::NOT_FOUND, "realm.webhook_not_found");
+    for (asked, wanted) in [
+        ("replay", json!({ "after": 1 })),
+        ("pass", json!({ "rank": 1 })),
+    ] {
+        let path = format!("{path}/{asked}");
+        let refused = send(&product, &stranger, Method::POST, &path, Some(&wanted)).await;
+        assert_refused(&refused, StatusCode::NOT_FOUND, "realm.webhook_not_found");
+    }
     let reached = read(&product, &stranger, "").await;
     assert_refused(
         &reached,
@@ -492,6 +503,65 @@ async fn a_webhook_is_replayed_from_a_rank_of_its_chain_after_it_was_opened_and_
     assert_eq!(replayed.status, StatusCode::NO_CONTENT, "{}", replayed.body);
     let said = storage.read_head(scope.realm().as_uuid());
     assert_eq!(said, Some(head + 1), "said in the chain");
+}
+
+/// The rank the list shows as failing, once its receiver refused it; any
+/// other is refused by its own code, and a body that does not say one, as any.
+#[actix_web::test]
+async fn a_webhook_passes_the_rank_its_list_shows_as_failing_and_no_other() {
+    let (product, storage, _clock) = MemoryStorage::wire_with_clock();
+    let scope = create_realm(&product, "acme").await;
+    let token = create_administrator(&product, "acme", scope, "operator", OPENS).await;
+    let opened = open(&product, &token, &ask(URL, &["client.created"])).await;
+    let id = opened.body["id"].as_str().expect("an identifier");
+    let post = async |webhook: &str, body: &Value| {
+        let path = format!("{WEBHOOKS}/{webhook}/pass");
+        send(&product, &token, Method::POST, &path, Some(body)).await
+    };
+    create_administrator(&product, "acme", scope, "another", OPENS).await;
+    let caller = Arc::new(RecordingCaller::default());
+    caller.answer_next(422);
+    let courier = Courier::new(product.clone(), storage.clone(), caller);
+    courier.look(None).await.expect("a look");
+    let turn = courier.send_next(Lane::Any, &AtomicBool::new(false)).await;
+    assert_eq!(turn, Ok(Turn::Taken));
+    let progress = async || read(&product, &token, "").await.body["items"][0]["progress"].clone();
+    let failing = progress().await["failing_rank"]
+        .as_i64()
+        .expect("the rank refused");
+    let head = storage.read_head(scope.realm().as_uuid()).expect("a chain");
+
+    for rank in [failing - 1, failing + 1, -1] {
+        let refused = post(id, &json!({ "rank": rank })).await;
+        assert_refused(&refused, StatusCode::CONFLICT, "realm.webhook_pass_invalid");
+        assert_eq!(refused.body["error_code"], 142);
+    }
+    for body in [
+        json!({}),
+        json!({ "rank": "1" }),
+        json!({ "rank": 1, "after": 1 }),
+    ] {
+        let refused = post(id, &body).await;
+        assert_refused(
+            &refused,
+            StatusCode::BAD_REQUEST,
+            "platform.request_invalid",
+        );
+    }
+    for gone in ["not-an-id", "00000000-0000-0000-0000-000000000000"] {
+        let refused = post(gone, &json!({ "rank": failing })).await;
+        assert_refused(&refused, StatusCode::NOT_FOUND, "realm.webhook_not_found");
+    }
+    assert_eq!(storage.read_head(scope.realm().as_uuid()), Some(head));
+
+    for _ in 0..2 {
+        let passed = post(id, &json!({ "rank": failing })).await;
+        assert_eq!(passed.status, StatusCode::NO_CONTENT, "{}", passed.body);
+    }
+
+    let said = storage.read_head(scope.realm().as_uuid());
+    assert_eq!(said, Some(head + 1), "said once in the chain");
+    assert_eq!(progress().await["pass_asked"], true);
 }
 
 /// A day and an hour later, what an administrator is shown of the one webhook

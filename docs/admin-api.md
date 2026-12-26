@@ -227,8 +227,8 @@ happens from the upgrade on.
 
 The host of its URL is no secret: it is shown in clear in the list, written
 in the audit chain, and sent to every webhook of the realm that asks for
-`webhook.created`, `webhook.deleted`, `webhook.enabled` or
-`webhook.replayed`. A token the receiver checks goes in the path or the
+`webhook.created`, `webhook.deleted`, `webhook.enabled`, `webhook.replayed`
+or `webhook.passed`. A token the receiver checks goes in the path or the
 query, which are sealed, never in the host.
 
 - `realm.created`: the realm was made, before any webhook of it.
@@ -287,6 +287,7 @@ query, which are sealed, never in the host.
   sent to again.
 - `webhook.replayed`: a webhook is to be sent again what came after a rank,
   `after`.
+- `webhook.passed`: a rank of a webhook, `rank`, is asked to be passed.
 
 ## What a webhook is sent
 
@@ -341,8 +342,8 @@ is for the receiver to escape as any text it is sent:
   values;
 - `relation.written` and `relation.deleted`: the identifiers of the object
   and the subject, and `relation.schema_written` the schema whole;
-- `webhook.created`, `webhook.deleted`, `webhook.enabled` and
-  `webhook.replayed`: the host.
+- `webhook.created`, `webhook.deleted`, `webhook.enabled`, `webhook.replayed`
+  and `webhook.passed`: the host.
 
 ### What a receiver checks
 
@@ -386,10 +387,10 @@ attempt in a row that fails, some three days after the first, stops the
 webhook, and its `disabled_because` says `failures`.
 
 Events are sent in the order of the chain, and none goes before one that was
-not taken: an event a receiver always refuses holds what follows it until the
-webhook stops. A replay starts that order again after its rank, or from where
-it was if that is before, once what a node is sending at that moment is done,
-and the replay under way if there is one.
+not taken: an event a receiver always refuses holds what follows it until it
+is passed or the webhook stops. A replay starts that order again after its
+rank, or from where it was if that is before, once what a node is sending at
+that moment is done, and the replay under way if there is one.
 A receiver answers 2xx to an event it does not read, or cannot use, rather
 than an error: anything else holds the events that follow.
 
@@ -409,17 +410,21 @@ creation say how far each went: `progress`, by ranks of the chain.
 `reached_rank` was sent, or let go, and `head_rank` is the last of the chain.
 `stepped_at` is when `reached_rank` last changed since the upgrade that shows it.
 `replay_after` is the lowest replay no node took yet, `resume_asked` tells
-that a request waits for the next claim, and `replaying_until`, there while
-a replay is under way, is the rank it goes to. The journal of a node warns,
-hourly at most, of webhooks it finds due and cannot claim for ten minutes.
+that an enable or a replay waits for the next claim, and `replaying_until`,
+there while a replay is under way, is the rank it goes to. `failing_rank`,
+there while the last attempt was refused with a status, or found an event no
+node reads, is the rank of that event, and `pass_asked` tells that a pass
+waits. An attempt that met nobody, or a 410, tells no rank. The journal of a
+node warns, hourly at most, of webhooks it finds due and cannot claim for ten
+minutes.
 
 `POST /admin/v1/realms/{realm}/webhooks/{webhook}/enable` asks that a
 webhook that was stopped, whose last attempts failed or that waits be sent
 to again at once: it goes on from the event it was at, and all that came
 since is sent. The next claim of a node applies it; an attempt under way is
 counted as it ends. Until then the list shows the webhook as its last
-attempt left it. An enable asked while a request of the webhook waits
-writes nothing. A replay that no attempt took yet waits
+attempt left it. An enable asked while an enable or a replay of the webhook
+waits writes nothing. A replay that no attempt took yet waits
 through a stop, and is then taken as it would have been.
 
 `POST /admin/v1/realms/{realm}/webhooks/{webhook}/replay`, with
@@ -431,7 +436,7 @@ not sent yet is sent all the same.
 
 A replay asked while another is under way waits until that one reached the
 head it read, then starts after its own rank: what came meanwhile goes with
-that pass, so that an event is sent within two passes, however often a
+that turn, so that an event is sent within two turns, however often a
 replay is asked. One that moves nothing back is taken at once. Of two that
 no node took yet, the one that goes back further stays. A receiver may pass
 over a `chainseq` it already took.
@@ -453,16 +458,40 @@ covered by it. A webhook holds at most 64 replays in wait: one more is refused
 with 409 (`realm.webhook_replays_waiting`) until a node has taken them. Each
 replay is written in the audit chain, with the rank.
 
-To upgrade from a version that shows no `progress`, have no node relay any
+`POST /admin/v1/realms/{realm}/webhooks/{webhook}/pass`, with
+`{"rank": 42}`, asks that the event a receiver keeps refusing be let go, so
+that what follows it is sent. The rank is the `failing_rank` the list shows:
+any other is refused with 409 (`realm.webhook_pass_invalid`), and so is a
+second one while a pass waits, or a pass of a webhook a 410 stopped. The same
+rank asked again while it waits writes nothing. A 204 says the request is
+taken, not that the event was passed: the next claim of a node judges it
+again, and passes that rank alone, at once and with the failures forgotten: a
+webhook they stopped starts again, and all that came since is sent. The pass
+is dropped when the event was taken meanwhile, or when an attempt since
+told no rank. A replay that covers the rank is applied instead. A webhook
+stopped by a 410 is not started by a pass: one asked before the stop waits
+for the enable or the replay that starts it, and is dropped then. An attempt
+already in flight may still reach the receiver.
+
+Each pass is written in the audit chain, with the rank, whether or not it is
+applied. A receiver that wants to know what it did not take asks for
+`webhook.passed` and compares `rank` with `chainseq`, only where `webhook_id`
+in `data` is the `id` its creation returned: it is told of the passes of every
+webhook of the realm. A webhook created before
+this kind has to be created again to ask for it. A webhook that asks for
+`webhook.passed` and refuses it gets one more each time a rank is passed:
+register another one without that kind.
+
+To upgrade from a version without `progress` or a pass, have no node relay any
 more (`SAFFUI_RELAY=off`), migrate, then start the nodes of the new version.
-A relay of the version before keeps the link it opened: it applies a replay
-whatever is under way, and no `stepped_at` tells what it sends. A link it
-opens once the schema is migrated is refused, and it then sends neither
+A relay of a version without `progress` keeps the link it opened: it applies a
+replay whatever is under way, and no `stepped_at` tells what it sends. A link
+either opens once the schema is migrated is refused, and it then sends neither
 events, mails nor logout tokens. Until the schema is migrated, a node of the
 new version lists no webhook and replays none. Once it is, a node of the
 version before fails a replay that goes back less far than one that waits,
-and writes nothing. A migration that gives up waiting for a lock has changed
-nothing: end the other sessions, and run it again.
+and writes nothing. A migration that gives up on a lock changes nothing; those
+before it stay: keep old nodes stopped, end the other sessions, run it again.
 
 Requests to the relay are rows the serving role may only insert, in the unit
 that records the event asking for them. A node applies each request once, in
@@ -479,6 +508,8 @@ replay or an enable asked before the upgrade, and found among the last
   even by a replay.
 - The `webhook.deleted` of the webhook that is deleted: what was not sent to
   it by then is not sent.
+- An event that was passed, once more, unless a replay goes back before it:
+  each attempt the receiver refused carried it whole.
 - An event of another realm, whatever its rank.
 - Anything while the realm is disabled: what waits is sent once it is enabled.
 - That a webhook was stopped: the chain does not say it, the list does.

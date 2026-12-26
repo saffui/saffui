@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -34,6 +36,8 @@ pub(crate) struct KeptDelivery {
     pub(crate) claim: Option<(OffsetDateTime, Uuid)>,
     pub(crate) last_status: Option<u16>,
     pub(crate) stopped: Option<StopReason>,
+    /// The rank its receiver refused last, until an attempt settles it.
+    pub(crate) failing_rank: Option<i64>,
 }
 
 impl KeptDelivery {
@@ -50,7 +54,25 @@ impl KeptDelivery {
             claim: None,
             last_status: None,
             stopped: None,
+            failing_rank: None,
         }
+    }
+
+    /// Whether it fails at `rank`, and may pass it as it is now.
+    pub(crate) fn admits_pass(&self, rank: i64) -> bool {
+        self.failing_rank == Some(rank)
+            && self.cursor < rank
+            && self.stopped != Some(StopReason::Gone)
+    }
+
+    /// Whether the claim that takes a replay after `after` passes `rank`: not
+    /// when that replay sends it again. What a relay of the version before
+    /// leaves is not judged: the double never holds it.
+    fn passes(&self, rank: i64, after: Option<i64>) -> bool {
+        let waits = self.replay_until.is_some_and(|until| self.cursor < until)
+            && after.is_some_and(|after| after < self.cursor);
+        let covered = after.is_some_and(|after| after < rank) && !waits;
+        self.admits_pass(rank) && !covered
     }
 
     pub(crate) fn show(&self, now: OffsetDateTime) -> DeliveryState {
@@ -73,7 +95,9 @@ impl KeptDelivery {
             stepped_at: self.stepped_at,
             replay_after: find_lowest(self.replay_after, asked),
             replaying_until: DeliveryProgress::find_replaying_until(self.cursor, self.replay_until),
-            resume_asked: !asked.is_empty(),
+            resume_asked: starts_again(asked),
+            failing_rank: self.failing_rank,
+            pass_asked: find_pass(asked).is_some(),
         }
     }
 
@@ -97,6 +121,7 @@ impl KeptDelivery {
                 held_for,
             } => {
                 self.step(cursor, now);
+                self.failing_rank = None;
                 self.failures = 0;
                 self.last_status = Some(status);
                 match (held_for, &mut self.claim) {
@@ -106,13 +131,16 @@ impl KeptDelivery {
             }
             Settlement::Skipped { cursor } => {
                 self.step(cursor, now);
+                self.failing_rank = None;
                 self.let_go(now);
             }
             Settlement::PutOff {
                 status,
                 waits,
                 gone,
+                rank,
             } => {
+                self.failing_rank = rank;
                 let wait = waits.get(usize::from(self.failures)).copied();
                 self.failures = self.failures.saturating_add(1).min(MOST_FAILURES);
                 self.last_status = status;
@@ -151,15 +179,30 @@ pub(crate) enum KeptAsk {
     Resume,
     /// From after this rank.
     Replay(i64),
+    /// Of this rank alone.
+    Pass(i64),
 }
 
 /// The lowest of a replay in the column and of those asked.
 fn find_lowest(column: Option<i64>, asked: &[KeptAsk]) -> Option<i64> {
     let replays = asked.iter().filter_map(|ask| match ask {
-        KeptAsk::Resume => None,
+        KeptAsk::Resume | KeptAsk::Pass(_) => None,
         KeptAsk::Replay(after) => Some(*after),
     });
     replays.chain(column).min()
+}
+
+pub(crate) fn find_pass(asked: &[KeptAsk]) -> Option<i64> {
+    asked.iter().find_map(|ask| match ask {
+        KeptAsk::Pass(rank) => Some(*rank),
+        KeptAsk::Resume | KeptAsk::Replay(_) => None,
+    })
+}
+
+/// Whether one of these has a stopped webhook go on: a resume or a replay.
+pub(crate) fn starts_again(asked: &[KeptAsk]) -> bool {
+    let is_pass = |ask: &KeptAsk| matches!(ask, KeptAsk::Pass(_));
+    asked.iter().any(|ask| !is_pass(ask))
 }
 
 impl State {
@@ -170,17 +213,24 @@ impl State {
         asked.map(|kept| kept.ask).collect()
     }
 
-    /// The deliveries a request waits for.
+    /// The deliveries a resume or a replay waits for.
     fn list_requested(&self) -> Vec<(Uuid, Uuid)> {
-        let waits = |(realm, webhook): &&(Uuid, Uuid)| {
-            let mut asked = self.webhook_requests.iter();
-            asked.any(|kept| kept.realm == *realm && kept.webhook == *webhook)
-        };
         self.webhook_deliveries
             .keys()
-            .filter(waits)
+            .filter(|(realm, webhook)| starts_again(&self.list_asked(*realm, *webhook)))
             .copied()
             .collect()
+    }
+
+    /// The deliveries a pass to judge waits for, and whether each applies:
+    /// none that a 410 stopped.
+    fn list_passes(&self) -> HashMap<(Uuid, Uuid), bool> {
+        let judged = self.webhook_deliveries.iter().filter_map(|(id, kept)| {
+            let rank = find_pass(&self.list_asked(id.0, id.1))?;
+            let judged = kept.stopped != Some(StopReason::Gone);
+            judged.then(|| (*id, kept.admits_pass(rank)))
+        });
+        judged.collect()
     }
 
     /// The kind of each event of the chain of a realm, by its rank.
@@ -298,7 +348,9 @@ impl MemoryStorage {
                     replay_after: find_lowest(kept.replay_after, &asked),
                     replay_until: kept.replay_until,
                     stepped_at: kept.stepped_at,
-                    resume_asked: !asked.is_empty(),
+                    resume_asked: starts_again(&asked),
+                    failing_rank: kept.failing_rank,
+                    pass_asked: find_pass(&asked).is_some(),
                 }
             })
     }
@@ -381,7 +433,7 @@ impl WebhookRelay for MemoryStorage {
         let of_realm = |(realm, _): &(Uuid, Uuid), kept: &KeptDelivery| {
             *realm == key.realm && kept.tenant == key.tenant
         };
-        let requested = state.list_requested();
+        let (requested, passes) = (state.list_requested(), state.list_passes());
         let stopped = |id: &(Uuid, Uuid), kept: &KeptDelivery| {
             kept.stopped.is_some() && !requested.contains(id)
         };
@@ -416,7 +468,9 @@ impl WebhookRelay for MemoryStorage {
             if *realm != key.realm || kept.tenant != key.tenant {
                 continue;
             }
-            let waits = requested.contains(&(*realm, *webhook));
+            let starts = requested.contains(&(*realm, *webhook));
+            let pass = passes.get(&(*realm, *webhook)).copied();
+            let waits = starts || pass.is_some();
             let asked_for = kept.replay_after.is_some() || waits;
             if (kept.stopped.is_some() && !waits) || (kept.cursor >= head && !asked_for) {
                 continue;
@@ -437,7 +491,7 @@ impl WebhookRelay for MemoryStorage {
                     realm: key.realm,
                     webhook: *webhook,
                 },
-                failing: kept.failures > 0 && !waits,
+                failing: kept.failures > 0 && !starts && pass != Some(true),
                 due_at: if waits { now } else { kept.due_at },
                 cursor: kept.cursor,
             };
@@ -447,6 +501,7 @@ impl WebhookRelay for MemoryStorage {
                     if kept.stopped.is_none() {
                         examined.moved += u32::from(kept.cursor < end);
                         kept.step(kept.cursor.max(end), now);
+                        kept.failing_rank = kept.failing_rank.filter(|rank| *rank > end);
                     }
                     // Still behind, its claim goes on window after window; at
                     // the head, a request waits for one.
@@ -464,7 +519,7 @@ impl WebhookRelay for MemoryStorage {
             .iter()
             .filter(|((realm, _), kept)| *realm == key.realm && kept.tenant == key.tenant)
             .all(|(id, kept)| {
-                let waits = requested.contains(id);
+                let waits = requested.contains(id) || passes.contains_key(id);
                 let free = kept.claim.is_none() && kept.replay_after.is_none() && !waits;
                 (kept.stopped.is_some() && !waits) || (kept.cursor == head && free)
             });
@@ -487,20 +542,21 @@ impl WebhookRelay for MemoryStorage {
         if !state.is_open(key, kept, now) {
             return Ok(Claimed::Nothing);
         }
-        // Each request it sees, it removes and applies; the double writes
-        // none that is not tied to its event.
+        // Each request it sees, it removes and judges; the double writes none
+        // that is not tied to its event.
         let asked = state.list_asked(key.realm, key.webhook);
-        let fresh = !asked.is_empty();
-        let lowest = find_lowest(None, &asked);
+        let fresh = starts_again(&asked);
+        let after = find_lowest(kept.replay_after, &asked);
+        let passed = find_pass(&asked).filter(|rank| kept.passes(*rank, after));
+        // A pass alone waits through the stop of a 410.
+        let parked = kept.stopped == Some(StopReason::Gone) && !fresh;
         let (Some(head), Some(realm)) = (state.find_head(key.realm), state.realms.get(&key.realm))
         else {
             return Ok(Claimed::Nothing);
         };
         let due = kept.stopped.is_none() && kept.due_at <= now;
-        let to_send = kept.cursor < head || kept.replay_after.is_some() || fresh;
-        if !(fresh || due) || !to_send {
-            return Ok(Claimed::Nothing);
-        }
+        let to_send = kept.cursor < head || kept.replay_after.is_some();
+        let taken = fresh || passed.is_some() || (due && to_send);
         let webhooks = state.webhooks.get(&key.realm);
         let webhook = webhooks
             .into_iter()
@@ -511,27 +567,40 @@ impl WebhookRelay for MemoryStorage {
         };
         let (realm_name, sealed_target, kinds) =
             (realm.name.clone(), sealed.clone(), webhook.kinds.clone());
-        state
-            .webhook_requests
-            .retain(|kept| (kept.realm, kept.webhook) != (key.realm, key.webhook));
+        if !parked {
+            let requests = &mut state.webhook_requests;
+            requests.retain(|kept| (kept.realm, kept.webhook) != (key.realm, key.webhook));
+        }
+        if !taken {
+            let removed = !parked && !asked.is_empty();
+            return Ok(if removed {
+                Claimed::Cancelled
+            } else {
+                Claimed::Nothing
+            });
+        }
         let Some(kept) = state.webhook_deliveries.get_mut(&(key.realm, key.webhook)) else {
             return Ok(Claimed::Nothing);
         };
         // A replay is taken once the one under way reached the head it read,
         // or at once if it moves nothing back: back to it, never forward.
-        let after = kept.replay_after.into_iter().chain(lowest).min();
         let over = kept.replay_until.is_none_or(|until| kept.cursor >= until);
         kept.replay_after = None;
         if let Some(after) = after.filter(|after| *after < kept.cursor) {
             if over {
                 kept.replay_until = Some(head);
+                kept.failing_rank = None;
                 kept.step(after, now);
             } else {
                 kept.replay_after = Some(after);
             }
         }
+        if let Some(rank) = passed {
+            kept.step(rank, now);
+            kept.failing_rank = None;
+        }
         // A request forgets the failures, the stop and the wait.
-        if fresh {
+        if fresh || passed.is_some() {
             kept.failures = 0;
         }
         kept.stopped = None;

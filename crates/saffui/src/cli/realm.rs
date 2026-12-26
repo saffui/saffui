@@ -8,7 +8,7 @@ use api::RealmView;
 use clap::{Args, Subcommand};
 use saffui_core::tenancy::RealmName;
 
-use crate::cli::api_client::{AdminSession, CallFailure};
+use crate::cli::api_client::{ANSWER_LIMIT, AdminSession, CALL_PATIENCE, CallFailure};
 use crate::cli::output::neutralize;
 use crate::cli::serve::read_variable;
 use crate::config::client::{
@@ -53,8 +53,6 @@ enum ShowError {
     Setting(#[from] ClientSettingError),
     #[error(transparent)]
     Call(#[from] CallFailure),
-    #[error("the node answered with a realm it does not describe")]
-    Unreadable,
 }
 
 impl ShowError {
@@ -67,7 +65,6 @@ impl ShowError {
             ) => 3,
             Self::Realm(_) | Self::Setting(_) => 2,
             Self::Call(failure) => failure.exit_status(),
-            Self::Unreadable => 1,
         }
     }
 }
@@ -96,8 +93,8 @@ fn show_realm(options: &ShowOptions) -> Result<String, ShowError> {
     let server = resolve_server(options.server.as_deref(), read_variable)?;
     let credentials = resolve_credentials(read_variable)?;
     let session = AdminSession::sign_in(server, realm, &credentials)?;
-    let answer = session.read("")?;
-    let shown: RealmView = serde_json::from_str(&answer).map_err(|_| ShowError::Unreadable)?;
+    let answer = session.read("", ANSWER_LIMIT, CALL_PATIENCE)?;
+    let shown: RealmView = serde_json::from_str(&answer).map_err(|_| CallFailure::Unreadable)?;
     Ok(format!(
         "name {}\nissuer {}\nenabled {}\ncreated_at {}\nid {}\ntenant_id {}\n",
         neutralize(&shown.name),
@@ -131,6 +128,5 @@ mod tests {
         );
         assert_eq!(ShowError::Realm("not a name").exit_status(), 2);
         assert_eq!(ShowError::Call(CallFailure::NotFound).exit_status(), 5);
-        assert_eq!(ShowError::Unreadable.exit_status(), 1);
     }
 }

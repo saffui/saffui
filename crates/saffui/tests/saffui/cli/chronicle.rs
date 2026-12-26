@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use saffui_core::chronicle::walk::read_head_key;
 use saffui_core::ports::crypto::{SignatureAlgorithm, Signer};
 use serde_json::{Value, json};
 
-use crate::chronicle::{copy_events, read_audit};
+use crate::chronicle::{change_by_hand, copy_events, read_audit};
 use crate::support::{self, database, node};
 use crate::webhooks::{bootstrap_realm, call, get_token_of, run};
 
@@ -162,6 +163,82 @@ fn a_copy_of_what_a_node_answered_is_verified_with_nothing_but_the_kid_of_its_ke
     let (code, told, error) = verify(&mut prepare(&file, kid));
     assert_eq!((code, told.as_str()), (Some(2), ""));
     assert!(error.contains("another command holds this file"), "{error}");
+}
+
+#[test]
+fn a_copy_grows_by_exports_until_a_hand_in_the_database_contradicts_it() {
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_realm(&database, "acme");
+    let node = node::Node::start(support::saffui_command(), &database);
+    let folder = Folder::create("export");
+    let file = folder.0.join("copy.jsonl");
+    let prepare_export = |file: &Path, secret: &str| {
+        let mut command = support::saffui_command();
+        command.args(["chronicle", "export", "--realm=acme", "--key", &made.kid]);
+        command.arg("--to").arg(file).env("SECRET", secret);
+        command.env("SAFFUI_SERVER", format!("http://{}", node.data));
+        command.env("SAFFUI_CLIENT_ID", "operator");
+        command.env("SAFFUI_CLIENT_SECRET", "env://SECRET");
+        command
+    };
+    let export = |file: &Path, secret: &str| {
+        let (code, told, error) = verify(&mut prepare_export(file, secret));
+        assert!(!error.contains(secret), "{error}");
+        (code, told, error)
+    };
+    let read = || fs::read_to_string(&file).expect("a copy");
+
+    let (code, told, error) = export(&file, &made.secret);
+    let held = read().matches("\"seq\":").count();
+    let (tenant, realm, kid) = (&made.tenant, &made.realm, &made.kid);
+    let expected = format!(
+        "verdict extended\ntenant_id {tenant}\nrealm_id {realm}\nevents {held}\nadded {held}\nkid {kid}\nsigned_at 20"
+    );
+    assert!(told.starts_with(&expected), "{told}{error}");
+    let access = fs::metadata(&file).expect("a file").permissions();
+    assert_eq!((code, access.mode() & 0o777), (Some(0), 0o600));
+
+    // The last event it holds, then one it does not: hashed again alone.
+    let signed = read();
+    for (rank, reason, at_seq) in [(held, "rewritten", held), (held + 1, "altered", held + 2)] {
+        let forge = |from: &str, to: &str| {
+            let text = format!("replace(convert_from(envelope, 'UTF8'), '{from}', '{to}')");
+            let set = |what: &str| format!("UPDATE audit_events SET {what} WHERE seq = {rank};");
+            let envelope = set(&format!("envelope = convert_to({text}, 'UTF8')"));
+            let hash = set("hash = sha256(prev_hash || int8send(seq) || envelope)");
+            change_by_hand(&database, &made, &(envelope + &hash));
+        };
+        forge("\"ts\":\"2", "\"ts\":\"1");
+        let (code, told, _) = export(&file, &made.secret);
+        let expected = format!("reason {reason}\nat_seq {at_seq}\nsigned_to {held}\n");
+        let reason = told.strip_prefix("verdict diverged\n");
+        assert_eq!((code, reason), (Some(4), Some(&*expected)));
+        assert_eq!(read(), signed);
+        forge("\"ts\":\"1", "\"ts\":\"2");
+    }
+    let (code, told, error) = export(&file, &made.secret);
+    assert_eq!(code, Some(0), "{told}{error}");
+    assert!(read().starts_with(&signed));
+    assert_eq!(verify(&mut prepare(&file, kid)).0, Some(0));
+    assert_eq!(export(&file, "wrong").0, Some(3));
+    // An outcome nobody reads is no success.
+    let (reader, closed) = io::pipe().expect("a pipe");
+    drop(reader);
+    let unread = prepare_export(&file, &made.secret).stdout(closed).status();
+    assert_eq!(unread.expect("the saffui binary starts").code(), Some(1));
+
+    let (stranger, link) = (folder.write("notes", "c2VjcmV0"), folder.0.join("link"));
+    let loose = folder.write("loose", &signed);
+    fs::set_permissions(&stranger, fs::Permissions::from_mode(0o600)).expect("a mode");
+    symlink("absent", &link).expect("a link");
+    let holder = File::open(&file).expect("the copy");
+    holder.lock().expect("a lock");
+    for refused in [&stranger, &link, &file, &loose] {
+        // Judged before the secret is sent.
+        let (code, told, error) = export(refused, "wrong");
+        assert_eq!((code, told.as_str()), (Some(2), ""), "{refused:?}: {error}");
+    }
+    assert_eq!(fs::read_to_string(&stranger).expect("notes"), "c2VjcmV0");
 }
 
 #[test]

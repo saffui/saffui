@@ -138,7 +138,7 @@ async fn a_head_does_not_wait_for_an_event_that_is_not_committed_and_does_not_sa
 }
 
 /// Runs `sql` on the realm, as the owner of the tables.
-fn change_by_hand(database: &TestDatabase, made: &Bootstrapped, sql: &str) {
+pub(crate) fn change_by_hand(database: &TestDatabase, made: &Bootstrapped, sql: &str) {
     run(async {
         connect_as(database, OWNER)
             .await

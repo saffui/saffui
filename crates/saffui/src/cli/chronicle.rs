@@ -14,6 +14,7 @@ use saffui_core::chronicle::record::{CopyFailure, CopyHeader, CopyReader};
 use saffui_core::chronicle::walk::{BreakReason, ChronicleVerdict, NamedHead, verify_copy};
 use saffui_core::instant::write_instant;
 
+use crate::cli::export::{self, ExportOptions};
 use crate::cli::output::neutralize;
 use crate::wiring::{WiringError, wire_verification};
 
@@ -25,6 +26,8 @@ pub(crate) struct ChronicleCommand {
 
 #[derive(Subcommand)]
 enum ChronicleAction {
+    /// Copy the audit chain of a realm to a file that grows.
+    Export(ExportOptions),
     /// Verify a copy of an audit chain, offline.
     Verify(VerifyOptions),
 }
@@ -79,7 +82,10 @@ impl VerifyError {
 
 /// Runs `chronicle` to its end and returns the exit code of the process.
 pub(crate) fn run_command(command: &ChronicleCommand) -> ExitCode {
-    let ChronicleAction::Verify(options) = &command.action;
+    let options = match &command.action {
+        ChronicleAction::Export(options) => return export::run_command(options),
+        ChronicleAction::Verify(options) => options,
+    };
     let (header, verdict, compared) = match verify_file(options) {
         Ok(read) => read,
         Err(error) => {
@@ -124,7 +130,7 @@ fn open_copy(path: &Path) -> Result<CopyReader<BufReader<File>>, VerifyError> {
 }
 
 /// A `kid` as saffui makes them: 32 bytes in base64url.
-fn read_key_id(text: &str) -> Result<String, &'static str> {
+pub(crate) fn read_key_id(text: &str) -> Result<String, &'static str> {
     match URL_SAFE_NO_PAD.decode(text) {
         Ok(thumbprint) if thumbprint.len() == 32 => Ok(text.to_owned()),
         Ok(_) | Err(_) => Err("not the kid of a key of saffui"),

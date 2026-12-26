@@ -14,6 +14,7 @@ use std::path::Path;
 
 use pgcore::connect::Authorities;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::io::Errno;
 use rustix::process::geteuid;
 use zeroize::Zeroizing;
 
@@ -68,6 +69,11 @@ pub(crate) const SECRET: FileRule = FileRule {
     expected: Expected::File,
     forbidden: Mode::from_bits_retain(0o077),
     most_bytes: 64 * 1024,
+};
+/// What is kept and grows without a bound: its owner alone reads it.
+const KEPT: FileRule = FileRule {
+    most_bytes: u64::MAX,
+    ..SECRET
 };
 /// Authorities: whoever may write one vouches for any server.
 pub(crate) const CERTIFICATES: FileRule = FileRule {
@@ -202,6 +208,22 @@ fn open_judged(path: &Path, rule: &FileRule) -> Result<(OwnedFd, String), FileRe
         Ok(()) => Ok((opened, told)),
         Err(flaw) => Err(FileRefusal::Judged { told, flaw }),
     }
+}
+
+/// Opens a file that grows, to read it and to write at its end, or tells that
+/// there is none. No link is followed: what is written goes to that very name.
+pub(crate) fn open_kept(path: &Path) -> Result<Option<File>, FileRefusal> {
+    let unreadable = |_| FileRefusal::Unreadable("file");
+    let flags = OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let flags = flags | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let opened = match rustix::fs::open(path, flags, Mode::empty()) {
+        Err(Errno::NOENT) => return Ok(None),
+        opened => opened.map_err(unreadable)?,
+    };
+    let stat = rustix::fs::fstat(&opened).map_err(unreadable)?;
+    let told = neutralize(&path.display().to_string());
+    judge_file(&read_facts(&stat), &KEPT).map_err(|flaw| FileRefusal::Judged { told, flaw })?;
+    Ok(Some(File::from(opened)))
 }
 
 /// A file judged on its descriptor, and read from it alone.
@@ -378,7 +400,7 @@ pub(crate) fn describe_library_roots(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -400,10 +422,10 @@ mod tests {
     use crate::cli::output::neutralize;
 
     /// A folder of a test, removed with it.
-    struct Scratch(PathBuf);
+    pub(crate) struct Scratch(pub(crate) PathBuf);
 
     impl Scratch {
-        fn make() -> Self {
+        pub(crate) fn make() -> Self {
             static MADE: AtomicU32 = AtomicU32::new(0);
             let number = MADE.fetch_add(1, Ordering::Relaxed);
             let name = format!("saffui-files-{}-{number}", std::process::id());
@@ -413,7 +435,7 @@ mod tests {
             Self(path)
         }
 
-        fn write(&self, name: &str, content: &[u8], mode: u32) -> PathBuf {
+        pub(crate) fn write(&self, name: &str, content: &[u8], mode: u32) -> PathBuf {
             let path = self.0.join(name);
             let _ = fs::remove_file(&path);
             fs::write(&path, content).expect("a file");

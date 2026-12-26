@@ -54,7 +54,7 @@ use crate::config::mail::{MailRoute, MailSettings};
 use crate::config::trust::TrustRoots;
 
 /// The clock of the machine, and how long the node has run.
-struct SystemClock(Instant);
+pub(crate) struct SystemClock(pub(crate) Instant);
 
 impl Clock for SystemClock {
     fn now(&self) -> OffsetDateTime {

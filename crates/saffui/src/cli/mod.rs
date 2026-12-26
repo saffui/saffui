@@ -1,6 +1,8 @@
 pub(crate) mod api_client;
 pub(crate) mod bootstrap;
 pub(crate) mod chronicle;
+pub(crate) mod export;
+pub(crate) mod kept_copy;
 pub(crate) mod migrate;
 pub(crate) mod operator;
 pub(crate) mod output;

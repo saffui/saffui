@@ -43,7 +43,7 @@ pub(crate) enum ClientSettingError {
 
 /// The node to talk to: a loopback address and its port. No name is kept,
 /// so none ever reaches the resolver of the system.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Server(SocketAddr);
 
 impl Server {

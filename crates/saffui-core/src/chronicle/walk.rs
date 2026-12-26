@@ -25,7 +25,7 @@ use crate::keys::{KeyStatus, SigningKey};
 use crate::ports::crypto::{Digester, SignatureAlgorithm, Signer};
 use crate::tokens::jws::verify_compact;
 
-/// Why a copy does not hold.
+/// Why a copy does not hold, or why a node does not continue it.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BreakReason {
     #[error("an event is missing, moved or repeated")]
@@ -48,6 +48,10 @@ pub enum BreakReason {
     TooLong,
     #[error("the file does not hold the event the kept file holds there")]
     NotContinued,
+    #[error("the chain of the node ends before the last signed head of the file")]
+    Shrunk,
+    #[error("the chain of the node no longer holds the last event of the file")]
+    Rewritten,
 }
 
 impl BreakReason {
@@ -63,6 +67,8 @@ impl BreakReason {
             Self::KeyNotNamed { .. } => "key_not_named",
             Self::Unreadable | Self::TooLong => "unreadable",
             Self::NotContinued => "not_continued",
+            Self::Shrunk => "shrunk",
+            Self::Rewritten => "rewritten",
         }
     }
 }
@@ -107,12 +113,13 @@ enum End {
 }
 
 /// Follows the lines of a copy one by one, and keeps its position alone.
-struct Walker<'a> {
+pub struct Walker<'a> {
     digester: &'a dyn Digester,
     signer: &'a dyn Signer,
     /// The `kid` of each key that may sign the last head.
     named: &'a [String],
-    header: &'a CopyHeader,
+    /// None for a copy yet to be made.
+    header: Option<CopyHeader>,
     seq: i64,
     hash: Vec<u8>,
     signed: Option<NamedHead>,
@@ -128,10 +135,74 @@ struct ReadEnvelope {
     kind: String,
 }
 
-impl Walker<'_> {
+impl<'a> Walker<'a> {
+    /// A walk from before the first event.
+    #[must_use]
+    pub fn start(
+        header: Option<CopyHeader>,
+        named: &'a [String],
+        digester: &'a dyn Digester,
+        signer: &'a dyn Signer,
+    ) -> Self {
+        Self {
+            digester,
+            signer,
+            named,
+            header,
+            seq: 0,
+            hash: GENESIS_HASH.to_vec(),
+            signed: None,
+            end: End::Open,
+        }
+    }
+
+    /// The rank of the last event followed, 0 at first, and its base64url hash.
+    #[must_use]
+    pub fn position(&self) -> (i64, String) {
+        (self.seq, URL_SAFE_NO_PAD.encode(&self.hash))
+    }
+
+    /// Goes to a head of the copy and follows nothing before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it does not hold by itself, under a key that was named.
+    pub fn go_to(&mut self, head: &CopiedHead) -> Result<(), ChronicleBreak> {
+        let (_, target, hash) = self.read_target(head)?;
+        self.seq = target.seq;
+        self.hash = URL_SAFE_NO_PAD.decode(hash).unwrap_or_default();
+        self.follow_head(head)
+    }
+
+    /// Whose chain a head is of, and the event it covers, by its rank and its
+    /// hash. The realm is judged before the key: another one has others.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it does not hold by itself, under a key that was named.
+    pub fn read_target(
+        &mut self,
+        head: &CopiedHead,
+    ) -> Result<(CopyHeader, NamedHead, String), ChronicleBreak> {
+        let (header, target, hash) = self.read_head(head)?;
+        if self.header.as_ref().is_some_and(|held| *held != header) {
+            return Err(self.break_at(self.seq, BreakReason::Foreign));
+        }
+        if !self.named.contains(&target.key_id) {
+            let key_id = target.key_id;
+            return Err(self.break_at(self.seq, BreakReason::KeyNotNamed { key_id }));
+        }
+        self.header.get_or_insert_with(|| header.clone());
+        Ok((header, target, hash))
+    }
+
     /// Follows the next line, or returns the break: nothing more is to be
     /// read after one.
-    fn follow_record(&mut self, record: &Record) -> Result<(), ChronicleBreak> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the break.
+    pub fn follow_record(&mut self, record: &Record) -> Result<(), ChronicleBreak> {
         // Whatever the line is, only a head that holds covers the end.
         self.end = End::Open;
         match record {
@@ -179,7 +250,7 @@ impl Walker<'_> {
         }
         let said: ReadEnvelope = read_object(&link.envelope)
             .ok_or_else(|| self.break_at(event.seq, BreakReason::Unreadable))?;
-        if !self.names_realm(&said.tenant_id, &said.realm_id) {
+        if self.header != Some(CopyHeader::name_realm(said.tenant_id, said.realm_id)) {
             return Err(self.break_at(event.seq, BreakReason::Foreign));
         }
         if self.seq == 0 && said.kind != EventKind::RealmCreated.name() {
@@ -189,7 +260,11 @@ impl Walker<'_> {
         Ok(())
     }
 
-    fn follow_head(&mut self, head: &CopiedHead) -> Result<(), ChronicleBreak> {
+    /// What a head says, when the key it came with signed it.
+    fn read_head(
+        &self,
+        head: &CopiedHead,
+    ) -> Result<(CopyHeader, NamedHead, String), ChronicleBreak> {
         let refuse = |reason| self.break_at(self.seq, reason);
         let key = read_head_key(self.digester, &head.key)
             .ok_or_else(|| refuse(BreakReason::Signature))?;
@@ -200,35 +275,39 @@ impl Walker<'_> {
             serde_json::from_value(token.claims).map_err(|_| refuse(BreakReason::Unreadable))?;
         let signed_at = OffsetDateTime::from_unix_timestamp(claims.iat)
             .map_err(|_| refuse(BreakReason::Unreadable))?;
-        if !self.names_realm(&claims.tenant_id, &claims.realm_id) {
+        let head = NamedHead {
+            seq: claims.seq,
+            key_id: key.key_id,
+            signed_at,
+        };
+        let header = CopyHeader::name_realm(claims.tenant_id, claims.realm_id);
+        Ok((header, head, claims.hash))
+    }
+
+    fn follow_head(&mut self, head: &CopiedHead) -> Result<(), ChronicleBreak> {
+        let (header, head, hash) = self.read_head(head)?;
+        let refuse = |reason| self.break_at(self.seq, reason);
+        if self.header != Some(header) {
             return Err(refuse(BreakReason::Foreign));
         }
-        if claims.seq != self.seq || claims.hash != URL_SAFE_NO_PAD.encode(&self.hash) {
+        if head.seq != self.seq || hash != URL_SAFE_NO_PAD.encode(&self.hash) {
             return Err(refuse(BreakReason::HeadMismatch));
         }
         // A realm has events from its birth: no head covers none.
         if self.seq == 0 {
             return Err(refuse(BreakReason::NotFromBirth));
         }
-        self.end = if self.named.contains(&key.key_id) {
-            let head = NamedHead {
-                seq: self.seq,
-                key_id: key.key_id,
-                signed_at,
-            };
+        self.end = if self.named.contains(&head.key_id) {
             self.signed = Some(head.clone());
             End::Named(head)
         } else {
-            End::Unnamed(key.key_id)
+            End::Unnamed(head.key_id)
         };
         Ok(())
     }
 
-    fn names_realm(&self, tenant_id: &str, realm_id: &str) -> bool {
-        self.header.tenant_id == tenant_id && self.header.realm_id == realm_id
-    }
-
-    fn break_at(&self, at_seq: i64, reason: BreakReason) -> ChronicleBreak {
+    #[must_use]
+    pub fn break_at(&self, at_seq: i64, reason: BreakReason) -> ChronicleBreak {
         ChronicleBreak {
             reason,
             at_seq,
@@ -275,20 +354,11 @@ pub fn verify_copy<R: BufRead>(
     digester: &dyn Digester,
     signer: &dyn Signer,
 ) -> Result<(ChronicleVerdict, i64), CopyFailure> {
-    let header = copy.header().clone();
-    if kept.as_ref().is_some_and(|kept| *kept.header() != header) {
+    let header = copy.header();
+    if kept.as_ref().is_some_and(|kept| kept.header() != header) {
         return Err(CopyFailure::AnotherRealm);
     }
-    let mut walker = Walker {
-        digester,
-        signer,
-        named,
-        header: &header,
-        seq: 0,
-        hash: GENESIS_HASH.to_vec(),
-        signed: None,
-        end: End::Open,
-    };
+    let mut walker = Walker::start(Some(header.clone()), named, digester, signer);
     let mut compared = 0;
     while let Some(record) = copy.read_record()? {
         if let Err(found) = walker.follow_record(&record) {

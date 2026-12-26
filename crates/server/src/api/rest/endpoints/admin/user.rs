@@ -10,6 +10,7 @@ use saffui_core::directory::list::list_persons;
 use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::login::enroll::{remove_security_keys, remove_totp, resume_codes};
 use saffui_core::login::manage::{end_person_session, list_person_sessions};
+use saffui_core::login::recovery::void_person_recovery_codes;
 use saffui_core::login::unlock::unlock_person;
 use saffui_core::secret::Secret;
 
@@ -153,6 +154,30 @@ pub async fn remove_user_security_keys(
     };
     let (app, caller) = (web::Data::clone(&product), (*caller).clone());
     match run_in_a_task(async move { remove_security_keys(&app, &caller, person).await }).await {
+        Ok(()) => HttpResponse::NoContent().finish(),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+/// Voids the recovery codes of a person, a set all spent too, and ends the
+/// sessions one of them opened.
+#[delete(
+    "/admin/v1/realms/{realm}/users/{person}/recovery-codes",
+    wrap = "RequireCapability(Capability::UserWrite)"
+)]
+pub async fn void_user_recovery_codes(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let (_realm, person) = path.into_inner();
+    // What is not written as an identifier names nobody.
+    let Ok(person) = uuid::Uuid::parse_str(&person) else {
+        return render_failure(&Failure::new(ErrorCode::RecoveryCodesNotFound));
+    };
+    let (app, caller) = (web::Data::clone(&product), (*caller).clone());
+    let voided = async move { void_person_recovery_codes(&app, &caller, person).await };
+    match run_in_a_task(voided).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }

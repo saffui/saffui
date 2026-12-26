@@ -121,7 +121,7 @@ async fn read_state(app: &App, scope: RealmScope, session: Uuid) -> Option<Sessi
 }
 
 /// The payload of the last event of `kind`, read past row security.
-async fn read_last_payload(
+pub(super) async fn read_last_payload(
     database: &pgcore::testkit::TestDatabase,
     kind: &str,
 ) -> serde_json::Value {

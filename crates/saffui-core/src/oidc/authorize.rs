@@ -51,7 +51,8 @@ use crate::keys::subjects::read_subject_secret;
 use crate::login::assurance::{Assurance, RequiredLevel};
 use crate::login::device::DeviceMark;
 use crate::login::flow::{
-    FirstStep, SignedIn, finish_sign_in_with_code, finish_sign_in_with_key, sign_in_with_password,
+    FirstStep, SignedIn, finish_sign_in_with_code, finish_sign_in_with_key,
+    finish_sign_in_with_recovery_code, sign_in_with_password,
 };
 use crate::login::policy::is_recent_enough;
 use crate::login::session::{
@@ -1625,6 +1626,8 @@ pub enum SignInAnswer<'a> {
     /// What their browser handed back from their security key, after their
     /// password.
     Key(&'a serde_json::Value),
+    /// One of their recovery codes, after their password.
+    RecoveryCode(&'a Secret),
 }
 
 /// What a person typed on the sign-in page, and where it comes from.
@@ -1689,13 +1692,15 @@ pub struct SetUpOwed {
     pub keys_served: bool,
 }
 
-/// What the page of a pending request asks next. One of the two is enough.
+/// What the page of a pending request asks next. One of them is enough.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwedSecondFactor {
     /// A code of the person's authenticator application.
     pub code: bool,
     /// What the page hands to the browser for a security key to answer.
     pub key: Option<serde_json::Value>,
+    /// One of the person's recovery codes: said of a set all spent too.
+    pub recovery: bool,
 }
 
 impl SignInStep {
@@ -1750,6 +1755,7 @@ async fn prove_answer(
                     Ok(Err(OwedSecondFactor {
                         code: owed.code,
                         key: key_proof.map(|proof| proof.options),
+                        recovery: owed.recovery,
                     }))
                 }
             }
@@ -1764,6 +1770,12 @@ async fn prove_answer(
             let person = pending.first_factor.ok_or_else(expired)?;
             let proof = pending.key_proof.as_ref().ok_or_else(expired)?;
             finish_sign_in_with_key(app, scope, person, &proof.state, answer, caller, marks)
+                .await
+                .map(Ok)
+        }
+        SignInAnswer::RecoveryCode(code) => {
+            let person = pending.first_factor.ok_or_else(expired)?;
+            finish_sign_in_with_recovery_code(app, scope, person, code, caller, marks)
                 .await
                 .map(Ok)
         }
@@ -2092,13 +2104,11 @@ pub async fn describe_owed_second_factor(
     let Some(person) = pending.first_factor else {
         return Ok(None);
     };
-    let code = work
-        .read_totp(person)
-        .await?
-        .is_some_and(|authenticator| authenticator.confirmed_at.is_some());
+    let held = work.read_held_factors(person).await?;
     Ok(Some(OwedSecondFactor {
-        code,
+        code: held.application_since.is_some(),
         key: pending.key_proof.map(|proof| proof.options),
+        recovery: held.recovery_since.is_some(),
     }))
 }
 
@@ -3752,7 +3762,8 @@ mod tests {
             .expect("what is owed"),
             Some(super::OwedSecondFactor {
                 code: false,
-                key: Some(options.clone())
+                key: Some(options.clone()),
+                recovery: false,
             }),
             "the page can be shown again"
         );

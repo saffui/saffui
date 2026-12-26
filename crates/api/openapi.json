@@ -3665,6 +3665,61 @@
         ]
       }
     },
+    "/admin/v1/realms/{realm}/users/{person}/recovery-codes": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "person",
+          "in": "path",
+          "description": "The identifier of a person.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "void_user_recovery_codes",
+        "responses": {
+          "204": {
+            "description": "The recovery codes of the person are voided, all spent or not. The sessions they proved end."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "user:write"
+            ]
+          }
+        ]
+      }
+    },
     "/admin/v1/realms/{realm}/users/{person}/roles": {
       "parameters": [
         {
@@ -6293,7 +6348,7 @@
             "items": {
               "type": "string"
             },
-            "description": "What the person proved themselves with, in the order they did, as\n`amr` names them."
+            "description": "What the person proved themselves with, in the order they did: the\nnames the methods are stored under."
           }
         }
       },

@@ -678,7 +678,8 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
              remove_authenticator remove_group_member \
              remove_key remove_mapper remove_user_security_keys replace_user_attributes \
              replay_webhook resume_person_codes revoke_group_role revoke_user_role \
-             rotate_client_secret unlock_user withdraw_user_consent write_guard"
+             rotate_client_secret unlock_user void_user_recovery_codes withdraw_user_consent \
+             write_guard"
         )
     );
     assert_eq!(
@@ -704,7 +705,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
              read_sign_in_settings read_user_attributes remove_authenticator remove_group_member \
              remove_key remove_mapper remove_user_security_keys resume_person_codes \
              revoke_group_role revoke_user_role rotate_client_secret unlock_user \
-             verify_audit_chain withdraw_user_consent"
+             verify_audit_chain void_user_recovery_codes withdraw_user_consent"
         )
     );
     assert_eq!(

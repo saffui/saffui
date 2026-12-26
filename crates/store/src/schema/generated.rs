@@ -908,6 +908,26 @@ pub(crate) mod realms {
     pub(crate) const ALL: &[Column] = &[NAME, ENABLED, CREATED_AT];
 }
 
+pub(crate) mod recovery_codes {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "recovery_codes",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const PERSON_ID: Column = Column("person_id");
+    /// timestamp with time zone
+    pub(crate) const HELD_SINCE: Column = Column("held_since");
+    /// timestamp with time zone
+    pub(crate) const DRAWN_AT: Column = Column("drawn_at");
+    /// ARRAY
+    pub(crate) const DIGESTS: Column = Column("digests");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[PERSON_ID, HELD_SINCE, DRAWN_AT, DIGESTS];
+}
+
 pub(crate) mod refresh_tokens {
     use super::{Column, ScopeKeys, Table};
 
@@ -1487,6 +1507,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (realm_data_keys::TABLE, realm_data_keys::ALL),
     (realm_settings::TABLE, realm_settings::ALL),
     (realms::TABLE, realms::ALL),
+    (recovery_codes::TABLE, recovery_codes::ALL),
     (refresh_tokens::TABLE, refresh_tokens::ALL),
     (relation_guards::TABLE, relation_guards::ALL),
     (relation_kinds::TABLE, relation_kinds::ALL),

@@ -6,7 +6,9 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::outbox::read_clock;
-use super::{KeptCode, KeptPair, MemoryUnitOfWork, ServedLine, lock, orient_ordering};
+use super::{
+    KeptCode, KeptPair, KeptRecoveryCodes, MemoryUnitOfWork, ServedLine, lock, orient_ordering,
+};
 use crate::clients::store::ListWindow;
 use crate::clients::subject::SubjectType;
 use crate::directory::Person;
@@ -19,9 +21,9 @@ use crate::login::session::{
 };
 use crate::login::store::{
     AuthenticatorStore, ClientAllowances, DeferredPair, DeferredPairs, EndedOrHeld, EndingClients,
-    Keeping, KnownBrowser, KnownBrowserStore, LiveBrowserSession, PendingTotp, SecurityKey,
-    SecurityKeyStore, ServedClient, ServedClients, ServedRecord, SessionStore, ThrottleStore,
-    TotpAuthenticator, TotpConfirmation, TotpStanding,
+    Keeping, KnownBrowser, KnownBrowserStore, LiveBrowserSession, PendingTotp, RecoveryCodes,
+    SecurityKey, SecurityKeyStore, ServedClient, ServedClients, ServedRecord, SessionStore,
+    ThrottleStore, TotpAuthenticator, TotpConfirmation, TotpStanding,
 };
 use crate::oidc::code::{
     AuthorizationCode, CodeStore, PendingAuthorization, PendingKeyProof, PushedRequest,
@@ -128,9 +130,11 @@ impl MemoryUnitOfWork {
         let application = self.working.totp.get(&(realm, person));
         let keys = self.working.security_keys.get(&realm).into_iter().flatten();
         let hers = keys.filter(|key| key.person == person);
+        let recovery = self.working.recovery_codes.get(&(realm, person));
         HeldFactors {
             application_since: application.and_then(|known| known.confirmed_at),
             keys_since: hers.map(|key| key.created_at).min(),
+            recovery_since: recovery.map(|set| set.held_since),
         }
     }
 
@@ -1454,6 +1458,10 @@ impl KnownBrowserStore for MemoryUnitOfWork {
     }
 }
 
+fn count_codes(set: &KeptRecoveryCodes) -> u32 {
+    u32::try_from(set.digests.len()).unwrap_or(u32::MAX)
+}
+
 #[async_trait]
 impl AuthenticatorStore for MemoryUnitOfWork {
     async fn write_pending_totp(&mut self, pending: &PendingTotp) -> Result<bool, StorageError> {
@@ -1627,6 +1635,71 @@ impl AuthenticatorStore for MemoryUnitOfWork {
 
     async fn read_held_factors(&mut self, person: Uuid) -> Result<HeldFactors, StorageError> {
         Ok(self.read_factors_held(person))
+    }
+
+    async fn read_recovery_codes(
+        &mut self,
+        person: Uuid,
+    ) -> Result<Option<RecoveryCodes>, StorageError> {
+        let place = (self.scope.realm().as_uuid(), person);
+        let held = self.working.recovery_codes.get(&place);
+        Ok(held.map(|set| RecoveryCodes {
+            left: count_codes(set),
+            drawn_at: set.drawn_at,
+        }))
+    }
+
+    async fn replace_recovery_codes(
+        &mut self,
+        person: Uuid,
+        digests: &[Vec<u8>],
+        now: OffsetDateTime,
+    ) -> Result<(), StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        // Postgres keeps no nanosecond.
+        let nanoseconds = now.nanosecond() / 1_000 * 1_000;
+        let drawn_at = now
+            .replace_nanosecond(nanoseconds)
+            .map_err(|_| StorageError::Failed)?;
+        let held_since = self.date_factor(person, drawn_at);
+        let place = (self.scope.realm().as_uuid(), person);
+        let digests = digests.to_vec();
+        let kept = self.working.recovery_codes.entry(place);
+        kept.and_modify(|set| {
+            set.drawn_at = drawn_at;
+            set.digests.clone_from(&digests);
+        })
+        .or_insert(KeptRecoveryCodes {
+            held_since,
+            drawn_at,
+            digests,
+        });
+        Ok(())
+    }
+
+    async fn spend_recovery_code(
+        &mut self,
+        person: Uuid,
+        digest: &[u8],
+    ) -> Result<bool, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let place = (self.scope.realm().as_uuid(), person);
+        let Some(set) = self.working.recovery_codes.get_mut(&place) else {
+            return Ok(false);
+        };
+        let left = set.digests.len();
+        set.digests.retain(|kept| kept != digest);
+        Ok(set.digests.len() < left)
+    }
+
+    async fn delete_recovery_codes(&mut self, person: Uuid) -> Result<Option<u32>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let place = (self.scope.realm().as_uuid(), person);
+        let removed = self.working.recovery_codes.remove(&place);
+        Ok(removed.as_ref().map(count_codes))
     }
 }
 

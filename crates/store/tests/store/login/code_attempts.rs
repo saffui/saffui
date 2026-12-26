@@ -39,7 +39,7 @@ const CALLBACK: &str = "https://app.example.org/cb";
 const PASSWORD: &str = "correct horse battery";
 const OWNER: &str = "saffui_owner";
 /// The code of no step near the clock's.
-const WRONG: &str = "000000";
+pub(super) const WRONG: &str = "000000";
 /// Read by anyone, and no line of it written by anyone but its holder.
 const FAILURES_READ_ONLY: &str = "LOCK TABLE login_failures IN EXCLUSIVE MODE";
 
@@ -76,21 +76,21 @@ impl OneTimeCodes for WatchedCodes {
 }
 
 /// A person who set up an authenticator application, and who watches.
-struct Scene {
-    app: App,
-    database: TestDatabase,
-    scope: RealmScope,
-    person: Uuid,
+pub(super) struct Scene {
+    pub(super) app: App,
+    pub(super) database: TestDatabase,
+    pub(super) scope: RealmScope,
+    pub(super) person: Uuid,
     secret: String,
     codes: Arc<WatchedCodes>,
     clock: Arc<FixedClock>,
     /// Of the serving role: it sees what the sessions of the node wait on.
-    observer: Client,
+    pub(super) observer: Client,
     last_address: AtomicU8,
 }
 
 impl Scene {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;
         let clock = Arc::new(FixedClock::default());
         let codes = Arc::new(WatchedCodes::default());
@@ -148,19 +148,22 @@ impl Scene {
         scene
     }
 
-    fn read_code_now(&self) -> String {
+    pub(super) fn read_code_now(&self) -> String {
         let seconds = u64::try_from(self.app.now().unix_timestamp()).expect("after 1970");
         PredictableCodes::compute_from_text(&self.secret, seconds)
     }
 
     /// A code that served serves no more: the next one does.
-    fn move_to_the_next_code(&self) {
+    pub(super) fn move_to_the_next_code(&self) {
         self.clock.advance(Duration::from_secs(30));
     }
 
     /// Gives a code, from an address of its own each time: the lock of the
     /// name is not what refuses it.
-    fn give(&self, code: &str) -> impl Future<Output = Result<(), ErrorCode>> + Send + use<> {
+    pub(super) fn give(
+        &self,
+        code: &str,
+    ) -> impl Future<Output = Result<(), ErrorCode>> + Send + use<> {
         let (app, scope, person) = (self.app.clone(), self.scope, self.person);
         let last = self.last_address.fetch_add(1, Ordering::SeqCst) + 1;
         let caller = Some(IpAddr::from([192, 0, 2, last]));
@@ -173,7 +176,7 @@ impl Scene {
         }
     }
 
-    async fn guess(&self, times: usize) {
+    pub(super) async fn guess(&self, times: usize) {
         for _ in 0..times {
             assert_eq!(self.give(WRONG).await, Err(ErrorCode::CodeRejected));
         }
@@ -185,7 +188,7 @@ impl Scene {
 
     /// The head of the chain, taken as whatever writes an event takes it,
     /// until what is returned is dropped.
-    async fn hold_chain(&self) -> Box<dyn UnitOfWork> {
+    pub(super) async fn hold_chain(&self) -> Box<dyn UnitOfWork> {
         let mut work = self.app.storage.begin(self.scope).await.expect("a unit");
         let told = serde_json::json!({ "client_id": "portal" });
         record_event(&self.app, work.as_mut(), EventKind::TokenIssued, told)
@@ -195,7 +198,7 @@ impl Scene {
     }
 
     /// An operator of the realm, its transaction open on `statement`.
-    async fn hold(&self, statement: &str) -> Client {
+    pub(super) async fn hold(&self, statement: &str) -> Client {
         let operator = connect(&self.database, OWNER).await;
         operator
             .batch_execute(&format!(
@@ -211,7 +214,7 @@ impl Scene {
         operator
     }
 
-    async fn count(&self, statement: &str) -> i64 {
+    pub(super) async fn count(&self, statement: &str) -> i64 {
         connect(&self.database, MAINTENANCE_ROLE)
             .await
             .query_one(statement, &[])
@@ -220,12 +223,12 @@ impl Scene {
             .get(0)
     }
 
-    async fn count_attempts(&self) -> i64 {
+    pub(super) async fn count_attempts(&self) -> i64 {
         self.count("SELECT COALESCE(max(attempts), 0)::int8 FROM code_attempts")
             .await
     }
 
-    async fn count_suspensions(&self) -> i64 {
+    pub(super) async fn count_suspensions(&self) -> i64 {
         self.count("SELECT count(*) FROM audit_events WHERE kind = 'authenticator.codes_suspended'")
             .await
     }

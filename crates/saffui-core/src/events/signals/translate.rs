@@ -173,13 +173,21 @@ fn list_signals(
             [vec![changed], list_revoked(payload, "policy", why)?].concat()
         }
         EventKind::AuthenticatorRemoved => {
+            let factor = read_factor_kind(payload)?;
             let changed = Signal::CredentialChange {
                 person: person()?,
-                credential: name_credential(read_factor_kind(payload)?),
+                credential: name_credential(factor),
                 change: "revoke",
                 by: Some("admin"),
             };
-            let why = "An administrator took a second factor of the person away.";
+            let why = match factor {
+                FactorKind::Application | FactorKind::SecurityKey => {
+                    "An administrator took a second factor of the person away."
+                }
+                FactorKind::RecoveryCodes => {
+                    "An administrator voided the recovery codes of the person."
+                }
+            };
             [vec![changed], list_revoked(payload, "admin", why)?].concat()
         }
         EventKind::KeyCopySuspected => vec![Signal::CredentialCompromise {
@@ -251,6 +259,7 @@ fn name_credential(kind: FactorKind) -> &'static str {
     match kind {
         FactorKind::Application => "app",
         FactorKind::SecurityKey => "webauthn",
+        FactorKind::RecoveryCodes => "recovery-code",
     }
 }
 
@@ -546,6 +555,7 @@ mod tests {
         let set_up = revoked("policy", "The person set up a second factor.");
         let taken = "An administrator took a second factor of the person away.";
         let taken = revoked("admin", taken);
+        let voided = "An administrator voided the recovery codes of the person.";
         let past = "The person opened more sessions than a realm keeps.";
         let (enrolled, removed) = (
             EventKind::AuthenticatorEnrolled,
@@ -562,6 +572,12 @@ mod tests {
                 enrolled,
                 "security_key",
                 Some(change("create", "webauthn")),
+                set_up.clone(),
+            ),
+            (
+                enrolled,
+                "recovery_codes",
+                Some(change("create", "recovery-code")),
                 set_up,
             ),
             (
@@ -575,6 +591,12 @@ mod tests {
                 "security_key",
                 Some(by_an_administrator(change("revoke", "webauthn"))),
                 taken,
+            ),
+            (
+                removed,
+                "recovery_codes",
+                Some(by_an_administrator(change("revoke", "recovery-code"))),
+                revoked("admin", voided),
             ),
             (
                 EventKind::SessionOpened,

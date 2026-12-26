@@ -3,5 +3,6 @@
 pub mod authenticator;
 pub mod consent;
 pub mod email;
+pub mod recovery_codes;
 pub mod security_key;
 pub mod sessions;

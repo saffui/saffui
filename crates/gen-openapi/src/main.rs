@@ -74,6 +74,7 @@ the repository.";
         operations::remove_authenticator,
         operations::resume_person_codes,
         operations::remove_user_security_keys,
+        operations::void_user_recovery_codes,
         operations::list_user_roles,
         operations::grant_user_role,
         operations::revoke_user_role,

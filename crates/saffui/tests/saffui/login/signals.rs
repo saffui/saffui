@@ -20,11 +20,11 @@ use crate::support::{database, node, read_json};
 use crate::webhook_delivery::{Operator, Receiver};
 use crate::webhooks::{list_written_forms, read_every_row};
 
-const AUDIENCE: &str = "https://signals.example.test";
+pub(super) const AUDIENCE: &str = "https://signals.example.test";
 
 /// Checks a push in the order `docs/admin-api.md` tells its receiver to, and
 /// returns its claims with the one event they say.
-fn read_signal(node: &node::Node, request: &TakenRequest) -> (Value, String, Value) {
+pub(super) fn read_signal(node: &node::Node, request: &TakenRequest) -> (Value, String, Value) {
     let content_type = request.read_header("content-type");
     assert_eq!(content_type, "application/secevent+jwt");
     assert_eq!(request.read_header("accept"), "application/json");

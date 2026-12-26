@@ -38,8 +38,8 @@ pub struct PageQuery {
     request: Option<String>,
 }
 
-/// One page, two steps: a name and a password first, then a code or the
-/// answer of a security key when the person owes one.
+/// One page, two steps: a name and a password first, then a code, the answer
+/// of a security key or a recovery code when the person owes one.
 // No `Debug`: the form carries a password.
 #[derive(Deserialize)]
 pub struct SignInForm {
@@ -49,6 +49,7 @@ pub struct SignInForm {
     code: Option<String>,
     /// What the browser handed back from a security key, as JSON.
     key: Option<String>,
+    recovery_code: Option<String>,
 }
 
 /// The frame every hosted page is drawn in, `templates/base.html`: the value
@@ -101,12 +102,13 @@ enum Asked<'a> {
     /// A name and a password.
     Password { realm: &'a str, request: Uuid },
     /// What the person owes after their password: a code, the answer of a
-    /// security key, or either when they set up both.
+    /// security key or a recovery code, any of those they hold.
     SecondFactor {
         realm: &'a str,
         request: Uuid,
         code: bool,
         key: Option<KeyPrompt<'a>>,
+        recovery: bool,
     },
     /// Where to set up a second factor: an application, or a key if served.
     SetUpSecondFactor { realm: &'a str, keys_served: bool },
@@ -244,7 +246,6 @@ fn render_form(
 }
 
 /// The second step of the page: what the person owes after their password.
-/// A code, the answer of a security key, or either when they set up both.
 fn render_second_factor(
     product: &Product,
     realm: &str,
@@ -269,6 +270,7 @@ fn render_second_factor(
         request,
         code: owed.code,
         key,
+        recovery: owed.recovery,
     };
     write_page(product, status, script, &[], |frame| SignInPage {
         frame,
@@ -605,10 +607,11 @@ pub async fn submit_sign_in(
     let known_browsers = read_cookie(&http, &device_cookie)
         .map(|value| read_device_marks(&value))
         .unwrap_or_default();
-    // A code and the answer of a key are the two answers to the second
-    // step. Anything else must be the whole of the first one.
-    let key_answer;
-    let (answer, answered) = match (&form.key, &form.code, &form.username, form.password) {
+    // A code, the answer of a key and a recovery code are the answers to the
+    // second step. Anything else must be the whole of the first one.
+    let (key_answer, recovery_code);
+    let (code, recovery) = (&form.code, form.recovery_code);
+    let (answer, answered) = match (&form.key, code, recovery, &form.username, form.password) {
         (Some(written), ..) => {
             // A key that did not answer is no guess: nothing is counted.
             let Ok(read) = serde_json::from_str::<serde_json::Value>(written) else {
@@ -625,14 +628,20 @@ pub async fn submit_sign_in(
             key_answer = read;
             (SignInAnswer::Key(&key_answer), AnsweredStep::SecondFactor)
         }
-        (None, Some(code), ..) => (SignInAnswer::Code(code), AnsweredStep::SecondFactor),
-        (None, None, Some(name), Some(password)) => (
+        (None, Some(code), None, ..) => (SignInAnswer::Code(code), AnsweredStep::SecondFactor),
+        (None, None, Some(typed), ..) => {
+            recovery_code = Secret::new(typed.into_bytes());
+            let answer = SignInAnswer::RecoveryCode(&recovery_code);
+            (answer, AnsweredStep::SecondFactor)
+        }
+        (None, None, None, Some(name), Some(password)) => (
             SignInAnswer::Password {
                 name,
                 password: Secret::new(password.into_bytes()),
             },
             AnsweredStep::Password,
         ),
+        // Two codes at once among them: neither is judged, nor counted.
         _ => return expired(),
     };
     let typed = TypedSignIn {
@@ -764,6 +773,7 @@ pub(crate) mod tests {
                 options,
                 label: "Use a security key",
             }),
+            recovery: false,
         }
     }
 
@@ -855,8 +865,9 @@ pub(crate) mod tests {
                     request: Uuid::nil(),
                     code: true,
                     key: Some(key),
+                    recovery: true,
                 },
-                5,
+                6,
             ),
             (
                 Asked::SetUpSecondFactor {

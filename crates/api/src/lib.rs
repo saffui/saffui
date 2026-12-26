@@ -817,8 +817,8 @@ pub struct ConsentView {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SessionView {
     pub id: String,
-    /// What the person proved themselves with, in the order they did, as
-    /// `amr` names them.
+    /// What the person proved themselves with, in the order they did: the
+    /// names the methods are stored under.
     pub methods: Vec<String>,
     #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub authenticated_at: String,

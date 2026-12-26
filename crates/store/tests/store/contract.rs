@@ -11,6 +11,7 @@ use saffui_core::testkit::contract::deliveries::{
 use saffui_core::testkit::contract::email::check_email_contract;
 use saffui_core::testkit::contract::notices::check_notices_contract;
 use saffui_core::testkit::contract::outbox::check_outbox_contract;
+use saffui_core::testkit::contract::recovery_codes::check_recovery_codes_contract;
 use saffui_core::testkit::contract::webhooks::check_webhooks_contract;
 use saffui_core::testkit::contract::{
     check_authenticators_contract, check_claims_contract, check_client_grants_contract,
@@ -198,6 +199,13 @@ async fn postgres_passes_the_authenticators_contract() {
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
 
     check_authenticators_contract(&app).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_the_recovery_codes_contract() {
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
+
+    check_recovery_codes_contract(&app).await;
 }
 
 #[tokio::test]

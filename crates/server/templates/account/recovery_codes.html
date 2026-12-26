@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{%- macro draw_form(realm, drawn) -%}
+    <form method="post" action="/realms/{{ realm }}/account/recovery-codes">{# -#}
+        <input type="hidden" name="drawn" value="{{ drawn }}">{# -#}
+        <label>Your password<input name="password" type="password" {# -#}
+            autocomplete="current-password" required></label>{# -#}
+        <button type="submit">Draw recovery codes</button>{# -#}
+    </form>
+{%- endmacro -%}
+{%- block body -%}
+<h1>Recovery codes</h1>
+{%- match shown -%}
+    {%- when Shown::Refusal with { message } -%}
+        <p class="error">{{ message }}</p>
+    {%- when Shown::Standing with { realm, message, left, drawn } -%}
+        {%- if !message.is_empty() -%}
+            <p class="error">{{ message }}</p>
+        {%- endif -%}
+        <p>A recovery code signs you in once, after your password, when your device is not at hand.</p>
+        {%- if let Some(left) = left -%}
+            <p>Codes left: <strong>{{ left }}</strong>, drawn at {{ drawn }}. A new draw voids them.</p>
+        {%- endif -%}
+        {%- call draw_form(realm, drawn) %}{% endcall -%}
+    {%- when Shown::Password with { realm, message, drawn } -%}
+        {%- if !message.is_empty() -%}
+            <p class="error">{{ message }}</p>
+        {%- endif -%}
+        <p>Enter your password to draw recovery codes.</p>
+        {%- call draw_form(realm, drawn) %}{% endcall -%}
+    {%- when Shown::Drawn with { codes } -%}
+        <p>Keep these codes apart from your device: they are shown this once. Each signs you in once, after your password.</p>{# -#}
+        <ul translate="no">
+        {%- for code in codes -%}
+            <li><code>{{ code }}</code></li>
+        {%- endfor -%}
+        </ul>
+{%- endmatch -%}
+{%- endblock %}

@@ -83,6 +83,7 @@ pub enum ErrorCode {
     EmailCodesSpent = 216,
     EmailRealmCodesSpent = 217,
     EmailSessionCodesSpent = 218,
+    RecoveryCodesNotFound = 219,
     ClientAuthenticationFailed = 300,
     ClientIdentifierInvalid = 301,
     ClientIdentifierTaken = 302,
@@ -139,6 +140,7 @@ pub enum ErrorCode {
     AdminBusy = 416,
     SessionNotFound = 417,
     SessionIsCurrent = 418,
+    RecoveryCodesNeedFactor = 419,
     TokenInvalid = 500,
     GrantInvalid = 501,
     TokenScopeInsufficient = 502,
@@ -169,7 +171,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 131] = [
+    pub const ALL: [Self; 133] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -301,6 +303,8 @@ impl ErrorCode {
         Self::SessionIsCurrent,
         Self::WebhookPassInvalid,
         Self::AuditChainBroken,
+        Self::RecoveryCodesNotFound,
+        Self::RecoveryCodesNeedFactor,
     ];
 
     #[must_use]
@@ -358,6 +362,7 @@ impl ErrorCode {
             | Self::AuditChainBroken
             | Self::ConsentPageOutdated
             | Self::SessionIsCurrent
+            | Self::RecoveryCodesNeedFactor
             | Self::ClientHasNoSecret => ErrorKind::Conflict,
             Self::RealmNotFound
             | Self::RouteUnknown
@@ -366,6 +371,7 @@ impl ErrorCode {
             | Self::EmailMissing
             | Self::AuthenticatorNotFound
             | Self::SecurityKeyNotFound
+            | Self::RecoveryCodesNotFound
             | Self::RoleNotFound
             | Self::GroupNotFound
             | Self::RoleGrantNotFound
@@ -551,6 +557,7 @@ impl ErrorCode {
             Self::AdminBusy => "auth.admin_busy",
             Self::SessionNotFound => "auth.session_not_found",
             Self::SessionIsCurrent => "auth.session_is_current",
+            Self::RecoveryCodesNeedFactor => "auth.recovery_codes_need_factor",
             Self::SecurityKeyNotFound => "user.security_key_not_found",
             Self::AttributesInvalid => "user.attributes_invalid",
             Self::EmailMissing => "user.email_missing",
@@ -562,6 +569,7 @@ impl ErrorCode {
             Self::EmailCodesSpent => "user.email_codes_spent",
             Self::EmailRealmCodesSpent => "user.email_realm_codes_spent",
             Self::EmailSessionCodesSpent => "user.email_session_codes_spent",
+            Self::RecoveryCodesNotFound => "user.recovery_codes_not_found",
             Self::TenantNameInvalid => "tenant.name_invalid",
             Self::RoleNameInvalid => "authz.role_name_invalid",
             Self::RoleNameTaken => "authz.role_name_taken",
@@ -650,9 +658,14 @@ impl ErrorCode {
                 "This account needs a security key, and this service cannot use one. Ask an administrator."
             }
             Self::SecurityKeyNotFound => "This person has no security key.",
+            Self::RecoveryCodesNotFound => "This person has no recovery codes.",
             Self::ConsentNotFound => "This person gave that client no consent.",
             Self::SessionNotFound => "No such session is open.",
             Self::SessionIsCurrent => "This is the session in use: sign out to end it.",
+            Self::RecoveryCodesNeedFactor => {
+                "Set up an authenticator application or a security key first: \
+                 recovery codes stand beside one."
+            }
             Self::ConsentPageOutdated => {
                 "The application changed since this page was shown. Read it again before you answer."
             }
@@ -1074,6 +1087,8 @@ mod tests {
         SessionIsCurrent => 128,
         WebhookPassInvalid => 129,
         AuditChainBroken => 130,
+        RecoveryCodesNotFound => 131,
+        RecoveryCodesNeedFactor => 132,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

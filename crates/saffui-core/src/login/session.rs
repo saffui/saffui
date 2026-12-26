@@ -121,8 +121,9 @@ impl SessionKind {
     }
 }
 
-/// What proved who a person is, named as a token names it (RFC 8176 and
-/// the IANA registry of these names).
+/// What proved who a person is, by the name it is stored and audited under;
+/// [`Self::amr`] gives the value a token carries, from the IANA registry
+/// (RFC 8176).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthenticationMethod {
     Password,
@@ -130,16 +131,34 @@ pub enum AuthenticationMethod {
     /// Named `pop`, the holding of a key: no attestation is asked, so nothing
     /// says the key is hardware (`hwk`) rather than synced from an account.
     SecurityKey,
+    /// One of the codes a person keeps for when no other factor is at hand.
+    RecoveryCode,
 }
 
 impl AuthenticationMethod {
-    pub const ALL: [Self; 3] = [Self::Password, Self::OneTimeCode, Self::SecurityKey];
+    pub const ALL: [Self; 4] = [
+        Self::Password,
+        Self::OneTimeCode,
+        Self::SecurityKey,
+        Self::RecoveryCode,
+    ];
 
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Password => "pwd",
             Self::OneTimeCode => "otp",
+            Self::SecurityKey => "pop",
+            Self::RecoveryCode => "recovery_code",
+        }
+    }
+
+    /// The value a token names it by: `otp` for any code that serves once.
+    #[must_use]
+    pub fn amr(self) -> &'static str {
+        match self {
+            Self::Password => "pwd",
+            Self::OneTimeCode | Self::RecoveryCode => "otp",
             Self::SecurityKey => "pop",
         }
     }
@@ -156,7 +175,7 @@ impl AuthenticationMethod {
     pub const fn class(self) -> FactorClass {
         match self {
             Self::Password => FactorClass::Knowledge,
-            Self::OneTimeCode | Self::SecurityKey => FactorClass::Possession,
+            Self::OneTimeCode | Self::SecurityKey | Self::RecoveryCode => FactorClass::Possession,
         }
     }
 }
@@ -182,20 +201,23 @@ pub struct Session {
     pub expires_at: OffsetDateTime,
 }
 
-/// A kind of second factor, as the events of a factor name it.
+/// A kind of second factor, or the recovery codes that stand beside one, as
+/// the events of a factor name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FactorKind {
     Application,
     SecurityKey,
+    RecoveryCodes,
 }
 
 impl FactorKind {
-    pub(crate) const ALL: [Self; 2] = [Self::Application, Self::SecurityKey];
+    pub(crate) const ALL: [Self; 3] = [Self::Application, Self::SecurityKey, Self::RecoveryCodes];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Application => "totp",
             Self::SecurityKey => "security_key",
+            Self::RecoveryCodes => "recovery_codes",
         }
     }
 }
@@ -208,6 +230,9 @@ pub struct HeldFactors {
     pub application_since: Option<OffsetDateTime>,
     /// When the oldest of her security keys was set up.
     pub keys_since: Option<OffsetDateTime>,
+    /// Since when they hold a set of recovery codes, the spent ones
+    /// included. No factor alone: a set stands beside one.
+    pub recovery_since: Option<OffsetDateTime>,
 }
 
 impl HeldFactors {
@@ -216,13 +241,15 @@ impl HeldFactors {
     }
 
     /// Whether `method` still proves a session opened at `opened_at`: a
-    /// factor does while one of its kind is held, set up no later.
+    /// factor does while one of its kind is held, set up no later, and a
+    /// recovery code while its set is held beside a factor.
     #[deny(clippy::wildcard_enum_match_arm)]
     fn still_proves(&self, method: AuthenticationMethod, opened_at: OffsetDateTime) -> bool {
         let since = match method {
             AuthenticationMethod::Password => return true,
             AuthenticationMethod::OneTimeCode => self.application_since,
             AuthenticationMethod::SecurityKey => self.keys_since,
+            AuthenticationMethod::RecoveryCode => self.recovery_since.filter(|_| self.holds_any()),
         };
         since.is_some_and(|since| since <= opened_at)
     }
@@ -246,6 +273,9 @@ pub enum ServedFactor {
     Application { sealed_secret: Vec<u8> },
     /// The security key of that credential.
     SecurityKey { credential_id: Vec<u8> },
+    /// A recovery code, spent in the unit that opens the session: that unit
+    /// holds the row of its set.
+    RecoveryCode,
 }
 
 /// A session as it is read, with what its person holds at that instant:
@@ -334,8 +364,9 @@ pub struct EndedPast {
 /// Returns [`ErrorCode::SecondFactorNowRequired`] when the password alone
 /// proved it and the person holds a factor now, set up since her factors
 /// were read, and [`ErrorCode::CodeRejected`] or [`ErrorCode::KeyRejected`]
-/// when she no longer holds the application or the key that served: nothing
-/// is written. Returns [`ErrorCode::RandomUnavailable`] or the storage failure.
+/// when they no longer hold the application, the recovery codes or the key
+/// that served: nothing is written. Returns [`ErrorCode::RandomUnavailable`]
+/// or the storage failure.
 pub async fn open_session(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -451,6 +482,15 @@ async fn read_proof_again(
             let since = keys.first().map(|key| key.created_at);
             Ok((vec![password, AuthenticationMethod::SecurityKey], since))
         }
+        Some(ServedFactor::RecoveryCode) => {
+            let held = work.read_held_factors(person).await?;
+            let since = held.recovery_since.filter(|_| held.holds_any());
+            let since = since.ok_or(Failure::new(ErrorCode::CodeRejected))?;
+            Ok((
+                vec![password, AuthenticationMethod::RecoveryCode],
+                Some(since),
+            ))
+        }
     }
 }
 
@@ -538,7 +578,8 @@ pub(crate) fn proves_second_factor_by(methods: &[AuthenticationMethod]) -> bool 
 /// it was opened and whoever kept it: the password alone would not open it
 /// any more. Nor does it answer where the realm asks two factors. One a
 /// factor proved answers only while the person holds a factor of that kind,
-/// set up no later than the session was opened.
+/// set up no later than the session was opened, and one a recovery code
+/// proved while they hold its set, the last code spent or not.
 pub(crate) fn answers_for_its_person(read: &ReadSession) -> bool {
     answers_with(
         &read.session.methods,
@@ -1425,49 +1466,95 @@ mod tests {
 
     #[test]
     fn a_session_of_one_class_reaches_one_factor() {
-        use AuthenticationMethod::{OneTimeCode, Password, SecurityKey};
+        use AuthenticationMethod::{OneTimeCode, Password, RecoveryCode, SecurityKey};
 
-        for methods in [&[OneTimeCode][..], &[OneTimeCode, SecurityKey]] {
+        for methods in [
+            &[OneTimeCode][..],
+            &[OneTimeCode, SecurityKey],
+            &[RecoveryCode, SecurityKey],
+        ] {
             let session = open_by(methods);
             assert_eq!(Assurance::reached_by(&session), Assurance::OneFactor);
         }
-        let two = open_by(&[Password, OneTimeCode]);
-        assert_eq!(Assurance::reached_by(&two), Assurance::TwoFactors);
+        for held in [OneTimeCode, RecoveryCode] {
+            let two = open_by(&[Password, held]);
+            assert_eq!(Assurance::reached_by(&two), Assurance::TwoFactors);
+        }
+    }
+
+    /// A method is read back from the name it is stored under, never from the
+    /// value a token carries for it, which two of them share.
+    #[test]
+    fn each_method_has_a_name_of_its_own_and_the_value_a_token_carries() {
+        use AuthenticationMethod::{OneTimeCode, Password, RecoveryCode, SecurityKey};
+
+        let named = [
+            (Password, "pwd", "pwd"),
+            (OneTimeCode, "otp", "otp"),
+            (SecurityKey, "pop", "pop"),
+            (RecoveryCode, "recovery_code", "otp"),
+        ];
+
+        assert_eq!(
+            named.map(|(method, _, _)| method),
+            AuthenticationMethod::ALL
+        );
+        for (method, name, amr) in named {
+            assert_eq!((method.name(), method.amr()), (name, amr));
+            assert_eq!(AuthenticationMethod::parse(name), Some(method));
+        }
     }
 
     /// Whether a session answers, where the realm asks nothing more, then
     /// where it asks two factors, by what proved it and what is held since.
     #[test]
     fn a_session_answers_while_each_factor_that_proved_it_is_held_since_it_opened() {
-        use AuthenticationMethod::{OneTimeCode, Password, SecurityKey};
+        use AuthenticationMethod::{OneTimeCode, Password, RecoveryCode, SecurityKey};
 
         let opened = time::OffsetDateTime::UNIX_EPOCH;
         let (before, at) = (Some(opened - time::Duration::MICROSECOND), Some(opened));
         let after = Some(opened + time::Duration::MICROSECOND);
         let every = [Password, OneTimeCode, SecurityKey];
-        for (methods, application_since, keys_since, answers) in [
-            (&[Password][..], None, None, [true, false]),
-            (&[Password], before, None, [false; 2]),
-            (&[Password], None, after, [false; 2]),
-            (&[Password, OneTimeCode], before, None, [true; 2]),
-            (&[Password, OneTimeCode], at, after, [true; 2]),
-            (&[Password, OneTimeCode], after, before, [false; 2]),
-            (&[Password, OneTimeCode], None, before, [false; 2]),
-            (&[Password, OneTimeCode], None, None, [false; 2]),
-            (&[Password, SecurityKey], None, before, [true; 2]),
-            (&[Password, SecurityKey], after, at, [true; 2]),
-            (&[Password, SecurityKey], before, after, [false; 2]),
-            (&[Password, SecurityKey], before, None, [false; 2]),
-            (&[Password, SecurityKey], None, None, [false; 2]),
-            (&every, before, before, [true; 2]),
-            (&every, before, None, [false; 2]),
+        for (methods, application_since, keys_since, recovery_since, answers) in [
+            (&[Password][..], None, None, None, [true, false]),
+            (&[Password], before, None, None, [false; 2]),
+            (&[Password], None, after, None, [false; 2]),
+            (&[Password, OneTimeCode], before, None, None, [true; 2]),
+            (&[Password, OneTimeCode], at, after, None, [true; 2]),
+            (&[Password, OneTimeCode], after, before, None, [false; 2]),
+            (&[Password, OneTimeCode], None, before, before, [false; 2]),
+            (&[Password, OneTimeCode], None, None, None, [false; 2]),
+            (&[Password, SecurityKey], None, before, None, [true; 2]),
+            (&[Password, SecurityKey], after, at, None, [true; 2]),
+            (&[Password, SecurityKey], before, after, before, [false; 2]),
+            (&[Password, SecurityKey], before, None, None, [false; 2]),
+            (&[Password, SecurityKey], None, None, None, [false; 2]),
+            (&every, before, before, None, [true; 2]),
+            (&every, before, None, None, [false; 2]),
+            // A set of codes, spent or not, held beside whatever factor.
+            (&[Password, RecoveryCode], before, None, before, [true; 2]),
+            (&[Password, RecoveryCode], None, before, at, [true; 2]),
+            (&[Password, RecoveryCode], after, None, before, [true; 2]),
+            (&[Password, RecoveryCode], before, None, after, [false; 2]),
+            (&[Password, RecoveryCode], before, before, None, [false; 2]),
+            (&[Password, RecoveryCode], None, None, before, [false; 2]),
+            // A set alone is no factor: the password is enough again.
+            (&[Password], None, None, before, [true, false]),
             // Of one class: one factor, whatever is held.
-            (&[OneTimeCode], before, None, [false; 2]),
-            (&[OneTimeCode, SecurityKey], before, before, [false; 2]),
+            (&[OneTimeCode], before, None, None, [false; 2]),
+            (
+                &[OneTimeCode, SecurityKey],
+                before,
+                before,
+                None,
+                [false; 2],
+            ),
+            (&[RecoveryCode], before, None, before, [false; 2]),
         ] {
             let held = HeldFactors {
                 application_since,
                 keys_since,
+                recovery_since,
             };
             let rules = [SecondFactorRule::Optional, SecondFactorRule::Required];
             assert_eq!(

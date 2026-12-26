@@ -10,10 +10,11 @@ use uuid::Uuid;
 use super::assurance::Assurance;
 use super::device::{DeviceMark, MOST_BROWSERS_PER_PERSON, issue_device_mark};
 use super::session::{
-    MOST_NAMED_ENDED_SESSIONS, ServedFactor, SessionTicket, open_session,
+    EndedPast, MOST_NAMED_ENDED_SESSIONS, ServedFactor, SessionTicket, open_session,
     revoke_tokens_of_ended_sessions,
 };
 use super::steps::password::{ProvenPassword, verify_password};
+use super::steps::recovery::{SpentCode, verify_recovery_code};
 use super::steps::totp::verify_code;
 use super::steps::webauthn::{KeyProofStart, start_key_proof, verify_key};
 use super::store::KnownBrowser;
@@ -24,6 +25,7 @@ use crate::audit::append::record_event;
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::ports::crypto::KeyCeremony;
+use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
 use crate::tenancy::RealmScope;
 
@@ -39,7 +41,7 @@ pub struct SignedIn {
     pub device_mark: DeviceMark,
 }
 
-/// What a person owes after their password. One of the two is enough.
+/// What a person owes after their password. One of them is enough.
 #[derive(Debug)]
 pub struct SecondFactor {
     pub person: Person,
@@ -48,6 +50,8 @@ pub struct SecondFactor {
     /// They hold a security key, and keys are served here: its answer to
     /// this ceremony will do.
     pub key: Option<KeyCeremony>,
+    /// They hold recovery codes, the spent ones included, beside a factor.
+    pub recovery: bool,
 }
 
 /// Where the password leaves a person.
@@ -71,8 +75,8 @@ impl FirstStep {
     }
 }
 
-/// Opens the session of a person who proved all they owe. The browser that
-/// proved it is cleared, and kept for the person.
+/// Opens the session of a person who proved all they owe, in a unit of its
+/// own.
 async fn open_session_for(
     app: &App,
     scope: RealmScope,
@@ -82,7 +86,27 @@ async fn open_session_for(
     served: Option<ServedFactor>,
 ) -> Result<SignedIn, Failure> {
     let mut work = app.storage.begin(scope).await?;
-    brake.forget_browser_failures(work.as_mut()).await?;
+    let (signed_in, past) =
+        open_session_in(app, work.as_mut(), person, typed, brake, served).await?;
+    work.commit().await?;
+    revoke_tokens_of_ended_sessions(app, scope, &past.sessions).await;
+    Ok(signed_in)
+}
+
+/// Opens the session of a person who proved all they owe, in `work`, which it
+/// does not commit. The browser that proved it is cleared, and kept for the
+/// person. Answers what the session ended too, whose refresh tokens are to be
+/// revoked once the unit commits.
+async fn open_session_in(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    person: Person,
+    typed: &str,
+    brake: &Brake,
+    served: Option<ServedFactor>,
+) -> Result<(SignedIn, EndedPast), Failure> {
+    let scope = work.scope();
+    brake.forget_browser_failures(work).await?;
     let device_mark = issue_device_mark(app, scope, typed, brake.browser())?;
     let browser = KnownBrowser {
         device: device_mark.device,
@@ -92,7 +116,7 @@ async fn open_session_for(
     };
     work.remember_browser(&browser, MOST_BROWSERS_PER_PERSON)
         .await?;
-    let (session, ticket, past) = open_session(app, work.as_mut(), person.id, served).await?;
+    let (session, ticket, past) = open_session(app, work, person.id, served).await?;
     let names: Vec<&str> = session.methods.iter().map(|method| method.name()).collect();
     let mut opened = json!({
         "methods": names,
@@ -108,16 +132,15 @@ async fn open_session_for(
         opened["backchannel_clients_untold"] = json!(past.announced.untold);
         opened["backchannel_notices_deferred"] = json!(past.announced.deferred);
     }
-    record_event(app, work.as_mut(), EventKind::SessionOpened, opened).await?;
-    work.commit().await?;
-    revoke_tokens_of_ended_sessions(app, scope, &past.sessions).await;
-    Ok(SignedIn {
+    record_event(app, work, EventKind::SessionOpened, opened).await?;
+    let signed_in = SignedIn {
         person,
         session: session.id,
         reached: Assurance::reached_by(&session),
         ticket,
         device_mark,
-    })
+    };
+    Ok((signed_in, past))
 }
 
 /// Takes the name and the password of a person. Signs them in when that is
@@ -145,10 +168,8 @@ pub async fn sign_in_with_password(
         brake,
     } = verify_password(app, scope, typed_name, password, caller, known_browsers).await?;
     let mut work = app.storage.begin(scope).await?;
-    let code = work
-        .read_totp(person.id)
-        .await?
-        .is_some_and(|authenticator| authenticator.confirmed_at.is_some());
+    let held = work.read_held_factors(person.id).await?;
+    let code = held.application_since.is_some();
     let key = match start_key_proof(app, work.as_mut(), person.id).await? {
         KeyProofStart::Started(ceremony) => Some(ceremony),
         KeyProofStart::NoKeyHeld => None,
@@ -161,6 +182,7 @@ pub async fn sign_in_with_password(
             person,
             code,
             key,
+            recovery: held.recovery_since.is_some(),
         }));
     }
     open_session_for(app, scope, person, &typed, &brake, None)
@@ -225,6 +247,34 @@ pub async fn finish_sign_in_with_code(
     let (brake, served) = verify_code(app, scope, &person, code, caller, known_browsers).await?;
     let typed = person.username.clone();
     open_session_for(app, scope, person, &typed, &brake, Some(served)).await
+}
+
+/// Takes a recovery code of a person who owes a second factor after their
+/// password, and signs them in: the code is spent and the session opened by
+/// one commit. Refused as busy before it, the code is not spent.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::CodeRejected`] when the person is gone or disabled
+/// since their password, and otherwise as [`verify_recovery_code`].
+pub async fn finish_sign_in_with_recovery_code(
+    app: &App,
+    scope: RealmScope,
+    person: Uuid,
+    recovery_code: &Secret,
+    caller: Option<IpAddr>,
+    known_browsers: &[DeviceMark],
+) -> Result<SignedIn, Failure> {
+    let person = read_person_who_owes(app, scope, person, ErrorCode::CodeRejected).await?;
+    let spent = verify_recovery_code(app, scope, &person, recovery_code, caller, known_browsers);
+    let SpentCode { brake, mut work } = spent.await?;
+    let typed = person.username.clone();
+    let served = Some(ServedFactor::RecoveryCode);
+    let (signed_in, past) =
+        open_session_in(app, work.as_mut(), person, &typed, &brake, served).await?;
+    work.commit().await?;
+    revoke_tokens_of_ended_sessions(app, scope, &past.sessions).await;
+    Ok(signed_in)
 }
 
 #[cfg(test)]

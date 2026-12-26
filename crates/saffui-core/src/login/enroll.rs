@@ -149,7 +149,8 @@ pub async fn begin_totp_enrollment(
 /// session someone else got hold of sets up nothing. A browser the realm
 /// keeps for the person is counted apart, as at sign-in: guesses on the name
 /// from elsewhere do not keep them from setting up a factor. The application
-/// starts with no code counted against the person: it is not born suspended.
+/// starts with no code counted against the person: it is not born suspended,
+/// and recovery codes suspended before are resumed with it.
 /// What the commit leaves is settled after it: a caller that may drop the
 /// call runs it as a task.
 ///
@@ -192,7 +193,8 @@ pub async fn confirm_totp_enrollment(
     let rejected = || Failure::new(ErrorCode::CodeRejected);
     let mut work = begin_factor_change(app, scope, person.id).await?;
     let now = app.now();
-    require_factor_proof(work.as_mut(), session.id, now, ErrorCode::CodeRejected).await?;
+    let ended = ErrorCode::CodeRejected;
+    let held_before = require_factor_proof(work.as_mut(), session.id, now, ended).await?;
     let pending = work
         .read_pending_totp(session.id)
         .await?
@@ -209,6 +211,7 @@ pub async fn confirm_totp_enrollment(
             return Err(Failure::new(ErrorCode::AuthenticatorAlreadyEnrolled));
         }
     }
+    let codes_voided = void_codes_left_alone(work.as_mut(), person.id, &held_before).await?;
     work.clear_code_attempts(person.id).await?;
     let reach = Reach::FreeBut(session.id);
     let closed =
@@ -224,6 +227,7 @@ pub async fn confirm_totp_enrollment(
         "backchannel_notices_queued": closed.notices,
         "backchannel_clients_untold": closed.untold,
         "backchannel_notices_deferred": closed.deferred,
+        "recovery_codes_voided": codes_voided,
     });
     record_event(
         app,
@@ -238,9 +242,10 @@ pub async fn confirm_totp_enrollment(
 }
 
 /// Takes the authenticator of a person away, on behalf of an administrator:
-/// what a person who lost their device asks for. The sessions it proved end
-/// with it, as [`close_sessions_of_removal`] says. What the commit leaves is
-/// settled after it: a caller that may drop the call runs it as a task.
+/// what a person who lost their device asks for. Their recovery codes go with
+/// their last factor, and the sessions it proved end with it, as
+/// [`close_sessions_of_removal`] says. What the commit leaves is settled after
+/// it: a caller that may drop the call runs it as a task.
 ///
 /// # Errors
 ///
@@ -252,12 +257,14 @@ pub async fn remove_totp(app: &App, caller: &AdminCaller, person: Uuid) -> Resul
     if !work.delete_totp(person).await? {
         return Err(Failure::new(ErrorCode::AuthenticatorNotFound));
     }
-    work.clear_code_attempts(person).await?;
     let held = work.read_held_factors(person).await?;
-    let proved = [AuthenticationMethod::OneTimeCode];
+    let codes_voided = void_codes_left_alone(work.as_mut(), person, &held).await?;
+    work.clear_code_attempts(person).await?;
+    let proved = AuthenticationMethod::OneTimeCode;
     let closed =
-        close_sessions_of_removal(app, work.as_mut(), caller, person, &proved, &held).await?;
-    let removed = describe_removal(caller, FactorKind::Application, person, &held, &closed);
+        close_sessions_of_removal(app, work.as_mut(), caller, person, proved, &held).await?;
+    let mut removed = describe_removal(caller, FactorKind::Application, person, &held, &closed);
+    removed["recovery_codes_voided"] = json!(codes_voided);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, removed).await?;
     work.commit().await?;
     settle_ended_sessions(app, caller.scope, person, &closed).await;
@@ -408,7 +415,8 @@ pub async fn finish_key_enrollment(
     let mut work = begin_factor_change(app, scope, person.id).await?;
     // Asked again: the session may have ended, or a factor been set up, since
     // the enrollment began.
-    require_factor_proof(work.as_mut(), session.id, app.now(), ErrorCode::KeyRejected).await?;
+    let ended = ErrorCode::KeyRejected;
+    let held_before = require_factor_proof(work.as_mut(), session.id, app.now(), ended).await?;
     let key = SecurityKey {
         credential_id: enrolled.credential_id,
         person: person.id,
@@ -419,6 +427,7 @@ pub async fn finish_key_enrollment(
     if !work.insert_security_key(&key).await? {
         return Err(rejected());
     }
+    let codes_voided = void_codes_left_alone(work.as_mut(), person.id, &held_before).await?;
     let reach = Reach::FreeBut(session.id);
     let closed =
         close_sessions_of_factor_change(app, work.as_mut(), &issuer, person.id, reach).await?;
@@ -433,6 +442,7 @@ pub async fn finish_key_enrollment(
         "backchannel_notices_queued": closed.notices,
         "backchannel_clients_untold": closed.untold,
         "backchannel_notices_deferred": closed.deferred,
+        "recovery_codes_voided": codes_voided,
     });
     record_event(app, work.as_mut(), EventKind::AuthenticatorEnrolled, told).await?;
     work.commit().await?;
@@ -458,11 +468,13 @@ pub async fn remove_security_keys(
         return Err(Failure::new(ErrorCode::SecurityKeyNotFound));
     }
     let held = work.read_held_factors(person).await?;
-    let proved = [AuthenticationMethod::SecurityKey];
+    let codes_voided = void_codes_left_alone(work.as_mut(), person, &held).await?;
+    let proved = AuthenticationMethod::SecurityKey;
     let closed =
-        close_sessions_of_removal(app, work.as_mut(), caller, person, &proved, &held).await?;
+        close_sessions_of_removal(app, work.as_mut(), caller, person, proved, &held).await?;
     let mut told = describe_removal(caller, FactorKind::SecurityKey, person, &held, &closed);
     told["keys"] = json!(removed);
+    told["recovery_codes_voided"] = json!(codes_voided);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, told).await?;
     work.commit().await?;
     settle_ended_sessions(app, caller.scope, person, &closed).await;
@@ -485,7 +497,7 @@ fn refuse_unproven_session(session: &Session, person_holds_factor: bool) -> Resu
 /// Whoever changes a factor then takes, in this order, the rows of the
 /// factor, the counters of her codes, her sessions, and the head of the
 /// chain last, with the event, as [`super::store::SessionStore`] orders them.
-async fn begin_factor_change(
+pub(super) async fn begin_factor_change(
     app: &App,
     scope: RealmScope,
     person: Uuid,
@@ -496,21 +508,37 @@ async fn begin_factor_change(
 }
 
 /// As [`refuse_unproven_session`], with the session and what its person holds
-/// read again: a session no longer active, past its end at `now`, or whose
-/// factor is held no more, sets up nothing, refused with `ended`.
+/// read again and answered: a session no longer active, past its end at
+/// `now`, or whose factor is held no more, sets up nothing, refused with
+/// `ended`.
 async fn require_factor_proof(
     work: &mut dyn UnitOfWork,
     session: Uuid,
     now: OffsetDateTime,
     ended: ErrorCode,
-) -> Result<(), Failure> {
+) -> Result<HeldFactors, Failure> {
     let read = work
         .read_session(session)
         .await?
         .filter(|read| read.session.state == SessionState::Active)
         .filter(|read| read.session.expires_at > now && !read.has_lapsed())
         .ok_or_else(|| Failure::new(ended))?;
-    refuse_unproven_session(&read.session, read.held.holds_any())
+    refuse_unproven_session(&read.session, read.held.holds_any())?;
+    Ok(read.held)
+}
+
+/// Voids the recovery codes of a person who holds no factor, as `held` says:
+/// a set stands beside one, and none outlives the last nor meets the first.
+/// Answers how many were left.
+async fn void_codes_left_alone(
+    work: &mut dyn UnitOfWork,
+    person: Uuid,
+    held: &HeldFactors,
+) -> Result<u32, Failure> {
+    if held.holds_any() {
+        return Ok(0);
+    }
+    Ok(work.delete_recovery_codes(person).await?.unwrap_or(0))
 }
 
 /// What the setting up or the removal of a factor ended, as its event tells
@@ -618,23 +646,23 @@ pub(crate) async fn close_sessions_of_factor_change(
 }
 
 /// Ends the sessions `proved`, the method of the factor taken away, proved.
-/// Once the person holds no factor, as `held` says, every one the password
-/// alone opened ends too: while a factor was held they answered for nothing,
-/// and they would answer again. One of these another request holds is waited
-/// for, past which the removal is refused, busy: none is left active, and
-/// nothing is taken away.
+/// Once the person holds no factor, as `held` says, those a recovery code
+/// proved end too, and every one the password alone opened: while a factor
+/// was held they answered for nothing, and they would answer again. One of
+/// these another request holds is waited for, past which the removal is
+/// refused, busy: none is left active, and nothing is taken away.
 async fn close_sessions_of_removal(
     app: &App,
     work: &mut dyn UnitOfWork,
     caller: &AdminCaller,
     person: Uuid,
-    proved: &[AuthenticationMethod],
+    proved: AuthenticationMethod,
     held: &HeldFactors,
 ) -> Result<ClosedSessions, Failure> {
     let reach = if held.holds_any() {
-        Reach::ProvenWith(proved)
+        Reach::ProvenWith(&[proved])
     } else {
-        Reach::ProvenWithOrPassword(proved)
+        Reach::ProvenWithOrPassword(&[proved, AuthenticationMethod::RecoveryCode])
     };
     let issuer = name_issuer(&app.settings, &caller.realm);
     close_sessions_of_factor_change(app, work, &issuer, person, reach).await
@@ -642,7 +670,7 @@ async fn close_sessions_of_removal(
 
 /// The event of a factor taken away: who took it, what its person still
 /// holds, and what it ended.
-fn describe_removal(
+pub(super) fn describe_removal(
     caller: &AdminCaller,
     kind: FactorKind,
     person: Uuid,
@@ -1237,7 +1265,7 @@ pub(crate) mod tests {
         let ended = ErrorCode::CodeRejected;
 
         let live = require_factor_proof(work.as_mut(), session.id, session.authenticated_at, ended);
-        assert_eq!(complete(live).map_err(|failure| failure.code), Ok(()));
+        assert!(complete(live).is_ok(), "a live one");
         let past = require_factor_proof(work.as_mut(), session.id, session.expires_at, ended);
         assert_eq!(
             complete(past).map_err(|failure| failure.code),
@@ -1255,7 +1283,7 @@ pub(crate) mod tests {
         let judge = |ended| {
             let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
             let judged = require_factor_proof(work.as_mut(), proved, scenario.app.now(), ended);
-            complete(judged).map_err(|failure| failure.code)
+            complete(judged).map(|_| ()).map_err(|failure| failure.code)
         };
         let refusals = [ErrorCode::CodeRejected, ErrorCode::KeyRejected];
         assert_eq!(refusals.map(judge), [Ok(()), Ok(())]);
@@ -1672,7 +1700,7 @@ pub(crate) mod tests {
     }
 
     /// Counts one more code typed by `person`, and answers how many that makes.
-    fn count_one_more_code(scenario: &Scenario, person: uuid::Uuid) -> u32 {
+    pub(crate) fn count_one_more_code(scenario: &Scenario, person: uuid::Uuid) -> u32 {
         complete(async {
             let mut work = scenario
                 .app
@@ -1832,7 +1860,7 @@ pub(crate) mod tests {
     }
 
     /// The last of the event of `kind`.
-    fn read_last_event(scenario: &Scenario, kind: &str) -> Value {
+    pub(crate) fn read_last_event(scenario: &Scenario, kind: &str) -> Value {
         scenario
             .storage
             .read_audit_envelopes(scenario.scope.realm())
@@ -1876,7 +1904,7 @@ pub(crate) mod tests {
     }
 
     /// Opens an offline session from `session`, as the exchange of a code does.
-    fn open_offline(scenario: &Scenario, session: uuid::Uuid) -> uuid::Uuid {
+    pub(crate) fn open_offline(scenario: &Scenario, session: uuid::Uuid) -> uuid::Uuid {
         let opened = complete(async {
             let mut work = scenario.app.storage.begin(scenario.scope).await?;
             let read = work.read_session(session).await?;
@@ -1889,14 +1917,14 @@ pub(crate) mod tests {
     }
 
     /// A session two factors opened, with what was made from it.
-    struct Proven {
-        ticket: SessionTicket,
-        offline: uuid::Uuid,
+    pub(crate) struct Proven {
+        pub(crate) ticket: SessionTicket,
+        pub(crate) offline: uuid::Uuid,
         access_token: String,
-        refresh_token: String,
+        pub(crate) refresh_token: String,
     }
 
-    fn use_session(scenario: &Scenario, ticket: SessionTicket) -> Proven {
+    pub(crate) fn use_session(scenario: &Scenario, ticket: SessionTicket) -> Proven {
         let given = scenario.grant_in_session("webapp", "openid", None, &ticket);
         Proven {
             offline: open_offline(scenario, ticket.session),
@@ -1908,7 +1936,7 @@ pub(crate) mod tests {
 
     /// Whether the browser, the offline session and both tokens still answer:
     /// all of them do, or none.
-    fn answers(scenario: &Scenario, proven: &mut Proven) -> bool {
+    pub(crate) fn answers(scenario: &Scenario, proven: &mut Proven) -> bool {
         let app = &scenario.app;
         let read = complete(async {
             let mut work = app.storage.begin(scenario.scope).await?;

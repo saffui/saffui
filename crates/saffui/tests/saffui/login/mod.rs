@@ -28,6 +28,7 @@ use crate::support::{self, database, http, node, read_json};
 mod backchannel;
 mod pairwise;
 mod policy;
+mod recovery;
 mod signals;
 
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");

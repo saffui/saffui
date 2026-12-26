@@ -179,7 +179,7 @@ fn list_signals(
                 change: "revoke",
                 by: Some("admin"),
             };
-            let why = "An administrator took the last second factor of the person away.";
+            let why = "An administrator took a second factor of the person away.";
             [vec![changed], list_revoked(payload, "admin", why)?].concat()
         }
         EventKind::KeyCopySuspected => vec![Signal::CredentialCompromise {
@@ -544,7 +544,7 @@ mod tests {
             } })
         };
         let set_up = revoked("policy", "The person set up a second factor.");
-        let taken = "An administrator took the last second factor of the person away.";
+        let taken = "An administrator took a second factor of the person away.";
         let taken = revoked("admin", taken);
         let past = "The person opened more sessions than a realm keeps.";
         let (enrolled, removed) = (

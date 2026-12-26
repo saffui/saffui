@@ -53,6 +53,19 @@ impl MemoryUnitOfWork {
         keys.or_default().push(key);
     }
 
+    /// Waits while a test holds the ends of sessions, then fails as it armed.
+    async fn wait_for_the_sessions(&mut self) -> Result<(), StorageError> {
+        super::HeldReads::wait_while(&self.held_reads, |reads| reads.marked_endings).await;
+        let failure = {
+            let mut failures = lock(&self.marked_ending_failures);
+            (!failures.is_empty()).then(|| failures.remove(0))
+        };
+        match failure {
+            Some(reason) => self.record_refusal(Err(StorageError::Unavailable(reason))),
+            None => Ok(()),
+        }
+    }
+
     fn persons_of_the_realm(&self) -> &[Person] {
         self.working
             .persons
@@ -454,7 +467,7 @@ impl SessionStore for MemoryUnitOfWork {
     ) -> Result<EndedOrHeld, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
-        // The double holds no row: none is held.
+        // A factor set up finds none held here.
         let mut ended = Vec::new();
         if let Some(sessions) = self.working.sessions.get_mut(&self.scope.realm().as_uuid()) {
             for session in sessions.iter_mut().filter(|session| {
@@ -476,6 +489,7 @@ impl SessionStore for MemoryUnitOfWork {
     async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
+        self.wait_for_the_sessions().await?;
         let mut ended = Vec::new();
         if let Some(kept) = self.working.sessions.get_mut(&self.scope.realm().as_uuid()) {
             for session in kept.iter_mut().filter(|session| {
@@ -488,10 +502,43 @@ impl SessionStore for MemoryUnitOfWork {
         Ok(ended)
     }
 
+    async fn end_sessions_proven_with(
+        &mut self,
+        person: Uuid,
+        methods: &[AuthenticationMethod],
+        now: OffsetDateTime,
+    ) -> Result<EndedOrHeld, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        let held = lock(&self.held_reads).sessions.clone();
+        let mut found = EndedOrHeld::default();
+        let sessions = self.working.sessions.entry(realm).or_default();
+        for session in sessions.iter_mut().filter(|session| {
+            session.person == person
+                && session.state == SessionState::Active
+                && session.expires_at > now
+                && session.methods.iter().any(|by| methods.contains(by))
+        }) {
+            if !held.contains(&session.id) {
+                session.state = SessionState::Ended;
+                found.ended.push((session.id, session.kind));
+                continue;
+            }
+            found.held.push((session.id, session.kind));
+            if session.kind == SessionKind::Browser {
+                let marks = &mut self.working.session_endings;
+                marks.entry(realm).or_default().insert(session.id);
+            }
+        }
+        Ok(found)
+    }
+
     async fn end_every_session_proven_only_by(
         &mut self,
         person: Uuid,
         methods: &[AuthenticationMethod],
+        now: OffsetDateTime,
     ) -> Result<Vec<(Uuid, SessionKind)>, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
@@ -501,6 +548,7 @@ impl SessionStore for MemoryUnitOfWork {
                 session.person == person
                     && session.state == SessionState::Active
                     && session.methods == methods
+                    && session.expires_at > now
             }) {
                 session.state = SessionState::Ended;
                 ended.push((session.id, session.kind));
@@ -853,14 +901,7 @@ impl SessionStore for MemoryUnitOfWork {
     ) -> Result<Vec<Uuid>, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
-        super::HeldReads::wait_while(&self.held_reads, |reads| reads.marked_endings).await;
-        let failure = {
-            let mut failures = lock(&self.marked_ending_failures);
-            (!failures.is_empty()).then(|| failures.remove(0))
-        };
-        if let Some(reason) = failure {
-            return self.record_refusal(Err(StorageError::Unavailable(reason)));
-        }
+        self.wait_for_the_sessions().await?;
         let realm = self.scope.realm().as_uuid();
         let marks = self
             .working

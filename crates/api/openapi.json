@@ -3415,7 +3415,7 @@
         "operationId": "remove_authenticator",
         "responses": {
           "204": {
-            "description": "The authenticator application of the person is taken away. Her security keys are not."
+            "description": "The authenticator application of the person is taken away. Their security keys are not. The sessions it proved end."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -3881,7 +3881,7 @@
         "operationId": "remove_user_security_keys",
         "responses": {
           "204": {
-            "description": "Every security key of the person is taken away. Her authenticator application is not."
+            "description": "Every security key of the person is taken away. Their authenticator application is not. The sessions the keys proved end."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"

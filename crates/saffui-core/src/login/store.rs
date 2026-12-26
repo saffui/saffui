@@ -120,8 +120,8 @@ pub struct LiveBrowserSession {
     pub clients_counted: u32,
 }
 
-/// The sessions of a person a factor ended, and those another request held
-/// at that instant, passed over; each with its kind.
+/// The sessions of a person a change of factor ended, and those another
+/// request held at that instant, passed over; each with its kind.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndedOrHeld {
     pub ended: Vec<(Uuid, SessionKind)>,
@@ -151,7 +151,10 @@ pub struct EndedOrHeld {
 /// of their identifiers, and several refresh tokens in that of their digests.
 /// A statement that waited for a row and then found it refused holds it still.
 /// A lock a row takes on the key of another, as an insertion takes, is not
-/// taken here.
+/// taken here. For that reason [`SessionStore::end_sessions_proven_with`]
+/// may mark a held session after it took the free ones: the mark waits for
+/// nothing but the same mark being written, by a unit that takes neither the
+/// person nor a session.
 ///
 /// Two units take the person after other rows, and no other may:
 ///
@@ -228,16 +231,31 @@ pub trait SessionStore {
     /// in an instant.
     async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError>;
 
-    /// Ends every active session of a person proven by exactly `methods`, in
-    /// the order [`SessionStore::end_sessions`] takes them in, waiting for a
-    /// request that holds one, and returns each with its kind: none is passed
-    /// over, and one another request ended meanwhile is not returned. The
-    /// bound the unit of work sets on a wait for a lock holds for each row
-    /// held, one after the other; past it, the end is refused as busy.
+    /// Ends, in one go, every active session of a person unexpired at `now`
+    /// that one of `methods` proved, waiting for none: one another request
+    /// holds at that instant is passed over, and said held, as is one another
+    /// request ended meanwhile. A held browser session is asked to end in the
+    /// same operation, as [`Self::mark_session_ending`] asks it; a mark of it
+    /// being written is waited for. No method ends none.
+    async fn end_sessions_proven_with(
+        &mut self,
+        person: Uuid,
+        methods: &[AuthenticationMethod],
+        now: OffsetDateTime,
+    ) -> Result<EndedOrHeld, StorageError>;
+
+    /// Ends every active session of a person unexpired at `now` proven by
+    /// exactly `methods`, in the order [`SessionStore::end_sessions`] takes
+    /// them in, waiting for a request that holds one, and returns each with
+    /// its kind: none is passed over, and one another request ended meanwhile
+    /// is not returned. The bound the unit of work sets on a wait for a lock
+    /// holds for each row held, one after the other; past it, the end is
+    /// refused as busy.
     async fn end_every_session_proven_only_by(
         &mut self,
         person: Uuid,
         methods: &[AuthenticationMethod],
+        now: OffsetDateTime,
     ) -> Result<Vec<(Uuid, SessionKind)>, StorageError>;
 
     /// Locks a person until the commit, waiting for whoever holds her, as

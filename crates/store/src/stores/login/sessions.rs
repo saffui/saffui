@@ -405,15 +405,47 @@ const END_SESSIONS: &str = "
       AND session.session_id = taken.session_id
     RETURNING session.session_id";
 
-/// Constant SQL: ends the sessions of the person `$3` that are `$4`, proven
-/// by the methods `$6` alone, and returns each with its kind. Their rows are
-/// locked as those of `END_SESSIONS`, each another request holds waited for:
-/// one it ended meanwhile is read again, and left out.
+/// Constant SQL: ends the sessions of the person `$3` that are `$4`,
+/// unexpired at `$8` and proven by one of the methods `$6` at least, and
+/// returns each of them with its kind and whether it ended. Their rows are
+/// locked as [`END_SESSIONS_PROVEN_ONLY_BY`] locks them; one passed over, of
+/// the kind `$7`, is asked to end, as [`MARK_SESSION_ENDING`] asks it.
+const END_SESSIONS_PROVEN_WITH: &str = "
+    WITH wanted AS (
+        SELECT session_id, kind FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND state = $4
+          AND expires_at > $8
+          AND methods OPERATOR(pg_catalog.&&) $6::pg_catalog.text[]),
+    taken AS (
+        SELECT session_id FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2
+          AND session_id IN (SELECT session_id FROM wanted) AND state = $4
+        ORDER BY session_id
+        FOR NO KEY UPDATE SKIP LOCKED),
+    ended AS (
+        UPDATE sessions SET state = $5
+        WHERE tenant_id = $1 AND realm_id = $2
+          AND session_id IN (SELECT session_id FROM taken)
+        RETURNING session_id),
+    asked AS (
+        INSERT INTO session_endings (tenant_id, realm_id, session_id)
+        SELECT $1, $2, session_id FROM wanted
+        WHERE kind = $7 AND session_id NOT IN (SELECT session_id FROM taken)
+        ON CONFLICT DO NOTHING)
+    SELECT wanted.session_id, wanted.kind,
+           wanted.session_id IN (SELECT session_id FROM ended)
+    FROM wanted";
+
+/// Constant SQL: ends the sessions of the person `$3` that are `$4`,
+/// unexpired at `$7` and proven by the methods `$6` alone, and returns each
+/// with its kind. Their rows are locked as those of `END_SESSIONS`, each
+/// another request holds waited for: one it ended meanwhile is read again,
+/// and left out.
 const END_EVERY_SESSION_PROVEN_ONLY_BY: &str = "
     WITH taken AS (
         SELECT session_id, kind FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-          AND state = $4 AND methods = $6
+          AND state = $4 AND methods = $6 AND expires_at > $7
         ORDER BY kind, session_id
         FOR NO KEY UPDATE)
     UPDATE sessions AS session SET state = $5
@@ -579,6 +611,22 @@ fn read_subject_type(sector: Option<&str>) -> Result<SubjectType, StorageError> 
     SubjectType::read_kept(sector).ok_or(StorageError::Failed)
 }
 
+/// Reads the sessions an end that waits for none answers: each with its
+/// kind, and whether it ended or was held.
+fn read_ended_or_held(rows: &[Row]) -> Result<EndedOrHeld, StorageError> {
+    let mut found = EndedOrHeld::default();
+    for row in rows {
+        let kind: String = row.get(1);
+        let kind = SessionKind::parse(&kind).ok_or(StorageError::Failed)?;
+        if row.get(2) {
+            found.ended.push((row.get(0), kind));
+        } else {
+            found.held.push((row.get(0), kind));
+        }
+    }
+    Ok(found)
+}
+
 /// A session as [`session_read`] reads it.
 fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
     let state: String = row.get(2);
@@ -716,17 +764,28 @@ impl SessionStore for PgUnitOfWork {
                 &[&tenant, &realm, &person, &active, &ended, &methods, &kept],
             )
             .await?;
-        let mut found = EndedOrHeld::default();
-        for row in &rows {
-            let kind: String = row.get(1);
-            let kind = SessionKind::parse(&kind).ok_or(StorageError::Failed)?;
-            if row.get(2) {
-                found.ended.push((row.get(0), kind));
-            } else {
-                found.held.push((row.get(0), kind));
-            }
-        }
-        Ok(found)
+        read_ended_or_held(&rows)
+    }
+
+    async fn end_sessions_proven_with(
+        &mut self,
+        person: Uuid,
+        methods: &[AuthenticationMethod],
+        now: OffsetDateTime,
+    ) -> Result<EndedOrHeld, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
+        let methods: Vec<&str> = methods.iter().map(|method| method.name()).collect();
+        let browser = SessionKind::Browser.name();
+        let rows = self
+            .read_raw(
+                END_SESSIONS_PROVEN_WITH,
+                &[
+                    &tenant, &realm, &person, &active, &ended, &methods, &browser, &now,
+                ],
+            )
+            .await?;
+        read_ended_or_held(&rows)
     }
 
     async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError> {
@@ -742,6 +801,7 @@ impl SessionStore for PgUnitOfWork {
         &mut self,
         person: Uuid,
         methods: &[AuthenticationMethod],
+        now: OffsetDateTime,
     ) -> Result<Vec<(Uuid, SessionKind)>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
@@ -749,7 +809,7 @@ impl SessionStore for PgUnitOfWork {
         let rows = self
             .read_raw(
                 END_EVERY_SESSION_PROVEN_ONLY_BY,
-                &[&tenant, &realm, &person, &active, &ended, &methods],
+                &[&tenant, &realm, &person, &active, &ended, &methods, &now],
             )
             .await?;
         let mut ended = Vec::with_capacity(rows.len());
@@ -1126,10 +1186,10 @@ mod tests {
 
     use super::{
         END_BROWSER_SESSIONS_PAST, END_EVERY_SESSION_PROVEN_ONLY_BY, END_MARKED_SESSIONS,
-        END_SESSIONS, FIND_SESSION_OF_CLIENT_SID, LIST_LIVE_BROWSER_SESSIONS, LOCK_PERSON_SESSIONS,
-        MARK_SESSION_ENDING, READ_SESSION, READ_SESSION_SEEN_BY, RECORD_SERVED_CLIENT,
-        RECORD_SERVED_CLIENT_AND_SID, SESSION_READ_COLUMNS, SessionKind,
-        compute_oldest_live_opening,
+        END_SESSIONS, END_SESSIONS_PROVEN_WITH, FIND_SESSION_OF_CLIENT_SID,
+        LIST_LIVE_BROWSER_SESSIONS, LOCK_PERSON_SESSIONS, MARK_SESSION_ENDING, READ_SESSION,
+        READ_SESSION_SEEN_BY, RECORD_SERVED_CLIENT, RECORD_SERVED_CLIENT_AND_SID,
+        SESSION_READ_COLUMNS, SessionKind, compute_oldest_live_opening,
     };
 
     const SESSION_READS: [&str; 3] = [
@@ -1225,6 +1285,11 @@ mod tests {
             (
                 "stores/login/sessions.rs",
                 "END_SESSIONS_PROVEN_ONLY_BY",
+                EndsOrChooses,
+            ),
+            (
+                "stores/login/sessions.rs",
+                "END_SESSIONS_PROVEN_WITH",
                 EndsOrChooses,
             ),
             (
@@ -1492,6 +1557,24 @@ mod tests {
             statement.contains("ORDER BY kind, session_id FOR NO KEY UPDATE)"),
             "{statement}"
         );
+    }
+
+    /// The end of the sessions a factor proved waits for none, takes them in
+    /// the order of their identifiers, and asks the browser ones alone to
+    /// end.
+    #[test]
+    fn the_sessions_a_factor_proved_are_locked_in_order_and_none_is_waited_for() {
+        let words: Vec<&str> = END_SESSIONS_PROVEN_WITH.split_whitespace().collect();
+        let statement = words.join(" ");
+        for held in [
+            "AND state = $4 ORDER BY session_id FOR NO KEY UPDATE SKIP LOCKED)",
+            "methods OPERATOR(pg_catalog.&&) $6::pg_catalog.text[]",
+            "expires_at > $8",
+            "WHERE kind = $7 AND session_id NOT IN (SELECT session_id FROM taken)",
+        ] {
+            assert!(statement.contains(held), "{held}: {statement}");
+        }
+        assert_eq!(statement.matches("&&").count(), 1, "{statement}");
     }
 
     /// The end of the sessions a setup left behind waits for them in the

@@ -812,7 +812,7 @@ pub(crate) struct Telling {
 /// posted once the unit commits and never without it, unless it registered
 /// itself and moved its address since to another host. Every end of a
 /// browser session reaches its clients through here, whoever ends it: a
-/// sign-out, the setting up of a factor, the removal of the last one and a
+/// sign-out, the setting up of a factor, the removal of one and a
 /// sign-in past the most sessions of a person do, as does an end asked
 /// from elsewhere, and so must a device taken away, or a new sign-in
 /// in the same browser.
@@ -1113,6 +1113,7 @@ mod tests {
                 if line.contains(".end_session(")
                     || line.contains(".end_sessions(")
                     || line.contains(".end_sessions_proven_only_by(")
+                    || line.contains(".end_sessions_proven_with(")
                     || line.contains(".end_every_session_proven_only_by(")
                     || line.contains(".end_browser_sessions_past(")
                     || line.contains(".end_marked_sessions(")
@@ -1135,18 +1136,16 @@ mod tests {
         let mut enders = Vec::new();
         list_session_enders(&source, &mut enders);
         enders.sort();
+        let closing = "close_sessions_of_factor_change";
+        let closing = || ("enroll.rs".to_owned(), closing.to_owned());
 
         assert_eq!(
             enders,
             [
-                (
-                    "enroll.rs".to_owned(),
-                    "close_sessions_without_factor".to_owned()
-                ),
-                (
-                    "enroll.rs".to_owned(),
-                    "close_sessions_without_factor".to_owned()
-                ),
+                closing(),
+                closing(),
+                closing(),
+                closing(),
                 ("enroll.rs".to_owned(), "end_held_sessions".to_owned()),
                 (
                     "manage.rs".to_owned(),

@@ -258,9 +258,9 @@ of a [signal stream](#signal-streams) as well.
 - `person.email_verified`: a person proved that their address is theirs.
 - `person.email_code_exhausted`: a code that proves an address has no try left.
 - `authenticator.enrolled`: a person was given a second factor.
-- `authenticator.removed`: a person lost a second factor, and with her last
-  one every session the password alone opened. `factors_left` names the kinds
-  she still holds.
+- `authenticator.removed`: a person lost a second factor, and with it every
+  session it proved, and with their last one every session the password alone
+  opened. `factors_left` names the kinds they still hold.
 - `authenticator.codes_suspended`: the codes of a person are no longer read.
 - `authenticator.codes_resumed`: the codes of a person are read again.
 - `authenticator.key_copy_suspected`: a security key answered as a copy would.
@@ -554,7 +554,7 @@ It asks for these kinds of what happens in the realm, and for no other:
 | `session.ended` | `session-revoked` |
 | `session.opened` | `session-revoked` for each session named that it ended |
 | `authenticator.enrolled` | `credential-change`, `create`, then `session-revoked` for each session named that it ended or that a request held then |
-| `authenticator.removed` | `credential-change`, `revoke`, then `session-revoked` for each session named that it ended |
+| `authenticator.removed` | `credential-change`, `revoke`, then `session-revoked` for each session named that it ended or that a request held then |
 | `authenticator.key_copy_suspected` | `credential-compromise` |
 
 Those of the stream itself are added: `webhook.created`, `webhook.enabled`,
@@ -652,9 +652,7 @@ above. `credential-change` (CAEP) says `change_type`, and `credential-compromise
 `credential_type`: `app` for an application of codes, `webauthn` for a security
 key, a value CAEP does not list. A receiver that refuses one it does not know
 stops its stream at the first key. `initiating_entity` is `admin` on a `revoke`,
-which an administrator asks for, and is left out of the two others. A `revoke`
-followed by the end of sessions tells the receiver that the person holds no
-second factor any more.
+which an administrator asks for, and is left out of the two others.
 
 A stream is pushed its own life too, its subject being its identifier: a
 `verification` event of the framework first, without a `state`, which a replay
@@ -685,9 +683,9 @@ event it does not use: anything else holds the signals that follow.
   one sign-in ended, a webhook reads how many.
 - Whether a person takes part (RISC 1.0, section 2.8, the opt-out): saffui asks
   nobody, and says what happens to every person of the realm.
-- That a session answers nothing, though it is not ended, since its person lost
-  a factor that proved it, or set a factor up from it, or since its realm asks
-  of every sign-in the second factor it did not prove.
+- That a session answers nothing, though it is not ended, since its person set
+  a factor up from it, or since its realm asks of every sign-in the second
+  factor it did not prove.
 - That an offline session ended otherwise than by a change of factor, or that a
   grant was taken back.
 - That the stream was stopped or deleted: the list does.
@@ -1180,15 +1178,18 @@ realm, its client and its row, never its address nor its token.
 
 A sign-out, a sign-out confirmed on the page of the realm, the setting up of
 a second factor, which ends the sessions the password alone opened, the
-removal of the last factor of a person by an administrator, which ends every
-one of them still active, and a sign-in past the most browser sessions a
+removal of a second factor by an administrator, which ends every session it
+proved and, with the last one, every session the password alone opened, and
+a sign-in past the most browser sessions a
 realm keeps open for a person, fifty, and those another request holds at that
 instant, which ends the oldest of the others. The event `session.ended` says
 how many tokens were written (`backchannel_notices_queued`), kept to be
 signed after, and left untold, and `authenticator.enrolled` and
 `authenticator.removed` the same of the sessions they ended, by the same
-rules, which they count (`sessions_ended`) and name (`ended_session_ids`),
-with the refresh tokens revoked (`refresh_tokens_revoked`). An end asked from
+rules, which they count (`sessions_ended`) and name (`ended_session_ids`).
+`authenticator.enrolled` counts the refresh tokens it revoked too
+(`refresh_tokens_revoked`); a removal revokes them after its event, which
+does not say how many. An end asked from
 another session of the person, or by an administrator, tells too. Its event
 `session.ended` is written as the end is accepted, before its clients are
 told: it names who asked (`actor`) and counts the refresh tokens revoked
@@ -1240,10 +1241,18 @@ answer is decided for the session from then on: she is sent to sign in, and its
 refresh tokens are refused. An answer decided before is completed, and may
 still give a code or a token. An access token of the session is told inactive
 at introspection and refused at userinfo; a server that checks its signature
-alone takes it until it expires, five minutes at most. The session is not
-ended, and its clients are not told until it is: it may still be signed out or
-ended from elsewhere, and it counts among the sessions she keeps until it ends
-or expires.
+alone takes it until it expires, five minutes at most.
+
+The sessions the factor proved end with the removal, offline ones included,
+and the clients of the browser ones are told. One another request holds at
+that instant is passed over, counted and named in the event (`sessions_held`,
+`held_session_ids`): it ends once that request is done, before the removal
+answers, and its clients are told then. A call cut meanwhile does not stop it.
+The refresh tokens of all of them are revoked next, and the removal answers
+then. Should an end fail, the session still answers nothing, the journal of the
+node says so unless the node stops first, and the clients of a browser session
+are told when a later sign-in of the person ends it; should the person not sign
+in again before it expires, the clients are not told.
 
 The removal of the last factor of a person ends every session the password
 alone opened that is still active, among them the session that set the factor
@@ -1252,8 +1261,8 @@ and an offline one a code opened as the factor was set up. It waits for each
 another request holds, an ending in flight included, the browser ones first,
 then in the order of their identifiers, so that none answers once they hold no
 factor. It takes the person first, then each lock it needs on the rows of the
-factor, the counters of her codes, each session held, the refresh tokens of the
-sessions it ends and, last, the head of the audit chain, one after the other,
+factor, the counters of the codes of the person, each session the password
+alone opened and, last, the head of the audit chain, one after the other,
 and waits for each at most the time a request waits for a lock: past it for any
 one, the removal is refused, busy (503), and takes nothing away. Once it holds
 the person, a sign-in of hers is told at once that the node is busy (503). A
@@ -1319,6 +1328,11 @@ another session. Nor does it end an offline session a client obtained while
 the session was in use: withdrawing the consent of that client does. End the
 sessions first, then withdraw the consents, for an open session can consent
 again.
+
+Taking a factor away withdraws no consent. `granted_at` says when each was
+last given: once the factor is gone, withdraw those given since it was lost
+that the person does not recognize. A withdrawal takes back every scope of that
+consent, those given earlier included.
 
 An administrator lists the browser sessions of a person still open with
 `user:read`, at `GET /admin/v1/realms/{realm}/users/{person}/sessions`,

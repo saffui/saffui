@@ -1,7 +1,8 @@
 //! What only Postgres holds of a factor set up or taken away: a sign-in, the
 //! setting up and the removal of a factor are ordered by the lock of their
 //! person, and the removal of the last factor waits for every session the
-//! password alone opened, or removes nothing.
+//! password alone opened, or removes nothing. A removal waits for no session
+//! the factor proved, nor for a token, before it commits.
 
 use std::sync::Arc;
 
@@ -16,8 +17,10 @@ use saffui_core::login::enroll::{
     remove_security_keys, remove_totp,
 };
 use saffui_core::login::session::{
-    AuthenticationMethod, ServedFactor, Session, SessionState, SessionTicket, open_session,
+    AuthenticationMethod, ServedFactor, Session, SessionKind, SessionState, SessionTicket,
+    open_session,
 };
+use saffui_core::login::store::ServedRecord;
 use saffui_core::secret::Secret;
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::crypto::{PredictableCodes, TrustingKeys};
@@ -27,6 +30,7 @@ use saffui_core::testkit::fixtures::{
 };
 use uuid::Uuid;
 
+use super::sessions::{mint_two, rotate_in_flight};
 use crate::support::locks::{ON_A_ROW, wait_for_waiter};
 use crate::support::{self, connect};
 
@@ -261,7 +265,8 @@ async fn hold_an_ending(
 /// The session that set the factor up proved none: as an administrator takes
 /// the factor away, a sign-out of it is in flight, then undone. The removal
 /// waits for it, and ends the session: none the password alone opened is
-/// left active once the person holds no factor.
+/// left active once the person holds no factor. It waits before it takes
+/// those the factor proved: an answer to one passes meanwhile.
 #[tokio::test]
 async fn the_removal_of_the_last_factor_waits_for_an_ending_in_flight_and_ends_what_it_undid() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
@@ -269,6 +274,9 @@ async fn the_removal_of_the_last_factor_waits_for_an_ending_in_flight_and_ends_w
     let owner = sign_in(&app).await;
     let code = begin_application(&app, &owner).await;
     assert_eq!(confirm_application(&app, &owner, &code).await, Ok(()));
+    let proved = write_password_session(&app, scope, person).await;
+    let by_code = format!("UPDATE sessions SET methods = '{{otp}}' WHERE session_id = '{proved}'");
+    support::run_as_superuser(&database, &by_code).await;
     let ending = hold_an_ending(&database, scope, owner.session).await;
     let app = Arc::new(app);
     let removing = {
@@ -281,6 +289,10 @@ async fn the_removal_of_the_last_factor_waits_for_an_ending_in_flight_and_ends_w
 
     let observer = connect(&database, APP_ROLE).await;
     let waited = wait_for_waiter(&observer, ON_A_ROW, &removing).await;
+    let mut answer = app.storage.begin(scope).await.expect("a unit of work");
+    let served = answer.record_served_client(proved, "portal", app.now());
+    assert_eq!(served.await, Ok(ServedRecord::Written), "none holds it");
+    answer.commit().await.expect("a commit");
     ending.batch_execute("ROLLBACK").await.expect("undone");
     let removed = removing.await.expect("the removal");
 
@@ -328,8 +340,6 @@ async fn a_removal_that_waits_too_long_for_a_session_takes_nothing_away() {
 
 /// Writes a session of `person` the password alone opened, and returns it.
 async fn write_password_session(app: &App, scope: RealmScope, person: Uuid) -> Uuid {
-    use saffui_core::login::session::SessionKind;
-
     let now = app.now();
     let session = Session {
         id: saffui_core::ids::mint_id(app).expect("an identifier"),
@@ -370,6 +380,132 @@ async fn open_by(
     let (session, ticket, _) = opened.map_err(|failure| failure.code)?;
     work.commit().await.expect("a commit");
     Ok((session, ticket))
+}
+
+/// Sets up the application of `ada`, and opens a session their code proved.
+async fn open_by_code(app: &App, scope: RealmScope, person: Uuid) -> Session {
+    let sealed_secret = set_up_application(app, scope, person).await;
+    let served = ServedFactor::Application { sealed_secret };
+    let opened = open_by(app, scope, person, served).await;
+    opened.expect("a session the code proved").0
+}
+
+/// The application is taken away while an answer holds a browser session it
+/// proved, and other ends an offline one and a browser one already asked to
+/// end: the removal commits, naming the three, and marks the browser ones
+/// alone. Once they are let go all end, the client of the answer is told, and
+/// their tokens are revoked.
+#[tokio::test]
+async fn a_removal_passes_over_the_sessions_another_request_holds_then_ends_them() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, person, caller) = prepare(&app).await;
+    let addressed = "SET session_replication_role = replica;
+        UPDATE clients SET backchannel_logout_uri = 'https://rp.saffui.github.io/backchannel'
+        WHERE client_id = 'portal'";
+    support::run_as_superuser(&database, addressed).await;
+    let browser = open_by_code(&app, scope, person).await;
+    let offline = Session {
+        id: saffui_core::ids::mint_id(&app).expect("an identifier"),
+        secret_digest: Vec::new(),
+        kind: SessionKind::Offline,
+        ..browser.clone()
+    };
+    let asked = Session {
+        id: saffui_core::ids::mint_id(&app).expect("an identifier"),
+        ..browser.clone()
+    };
+    let (token, _) = mint_two(&app, &browser);
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.insert_session(&offline).await.expect("a session");
+    work.insert_session(&asked).await.expect("a session");
+    work.insert_refresh_token(&token).await.expect("a token");
+    work.commit().await.expect("a commit");
+    let mark = "INSERT INTO session_endings SELECT tenant_id, realm_id, session_id FROM sessions";
+    let mark = format!("{mark} WHERE session_id = '{}'", asked.id);
+    support::run_as_superuser(&database, &mark).await;
+    let mut answer = app.storage.begin(scope).await.expect("a unit of work");
+    let holding = answer.record_served_client(browser.id, "portal", app.now());
+    assert!(holding.await.is_ok(), "the browser session held");
+    let ending = hold_an_ending(&database, scope, offline.id).await;
+    let another = hold_an_ending(&database, scope, asked.id).await;
+    let removing = {
+        let app = app.clone();
+        tokio::spawn(async move { remove_totp(&app, &caller, person).await })
+    };
+
+    let observer = connect(&database, APP_ROLE).await;
+    let waited = wait_for_waiter(&observer, ON_A_ROW, &removing).await;
+    let superuser = connect(&database, "postgres").await;
+    let marks = "SELECT session_id FROM session_endings ORDER BY session_id";
+    let marks = superuser.query(marks, &[]);
+    let marks = marks.await.expect("the marks");
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let kept = work.read_totp(person).await.expect("a read");
+    drop(work);
+    answer.commit().await.expect("a commit");
+    ending.batch_execute("ROLLBACK").await.expect("undone");
+    another.batch_execute("ROLLBACK").await.expect("undone");
+    let removed = removing.await.expect("the removal");
+
+    assert!(waited, "their end waits for what holds them");
+    assert_eq!(kept, None, "the removal committed before");
+    let marked: Vec<Uuid> = marks.iter().map(|row| row.get(0)).collect();
+    let mut browsers = [browser.id, asked.id];
+    browsers.sort_unstable();
+    assert_eq!(marked, browsers, "the offline one needs no mark");
+    assert_eq!(removed.map_err(|failure| failure.code), Ok(()));
+    let told = read_last_payload(&database, "authenticator.removed").await;
+    let mut held = [browser.id, offline.id, asked.id].map(|held| held.to_string());
+    held.sort_unstable();
+    assert_eq!(told["held_session_ids"], serde_json::json!(held));
+    let left = superuser
+        .query_one(
+            "SELECT (SELECT count(*) FROM sessions WHERE state = 'active'),
+                    (SELECT count(*) FROM refresh_tokens
+                     WHERE session_id = $1 AND revoked_at IS NULL),
+                    (SELECT count(*) FROM backchannel_deferred WHERE session_id = $1)",
+            &[&browser.id],
+        )
+        .await
+        .expect("what is left");
+    let left: [i64; 3] = std::array::from_fn(|at| left.get(at));
+    assert_eq!(left, [0, 0, 1], "ended, revoked, and its client told");
+}
+
+/// The application is taken away while a token of a session it proved is
+/// rotated: the removal commits, and lets the person sign in while it waits
+/// for the rotation. The token the rotation wrote is refused then.
+#[tokio::test]
+async fn a_removal_waits_for_a_rotation_once_it_has_let_go_of_the_person() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, person, caller) = prepare(&app).await;
+    let proved = open_by_code(&app, scope, person).await;
+    let (first, next) = mint_two(&app, &proved);
+    let rotation = rotate_in_flight(&app, scope, &first, &next).await;
+    let removing = {
+        let app = app.clone();
+        tokio::spawn(async move { remove_totp(&app, &caller, person).await })
+    };
+
+    let observer = connect(&database, APP_ROLE).await;
+    let waited = wait_for_waiter(&observer, ON_A_ROW, &removing).await;
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let signed_in = open_session(&app, work.as_mut(), person, None).await;
+    let signed_in = signed_in.map(|_| ()).map_err(|failure| failure.code);
+    drop(work);
+    let still_waits = !removing.is_finished();
+    rotation.commit().await.expect("a commit");
+    let removed = removing.await.expect("the removal");
+
+    assert!(waited && still_waits, "the revocation waits for it");
+    assert_eq!(signed_in, Ok(()), "nothing holds the person meanwhile");
+    assert_eq!(removed.map_err(|failure| failure.code), Ok(()));
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let spending = work.spend_refresh_token(&next.token_digest, "portal", app.now());
+    assert_eq!(spending.await, Ok(None), "the token the rotation wrote");
+    let family = work.read_refresh_token(&first.token_digest).await;
+    let first = family.expect("a read").expect("the token spent");
+    assert!(first.revoked_at.is_some(), "its family is revoked");
 }
 
 /// Sets up the application of `ada`, then a key from a session her code

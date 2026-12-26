@@ -70,6 +70,7 @@ pub fn wire_app(database: &TestDatabase, root_key: &Secret) -> App {
         self_registered_key_shares: Arc::default(),
         // Its clock stands still: under the defaults a test would be paced for good.
         admin_brake: Arc::new(AdminBrake::new(AdminBounds::LOOSE)),
+        push_pace: Arc::default(),
         signer: Arc::new(JoseSigner::new(provider)),
         decoy_hash: Arc::new(std::sync::OnceLock::new()),
     }

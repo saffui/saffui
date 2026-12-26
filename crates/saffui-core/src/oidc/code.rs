@@ -1,11 +1,16 @@
 //! What the authorization code flow keeps between its steps.
 
+use std::collections::BTreeMap;
+use std::fmt;
+
 use async_trait::async_trait;
+use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::response::{ResponseMode, ResponseType};
 use crate::claims::request::ClaimsRequest;
+use crate::clients::AssertionAlgorithm;
 use crate::ports::storage::StorageError;
 
 /// An authorization request that waits for its person to sign in, or to
@@ -86,6 +91,87 @@ pub struct ReplayedCode {
     pub family: Option<Uuid>,
 }
 
+/// The names a pushed request is kept under: those a request object
+/// carries, its hint read down to the subject it names.
+pub const KEPT_NAMES: [&str; 12] = [
+    "response_type",
+    "redirect_uri",
+    "scope",
+    "state",
+    "nonce",
+    "code_challenge",
+    "code_challenge_method",
+    "response_mode",
+    "prompt",
+    "max_age",
+    "claims",
+    "expected_subject",
+];
+
+/// A pushed request as it was judged: one string under each name of
+/// [`KEPT_NAMES`] it holds, and nothing else.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct KeptRequest(BTreeMap<&'static str, String>);
+
+impl KeptRequest {
+    /// Keeps `value` under `name`, which is one of [`KEPT_NAMES`].
+    pub(crate) fn keep(&mut self, name: &'static str, value: String) {
+        self.0.insert(name, value);
+    }
+
+    #[must_use]
+    pub fn read(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
+    /// The object of strings the request is kept as.
+    #[must_use]
+    pub fn write_document(&self) -> Value {
+        Value::Object(
+            self.0
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), Value::String(value.clone())))
+                .collect(),
+        )
+    }
+
+    /// Reads a request as [`Self::write_document`] wrote it: nothing when a
+    /// name is not one it writes or a member is not a string. A node never
+    /// serves a request it does not read whole.
+    #[must_use]
+    pub fn read_document(document: &Value) -> Option<Self> {
+        let mut kept = Self::default();
+        for (name, value) in document.as_object()? {
+            let name = KEPT_NAMES.into_iter().find(|known| known == name)?;
+            kept.keep(name, value.as_str()?.to_owned());
+        }
+        Some(kept)
+    }
+}
+
+// Written by hand: a kept request names who the client expects, and may say
+// what it asks of them.
+impl fmt::Debug for KeptRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// A request a client pushed (RFC 9126), kept by the digest of its reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushedRequest {
+    pub reference_digest: [u8; 32],
+    pub client_id: String,
+    /// The row of the client that pushed it: a client made again under the
+    /// same identifier is another one.
+    pub client_row: Uuid,
+    /// The request as judged when pushed, in the words the judgment reads.
+    pub kept: KeptRequest,
+    /// The algorithm of the request object it came in, checked when pushed.
+    pub signed_with: Option<AssertionAlgorithm>,
+    pub expires_at: OffsetDateTime,
+}
+
 #[async_trait]
 pub trait CodeStore {
     async fn insert_pending_authorization(
@@ -164,4 +250,23 @@ pub trait CodeStore {
         client_id: &str,
         now: OffsetDateTime,
     ) -> Result<Option<ReplayedCode>, StorageError>;
+
+    /// Keeps `pushed`. The same operation first removes at most two requests
+    /// of its realm expired at `now`, passing over those another unit of
+    /// work holds: it waits for none.
+    async fn insert_pushed_request(
+        &mut self,
+        pushed: &PushedRequest,
+        now: OffsetDateTime,
+    ) -> Result<(), StorageError>;
+
+    /// Takes the request pushed under `reference_digest` by `client_id`
+    /// while it lives at `now`: returns it and removes it, in one operation.
+    /// Of two presentations of one reference, exactly one gets it.
+    async fn take_pushed_request(
+        &mut self,
+        reference_digest: &[u8; 32],
+        client_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<PushedRequest>, StorageError>;
 }

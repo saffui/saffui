@@ -348,6 +348,7 @@ async fn check_registered_metadata<'a>(
         request_object_signing_alg: wanted.request_object_signing_alg,
         require_signed_request_object: false,
         require_pkce: choose_pkce_requirement(wanted.method, &wanted.redirect_uris, pkce),
+        require_pushed_authorization_requests: false,
         subject,
         created_by: None,
     };
@@ -2581,6 +2582,7 @@ mod tests {
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
                 require_pkce: true,
+                require_pushed_authorization_requests: false,
                 created_by: None,
                 subject: WantedSubject::Public,
             },
@@ -3859,6 +3861,7 @@ mod tests {
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
                 require_pkce: true,
+                require_pushed_authorization_requests: false,
                 created_by: Some("operator"),
                 subject: WantedSubject::Public,
             },

@@ -106,6 +106,8 @@ pub(crate) struct State {
     pub(crate) pending_authorizations: HashMap<Uuid, Vec<PendingAuthorization>>,
     /// The codes of each realm, with what became of them.
     pub(crate) authorization_codes: HashMap<Uuid, Vec<KeptCode>>,
+    /// The requests clients pushed, by realm, in the order they came.
+    pub(crate) pushed_requests: HashMap<Uuid, Vec<crate::oidc::code::PushedRequest>>,
     /// The browsers people signed in from, by realm.
     pub(crate) known_browsers: HashMap<Uuid, Vec<crate::login::store::KnownBrowser>>,
     /// The refresh tokens of each realm, with what became of them.
@@ -229,8 +231,14 @@ pub(crate) struct CountedReads {
     pub(crate) client_sids: AtomicUsize,
     /// The private halves of signing keys, one by one.
     pub(crate) private_keys: AtomicUsize,
+    /// The signing keys of a realm, all at once.
+    pub(crate) signing_keys: AtomicUsize,
+    /// A pushed request written, the other write counted.
+    pub(crate) pushed_inserts: AtomicUsize,
     /// A page of any list.
     pub(crate) pages: AtomicUsize,
+    /// An attempt counted under a counter of the brake, or refused by it.
+    pub(crate) attempts: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -363,6 +371,7 @@ impl MemoryStorage {
         let app = App {
             features: crate::features::Features::default(),
             admin_brake: Arc::new(AdminBrake::new(settings.admin_bounds)),
+            push_pace: Arc::default(),
             settings,
             storage: storage.clone(),
             clock: clock.clone(),
@@ -499,6 +508,35 @@ impl MemoryStorage {
         waiting.into_iter().for_each(Waker::wake);
     }
 
+    /// How many times a counter of the brake was asked to count one more.
+    #[must_use]
+    pub fn count_recorded_attempts(&self) -> usize {
+        self.reads.attempts.load(Ordering::Relaxed)
+    }
+
+    /// How many pushed requests every realm keeps, expired or not.
+    #[must_use]
+    pub fn count_pushed_requests(&self) -> usize {
+        lock(&self.state)
+            .pushed_requests
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    /// How many statements wrote a pushed request, committed or not.
+    #[must_use]
+    pub fn count_pushed_inserts(&self) -> usize {
+        self.reads.pushed_inserts.load(Ordering::Relaxed)
+    }
+
+    /// The pushed requests every realm keeps, as they were written.
+    #[must_use]
+    pub fn read_pushed_requests(&self) -> Vec<crate::oidc::code::PushedRequest> {
+        let state = lock(&self.state);
+        state.pushed_requests.values().flatten().cloned().collect()
+    }
+
     #[must_use]
     pub fn count_units_of_work(&self) -> usize {
         self.units_of_work.load(Ordering::Relaxed)
@@ -602,6 +640,12 @@ impl MemoryStorage {
     /// database does when another unit wrote it and committed meanwhile.
     pub fn see_client_sids_late(&self) {
         lock(&self.state).client_sids_seen_late = true;
+    }
+
+    /// How many statements read the signing keys of a realm.
+    #[must_use]
+    pub fn count_signing_key_reads(&self) -> usize {
+        self.reads.signing_keys.load(Ordering::Relaxed)
     }
 
     /// How many private halves of signing keys were read.

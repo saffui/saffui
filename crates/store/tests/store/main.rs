@@ -10,6 +10,7 @@ mod directory;
 mod events;
 mod keys;
 mod login;
+mod oidc;
 mod relay;
 mod retention;
 mod support;

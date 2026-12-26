@@ -94,6 +94,20 @@ mode, never in transaction or statement mode: each keeps a lock or its settings
 for the whole session. saffui checks its own link to the pooler, never the
 pooler's link to PostgreSQL: protect that one as you would saffui's own.
 
+## Pushed requests
+
+Stop the nodes, run `migrate`, then start the nodes of this version: a node of
+the version before does not start, and is not ready, once the first migration
+is applied. Require a client to push only once none of them runs: an older
+node refuses a pushed reference, does not read the requirement and serves a
+request that was not pushed. `SAFFUI_PUSHES_PER_CLIENT` (1200 per 10 minutes)
+and `SAFFUI_PUSHES_PER_REALM` (10 a second) bound pushes, as [the
+administration API](admin-api.md#requests-a-client-pushes) says.
+
+A later version that undoes this change keeps the rights it gives the
+retention role: unless it checks them, or takes them back in a migration of
+its own, its nodes refuse to start while their retention is on.
+
 ## Realm creation quotas
 
 Upgrade every node, whatever routes it serves, before you set

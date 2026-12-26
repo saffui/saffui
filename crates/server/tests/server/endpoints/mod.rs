@@ -17,6 +17,7 @@ mod keys;
 mod lists;
 mod login;
 mod logout;
+mod par;
 mod problems;
 mod registration;
 mod roles;

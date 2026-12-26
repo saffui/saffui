@@ -23,7 +23,8 @@ use crate::login::store::{
     TotpConfirmation, TotpStanding,
 };
 use crate::oidc::code::{
-    AuthorizationCode, CodeStore, PendingAuthorization, PendingKeyProof, ReplayedCode,
+    AuthorizationCode, CodeStore, PendingAuthorization, PendingKeyProof, PushedRequest,
+    ReplayedCode,
 };
 use crate::ports::storage::StorageError;
 
@@ -934,6 +935,7 @@ impl ThrottleStore for MemoryUnitOfWork {
         since: OffsetDateTime,
         most: u32,
     ) -> Result<bool, StorageError> {
+        self.reads.attempts.fetch_add(1, Ordering::Relaxed);
         // One unit of work at a time: the count and the bucket it adds to
         // are one operation here.
         if self.count_login_failures(identifier_digest, since).await? >= most {
@@ -1142,6 +1144,58 @@ impl CodeStore for MemoryUnitOfWork {
             session: kept.code.session,
             family: kept.family,
         }))
+    }
+
+    async fn insert_pushed_request(
+        &mut self,
+        pushed: &PushedRequest,
+        now: OffsetDateTime,
+    ) -> Result<(), StorageError> {
+        self.reads.pushed_inserts.fetch_add(1, Ordering::Relaxed);
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let kept = self
+            .working
+            .pushed_requests
+            .entry(self.scope.realm().as_uuid())
+            .or_default();
+        // As the statement: the two that expired first, of this realm alone.
+        for _ in 0..2 {
+            let oldest = kept
+                .iter()
+                .enumerate()
+                .filter(|(_, request)| request.expires_at < now)
+                .min_by_key(|(_, request)| request.expires_at)
+                .map(|(at, _)| at);
+            if let Some(at) = oldest {
+                kept.remove(at);
+            }
+        }
+        kept.push(pushed.clone());
+        Ok(())
+    }
+
+    async fn take_pushed_request(
+        &mut self,
+        reference_digest: &[u8; 32],
+        client_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<PushedRequest>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let Some(kept) = self
+            .working
+            .pushed_requests
+            .get_mut(&self.scope.realm().as_uuid())
+        else {
+            return Ok(None);
+        };
+        let found = kept.iter().position(|request| {
+            request.reference_digest == *reference_digest
+                && request.client_id == client_id
+                && request.expires_at > now
+        });
+        Ok(found.map(|at| kept.remove(at)))
     }
 }
 

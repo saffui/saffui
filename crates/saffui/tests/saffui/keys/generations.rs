@@ -100,6 +100,7 @@ async fn register_signer(app: &App, scope: RealmScope, method: ClientAuthMethod)
         request_object_signing_alg: None,
         require_signed_request_object: false,
         require_pkce: true,
+        require_pushed_authorization_requests: false,
         created_by: None,
         subject: WantedSubject::Pairwise {
             sector_identifier_uri: None,

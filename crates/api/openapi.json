@@ -4129,6 +4129,7 @@
           "request_object_signing_alg",
           "require_signed_request_object",
           "require_pkce",
+          "require_pushed_authorization_requests",
           "subject_type",
           "sector_identifier_uri",
           "session_management_enabled",
@@ -4227,6 +4228,10 @@
           "require_pkce": {
             "type": "boolean",
             "description": "Whether each of its codes is bound to a verifier."
+          },
+          "require_pushed_authorization_requests": {
+            "type": "boolean",
+            "description": "Whether each of its requests must be one it pushed first."
           },
           "require_signed_request_object": {
             "type": "boolean",
@@ -4809,6 +4814,11 @@
             "type": "boolean",
             "description": "Each of its codes must be bound to a verifier. False is taken for a\nconfidential client alone, whose people are sent back elsewhere.",
             "default": true
+          },
+          "require_pushed_authorization_requests": {
+            "type": "boolean",
+            "description": "Each of its requests must be one it pushed to the pushed authorization\nrequest endpoint first. Refused for a public client.",
+            "default": false
           },
           "require_signed_request_object": {
             "type": "boolean",

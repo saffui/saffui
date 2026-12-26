@@ -88,6 +88,7 @@ fn start_retention_every(retention: Arc<dyn Retention>, clock: Arc<dyn Clock>, p
                         outbox_messages = report.outbox_messages.removed,
                         client_assertions = report.client_assertions.removed,
                         registered_clients = report.registered_clients.removed,
+                        pushed_requests = report.pushed_requests.removed,
                         "retention pass done"
                     );
                     warn_unfinished_tables(&report);

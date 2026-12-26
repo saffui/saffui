@@ -116,6 +116,7 @@ async fn register(
             request_object_signing_alg,
             require_signed_request_object,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             created_by: None,
             subject: WantedSubject::Public,
         },

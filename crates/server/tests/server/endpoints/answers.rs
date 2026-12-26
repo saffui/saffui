@@ -349,6 +349,7 @@ async fn plant_relay(product: &saffui_core::app::App, scope: RealmScope, redirec
         request_object_signing_alg: None,
         require_signed_request_object: false,
         require_pkce: true,
+        require_pushed_authorization_requests: false,
         enabled: true,
         self_registered: false,
         created_at: product.now(),

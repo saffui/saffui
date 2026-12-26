@@ -11,6 +11,7 @@ use crate::clients::published::PublishedKeys;
 use crate::error::{ErrorCode, Failure};
 use crate::keys::shares::KeyMakingShares;
 use crate::login::fairness::HashingShares;
+use crate::oidc::push_pace::PushPace;
 use crate::ports::clock::Clock;
 use crate::ports::crypto::{Digester, OneTimeCodes, PasswordHasher, Sealer, SecurityKeys, Signer};
 use crate::ports::documents::{ClientDocuments, RegistrationDocuments, SelfRegisteredDocuments};
@@ -63,6 +64,8 @@ pub struct App {
     /// What the administration plane lets through, made once per node and
     /// shared by every worker.
     pub admin_brake: Arc<AdminBrake>,
+    /// The pace pushed requests pass at on this node.
+    pub push_pace: Arc<PushPace>,
     /// A hash nobody's password matches, made once per process. Start it empty.
     pub decoy_hash: Arc<OnceLock<String>>,
 }

@@ -6,13 +6,16 @@
 //! connection.
 
 use saffui_core::authz::admin_brake::{AdminBounds, Pace};
-use saffui_core::login::throttle::MAX_DAILY_EMAIL_CODES_PER_REALM;
+use saffui_core::login::throttle::{MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_RECENT_PUSHES_PER_CLIENT};
+use saffui_core::oidc::push_pace::REALM_PUSH_PACE;
 use saffui_core::settings::AddressBounds;
 
 pub(crate) const SIGN_IN_ATTEMPTS_PER_ADDRESS: &str = "SAFFUI_SIGN_IN_ATTEMPTS_PER_ADDRESS";
 pub(crate) const PENDING_SIGN_INS_PER_ADDRESS: &str = "SAFFUI_PENDING_SIGN_INS_PER_ADDRESS";
 pub(crate) const REGISTRATIONS_PER_ADDRESS: &str = "SAFFUI_REGISTRATIONS_PER_ADDRESS";
 pub(crate) const EMAIL_CODES_PER_REALM: &str = "SAFFUI_EMAIL_CODES_PER_REALM";
+pub(crate) const PUSHES_PER_CLIENT: &str = "SAFFUI_PUSHES_PER_CLIENT";
+pub(crate) const PUSHES_PER_REALM: &str = "SAFFUI_PUSHES_PER_REALM";
 
 pub(crate) const ADMIN_CALLS: &str = "SAFFUI_ADMIN_CALLS";
 pub(crate) const ADMIN_UNAUTHENTICATED: &str = "SAFFUI_ADMIN_UNAUTHENTICATED";
@@ -32,6 +35,9 @@ const MOST_PER_ADDRESS: u32 = 1_000;
 /// The highest bound: twenty times the default, a realm that proves the
 /// addresses of a hundred thousand people in a day.
 const MOST_EMAIL_CODES: u32 = 100_000;
+
+/// The highest bound of the pushes of a client in ten minutes.
+const MOST_PUSHES_PER_CLIENT: u32 = 100_000;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{variable}: {written:?} is not a whole number from 1 to {most}")]
@@ -173,11 +179,35 @@ pub(crate) fn resolve_email_codes_per_realm(
     )
 }
 
+/// Reads how many requests a client may push in ten minutes, and the pace,
+/// in a second, of the pushes of a realm on this node: its burst is twice
+/// its rate.
+pub(crate) fn resolve_push_bounds(
+    read_variable: impl Fn(&str) -> Option<String>,
+) -> Result<(u32, Pace), BoundError> {
+    let per_client = resolve_bound(
+        &read_variable,
+        PUSHES_PER_CLIENT,
+        MAX_RECENT_PUSHES_PER_CLIENT,
+        MOST_PUSHES_PER_CLIENT,
+    )?;
+    let per_second = resolve_bound(
+        &read_variable,
+        PUSHES_PER_REALM,
+        REALM_PUSH_PACE.per_second,
+        MOST_ADMIN_BOUND,
+    )?;
+    let burst = per_second * 2;
+    Ok((per_client, Pace { per_second, burst }))
+}
+
 /// Each bound that is not its default, by the variable that set it, for the
 /// journal to say once at start.
 pub(crate) fn list_changed_bounds(
     bounds: AddressBounds,
     email_codes_per_realm: u32,
+    pushes_per_client: u32,
+    push_pace: Pace,
 ) -> Vec<(&'static str, u32, u32)> {
     let defaults = AddressBounds::default();
     [
@@ -201,6 +231,16 @@ pub(crate) fn list_changed_bounds(
             email_codes_per_realm,
             MAX_DAILY_EMAIL_CODES_PER_REALM,
         ),
+        (
+            PUSHES_PER_CLIENT,
+            pushes_per_client,
+            MAX_RECENT_PUSHES_PER_CLIENT,
+        ),
+        (
+            PUSHES_PER_REALM,
+            push_pace.per_second,
+            REALM_PUSH_PACE.per_second,
+        ),
     ]
     .into_iter()
     .filter(|(_, bound, default)| bound != default)
@@ -215,9 +255,10 @@ mod tests {
     use super::{
         ADMIN_ADDRESS_BURST, ADMIN_ADDRESS_RATE, ADMIN_CALLS, ADMIN_CALLS_PER_TENANT,
         ADMIN_REALM_BURST, ADMIN_REALM_RATE, ADMIN_UNAUTHENTICATED, EMAIL_CODES_PER_REALM,
-        PENDING_SIGN_INS_PER_ADDRESS, REGISTRATIONS_PER_ADDRESS, SIGN_IN_ATTEMPTS_PER_ADDRESS,
-        list_changed_bounds, resolve_address_bounds, resolve_admin_bounds,
-        resolve_email_codes_per_realm,
+        PENDING_SIGN_INS_PER_ADDRESS, PUSHES_PER_CLIENT, PUSHES_PER_REALM, REALM_PUSH_PACE,
+        REGISTRATIONS_PER_ADDRESS, SIGN_IN_ATTEMPTS_PER_ADDRESS, list_changed_bounds,
+        resolve_address_bounds, resolve_admin_bounds, resolve_email_codes_per_realm,
+        resolve_push_bounds,
     };
 
     fn read_admin_bounds(
@@ -271,7 +312,13 @@ mod tests {
         ] {
             assert_eq!(read(variable, "1000"), Ok(raised), "{variable}");
             assert_eq!(
-                read(variable, "1").map(|bounds| list_changed_bounds(bounds, 5_000).len()),
+                read(variable, "1").map(|bounds| list_changed_bounds(
+                    bounds,
+                    5_000,
+                    1_200,
+                    REALM_PUSH_PACE
+                )
+                .len()),
                 Ok(1),
                 "{variable}"
             );
@@ -287,7 +334,7 @@ mod tests {
         let defaults = AddressBounds::default();
 
         assert!(
-            list_changed_bounds(defaults, 5_000).is_empty(),
+            list_changed_bounds(defaults, 5_000, 1_200, REALM_PUSH_PACE).is_empty(),
             "a node at the defaults"
         );
         assert_eq!(
@@ -296,14 +343,24 @@ mod tests {
                     pending_sign_ins: 400,
                     ..defaults
                 },
-                5_000
+                5_000,
+                1_200,
+                REALM_PUSH_PACE
             ),
             vec![(PENDING_SIGN_INS_PER_ADDRESS, 400, defaults.pending_sign_ins)],
             "the bound raised, with its default"
         );
         assert_eq!(
-            list_changed_bounds(defaults, 4_999),
+            list_changed_bounds(defaults, 4_999, 1_200, REALM_PUSH_PACE),
             vec![(EMAIL_CODES_PER_REALM, 4_999, 5_000)]
+        );
+        let paced = Pace {
+            per_second: 1,
+            burst: 2,
+        };
+        assert_eq!(
+            list_changed_bounds(defaults, 5_000, 1_201, paced),
+            vec![(PUSHES_PER_CLIENT, 1_201, 1_200), (PUSHES_PER_REALM, 1, 10)]
         );
     }
 
@@ -324,6 +381,40 @@ mod tests {
             let told = read(Some(refused)).expect_err("a refusal").to_string();
             assert!(told.starts_with("SAFFUI_EMAIL_CODES_PER_REALM:"), "{told}");
             assert!(told.ends_with("from 1 to 100000"), "{told}");
+        }
+    }
+
+    #[test]
+    fn the_pushes_of_a_client_and_the_pace_of_a_realm_are_their_defaults_unless_set_in_bounds() {
+        let read = |set: &'static [(&'static str, &'static str)]| {
+            resolve_push_bounds(|name| {
+                set.iter()
+                    .find(|(variable, _)| *variable == name)
+                    .map(|(_, written)| (*written).to_owned())
+            })
+        };
+        let pace = |per_second, burst| Pace { per_second, burst };
+
+        assert_eq!(read(&[]), Ok((1_200, pace(10, 20))));
+        assert_eq!(
+            read(&[(PUSHES_PER_CLIENT, "100000"), (PUSHES_PER_REALM, "1")]),
+            Ok((100_000, pace(1, 2)))
+        );
+        assert_eq!(
+            read(&[(PUSHES_PER_REALM, "1000")]),
+            Ok((1_200, pace(1_000, 2_000)))
+        );
+        for (variable, refused) in [
+            (PUSHES_PER_CLIENT, "0"),
+            (PUSHES_PER_CLIENT, "100001"),
+            (PUSHES_PER_REALM, "0"),
+            (PUSHES_PER_REALM, "1001"),
+            (PUSHES_PER_REALM, "+5"),
+        ] {
+            let told = resolve_push_bounds(|name| (name == variable).then(|| refused.to_owned()))
+                .expect_err("a refusal")
+                .to_string();
+            assert!(told.starts_with(&format!("{variable}:")), "{told}");
         }
     }
 

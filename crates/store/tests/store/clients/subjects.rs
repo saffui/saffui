@@ -50,6 +50,7 @@ pub(crate) async fn open_pairwise(app: &App) -> (RealmScope, Client, Session) {
         request_object_signing_alg: None,
         require_signed_request_object: false,
         require_pkce: true,
+        require_pushed_authorization_requests: false,
         enabled: true,
         self_registered: false,
         created_at: now,

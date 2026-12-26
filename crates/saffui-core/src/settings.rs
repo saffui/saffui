@@ -3,12 +3,14 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::authz::admin_brake::AdminBounds;
+use crate::authz::admin_brake::{AdminBounds, Pace};
 use crate::egress::EgressRanges;
 use crate::login::throttle::{
     MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_PENDING_SIGN_INS_PER_ADDRESS,
-    MAX_RECENT_ATTEMPTS_PER_ADDRESS, MAX_RECENT_REGISTRATIONS_PER_ADDRESS,
+    MAX_RECENT_ATTEMPTS_PER_ADDRESS, MAX_RECENT_PUSHES_PER_CLIENT,
+    MAX_RECENT_REGISTRATIONS_PER_ADDRESS,
 };
+use crate::oidc::push_pace::REALM_PUSH_PACE;
 
 /// Where the public reaches this deployment: a scheme and an authority,
 /// nothing after. Every issuer starts with it, and an issuer is compared byte
@@ -259,6 +261,11 @@ pub struct Settings {
     pub sign_in_policy: SignInPolicySwitch,
     /// What the brake of the administration plane lets through on this node.
     pub admin_bounds: AdminBounds,
+    /// How many requests one client may push in the window, across the
+    /// deployment, one judged then refused included.
+    pub pushes_per_client: u32,
+    /// The pace pushes pass at on this node, per realm.
+    pub push_pace: Pace,
 }
 
 impl Settings {
@@ -277,6 +284,8 @@ impl Settings {
             registration_parity: RegistrationParity::Closed,
             sign_in_policy: SignInPolicySwitch::Closed,
             admin_bounds: AdminBounds::default(),
+            pushes_per_client: MAX_RECENT_PUSHES_PER_CLIENT,
+            push_pace: REALM_PUSH_PACE,
         }
     }
 }

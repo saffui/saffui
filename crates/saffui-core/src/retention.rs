@@ -106,12 +106,14 @@ pub struct PurgeReport {
     pub client_assertions: TablePurge,
     /// Clients that registered themselves, with their registration.
     pub registered_clients: TablePurge,
+    /// Requests clients pushed and no browser took.
+    pub pushed_requests: TablePurge,
 }
 
 impl PurgeReport {
     /// Each table under the name the journal gives it, in the order of a pass.
     #[must_use]
-    pub fn list_tables(&self) -> [(&'static str, TablePurge); 11] {
+    pub fn list_tables(&self) -> [(&'static str, TablePurge); 12] {
         [
             ("pending_requests", self.pending_requests),
             ("codes", self.codes),
@@ -124,6 +126,7 @@ impl PurgeReport {
             ("outbox_messages", self.outbox_messages),
             ("client_assertions", self.client_assertions),
             ("registered_clients", self.registered_clients),
+            ("pushed_requests", self.pushed_requests),
         ]
     }
 }

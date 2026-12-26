@@ -171,6 +171,8 @@ pub struct Client {
     /// Every code of the client is bound to a verifier. Off for a
     /// confidential client alone, which answers for its `nonce` instead.
     pub require_pkce: bool,
+    /// Every request of the client is one it pushed first (RFC 9126, 5).
+    pub require_pushed_authorization_requests: bool,
     pub enabled: bool,
     /// Registered by itself through the protocol, vetted by nobody of the
     /// realm. Written when it is made, never after.
@@ -923,6 +925,7 @@ mod tests {
             request_object_signing_alg: None,
             require_signed_request_object: false,
             require_pkce: false,
+            require_pushed_authorization_requests: false,
             enabled: true,
             self_registered: false,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
@@ -941,6 +944,7 @@ mod tests {
         for held in [
             Client {
                 require_pkce: true,
+                require_pushed_authorization_requests: false,
                 ..let_off.clone()
             },
             Client {

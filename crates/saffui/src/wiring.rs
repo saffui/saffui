@@ -195,6 +195,7 @@ pub(crate) fn wire_product(
             hashing_shares: Arc::new(hashing_shares),
             decision_shares: Arc::new(DecisionShares::for_pool(connections)),
             admin_brake,
+            push_pace: Arc::default(),
             key_shares: Arc::default(),
             registration_key_shares: Arc::default(),
             published_key_shares: Arc::default(),

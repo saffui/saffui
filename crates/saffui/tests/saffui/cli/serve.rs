@@ -419,12 +419,14 @@ fn a_share_of_the_administration_plane_above_half_the_pool_exits_with_2() {
 }
 
 #[test]
-fn a_node_says_each_bound_per_address_its_variable_set_and_a_node_at_the_defaults_says_none() {
+fn a_node_says_each_bound_its_variable_set_and_a_node_at_the_defaults_says_none() {
     let database = database::create_database(EMBEDDED);
     let raised = [
         ("SAFFUI_SIGN_IN_ATTEMPTS_PER_ADDRESS", "300"),
         ("SAFFUI_PENDING_SIGN_INS_PER_ADDRESS", "400"),
         ("SAFFUI_REGISTRATIONS_PER_ADDRESS", "200"),
+        ("SAFFUI_PUSHES_PER_CLIENT", "1201"),
+        ("SAFFUI_PUSHES_PER_REALM", "11"),
     ];
     let mut command = support::saffui_command();
     command.envs(raised);
@@ -447,7 +449,7 @@ fn a_node_says_each_bound_per_address_its_variable_set_and_a_node_at_the_default
         "the line said after the bounds"
     );
     assert_eq!(
-        node.wait_for_journal_line(&["_PER_ADDRESS"], Duration::ZERO),
+        node.wait_for_journal_line(&["in every realm of this node"], Duration::ZERO),
         None,
         "a node at the defaults says no bound"
     );

@@ -92,6 +92,7 @@ const CLIENT: &[Column] = &[
     clients::SECTOR_IDENTIFIER_URI,
     clients::INITIATE_LOGIN_URI,
     clients::SESSION_ORIGINS,
+    clients::REQUIRE_PUSHED_AUTHORIZATION_REQUESTS,
 ];
 
 /// Constant SQL: the columns of [`CLIENT`], in its order, and the row stays
@@ -103,7 +104,7 @@ const READ_CLIENT_FOR_UPDATE: &str = "
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
         backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri,
-        initiate_login_uri, session_origins
+        initiate_login_uri, session_origins, require_pushed_authorization_requests
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR NO KEY UPDATE";
@@ -118,7 +119,7 @@ const READ_CLIENT_FOR_SHARE: &str = "
         auth_signing_alg, self_registered, response_types, request_object_signing_alg,
         require_signed_request_object, frontchannel_logout_uri, require_pkce,
         backchannel_logout_uri, jwks_uri, request_uris, subject_sector, sector_identifier_uri,
-        initiate_login_uri, session_origins
+        initiate_login_uri, session_origins, require_pushed_authorization_requests
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR SHARE";
@@ -169,6 +170,7 @@ const CLIENT_WITH_PROOF: &[Column] = &[
     clients::SECTOR_IDENTIFIER_URI,
     clients::INITIATE_LOGIN_URI,
     clients::SESSION_ORIGINS,
+    clients::REQUIRE_PUSHED_AUTHORIZATION_REQUESTS,
     clients::SECRET_DIGEST,
     clients::SEALED_SECRET,
     clients::JWKS,
@@ -221,6 +223,7 @@ fn read_client_row(row: &Row) -> Result<Client, StorageError> {
             .transpose()?,
         require_signed_request_object: row.get(18),
         require_pkce: row.get(20),
+        require_pushed_authorization_requests: row.get(28),
         enabled: row.get(6),
         self_registered: row.get(15),
         created_at: row.get(7),
@@ -358,6 +361,10 @@ impl ClientStore for PgUnitOfWork {
                     &client.require_signed_request_object,
                 ),
                 col(clients::REQUIRE_PKCE, &client.require_pkce),
+                col(
+                    clients::REQUIRE_PUSHED_AUTHORIZATION_REQUESTS,
+                    &client.require_pushed_authorization_requests,
+                ),
                 col(clients::ENABLED, &client.enabled),
                 col(clients::CREATED_AT, &client.created_at),
             ],

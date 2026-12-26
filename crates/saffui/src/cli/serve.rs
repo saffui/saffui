@@ -42,6 +42,7 @@ use crate::config::subjects::{PairwiseSettingError, resolve_pairwise_subjects};
 use crate::config::throttle::{
     ADMIN_UNAUTHENTICATED, AdminBoundsError, BoundError, list_changed_bounds,
     resolve_address_bounds, resolve_admin_bounds, resolve_email_codes_per_realm,
+    resolve_push_bounds,
 };
 use crate::config::trust::{TrustRootsError, resolve_trust_roots};
 use crate::jobs::{self, Relaying};
@@ -237,6 +238,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         resolve_email_codes_per_realm(read_variable).map_err(ServeError::Bounds)?;
     let admin_bounds =
         resolve_admin_bounds(read_variable, pool.max_size).map_err(ServeError::AdminBounds)?;
+    let (pushes_per_client, push_pace) =
+        resolve_push_bounds(read_variable).map_err(ServeError::Bounds)?;
     let password_hashers =
         resolve_password_hashers(options.password_hashers.as_deref(), read_variable)
             .map_err(ServeError::Hashers)?;
@@ -271,6 +274,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         registration_parity: parity,
         sign_in_policy,
         admin_bounds,
+        pushes_per_client,
+        push_pace,
     };
     let wired = wire_product(
         settings_of_the_product,
@@ -388,7 +393,8 @@ fn resolve_database_trust(
 /// variable of the cryptographic library names.
 fn say_changed_settings(settings: &Settings, library_roots: &[String]) {
     let (bounds, codes) = (settings.address_bounds, settings.email_codes_per_realm);
-    for (variable, bound, default) in list_changed_bounds(bounds, codes) {
+    let (pushes, pace) = (settings.pushes_per_client, settings.push_pace);
+    for (variable, bound, default) in list_changed_bounds(bounds, codes, pushes, pace) {
         warn!("{variable} is {bound} in every realm of this node, where the default is {default}");
     }
     for said in describe_egress(&settings.egress) {

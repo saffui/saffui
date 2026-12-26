@@ -220,6 +220,8 @@ fn a_bootstrapped_realm_is_published_by_a_node_on_its_data_plane_only() {
             r#""introspection_endpoint":"http://localhost:8080/realms/acme/oauth2/introspect","#,
             r#""revocation_endpoint":"http://localhost:8080/realms/acme/oauth2/revoke","#,
             r#""end_session_endpoint":"http://localhost:8080/realms/acme/oauth2/logout","#,
+            r#""pushed_authorization_request_endpoint":"#,
+            r#""http://localhost:8080/realms/acme/oauth2/par","#,
             r#""response_types_supported":["code","id_token","id_token token","code id_token","#,
             r#""code token","code id_token token"],"#,
             r#""grant_types_supported":["authorization_code","implicit","client_credentials","#,
@@ -256,7 +258,8 @@ fn a_bootstrapped_realm_is_published_by_a_node_on_its_data_plane_only() {
             r#""frontchannel_logout_supported":true,"#,
             r#""frontchannel_logout_session_supported":true,"#,
             r#""backchannel_logout_supported":true,"#,
-            r#""backchannel_logout_session_supported":true}"#,
+            r#""backchannel_logout_session_supported":true,"#,
+            r#""require_pushed_authorization_requests":false}"#,
         )
     );
 

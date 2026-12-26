@@ -102,6 +102,8 @@ pub struct NewClient<'a> {
     /// Each of its codes is to be bound to a verifier. Off, the client keeps
     /// a secret and sends people back elsewhere than this machine.
     pub require_pkce: bool,
+    /// Each of its requests is to be one it pushed first.
+    pub require_pushed_authorization_requests: bool,
     /// How it is to be told who a person is.
     pub subject: WantedSubject<'a>,
     /// The client of the administration plane that asks, when one does.
@@ -622,6 +624,13 @@ pub async fn check_new_client<'a>(
             "require_pkce",
         ));
     }
+    // Only a client that authenticates pushes (RFC 9126, section 2).
+    if wanted.require_pushed_authorization_requests && method == ClientAuthMethod::None {
+        return Err(Failure::with_detail(
+            ErrorCode::ClientMetadataInvalid,
+            "require_pushed_authorization_requests",
+        ));
+    }
     if let Some(uri) = wanted.frontchannel_logout_uri {
         let public = method == ClientAuthMethod::None;
         let origin = &app.settings.public_origin;
@@ -939,6 +948,7 @@ pub(crate) async fn insert_checked_client(
         request_object_signing_alg: wanted.request_object_signing_alg,
         require_signed_request_object: wanted.require_signed_request_object,
         require_pkce: wanted.require_pkce,
+        require_pushed_authorization_requests: wanted.require_pushed_authorization_requests,
         enabled: true,
         self_registered: matches!(checker, ClientChecker::Registration(_)),
         created_at: app.now(),
@@ -984,6 +994,9 @@ pub(crate) async fn insert_checked_client(
     }
     if client.session_origins.is_some() {
         created["session_management_enabled"] = json!(true);
+    }
+    if client.require_pushed_authorization_requests {
+        created["require_pushed_authorization_requests"] = json!(true);
     }
     Ok((client, secret, created))
 }
@@ -1147,6 +1160,7 @@ pub async fn register_service_client(
             request_object_signing_alg: None,
             require_signed_request_object: false,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             subject: WantedSubject::Public,
             created_by: None,
         },
@@ -1287,6 +1301,7 @@ mod tests {
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
                 require_pkce: true,
+                require_pushed_authorization_requests: false,
                 created_by: Some("operator"),
                 subject: WantedSubject::Public,
             },
@@ -1307,6 +1322,63 @@ mod tests {
     }
 
     #[test]
+    fn only_a_client_that_authenticates_is_bound_to_push_and_its_creation_says_so() {
+        use super::NewClient;
+
+        let (app, storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let callbacks = ["https://app.example.org/cb".to_owned()];
+        let register = |client_id: &str, public: bool| {
+            let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
+            let wanted = NewClient {
+                client_id,
+                name: client_id,
+                scopes: &[],
+                capabilities: &[],
+                redirect_uris: &callbacks,
+                post_logout_redirect_uris: &[],
+                frontchannel_logout_uri: None,
+                backchannel_logout_uri: None,
+                response_types: &[],
+                public,
+                requires_consent: false,
+                id_token_signed_response_alg: None,
+                auth_method: None,
+                jwks: None,
+                jwks_uri: None,
+                request_uris: &[],
+                initiate_login_uri: None,
+                auth_signing_alg: None,
+                request_object_signing_alg: None,
+                require_signed_request_object: false,
+                require_pkce: true,
+                require_pushed_authorization_requests: true,
+                created_by: None,
+                subject: WantedSubject::Public,
+            };
+            let registered = complete(check_and_register_client(&app, work.as_mut(), wanted));
+            let _ = complete(work.commit());
+            registered
+                .map(|(client, _)| client.require_pushed_authorization_requests)
+                .map_err(|failure| (failure.code, failure.detail))
+        };
+
+        assert_eq!(register("portal", false), Ok(true));
+        let created = storage.read_audit_envelopes(scope.realm());
+        let said = &created.last().expect("its creation")["payload"];
+        assert_eq!(
+            said["require_pushed_authorization_requests"], true,
+            "{said}"
+        );
+        let detail = Some("require_pushed_authorization_requests".to_owned());
+        assert_eq!(
+            register("spa", true),
+            Err((ErrorCode::ClientMetadataInvalid, detail))
+        );
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one client registered for each rule")]
     fn only_a_confidential_client_sent_back_elsewhere_than_this_machine_is_let_off_its_verifier() {
         use super::NewClient;
 
@@ -1340,6 +1412,7 @@ mod tests {
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
                     require_pkce,
+                    require_pushed_authorization_requests: false,
                     created_by: None,
                     subject: WantedSubject::Public,
                 },
@@ -1448,6 +1521,7 @@ mod tests {
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
                     require_pkce: true,
+                    require_pushed_authorization_requests: false,
                     created_by: None,
                     subject: WantedSubject::Public,
                 },
@@ -1502,6 +1576,7 @@ mod tests {
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
                 require_pkce: true,
+                require_pushed_authorization_requests: false,
                 created_by: None,
                 subject: WantedSubject::Public,
             };
@@ -1600,6 +1675,7 @@ mod tests {
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
                     require_pkce: true,
+                    require_pushed_authorization_requests: false,
                     created_by: None,
                     subject: WantedSubject::Public,
                 },
@@ -1661,6 +1737,7 @@ mod tests {
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
                     require_pkce: true,
+                    require_pushed_authorization_requests: false,
                     created_by: None,
                     subject: WantedSubject::Public,
                 },
@@ -1737,6 +1814,7 @@ mod tests {
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
                     require_pkce: true,
+                    require_pushed_authorization_requests: false,
                     created_by: None,
                     subject: WantedSubject::Public,
                 },
@@ -1804,6 +1882,7 @@ mod tests {
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
                     require_pkce: true,
+                    require_pushed_authorization_requests: false,
                     created_by: None,
                     subject: WantedSubject::Public,
                 },
@@ -1872,6 +1951,7 @@ mod tests {
                 request_object_signing_alg: None,
                 require_signed_request_object: false,
                 require_pkce: true,
+                require_pushed_authorization_requests: false,
                 created_by: None,
                 subject: WantedSubject::Public,
             },
@@ -2205,6 +2285,7 @@ mod tests {
                     request_object_signing_alg: None,
                     require_signed_request_object: false,
                     require_pkce: true,
+                    require_pushed_authorization_requests: false,
                     created_by: None,
                     subject: WantedSubject::Public,
                 },
@@ -2270,6 +2351,7 @@ mod tests {
                 request_object_signing_alg: wanted.algorithm,
                 require_signed_request_object: wanted.required,
                 require_pkce: true,
+                require_pushed_authorization_requests: false,
                 created_by: None,
                 subject: WantedSubject::Public,
             },
@@ -2491,6 +2573,7 @@ mod tests {
             request_object_signing_alg: Some(AssertionAlgorithm::Hs256),
             require_signed_request_object: false,
             require_pkce: true,
+            require_pushed_authorization_requests: false,
             created_by: None,
             subject: WantedSubject::Public,
         };

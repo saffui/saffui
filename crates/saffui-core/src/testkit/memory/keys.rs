@@ -180,6 +180,7 @@ impl KeyStore for MemoryUnitOfWork {
     }
 
     async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey>, StorageError> {
+        self.reads.signing_keys.fetch_add(1, Ordering::Relaxed);
         HeldReads::wait_while(&self.held_reads, |reads| reads.keys).await;
         let panic = super::lock(&self.held_reads).panic;
         assert!(!panic, "a read of signing keys panicked");

@@ -601,6 +601,59 @@ once two such names are held there, in any realm of its tenant once eight are,
 and in any tenant of the node once sixteen are, never a client an
 administrator made.
 
+## Requests a client pushes
+
+A confidential client may push the parameters of an authorization request to
+`/realms/{realm}/oauth2/par` (RFC 9126), then send the browser to the
+authorization endpoint with its `client_id` and the `request_uri` it was
+given. A public client is refused: `none` among the methods the discovery
+document names is for the token endpoint alone. A push proves its client as
+the token endpoint does, with the same methods and the same answers, an
+assertion addressed to the issuer alone. Its form names `client_id`, the
+client it proves, whatever the scheme; it is read up to 24 KiB, and names
+neither `request_uri` nor a parameter twice.
+
+The answer is 201, with `request_uri` and `expires_in`, 60 seconds, that no
+cache keeps. A reference serves its own client alone, never a client made
+again under the same identifier. A reference serves at the first arrival of
+the browser: reloading that address shows that the request expired. A request
+is judged when it is pushed, then judged again when the browser arrives,
+against the client as it is then: enabled, its callbacks, its right to a code,
+the object it is bound to send and the algorithm of that object. What the
+authorization endpoint shows as a page is told at the push in JSON:
+`invalid_client` for a client unknown or disabled, `unauthorized_client` for
+one with no right to a code, `invalid_request_object` for an object. A push
+keeps the values judged, as strings, 16 KiB at most once written, never the
+object or the hint it was sent: a longer request is refused `invalid_request`.
+
+A client bound to sign its requests pushes its object alone, in `request`
+beside `client_id`: another parameter this endpoint reads is refused
+`invalid_request`, one it does not read is left out. A client may be bound to
+push (`require_pushed_authorization_requests`): any request it did not push is
+refused before anything is fetched for it. A client that registers itself, or a
+public one, may not be. A pushed request object and an ID token hint are
+verified when the request is pushed: a key or a secret retired within the 60
+seconds does not stop that request.
+
+Each confidential client may push 1200 requests per 10 minutes across the
+deployment, about 2 a second; one judged then refused counts too. The operator
+may raise it with `SAFFUI_PUSHES_PER_CLIENT`. On each node,
+`SAFFUI_PUSHES_PER_REALM` (10 a second by default) sets a pace for the pushes
+of a realm, and a client has a lower one of its own, raised with it. A push
+these bounds refuse answers 503: wait before pushing again. Each sign-in of an
+application that pushes takes one push: raise both bounds before binding a
+busy one, and limit how often one visitor may start a sign-in.
+
+A push removes up to two expired requests of its realm, passing over those
+another request holds: expired requests of a realm that keeps pushing do not
+pile up. Retention removes the others. A realm so holds no more requests than
+its nodes let through in any 60 seconds, two more for each push under way:
+under 2000 for each node at the default pace, and in proportion to that pace.
+A transaction held open long in the database keeps what pushes remove
+meanwhile: until it ends, each push of the realm reads about one more page for
+each request removed since it began. Run long reads, a dump among them,
+elsewhere than on the database the nodes serve.
+
 ## Back-channel logout
 
 An application that signs people in may be given `backchannel_logout_uri`:

@@ -2,6 +2,7 @@
 //! the database hashes each link, and the verification hashes it again.
 
 use pgcore::APP_ROLE;
+use pgcore::migrate::EMBEDDED;
 use saffui_core::app::App;
 use saffui_core::audit::EventKind;
 use saffui_core::audit::append::record_event;
@@ -12,6 +13,8 @@ use serde_json::json;
 use tokio_postgres::error::SqlState;
 
 use crate::support::product::{connect_as, create_realm, scope_statement, wire_on_postgres};
+use crate::support::{self, database, node, read_json};
+use crate::webhooks::{bootstrap_realm, call, get_token_of, run};
 
 const OWNER: &str = "saffui_owner";
 
@@ -99,6 +102,7 @@ async fn an_envelope_changed_behind_the_product_is_found_by_the_verification() {
         verify_chain(&app, scope).await,
         Ok(ChainVerdict::Broken {
             at_seq: 4,
+            verified: 3,
             reason: ChainBreak::Altered
         })
     );
@@ -124,9 +128,59 @@ async fn an_event_removed_behind_the_product_is_found_by_the_verification() {
         verify_chain(&app, scope).await,
         Ok(ChainVerdict::Broken {
             at_seq: 4,
+            verified: 2,
             reason: ChainBreak::Gap
         })
     );
+}
+
+#[test]
+fn an_administrator_is_told_how_many_events_were_verified_before_the_break() {
+    const ALTER: &str = "UPDATE audit_events SET envelope = envelope || ' '";
+    const REMOVE: &str = "DELETE FROM audit_events";
+    // The event holds by itself: only what comes after it tells.
+    const REWRITE: &str = "UPDATE audit_events SET envelope = envelope || ' ',
+        hash = sha256(prev_hash || int8send(seq) || envelope || ' ')";
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_realm(&database, "acme");
+    let node = node::Node::start(support::saffui_command(), &database);
+    let token = get_token_of(&node, "acme", &made.secret);
+    let ask = || {
+        let path = "/admin/v1/realms/acme/audit/verification";
+        read_json(&call(&node, "GET", path, &token, "").body)
+    };
+    // The realm, its two keys, the administrator, and the token it was given.
+    assert_eq!(ask(), json!({ "intact": true, "events": 5 }));
+
+    // Each hand finds the chain as the one before left it.
+    for (hand, rows, reason, broken_at, verified) in [
+        (REWRITE, "seq = 5", "head_mismatch", 5, 5),
+        (REMOVE, "seq = 5", "head_mismatch", 4, 4),
+        (ALTER, "seq = 4", "altered", 4, 3),
+        (REWRITE, "seq = 3", "unlinked", 4, 3),
+        (REMOVE, "seq = 3", "gap", 4, 2),
+        (REMOVE, "true", "head_mismatch", 0, 0),
+    ] {
+        run(async {
+            connect_as(&database, OWNER)
+                .await
+                .batch_execute(&format!(
+                    "BEGIN;
+                     SELECT set_config('saffui.tenant', '{}', true),
+                            set_config('saffui.realm', '{}', true);
+                     {hand} WHERE {rows};
+                     COMMIT;",
+                    made.tenant, made.realm
+                ))
+                .await
+                .expect(hand);
+        });
+        assert_eq!(
+            ask(),
+            json!({ "intact": false, "events": verified, "broken_at": broken_at, "reason": reason }),
+            "{hand} WHERE {rows}"
+        );
+    }
 }
 
 #[tokio::test]

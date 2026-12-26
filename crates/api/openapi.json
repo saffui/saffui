@@ -4560,7 +4560,8 @@
         "properties": {
           "broken_at": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "The first event that does not follow the chain or, when only the head\ndisagrees, the last one that does: 0 when there is none."
           },
           "events": {
             "type": "integer",

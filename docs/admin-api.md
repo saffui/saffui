@@ -1249,8 +1249,8 @@ The removal of the last factor of a person ends every session the password
 alone opened that is still active, among them the session that set the factor
 up, which the setting up kept, one the setting up found held and failed to end,
 and an offline one a code opened as the factor was set up. It waits for each
-another request holds, an ending in flight included, in the order of their
-identifiers, so that none is left to answer again once the person holds no
+another request holds, an ending in flight included, the browser ones first,
+then in the order of their identifiers, so that none answers once they hold no
 factor. It takes the person first, then each lock it needs on the rows of the
 factor, the counters of her codes, each session held, the refresh tokens of the
 sessions it ends and, last, the head of the audit chain, one after the other,

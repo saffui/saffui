@@ -2372,6 +2372,10 @@ async fn check_that_the_oldest_offline_sessions_give_way(app: &App) {
         authenticated_at: now,
         expires_at: now + ends_in,
     };
+    let youngest = Session {
+        id: Uuid::max(),
+        ..open(SessionKind::Offline, Duration::days(1))
+    };
     let held = [
         (open(SessionKind::Offline, Duration::days(1)), "webapp"),
         (open(SessionKind::Offline, Duration::days(2)), "webapp"),
@@ -2379,6 +2383,7 @@ async fn check_that_the_oldest_offline_sessions_give_way(app: &App) {
         (open(SessionKind::Offline, Duration::minutes(-1)), "webapp"),
         (open(SessionKind::Browser, Duration::hours(1)), "webapp"),
         (open(SessionKind::Offline, Duration::hours(12)), "portal"),
+        (youngest, "portal"),
     ];
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     for (digest, (session, client_id)) in (1_u8..).zip(&held) {
@@ -2425,6 +2430,12 @@ async fn check_that_the_oldest_offline_sessions_give_way(app: &App) {
         };
         assert_eq!(read.session.state, state, "session {rank}");
     }
+    assert_eq!(
+        work.end_oldest_offline_sessions(ada.id, "portal", 1, now)
+            .await,
+        Ok(vec![held[5].0.id]),
+        "the age chooses, not the identifier"
+    );
     work.commit().await.expect("a commit");
 }
 
@@ -3781,6 +3792,37 @@ pub async fn check_session_endings_contract(app: &App) {
     );
 }
 
+/// Writes a token whose family was revoked a minute before `now`, then one
+/// more into that family, as a rotation in flight does. Returns the digest of
+/// the last: no later revocation counts it, nor writes it.
+async fn write_late_token(
+    work: &mut dyn crate::ports::storage::UnitOfWork,
+    refused: crate::tokens::store::RefreshToken,
+    now: time::OffsetDateTime,
+) -> Vec<u8> {
+    let late = crate::tokens::store::RefreshToken {
+        token_digest: vec![99; 32],
+        ..refused.clone()
+    };
+    let before = now - time::Duration::minutes(1);
+    work.insert_refresh_token(&refused).await.expect("a token");
+    let ended = work.revoke_refresh_family(refused.family, before).await;
+    assert!(matches!(ended, Ok(Some(_))), "{ended:?}");
+    work.insert_refresh_token(&late).await.expect("a token");
+    late.token_digest
+}
+
+/// Checks that no revocation wrote the token of [`write_late_token`] since.
+async fn check_that_a_late_token_is_left(
+    work: &mut dyn crate::ports::storage::UnitOfWork,
+    late: &[u8],
+    now: time::OffsetDateTime,
+) {
+    let read = work.read_refresh_token(late).await.expect("a read");
+    let revoked_at = read.and_then(|late| late.revoked_at);
+    assert_eq!(revoked_at, Some(now - time::Duration::minutes(1)));
+}
+
 /// What any storage owes to the sessions of a person a factor ends: every
 /// active one proven by exactly the methods named ends in one go, but the one
 /// kept, and their refresh tokens with them; no other, nor any of another realm.
@@ -3858,6 +3900,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
     for token in &tokens {
         work.insert_refresh_token(token).await.expect("a token");
     }
+    let late = write_late_token(work.as_mut(), mint(6, &opened[0]), now).await;
     work.commit().await.expect("a commit");
 
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
@@ -3899,6 +3942,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
         work.revoke_refresh_tokens_of_sessions(&ended, now).await,
         Ok(0)
     );
+    check_that_a_late_token_is_left(work.as_mut(), &late, now).await;
     assert_eq!(
         work.end_sessions_proven_only_by(ada.id, &password, Some(kept.id))
             .await,
@@ -6698,6 +6742,8 @@ pub async fn check_client_grants_contract(app: &App) {
     ] {
         work.insert_refresh_token(&token).await.expect("a token");
     }
+    let refused = mint(6, "registered", Uuid::from_u128(6), &ada_browser);
+    let late = write_late_token(work.as_mut(), refused, now).await;
     work.commit().await.expect("a commit");
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
@@ -6726,6 +6772,7 @@ pub async fn check_client_grants_contract(app: &App) {
             .expect("the token");
         assert_eq!(read.revoked_at.is_some(), revoked, "token {digest}");
     }
+    check_that_a_late_token_is_left(work.as_mut(), &late, now).await;
     let again = work
         .revoke_every_refresh_family_of_client("registered", now, 1)
         .await

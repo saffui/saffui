@@ -142,9 +142,10 @@ pub struct EndedOrHeld {
 ///    refresh tokens;
 /// 8. the head of the chain, last, with the event.
 ///
-/// The removal of the last factor, the end of the sessions a setup leaves
-/// behind and that of the sessions asked to end wait for several sessions in
-/// the order of their identifiers.
+/// A unit that waits for several of these rows takes sessions before their
+/// refresh tokens, several sessions the browser ones first, then in the order
+/// of their identifiers, and several refresh tokens in that of their digests.
+/// A statement that waited for a row and then found it refused holds it still.
 /// A lock a row takes on the key of another, as an insertion takes, is not
 /// taken here.
 ///
@@ -217,17 +218,18 @@ pub trait SessionStore {
         kept: Option<Uuid>,
     ) -> Result<EndedOrHeld, StorageError>;
 
-    /// Ends those of `sessions` still active, in the order of their
-    /// identifiers, waiting for a request that holds one, and returns them:
-    /// once none answers any more, what holds them is done in an instant.
+    /// Ends those of `sessions` still active, the browser ones first, then in
+    /// the order of their identifiers, waiting for a request that holds one,
+    /// and returns them: once none answers any more, what holds them is done
+    /// in an instant.
     async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError>;
 
     /// Ends every active session of a person proven by exactly `methods`, in
-    /// the order of their identifiers, waiting for a request that holds one,
-    /// and returns each with its kind: none is passed over, and one another
-    /// request ended meanwhile is not returned. The bound the unit of work
-    /// sets on a wait for a lock holds for each row held, one after the
-    /// other; past it, the end is refused as busy.
+    /// the order [`SessionStore::end_sessions`] takes them in, waiting for a
+    /// request that holds one, and returns each with its kind: none is passed
+    /// over, and one another request ended meanwhile is not returned. The
+    /// bound the unit of work sets on a wait for a lock holds for each row
+    /// held, one after the other; past it, the end is refused as busy.
     async fn end_every_session_proven_only_by(
         &mut self,
         person: Uuid,

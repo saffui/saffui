@@ -4,3 +4,4 @@ pub mod authz;
 pub mod health;
 pub mod login;
 pub mod oidc;
+mod task;

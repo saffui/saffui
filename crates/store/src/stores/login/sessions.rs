@@ -367,15 +367,18 @@ const END_SESSION: &str = "
           FOR NO KEY UPDATE NOWAIT)
     RETURNING session_id";
 
-/// Constant SQL: ends the sessions of the person `$3` that are `$4`, proven
-/// by the methods `$6` alone, but `$7`, and returns each of them with its
-/// kind and whether it ended. Their rows are locked as [`END_SESSION`] locks
-/// one, but one another request holds is passed over: it did not end.
+/// Constant SQL: ends the sessions of the person `$3` that are `$4`,
+/// unexpired at `$8` and proven by the methods `$6` alone, but `$7`, and
+/// returns each of them with its kind and whether it ended. Their rows are
+/// locked as [`END_SESSION`] locks one, but one another request holds is
+/// passed over: it did not end, and, of the kind `$9`, is asked to, as
+/// [`MARK_SESSION_ENDING`] asks it.
 const END_SESSIONS_PROVEN_ONLY_BY: &str = "
     WITH wanted AS (
         SELECT session_id, kind FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-          AND state = $4 AND methods = $6 AND session_id IS DISTINCT FROM $7),
+          AND state = $4 AND methods = $6 AND session_id IS DISTINCT FROM $7
+          AND expires_at > $8),
     taken AS (
         SELECT session_id FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2
@@ -385,7 +388,12 @@ const END_SESSIONS_PROVEN_ONLY_BY: &str = "
         UPDATE sessions SET state = $5
         WHERE tenant_id = $1 AND realm_id = $2
           AND session_id IN (SELECT session_id FROM taken)
-        RETURNING session_id)
+        RETURNING session_id),
+    asked AS (
+        INSERT INTO session_endings (tenant_id, realm_id, session_id)
+        SELECT $1, $2, session_id FROM wanted
+        WHERE kind = $9 AND session_id NOT IN (SELECT session_id FROM taken)
+        ON CONFLICT DO NOTHING)
     SELECT wanted.session_id, wanted.kind,
            wanted.session_id IN (SELECT session_id FROM ended)
     FROM wanted";
@@ -754,14 +762,18 @@ impl SessionStore for PgUnitOfWork {
         person: Uuid,
         methods: &[AuthenticationMethod],
         kept: Option<Uuid>,
+        now: OffsetDateTime,
     ) -> Result<EndedOrHeld, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
         let methods: Vec<&str> = methods.iter().map(|method| method.name()).collect();
+        let browser = SessionKind::Browser.name();
         let rows = self
             .read_raw(
                 END_SESSIONS_PROVEN_ONLY_BY,
-                &[&tenant, &realm, &person, &active, &ended, &methods, &kept],
+                &[
+                    &tenant, &realm, &person, &active, &ended, &methods, &kept, &now, &browser,
+                ],
             )
             .await?;
         read_ended_or_held(&rows)
@@ -1561,7 +1573,7 @@ mod tests {
 
     /// The end of the sessions a factor proved waits for none, takes them in
     /// the order of their identifiers, and asks the browser ones alone to
-    /// end.
+    /// end. The setting up of a factor keeps two of the same guards.
     #[test]
     fn the_sessions_a_factor_proved_are_locked_in_order_and_none_is_waited_for() {
         let words: Vec<&str> = END_SESSIONS_PROVEN_WITH.split_whitespace().collect();
@@ -1575,6 +1587,13 @@ mod tests {
             assert!(statement.contains(held), "{held}: {statement}");
         }
         assert_eq!(statement.matches("&&").count(), 1, "{statement}");
+        for statement in [END_SESSIONS_PROVEN_WITH, super::END_SESSIONS_PROVEN_ONLY_BY] {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            let statement = words.join(" ");
+            for held in ["wanted) AND state = $4 ", "taken) ON CONFLICT DO NOTHING) "] {
+                assert!(statement.contains(held), "{held}: {statement}");
+            }
+        }
     }
 
     /// The end of the sessions a setup left behind waits for them in the

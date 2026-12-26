@@ -1065,6 +1065,52 @@ async fn a_removal_whose_call_is_cut_still_ends_the_sessions_held() {
     }
 }
 
+/// The call that sets a factor up is cut while another request holds a
+/// session of the person: once let go, the session ends all the same.
+#[actix_web::test]
+async fn a_setting_up_whose_call_is_cut_still_ends_the_session_held() {
+    for path in [CONFIRM, CONFIRM_KEY] {
+        let started = start().await;
+        let (_, _, signed_in) = give_password_in_a_new_browser(&started).await;
+        let other = signed_in.read_cookie("__Host-saffui_session_acme=");
+        let other = other.expect("another session");
+        let (product, storage) = (&started.product, &started.storage);
+        let cookie = [(COOKIE.as_str(), started.session.as_str())];
+        let password = "password=correct+horse+battery";
+        let form = if path == CONFIRM {
+            let offered = post(product, AUTHENTICATOR, &cookie, "").await;
+            let secret = read_between(&offered.body, "<code id=\"secret\">", "</code>");
+            let secret = secret.expect("the secret is shown");
+            format!("{password}&code={}", read_code_now(&started, secret))
+        } else {
+            let asked = post(product, SECURITY_KEY, &cookie, password).await;
+            let options = read_key_options(&asked.body);
+            write_key_field(&TrustingKeys::answer_enrollment(&options, "k1"))
+        };
+        let (_, ticket) = other.split_once('=').expect("a cookie");
+        let held = SessionTicket::parse(ticket).expect("a ticket").session;
+        let mut work = product.storage.begin(started.scope).await.expect("a unit");
+        let read = work.read_session(held).await.expect("a read");
+        let person = read.expect("the session").session.person;
+        drop(work);
+        storage.hold_session(held);
+        storage.hold_marked_endings();
+
+        let asked = post(product, path, &cookie, &form);
+        let cut = timeout(Duration::from_millis(50), asked).await;
+        assert!(cut.is_err(), "{path}: the call was held, then cut");
+
+        storage.let_reads_go();
+        timeout(Duration::from_secs(1), async {
+            while storage.count_active_sessions(person) != 1 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the session row ends");
+    }
+}
+
 #[actix_web::test]
 async fn the_step_that_asks_only_a_code_runs_no_script() {
     let started = start().await;

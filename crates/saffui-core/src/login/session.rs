@@ -313,21 +313,21 @@ impl SessionTicket {
 }
 
 /// What a sign-in ended to keep its person within [`MOST_BROWSER_SESSIONS`]:
-/// the sessions, the refresh tokens they gave, and how the clients they
-/// served are told.
+/// the sessions, whose refresh tokens are to be revoked once it commits, and
+/// how the clients they served are told.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndedPast {
     pub sessions: Vec<Uuid>,
-    pub refresh_tokens: u64,
     pub announced: Announced,
 }
 
 /// Opens a session for a person who just proved who they are: by their
 /// password, and by `served` when they owed a second factor. Past
-/// [`MOST_BROWSER_SESSIONS`] of them, the oldest end with every refresh token
-/// they gave, their clients told as [`announce_ended_browser_sessions`] does,
-/// every token signed later by a node: a sign-in never waits for a place to
-/// sign, nor for a session another request holds, which the next one ends.
+/// [`MOST_BROWSER_SESSIONS`] of them, the oldest end, their clients told as
+/// [`announce_ended_browser_sessions`] does, every token signed later by a
+/// node: a sign-in never waits for a place to sign, nor for a session another
+/// request holds, which the next one ends. The caller revokes the refresh
+/// tokens they gave once it committed.
 ///
 /// # Errors
 ///
@@ -371,12 +371,6 @@ pub async fn open_session(
         session: session.id,
         secret: Secret::new(secret),
     };
-    let refresh_tokens = if sessions.is_empty() {
-        0
-    } else {
-        work.revoke_refresh_tokens_of_sessions(&sessions, now)
-            .await?
-    };
     let ending = Ending {
         signing: Signing::Later,
         person,
@@ -389,10 +383,37 @@ pub async fn open_session(
         ticket,
         EndedPast {
             sessions,
-            refresh_tokens,
             announced,
         },
     ))
+}
+
+/// Revokes, in a unit of its own and in one try, the refresh tokens of
+/// `sessions`, once the unit that ended them, or asked them to end, committed:
+/// they are refused with their session from then on, so that a failure is
+/// said, never answered.
+pub(super) async fn revoke_tokens_of_ended_sessions(
+    app: &App,
+    scope: RealmScope,
+    sessions: &[Uuid],
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    let revoked = async {
+        let mut work = app.storage.begin(scope).await?;
+        work.revoke_refresh_tokens_of_sessions(sessions, app.now())
+            .await?;
+        work.commit().await
+    };
+    if let Err(error) = revoked.await {
+        tracing::warn!(
+            realm = %scope.realm().as_uuid(),
+            sessions = ?sessions,
+            code = Failure::from(error).code.slug(),
+            "the refresh tokens of ended sessions are left unrevoked, refused with them"
+        );
+    }
 }
 
 /// What proved a sign-in, read again while its person is locked: the methods

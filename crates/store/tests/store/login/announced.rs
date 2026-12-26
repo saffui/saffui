@@ -505,8 +505,9 @@ async fn a_factor_set_up_while_a_session_is_held_passes_it_over_then_ends_it() {
         told["payload"]["held_session_ids"],
         serde_json::json!(named)
     );
-    let revoked = told["payload"]["refresh_tokens_revoked"].as_u64();
-    assert!(revoked >= Some(1), "{revoked:?}");
+    let marks = "SELECT session_id FROM session_endings";
+    let marked = superuser.query_one(marks, &[]).await.expect("one mark");
+    assert_eq!(marked.get::<_, uuid::Uuid>(0), held.session, "asked to end");
 }
 
 /// A refresh token of `session`, live, kept in its own family; its digest.

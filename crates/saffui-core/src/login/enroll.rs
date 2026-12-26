@@ -12,7 +12,7 @@ use super::manage::Unended;
 use super::session::{
     AuthenticationMethod, Ending, FactorKind, HeldFactors, Session, SessionKind, SessionState,
     SessionTicket, Signing, announce_ended_browser_sessions, proves_second_factor,
-    read_proven_session,
+    read_proven_session, revoke_tokens_of_ended_sessions,
 };
 use super::steps::password::verify_password;
 use super::steps::totp::{judge_first_code, read_secret_place};
@@ -150,6 +150,8 @@ pub async fn begin_totp_enrollment(
 /// keeps for the person is counted apart, as at sign-in: guesses on the name
 /// from elsewhere do not keep them from setting up a factor. The application
 /// starts with no code counted against the person: it is not born suspended.
+/// What the commit leaves is settled after it: a caller that may drop the
+/// call runs it as a task.
 ///
 /// # Errors
 ///
@@ -216,7 +218,6 @@ pub async fn confirm_totp_enrollment(
         "person_id": person.id.to_string(),
         "session_id": session.id.to_string(),
         "ended_session_ids": closed.name_sessions(),
-        "refresh_tokens_revoked": closed.refresh_tokens,
         "sessions_ended": closed.sessions.len(),
         "sessions_held": closed.held.len(),
         "held_session_ids": closed.name_held(),
@@ -232,7 +233,7 @@ pub async fn confirm_totp_enrollment(
     )
     .await?;
     work.commit().await?;
-    end_held_sessions(app, scope, person.id, &closed.held).await;
+    settle_ended_sessions(app, scope, person.id, &closed).await;
     Ok(())
 }
 
@@ -364,7 +365,8 @@ pub async fn begin_key_enrollment(
 
 /// Finishes the enrollment the signed-in person started in this session,
 /// with what their browser handed back. What was started serves once: a
-/// refused answer ends it. What another session started is not reached.
+/// refused answer ends it. What another session started is not reached. What
+/// the commit leaves is settled as by [`confirm_totp_enrollment`].
 ///
 /// # Errors
 ///
@@ -424,7 +426,6 @@ pub async fn finish_key_enrollment(
         "kind": FactorKind::SecurityKey.name(),
         "person_id": person.id.to_string(),
         "ended_session_ids": closed.name_sessions(),
-        "refresh_tokens_revoked": closed.refresh_tokens,
         "session_id": session.id.to_string(),
         "sessions_ended": closed.sessions.len(),
         "sessions_held": closed.held.len(),
@@ -435,7 +436,7 @@ pub async fn finish_key_enrollment(
     });
     record_event(app, work.as_mut(), EventKind::AuthenticatorEnrolled, told).await?;
     work.commit().await?;
-    end_held_sessions(app, scope, person.id, &closed.held).await;
+    settle_ended_sessions(app, scope, person.id, &closed).await;
     Ok(())
 }
 
@@ -519,8 +520,6 @@ pub(crate) struct ClosedSessions {
     /// Held by another request at that instant, each with its kind: they
     /// end, and their clients are told, just after.
     held: Vec<(Uuid, SessionKind)>,
-    /// Those revoked in the same unit: a factor set up alone revokes there.
-    refresh_tokens: u64,
     /// The logout tokens written for the clients the browser sessions served.
     notices: u32,
     /// The clients with an address written none, and that are not to be.
@@ -562,9 +561,7 @@ pub(crate) enum Reach<'a> {
 /// Ends the sessions of a person `reach` names, offline ones included, then
 /// tells the clients each browser session served as at a sign-out: a few
 /// statements whatever their number. An offline session served none, and
-/// tells nobody. A factor set up revokes their refresh tokens here; one taken
-/// away writes none in this unit, and leaves them to
-/// [`settle_ended_sessions`].
+/// tells nobody. Their refresh tokens are left to [`settle_ended_sessions`].
 pub(crate) async fn close_sessions_of_factor_change(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -573,20 +570,10 @@ pub(crate) async fn close_sessions_of_factor_change(
     reach: Reach<'_>,
 ) -> Result<ClosedSessions, Failure> {
     let password = [AuthenticationMethod::Password];
-    let mut refresh_tokens = 0;
     let mut found = match reach {
         Reach::FreeBut(kept) => {
-            let found = work
-                .end_sessions_proven_only_by(person, &password, Some(kept))
-                .await?;
-            let both = found.ended.iter().chain(&found.held);
-            let both: Vec<Uuid> = both.map(|(session, _)| *session).collect();
-            if !both.is_empty() {
-                refresh_tokens = work
-                    .revoke_refresh_tokens_of_sessions(&both, app.now())
-                    .await?;
-            }
-            found
+            work.end_sessions_proven_only_by(person, &password, Some(kept), app.now())
+                .await?
         }
         Reach::ProvenWith(methods) => {
             work.end_sessions_proven_with(person, methods, app.now())
@@ -624,7 +611,6 @@ pub(crate) async fn close_sessions_of_factor_change(
     Ok(ClosedSessions {
         sessions,
         held: found.held,
-        refresh_tokens,
         notices: told.sessions.iter().map(|ending| ending.notices).sum(),
         untold: told.untold,
         deferred: told.deferred,
@@ -689,7 +675,9 @@ pub(crate) async fn settle_ended_sessions(
     closed: &ClosedSessions,
 ) {
     end_held_sessions(app, scope, person, &closed.held).await;
-    revoke_tokens_of_closed_sessions(app, scope, closed).await;
+    let held = closed.held.iter().map(|(session, _)| *session);
+    let sessions: Vec<Uuid> = closed.sessions.iter().copied().chain(held).collect();
+    revoke_tokens_of_ended_sessions(app, scope, &sessions).await;
 }
 
 /// Ends the sessions a change of factor found held of `person`, once it is
@@ -698,7 +686,7 @@ pub(crate) async fn settle_ended_sessions(
 /// others. None of them answers any more, so that no request takes one
 /// again, and what held them is done in an instant. Tried once more, at once,
 /// when it gave up waiting. A failure ends nothing and tells nobody, said
-/// unless the request is dropped first.
+/// unless the node stops first.
 async fn end_held_sessions(
     app: &App,
     scope: RealmScope,
@@ -741,30 +729,6 @@ async fn end_held_sessions(
     }
 }
 
-/// Revokes, in one try, the refresh tokens of the sessions a factor taken
-/// away closed, those held included.
-async fn revoke_tokens_of_closed_sessions(app: &App, scope: RealmScope, closed: &ClosedSessions) {
-    let held = closed.held.iter().map(|(session, _)| *session);
-    let sessions: Vec<Uuid> = closed.sessions.iter().copied().chain(held).collect();
-    if sessions.is_empty() {
-        return;
-    }
-    let revoked = async {
-        let mut work = app.storage.begin(scope).await?;
-        work.revoke_refresh_tokens_of_sessions(&sessions, app.now())
-            .await?;
-        work.commit().await
-    };
-    if let Err(error) = revoked.await {
-        tracing::warn!(
-            realm = %scope.realm().as_uuid(),
-            sessions = ?sessions,
-            code = Failure::from(error).code.slug(),
-            "the refresh tokens of ended sessions are left unrevoked, refused with them"
-        );
-    }
-}
-
 /// Lets a person whose codes were suspended type them again, on behalf of an
 /// administrator who checked it is them: their device is still theirs, and
 /// someone else got the codes wrong.
@@ -788,7 +752,7 @@ pub async fn resume_codes(app: &App, caller: &AdminCaller, person: Uuid) -> Resu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::events::backchannel::deferred::write_deferred_notices;
     use std::time::Duration;
 
@@ -812,6 +776,7 @@ mod tests {
     use crate::secret::Secret;
     use crate::testkit::crypto::TrustingKeys;
     use crate::testkit::drive::complete;
+    use crate::testkit::memory::State;
 
     fn confirm(
         scenario: &Scenario,
@@ -960,6 +925,7 @@ mod tests {
             "the other session ended when the factor was set up"
         );
         let refresh_token = other.tokens.refresh_token.expect("a refresh token");
+        assert!(is_revoked(&scenario, &refresh_token));
         assert!(
             scenario.refresh(&refresh_token).is_err(),
             "a refresh token of the ended session gives nothing"
@@ -981,7 +947,7 @@ mod tests {
             serde_json::json!([other.ticket.session.to_string()]),
             "the chain names the session it ended"
         );
-        assert_eq!(enrolled["payload"]["refresh_tokens_revoked"], 1);
+        assert_eq!(enrolled["payload"].get("refresh_tokens_revoked"), None);
         let proved = scenario.sign_in_with_code(&secret);
         assert_eq!(describe(&scenario, &proved), EnrollmentState::Enrolled);
     }
@@ -1970,7 +1936,7 @@ mod tests {
     }
 
     /// Whether the family of `refresh_token` is revoked where it is kept.
-    fn is_revoked(scenario: &Scenario, refresh_token: &str) -> bool {
+    pub(crate) fn is_revoked(scenario: &Scenario, refresh_token: &str) -> bool {
         let digest = scenario.app.digester.sha256(refresh_token.as_bytes());
         let read = complete(async {
             let mut work = scenario.app.storage.begin(scenario.scope).await?;
@@ -2101,6 +2067,61 @@ mod tests {
             scenario.sign_in("openid");
             let written = write_deferred_notices(app, scenario.storage.as_ref());
             assert_eq!(complete(written).expect("a round").written, 1, "told once");
+        }
+    }
+
+    /// Another request holds a session the password alone opened as a factor
+    /// is set up: named, it ends just after, its tokens are revoked, and its
+    /// client is told once: by the setting up, by the next sign-in when that
+    /// end failed, or by the request that ended it meanwhile, alone.
+    #[test]
+    fn a_session_held_as_a_factor_is_set_up_ends_just_after_and_is_told_once() {
+        let twice = &[TimedOut, PoolExhausted][..];
+        let cases = [
+            (&[][..], false, 0, 1),
+            (twice, false, 1, 1),
+            (&[], true, 0, 0),
+        ];
+        for (by_key, (failures, ended_meanwhile, left, told)) in [false, true]
+            .map(|by_key| cases.map(|case| (by_key, case)))
+            .concat()
+        {
+            let scenario = Scenario::start();
+            scenario.register_posted("posted", "https://rp.saffui.github.io/backchannel", None);
+            let held = scenario.sign_in("openid").ticket;
+            let given = scenario.grant_in_session("posted", "openid", None, &held);
+            let owner = scenario.sign_in("openid").ticket;
+            let (ada, storage) = (scenario.find_ada(), &scenario.storage);
+            storage.hold_session(held.session);
+            storage.fail_marked_endings(failures);
+            if ended_meanwhile {
+                let realm = scenario.scope.realm().as_uuid();
+                let end = move |state: &mut State| {
+                    let kept = state.sessions.get_mut(&realm).expect("the sessions");
+                    let kept = kept.iter_mut().find(|kept| kept.id == held.session);
+                    kept.expect("the one held").state = SessionState::Ended;
+                };
+                storage.change_after_commit_recording(EventKind::AuthenticatorEnrolled, end);
+            }
+
+            let secret = (!by_key).then(|| scenario.enroll_authenticator(&owner));
+            if by_key {
+                scenario.enroll_security_key(&owner, "k1");
+            }
+
+            let named = read_last_event(&scenario, "authenticator.enrolled")["payload"].clone();
+            assert_eq!(named["held_session_ids"], json!([held.session]));
+            assert_eq!(named["ended_session_ids"], json!([]));
+            let token = given.refresh_token.expect("a refresh token");
+            assert!(is_revoked(&scenario, &token), "held, its tokens go too");
+            assert_eq!(storage.count_active_sessions(ada), 1 + left);
+            match secret {
+                Some(secret) => scenario.sign_in_with_code(&secret),
+                None => scenario.sign_in_with_key("k1", 1),
+            };
+            assert_eq!(storage.count_active_sessions(ada), 2, "no other is left");
+            let written = write_deferred_notices(&scenario.app, storage.as_ref());
+            assert_eq!(complete(written).expect("a round").written, told);
         }
     }
 

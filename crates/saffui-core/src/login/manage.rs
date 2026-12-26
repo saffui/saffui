@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::device::DeviceMark;
 use super::session::{
     Ending, Session, SessionTicket, Signing, announce_ended_browser_sessions,
-    find_answering_session,
+    find_answering_session, revoke_tokens_of_ended_sessions,
 };
 use super::steps::password::verify_password;
 use super::store::LiveBrowserSession;
@@ -235,8 +235,8 @@ struct AskedEnd {
     asker: Asker,
 }
 
-/// Marks the session, revokes its refresh tokens and writes its event, in a
-/// unit that commits; then ends its row and tells its clients.
+/// Marks the session and writes its event, in a unit that commits; then ends
+/// its row and tells its clients, and revokes its refresh tokens last.
 async fn end_session_from_elsewhere(
     app: &App,
     asked: AskedEnd,
@@ -260,19 +260,16 @@ async fn end_session_from_elsewhere(
     {
         return Err(Failure::new(ErrorCode::SessionNotFound));
     }
-    let revoked = work
-        .revoke_refresh_tokens_of_session(asked.session, now)
-        .await?;
     // The event comes last: the head of the chain stays locked until the commit.
     let ended = json!({
         "actor": actor,
         "person_id": asked.person.to_string(),
-        "refresh_tokens_revoked": revoked,
         "session_id": asked.session.to_string(),
     });
     record_event(app, work.as_mut(), EventKind::SessionEnded, ended).await?;
     work.commit().await?;
     end_marked_session(app, &asked, issuer).await;
+    revoke_tokens_of_ended_sessions(app, asked.scope, &[asked.session]).await;
     Ok(())
 }
 
@@ -365,6 +362,7 @@ pub(crate) mod tests {
     };
     use crate::authz::capability::Capability;
     use crate::error::ErrorCode;
+    use crate::login::enroll::tests::is_revoked;
     use crate::login::policy::{SecondFactorRule, SignInPolicy};
     use crate::login::session::{
         FactorKind, SESSION_LIFETIME, SessionState, SessionTicket, compute_oldest_live_opening,
@@ -545,7 +543,7 @@ pub(crate) mod tests {
         let scenario = Scenario::start();
         scenario.register_posted("posted", "https://posted.saffui.github.io/bc", None);
         let (first, second) = sign_in_twice(&scenario);
-        scenario.grant_in_session("posted", "openid", None, &second.ticket);
+        let granted = scenario.grant_in_session("posted", "openid", None, &second.ticket);
         let (ada, asking, target) = (
             scenario.find_ada(),
             first.ticket.session,
@@ -566,11 +564,15 @@ pub(crate) mod tests {
         let ended = end_other(&scenario, &first.ticket, target, Some(PASSWORD));
 
         assert_eq!(ended, Ok(OtherSessionEnd::Ended));
+        for given in [second.tokens, granted] {
+            let token = given.refresh_token.expect("a refresh token");
+            assert!(is_revoked(&scenario, &token), "revoked at the answer");
+        }
         let payload = read_last_payload(&scenario);
         assert_eq!(payload["actor"]["person_id"], ada.to_string());
         assert_eq!(payload["actor"]["session_id"], asking.to_string());
         assert_eq!(payload["session_id"], target.to_string());
-        assert_eq!(payload["refresh_tokens_revoked"], 2);
+        assert_eq!(payload.get("refresh_tokens_revoked"), None);
         let notices = scenario.read_notices();
         assert_eq!(notices.len(), 1, "signed by the end itself");
         let remaining = scenario.sign_in("openid").ticket.session;

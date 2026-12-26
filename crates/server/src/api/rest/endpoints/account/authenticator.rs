@@ -18,6 +18,7 @@ use serde::Deserialize;
 use crate::api::rest::endpoints::login::page::{
     Frame, is_posted_from_elsewhere, is_realm_label, render_page, render_refusal,
 };
+use crate::api::rest::endpoints::task::run_in_a_task;
 use crate::extract::cookies::{
     is_served_over_tls, name_device_cookie, name_session_cookie, read_cookie,
 };
@@ -166,15 +167,14 @@ pub async fn confirm_enrollment(
         };
         return render_shown(&product, StatusCode::BAD_REQUEST, shown);
     };
-    let confirmed = confirm_totp_enrollment(
-        &product,
-        &realm,
-        ticket.as_ref(),
-        Secret::new(form.password.into_bytes()),
-        &form.code,
-        read_caller_address(&product, &http),
-        &read_marks(&product, &realm, &http),
-    )
+    let caller = read_caller_address(&product, &http);
+    let marks = read_marks(&product, &realm, &http);
+    let (app, asked_realm) = (web::Data::clone(&product), realm.clone());
+    let confirmed = run_in_a_task(async move {
+        let password = Secret::new(form.password.into_bytes());
+        let (ticket, code) = (ticket.as_ref(), &form.code);
+        confirm_totp_enrollment(&app, &asked_realm, ticket, password, code, caller, &marks).await
+    })
     .await;
     match confirmed {
         Ok(()) => render_shown(&product, StatusCode::OK, Shown::Confirmed),

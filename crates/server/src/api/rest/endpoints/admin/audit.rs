@@ -26,9 +26,13 @@ pub async fn verify_audit_chain(caller: Caller, product: web::Data<Product>) -> 
             broken_at: None,
             reason: None,
         }),
-        Ok(ChainVerdict::Broken { at_seq, reason }) => HttpResponse::Ok().json(ChainReport {
+        Ok(ChainVerdict::Broken {
+            at_seq,
+            verified,
+            reason,
+        }) => HttpResponse::Ok().json(ChainReport {
             intact: false,
-            events: at_seq - 1,
+            events: verified,
             broken_at: Some(at_seq),
             reason: Some(
                 match reason {

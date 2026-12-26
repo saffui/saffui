@@ -524,6 +524,8 @@ pub struct ChainReport {
     pub intact: bool,
     /// How many events were verified before the end or the break.
     pub events: i64,
+    /// The first event that does not follow the chain or, when only the head
+    /// disagrees, the last one that does: 0 when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub broken_at: Option<i64>,

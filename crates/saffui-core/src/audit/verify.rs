@@ -5,6 +5,7 @@ use super::store::ChainedEvent;
 use super::{GENESIS_HASH, hash_link};
 use crate::app::App;
 use crate::error::Failure;
+use crate::ports::crypto::Digester;
 use crate::tenancy::RealmScope;
 
 const PAGE: u32 = 500;
@@ -23,8 +24,14 @@ pub enum ChainBreak {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainVerdict {
-    Intact { events: i64 },
-    Broken { at_seq: i64, reason: ChainBreak },
+    Intact {
+        events: i64,
+    },
+    Broken {
+        at_seq: i64,
+        verified: i64,
+        reason: ChainBreak,
+    },
 }
 
 /// Verifies the whole chain of a realm, as it stood at one instant: the
@@ -44,9 +51,10 @@ pub async fn verify_chain(app: &App, scope: RealmScope) -> Result<ChainVerdict, 
         };
         let last_seq = last.seq;
         for event in &page {
-            if let Some(reason) = check_link(app, seq, &hash, event) {
+            if let Some(reason) = check_link(app.digester.as_ref(), seq, &hash, event) {
                 return Ok(ChainVerdict::Broken {
                     at_seq: event.seq,
+                    verified: seq,
                     reason,
                 });
             }
@@ -65,20 +73,31 @@ pub async fn verify_chain(app: &App, scope: RealmScope) -> Result<ChainVerdict, 
     } else {
         ChainVerdict::Broken {
             at_seq: seq,
+            verified: seq,
             reason: ChainBreak::HeadMismatch,
         }
     })
 }
 
-fn check_link(app: &App, seq: i64, hash: &[u8], event: &ChainedEvent) -> Option<ChainBreak> {
+/// Checks one link of a chain. `seq` and `hash` are those of the event before,
+/// already verified, or 0 and [`GENESIS_HASH`] at the start: never what `event`
+/// says of it. The head is not judged here: a chain cut at its end is for the
+/// caller to find.
+#[must_use]
+pub fn check_link(
+    digester: &dyn Digester,
+    seq: i64,
+    hash: &[u8],
+    event: &ChainedEvent,
+) -> Option<ChainBreak> {
     if event.seq != seq + 1 {
         return Some(ChainBreak::Gap);
     }
     if event.previous_hash != hash {
         return Some(ChainBreak::Unlinked);
     }
-    let expected = hash_link(app.digester.as_ref(), hash, event.seq, &event.envelope);
-    if !app.digester.equal_in_constant_time(&expected, &event.hash) {
+    let expected = hash_link(digester, hash, event.seq, &event.envelope);
+    if !digester.equal_in_constant_time(&expected, &event.hash) {
         return Some(ChainBreak::Altered);
     }
     None
@@ -161,6 +180,7 @@ mod tests {
             complete(verify_chain(&app, scope)),
             Ok(ChainVerdict::Broken {
                 at_seq: 3,
+                verified: 2,
                 reason: ChainBreak::Altered
             })
         );
@@ -178,6 +198,7 @@ mod tests {
             complete(verify_chain(&app, scope)),
             Ok(ChainVerdict::Broken {
                 at_seq: 4,
+                verified: 2,
                 reason: ChainBreak::Gap
             })
         );
@@ -215,6 +236,7 @@ mod tests {
             complete(verify_chain(&app, scope)),
             Ok(ChainVerdict::Broken {
                 at_seq: 3,
+                verified: 1,
                 reason: ChainBreak::Gap
             })
         );

@@ -156,16 +156,43 @@ pub fn write_network_bucket(address: IpAddr) -> Option<String> {
     }
 }
 
+/// What a digest under the key of typed names is of: the byte it starts
+/// with. A byte given twice does not compile, and one is never taken again.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DigestKind {
+    NameRecent = 1,
+    AddressAttempts = 2,
+    AddressAndName = 3,
+    PendingSignInAddress = 4,
+    NameDaily = 5,
+    BrowserRecent = 6,
+    BrowserDaily = 7,
+    BrowserMark = 8,
+    // 9 was never written.
+    BrowserAttempts = 10,
+    PendingSignInBrowser = 11,
+    RegistrationAddress = 12,
+    RegistrationNetwork = 13,
+    RealmRegistrationChanges = 14,
+    ClientChanges = 15,
+    PersonEmailCodes = 16,
+    RealmEmailCodes = 17,
+    SessionEmailCodes = 18,
+    SectorReads = 19,
+    ClientPushes = 20,
+}
+
 /// Digests what the brake counts under. Each kind starts with a byte of its
 /// own, and each part ends with a byte no text holds: no name anybody types
 /// is counted as an address, and no address as a name.
 fn digest_counter(
     app: &App,
     scope: RealmScope,
-    kind: u8,
+    kind: DigestKind,
     parts: &[&[u8]],
 ) -> Result<Vec<u8>, Failure> {
-    let mut written = vec![kind];
+    let mut written = vec![kind as u8];
     for part in parts {
         written.extend_from_slice(part);
         written.push(0);
@@ -219,8 +246,8 @@ pub(crate) fn digest_name_locks(
 ) -> Result<[Vec<u8>; 2], Failure> {
     let typed = typed.as_bytes();
     Ok([
-        digest_counter(app, scope, 5, &[typed])?,
-        digest_counter(app, scope, 1, &[typed])?,
+        digest_counter(app, scope, DigestKind::NameDaily, &[typed])?,
+        digest_counter(app, scope, DigestKind::NameRecent, &[typed])?,
     ])
 }
 
@@ -256,18 +283,20 @@ impl Brake {
         caller: Option<IpAddr>,
     ) -> Result<Self, Failure> {
         let address = caller.map(write_address_bucket);
-        let address = address.as_deref();
+        let address = address.as_deref().map(str::as_bytes);
         let [name_today, name] = digest_name_locks(app, scope, typed)?;
         let typed = typed.as_bytes();
         Ok(Self {
             name,
             name_today,
             address: address
-                .map(|address| digest_counter(app, scope, 2, &[address.as_bytes()]))
+                .map(|address| digest_counter(app, scope, DigestKind::AddressAttempts, &[address]))
                 .transpose()?,
             most_per_address: app.settings.address_bounds.sign_in_attempts,
             address_and_name: address
-                .map(|address| digest_counter(app, scope, 3, &[address.as_bytes(), typed]))
+                .map(|address| {
+                    digest_counter(app, scope, DigestKind::AddressAndName, &[address, typed])
+                })
                 .transpose()?,
             browser: None,
         })
@@ -282,12 +311,12 @@ impl Brake {
         typed: &str,
         device: Uuid,
     ) -> Result<(), Failure> {
-        let parts: [&[u8]; 2] = [device.as_bytes(), typed.as_bytes()];
+        let (browser, typed) = (device.as_bytes(), typed.as_bytes());
         self.browser = Some(BrowserCounters {
             device,
-            attempts: digest_counter(app, scope, 10, &[device.as_bytes()])?,
-            recent: digest_counter(app, scope, 6, &parts)?,
-            today: digest_counter(app, scope, 7, &parts)?,
+            attempts: digest_counter(app, scope, DigestKind::BrowserAttempts, &[browser])?,
+            recent: digest_counter(app, scope, DigestKind::BrowserRecent, &[browser, typed])?,
+            today: digest_counter(app, scope, DigestKind::BrowserDaily, &[browser, typed])?,
         });
         Ok(())
     }
@@ -384,6 +413,33 @@ impl Brake {
     }
 }
 
+/// The counter of the sign-ins left waiting by `kept`, a browser the realm
+/// keeps, or else by the address of `caller`, each of a kind of its own: none
+/// is counted as an attempt to sign in.
+fn digest_pending_sign_in_counter(
+    app: &App,
+    scope: RealmScope,
+    kept: Option<Uuid>,
+    caller: Option<IpAddr>,
+) -> Result<Option<Vec<u8>>, Failure> {
+    let Some(device) = kept else {
+        return caller
+            .map(|caller| {
+                let kind = DigestKind::PendingSignInAddress;
+                digest_counter(app, scope, kind, &[write_address_bucket(caller).as_bytes()])
+            })
+            .transpose();
+    };
+    // Without the zero that ends each part in `digest_counter`: with one,
+    // these counts would start again.
+    let mut written = vec![DigestKind::PendingSignInBrowser as u8];
+    written.extend_from_slice(device.as_bytes());
+    app.sealer
+        .digest_typed_name(scope.tenant().as_uuid(), scope.realm().as_uuid(), &written)
+        .map(Some)
+        .map_err(|_| Failure::new(ErrorCode::CryptoUnavailable))
+}
+
 /// Counts one more sign-in left waiting by the caller, in the unit of work
 /// that keeps it, or refuses it once the caller left too many in the window.
 /// A browser the realm keeps for someone is counted under its device: an
@@ -416,20 +472,9 @@ pub(crate) async fn admit_pending_sign_in(
     let kept = devices
         .into_iter()
         .find(|device| live.iter().any(|browser| browser.device == *device));
-    // A kind of its own for each, as each counter of the brake: nothing
-    // counted here is counted as an attempt to sign in.
-    let written = match (kept, caller) {
-        (Some(device), _) => [&[11_u8][..], device.as_bytes()].concat(),
-        (None, Some(address)) => {
-            [&[4_u8][..], write_address_bucket(address).as_bytes(), &[0]].concat()
-        }
-        (None, None) => return Ok(()),
+    let Some(counter) = digest_pending_sign_in_counter(app, work.scope(), kept, caller)? else {
+        return Ok(());
     };
-    let scope = work.scope();
-    let counter = app
-        .sealer
-        .digest_typed_name(scope.tenant().as_uuid(), scope.realm().as_uuid(), &written)
-        .map_err(|_| Failure::new(ErrorCode::CryptoUnavailable))?;
     let most = app.settings.address_bounds.pending_sign_ins;
     if count_one_more(work, &counter, now, most).await? {
         Ok(())
@@ -447,13 +492,15 @@ fn digest_registration_counters(
     caller: IpAddr,
 ) -> Result<Vec<(Vec<u8>, u32)>, Failure> {
     let address = write_address_bucket(caller);
+    let kind = DigestKind::RegistrationAddress;
     let mut counters = vec![(
-        digest_counter(app, scope, 12, &[address.as_bytes()])?,
+        digest_counter(app, scope, kind, &[address.as_bytes()])?,
         app.settings.address_bounds.registrations,
     )];
     if let Some(network) = write_network_bucket(caller) {
+        let kind = DigestKind::RegistrationNetwork;
         counters.push((
-            digest_counter(app, scope, 13, &[network.as_bytes()])?,
+            digest_counter(app, scope, kind, &[network.as_bytes()])?,
             MAX_RECENT_REGISTRATIONS_PER_NETWORK,
         ));
     }
@@ -488,6 +535,12 @@ pub(crate) async fn admit_registration(
     Ok(())
 }
 
+/// The counter of the changes of registrations in the realm, of a kind no
+/// other counter has.
+fn digest_registration_changes_counter(app: &App, scope: RealmScope) -> Result<Vec<u8>, Failure> {
+    digest_counter(app, scope, DigestKind::RealmRegistrationChanges, &[])
+}
+
 /// Counts one more change of a registration of the realm, from wherever it
 /// comes, or refuses it once the realm took `most` in its day: a client
 /// may rewrite itself in a loop from many addresses, and each change is
@@ -504,7 +557,7 @@ pub(crate) async fn admit_registration_change(
     work: &mut dyn UnitOfWork,
     most: u32,
 ) -> Result<(), Failure> {
-    let counter = digest_counter(app, work.scope(), 14, &[])?;
+    let counter = digest_registration_changes_counter(app, work.scope())?;
     if count_one_more_in_day(work, &counter, app.now(), most).await? {
         Ok(())
     } else {
@@ -538,7 +591,7 @@ pub(crate) async fn admit_sector_read(
 /// The counter of the reads of the documents of sectors in the realm, of a
 /// kind no other counter has.
 fn digest_sector_read_counter(app: &App, scope: RealmScope) -> Result<Vec<u8>, Failure> {
-    digest_counter(app, scope, 19, &[])
+    digest_counter(app, scope, DigestKind::SectorReads, &[])
 }
 
 /// The counter of the changes of the registration of `client_id`, of a kind
@@ -548,7 +601,8 @@ fn digest_client_change_counter(
     scope: RealmScope,
     client_id: &str,
 ) -> Result<Vec<u8>, Failure> {
-    digest_counter(app, scope, 15, &[client_id.as_bytes()])
+    let kind = DigestKind::ClientChanges;
+    digest_counter(app, scope, kind, &[client_id.as_bytes()])
 }
 
 /// Counts one more change of the registration of `client_id`, from wherever
@@ -582,7 +636,8 @@ fn digest_email_code_counter(
     scope: RealmScope,
     person: Uuid,
 ) -> Result<Vec<u8>, Failure> {
-    digest_counter(app, scope, 16, &[person.as_bytes()])
+    let kind = DigestKind::PersonEmailCodes;
+    digest_counter(app, scope, kind, &[person.as_bytes()])
 }
 
 /// The counter of the codes `session` asked for, of a kind of its own.
@@ -591,7 +646,8 @@ fn digest_session_email_code_counter(
     scope: RealmScope,
     session: Uuid,
 ) -> Result<Vec<u8>, Failure> {
-    digest_counter(app, scope, 18, &[session.as_bytes()])
+    let kind = DigestKind::SessionEmailCodes;
+    digest_counter(app, scope, kind, &[session.as_bytes()])
 }
 
 /// Counts one more code sent to prove the address of `person` at the ask of
@@ -646,7 +702,8 @@ fn digest_client_push_counter(
     scope: RealmScope,
     client_id: &str,
 ) -> Result<Vec<u8>, Failure> {
-    digest_counter(app, scope, 20, &[client_id.as_bytes()])
+    let kind = DigestKind::ClientPushes;
+    digest_counter(app, scope, kind, &[client_id.as_bytes()])
 }
 
 /// Counts one more request `client_id` pushes, or refuses it once the
@@ -684,7 +741,7 @@ pub(crate) enum RealmEmailCodes {
 /// The counter of the codes sent to the people of the realm, of a kind no
 /// other counter has.
 fn digest_realm_email_code_counter(app: &App, scope: RealmScope) -> Result<Vec<u8>, Failure> {
-    digest_counter(app, scope, 17, &[])
+    digest_counter(app, scope, DigestKind::RealmEmailCodes, &[])
 }
 
 /// Counts one more code sent to anybody of the realm, or refuses it once the
@@ -725,123 +782,97 @@ mod tests {
     use std::net::IpAddr;
 
     use super::{
-        digest_client_change_counter, digest_client_push_counter, digest_counter,
-        digest_email_code_counter, digest_realm_email_code_counter, digest_registration_counters,
+        Brake, DigestKind, digest_client_change_counter, digest_client_push_counter,
+        digest_email_code_counter, digest_pending_sign_in_counter, digest_realm_email_code_counter,
+        digest_registration_changes_counter, digest_registration_counters,
         digest_sector_read_counter, digest_session_email_code_counter, is_locked, start_bucket,
-        start_window, write_address_bucket, write_network_bucket,
+        start_window, write_address_bucket,
     };
     use crate::oidc::scenario::Scenario;
 
+    /// A kind, its byte and all that follows it, both spelled out, and the
+    /// digest the brake makes.
+    type Form<'a> = (DigestKind, u8, &'a [u8], Option<&'a [u8]>);
+
+    /// The form of every kind: one left out does not compile.
+    macro_rules! list_forms {
+        ($($kind:ident: $byte:literal, $rest:literal, $counter:expr;)*) => {{
+            const fn _name_every_kind(kind: DigestKind) {
+                match kind {
+                    // The mark is written in `device.rs`, where its own test is.
+                    DigestKind::BrowserMark $(| DigestKind::$kind)* => {}
+                }
+            }
+            [$((DigestKind::$kind, $byte, $rest, $counter)),*]
+        }};
+    }
+
     #[test]
-    fn a_registration_is_counted_apart_from_every_attempt_to_sign_in() {
+    fn each_kind_of_digest_is_written_as_it_always_was() {
         let scenario = Scenario::start();
         let (app, scope) = (&scenario.app, scenario.scope);
         let caller: IpAddr = "2001:db8:1:2::7".parse().expect("an address");
-        let address = write_address_bucket(caller);
-        let network = write_network_bucket(caller).expect("the /48 of an IPv6 caller");
-        let registered: Vec<Vec<u8>> = digest_registration_counters(app, scope, caller)
-            .expect("counters")
-            .into_iter()
-            .map(|(counter, _)| counter)
-            .collect();
-        assert_eq!(registered.len(), 2, "the address, and its /48");
+        let device = Uuid::from_bytes(*b"browser-16-bytes");
+        let person = Uuid::from_bytes(*b"person--16-bytes");
+        let session = Uuid::from_bytes(*b"session-16-bytes");
+        let mut brake = Brake::of(app, scope, "ada", Some(caller)).expect("the counters");
+        brake
+            .count_browser_apart(app, scope, "ada", device)
+            .expect("the counters");
+        let browser = brake.browser.expect("a known browser");
+        let registered = digest_registration_counters(app, scope, caller).expect("the counters");
+        let [(address, _), (network, _)] = &registered[..] else {
+            panic!("the address, and its /48");
+        };
+        let pending = |kept| digest_pending_sign_in_counter(app, scope, kept, Some(caller));
+        let from_address = pending(None).expect("a counter");
+        let from_browser = pending(Some(device)).expect("a counter");
+        let realm_changes = digest_registration_changes_counter(app, scope).expect("a counter");
+        let client_changes = digest_client_change_counter(app, scope, "webapp").expect("a counter");
+        let person_codes = digest_email_code_counter(app, scope, person).expect("a counter");
+        let realm_codes = digest_realm_email_code_counter(app, scope).expect("a counter");
+        let session_codes =
+            digest_session_email_code_counter(app, scope, session).expect("a counter");
+        let reads = digest_sector_read_counter(app, scope).expect("a counter");
+        let pushes = digest_client_push_counter(app, scope, "webapp").expect("a counter");
 
-        // Every kind the brake counts an address or a network under.
-        for kind in 1..=11 {
-            for part in [address.as_bytes(), network.as_bytes()] {
-                let other = digest_counter(app, scope, kind, &[part]).expect("a counter");
-                assert!(!registered.contains(&other), "kind {kind}");
-            }
+        let digest = |byte: u8, rest: &[u8]| {
+            let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
+            let written = [&[byte][..], rest].concat();
+            let digest = app.sealer.digest_typed_name(tenant, realm, &written);
+            digest.expect("a digest")
+        };
+        let forms: [Form; _] = list_forms! {
+            NameRecent: 1, b"ada\0", Some(&brake.name);
+            AddressAttempts: 2, b"2001:db8:1:2::/64\0", brake.address.as_deref();
+            AddressAndName: 3, b"2001:db8:1:2::/64\0ada\0", brake.address_and_name.as_deref();
+            PendingSignInAddress: 4, b"2001:db8:1:2::/64\0", from_address.as_deref();
+            NameDaily: 5, b"ada\0", Some(&brake.name_today);
+            BrowserRecent: 6, b"browser-16-bytes\0ada\0", Some(&browser.recent);
+            BrowserDaily: 7, b"browser-16-bytes\0ada\0", Some(&browser.today);
+            BrowserAttempts: 10, b"browser-16-bytes\0", Some(&browser.attempts);
+            PendingSignInBrowser: 11, b"browser-16-bytes", from_browser.as_deref();
+            RegistrationAddress: 12, b"2001:db8:1:2::/64\0", Some(address);
+            RegistrationNetwork: 13, b"2001:db8:1::/48\0", Some(network);
+            RealmRegistrationChanges: 14, b"", Some(&realm_changes);
+            ClientChanges: 15, b"webapp\0", Some(&client_changes);
+            PersonEmailCodes: 16, b"person--16-bytes\0", Some(&person_codes);
+            RealmEmailCodes: 17, b"", Some(&realm_codes);
+            SessionEmailCodes: 18, b"session-16-bytes\0", Some(&session_codes);
+            SectorReads: 19, b"", Some(&reads);
+            ClientPushes: 20, b"webapp\0", Some(&pushes);
+        };
+        for (kind, byte, rest, counter) in forms {
+            assert_eq!(counter, Some(&digest(byte, rest)[..]), "{kind:?}");
         }
-        assert_ne!(registered[0], registered[1]);
+
         let ipv4: IpAddr = "203.0.113.7".parse().expect("an address");
+        let most = app.settings.address_bounds.registrations;
         assert_eq!(
-            digest_registration_counters(app, scope, ipv4)
-                .expect("counters")
-                .len(),
-            1,
+            digest_registration_counters(app, scope, ipv4),
+            Ok(vec![(digest(12, b"203.0.113.7\0"), most)]),
             "an IPv4 address has no network beyond itself"
         );
-    }
-
-    #[test]
-    fn the_changes_of_a_client_are_counted_apart_from_every_other_counter() {
-        let scenario = Scenario::start();
-        let (app, scope) = (&scenario.app, scenario.scope);
-        // Written as an address: the kind alone tells the counters apart.
-        let client_id = "203.0.113.7";
-        let changes = digest_client_change_counter(app, scope, client_id).expect("a counter");
-        for kind in 1..=14 {
-            let other =
-                digest_counter(app, scope, kind, &[client_id.as_bytes()]).expect("a counter");
-            assert_ne!(changes, other, "kind {kind}");
-        }
-    }
-
-    #[test]
-    fn the_codes_sent_to_a_person_are_counted_apart_from_every_other_counter() {
-        let scenario = Scenario::start();
-        let (app, scope) = (&scenario.app, scenario.scope);
-        let person = Uuid::from_u128(7);
-        let codes = digest_email_code_counter(app, scope, person).expect("a counter");
-        for kind in 1..=15 {
-            let other = digest_counter(app, scope, kind, &[person.as_bytes()]).expect("a counter");
-            assert_ne!(codes, other, "kind {kind}");
-        }
-        let someone = digest_email_code_counter(app, scope, Uuid::from_u128(8));
-        assert_ne!(Ok(codes), someone, "each person is counted alone");
-    }
-
-    #[test]
-    fn the_codes_sent_in_a_realm_are_counted_apart_from_every_other_counter() {
-        let scenario = Scenario::start();
-        let (app, scope) = (&scenario.app, scenario.scope);
-        let codes = digest_realm_email_code_counter(app, scope).expect("a counter");
-        for kind in 1..=16 {
-            let other = digest_counter(app, scope, kind, &[]).expect("a counter");
-            assert_ne!(codes, other, "kind {kind}");
-        }
-    }
-
-    #[test]
-    fn the_codes_a_session_asks_for_are_counted_apart_from_every_other_counter() {
-        let scenario = Scenario::start();
-        let (app, scope) = (&scenario.app, scenario.scope);
-        // Written as a person: the kind alone tells the two apart.
-        let session = Uuid::from_u128(7);
-        let codes = digest_session_email_code_counter(app, scope, session).expect("a counter");
-        for kind in 1..=17 {
-            let other = digest_counter(app, scope, kind, &[session.as_bytes()]);
-            assert_ne!(codes, other.expect("a counter"), "kind {kind}");
-        }
-        let another = digest_session_email_code_counter(app, scope, Uuid::from_u128(8));
-        assert_ne!(Ok(codes), another, "each session is counted alone");
-    }
-
-    #[test]
-    fn the_sector_reads_of_a_realm_are_counted_apart_from_every_other_counter() {
-        let scenario = Scenario::start();
-        let (app, scope) = (&scenario.app, scenario.scope);
-        let reads = digest_sector_read_counter(app, scope).expect("a counter");
-        for kind in 1..=18 {
-            let other = digest_counter(app, scope, kind, &[]).expect("a counter");
-            assert_ne!(reads, other, "kind {kind}");
-        }
-    }
-
-    #[test]
-    fn the_pushes_of_a_client_are_counted_apart_from_every_other_counter() {
-        let scenario = Scenario::start();
-        let (app, scope) = (&scenario.app, scenario.scope);
-        // Written as a client whose changes are counted: the kind alone
-        // tells the two apart.
-        let client_id = "203.0.113.7";
-        let pushes = digest_client_push_counter(app, scope, client_id).expect("a counter");
-        for kind in 1..=19 {
-            let other =
-                digest_counter(app, scope, kind, &[client_id.as_bytes()]).expect("a counter");
-            assert_ne!(pushes, other, "kind {kind}");
-        }
     }
 
     fn at(seconds: i64) -> OffsetDateTime {

@@ -14,10 +14,10 @@ use zeroize::Zeroizing;
 
 use crate::config::client::{ClientCredentials, Server};
 
-/// How long one call may take, connection included.
-const CALL_PATIENCE: Duration = Duration::from_secs(10);
-/// The largest answer read from a node, in bytes.
-const ANSWER_LIMIT: u64 = 64 * 1024;
+/// How long one call may take, connection included, but for a page of events.
+pub(crate) const CALL_PATIENCE: Duration = Duration::from_secs(10);
+/// The largest answer read from a node, in bytes, but for a page of events.
+pub(crate) const ANSWER_LIMIT: u64 = 64 * 1024;
 
 /// Why a call to a node did not give what was asked.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -32,6 +32,14 @@ pub(crate) enum CallFailure {
     Unreachable(String),
     #[error("the node answered {0}")]
     Unexpected(u16),
+    #[error("the node answered more than {0} bytes")]
+    TooLarge(u64),
+    #[error("the node answered what this command does not read")]
+    Unreadable,
+    #[error("the node answered {0}, and to come back later")]
+    Busy(u16, Duration),
+    #[error("refused: the node finds that its audit chain does not hold")]
+    Conflict,
 }
 
 impl CallFailure {
@@ -39,9 +47,13 @@ impl CallFailure {
     pub(crate) fn exit_status(&self) -> u8 {
         match self {
             Self::Unauthenticated => 3,
-            Self::Refused => 4,
+            Self::Refused | Self::Conflict => 4,
             Self::NotFound => 5,
-            Self::Unreachable(_) | Self::Unexpected(_) => 1,
+            Self::Unreachable(_)
+            | Self::Unexpected(_)
+            | Self::TooLarge(_)
+            | Self::Unreadable
+            | Self::Busy(..) => 1,
         }
     }
 }
@@ -124,17 +136,24 @@ fn judge_admin_status(status: u16) -> Result<(), CallFailure> {
         401 => Err(CallFailure::Unauthenticated),
         403 => Err(CallFailure::Refused),
         404 => Err(CallFailure::NotFound),
+        409 => Err(CallFailure::Conflict),
         other => Err(CallFailure::Unexpected(other)),
     }
 }
 
-fn read_answer(response: &mut ureq::http::Response<ureq::Body>) -> Result<String, CallFailure> {
+fn read_answer(
+    response: &mut ureq::http::Response<ureq::Body>,
+    limit: u64,
+) -> Result<String, CallFailure> {
     response
         .body_mut()
         .with_config()
-        .limit(ANSWER_LIMIT)
+        .limit(limit)
         .read_to_string()
-        .map_err(|error| CallFailure::Unreachable(error.to_string()))
+        .map_err(|error| match error {
+            ureq::Error::BodyExceedsLimit(limit) => CallFailure::TooLarge(limit),
+            error => CallFailure::Unreachable(error.to_string()),
+        })
 }
 
 /// The access token of a token answer, moved out of it rather than copied.
@@ -157,6 +176,13 @@ impl AdminSession {
         Self::sign_in_within(server, realm, credentials, CALL_PATIENCE)
     }
 
+    /// Signs in again, for a command that outlives its token.
+    pub(crate) fn renew(&mut self, credentials: &ClientCredentials) -> Result<(), CallFailure> {
+        let (server, realm) = (self.server.clone(), self.realm.clone());
+        *self = Self::sign_in(server, realm, credentials)?;
+        Ok(())
+    }
+
     fn sign_in_within(
         server: Server,
         realm: RealmName,
@@ -175,11 +201,11 @@ impl AdminSession {
         if status != 200 {
             // Read only to tell a refusal from the rest.
             let answer = (status == 400)
-                .then(|| read_answer(&mut response).ok())
+                .then(|| read_answer(&mut response, ANSWER_LIMIT).ok())
                 .flatten();
             return Err(judge_token_refusal(status, answer.as_deref()));
         }
-        let answer = Zeroizing::new(read_answer(&mut response)?);
+        let answer = Zeroizing::new(read_answer(&mut response, ANSWER_LIMIT)?);
         let token = take_access_token(&answer).ok_or(CallFailure::Unexpected(status))?;
         Ok(Self {
             agent,
@@ -189,8 +215,13 @@ impl AdminSession {
         })
     }
 
-    /// Reads one resource of the realm, by its path under the realm.
-    pub(crate) fn read(&self, under_realm: &str) -> Result<String, CallFailure> {
+    /// Reads a resource of the realm, by its path under it, within these bounds.
+    pub(crate) fn read(
+        &self,
+        under_realm: &str,
+        limit: u64,
+        patience: Duration,
+    ) -> Result<String, CallFailure> {
         let path = format!("/admin/v1/realms/{}{under_realm}", self.realm);
         let mut authorization = Zeroizing::new(String::with_capacity(7 + self.token.len()));
         authorization.push_str("Bearer ");
@@ -198,18 +229,29 @@ impl AdminSession {
         let mut response = self
             .agent
             .get(self.server.url(&path))
+            .config()
+            .timeout_global(Some(patience))
+            .build()
             .header("Authorization", authorization.as_str())
             .call()
             .map_err(|error| CallFailure::Unreachable(error.to_string()))?;
-        judge_admin_status(response.status().as_u16())?;
-        read_answer(&mut response)
+        let status = response.status().as_u16();
+        let wait = response.headers().get("Retry-After");
+        if let (429 | 503, Some(wait)) = (status, wait) {
+            let seconds = wait.to_str().ok().and_then(|wait| wait.parse().ok());
+            let wait = Duration::from_secs(seconds.unwrap_or(1));
+            return Err(CallFailure::Busy(status, wait));
+        }
+        judge_admin_status(status)?;
+        read_answer(&mut response, limit)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpListener};
+    use std::sync::mpsc::{Receiver, channel};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -221,29 +263,35 @@ mod tests {
     };
     use crate::config::client::{ClientCredentials, resolve_server};
 
-    /// A node on this machine that answers the first call it receives with `answer`.
-    fn serve_one_answer(answer: Vec<u8>) -> SocketAddr {
+    /// A node on this machine that gives the next of `answers` to each call it
+    /// receives, and tells the lines before the body of that call.
+    pub(crate) fn serve_answers(answers: Vec<Vec<u8>>) -> (SocketAddr, Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
         let address = listener.local_addr().expect("an address");
-        thread::spawn(move || {
+        let (tell, told) = channel();
+        let answer_call = move |answer: Vec<u8>| {
             let Ok((stream, _)) = listener.accept() else {
                 return;
             };
             let mut reader = BufReader::new(stream);
             let mut length = 0;
             let mut line = String::new();
+            let mut call = String::new();
             while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
                 let lowered = line.to_ascii_lowercase();
                 if let Some(value) = lowered.strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap_or(0);
                 }
+                call.push_str(&line);
                 line.clear();
             }
             let mut body = vec![0; length];
             let _ = reader.read_exact(&mut body);
+            let _ = tell.send(call);
             let _ = reader.into_inner().write_all(&answer);
-        });
-        address
+        };
+        thread::spawn(move || answers.into_iter().for_each(answer_call));
+        (address, told)
     }
 
     /// Signs in as `operator` of `acme` at `address`, waiting `patience` at most.
@@ -304,7 +352,7 @@ mod tests {
             "HTTP/1.1 303 See Other\r\nLocation: http://{}/realms/acme/oauth2/token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             elsewhere.local_addr().expect("an address")
         );
-        let node = serve_one_answer(redirect.into_bytes());
+        let (node, _) = serve_answers(vec![redirect.into_bytes()]);
 
         let told = sign_in_at(node, Duration::from_secs(2));
 
@@ -324,11 +372,11 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        let node = serve_one_answer(answer.into_bytes());
+        let (node, _) = serve_answers(vec![answer.into_bytes()]);
 
         assert!(matches!(
             sign_in_at(node, Duration::from_secs(5)),
-            Err(CallFailure::Unreachable(_))
+            Err(CallFailure::TooLarge(_))
         ));
     }
 

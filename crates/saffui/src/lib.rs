@@ -30,7 +30,7 @@ enum Command {
     /// Change a realm through the database, as its operator: give a client
     /// capabilities, or the realm a key.
     Operator(cli::operator::OperatorCommand),
-    /// Verify a copy of the audit chain of a realm, away from its database.
+    /// Copy the audit chain of a realm to a file, or verify such a copy.
     Chronicle(cli::chronicle::ChronicleCommand),
 }
 

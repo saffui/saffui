@@ -12,7 +12,7 @@ use crypto::adapters::soft_server::SoftAuthority;
 use crate::support;
 
 /// Every command, with what it needs to be parsed.
-const COMMANDS: [&[&str]; 6] = [
+const COMMANDS: [&[&str]; 7] = [
     &["serve"],
     &["migrate"],
     &["bootstrap", "--tenant", "acme", "--realm", "acme"],
@@ -28,6 +28,7 @@ const COMMANDS: [&[&str]; 6] = [
         "key:write",
     ],
     &["chronicle", "verify", "copy.jsonl", "--key", KID],
+    &["chronicle", "export", "--realm=a", "--to=b", "--key", KID],
 ];
 const KID: &str = "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU";
 

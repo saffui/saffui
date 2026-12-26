@@ -4,8 +4,8 @@
 
 use std::io::{self, BufRead, Read as _};
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The most bytes a line holds, its end left out: far more than the largest
@@ -14,14 +14,14 @@ pub const MOST_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The most bytes the line of a head holds. Its key is any JSON, which takes
 /// far more memory than its text: a longer one is not parsed at all.
-const MOST_HEAD_BYTES: usize = 8 * 1024;
+pub const MOST_HEAD_BYTES: usize = 8 * 1024;
 
 /// The one version of the format there is.
 const FORMAT_VERSION: u64 = 1;
 
 /// Whose chain a copy says it holds. Nothing signs it: each event and each
 /// head names the same two, and they are compared.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopyHeader {
     #[serde(rename = "saffui_chronicle")]
@@ -30,7 +30,17 @@ pub struct CopyHeader {
     pub realm_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+impl CopyHeader {
+    pub(super) fn name_realm(tenant_id: String, realm_id: String) -> Self {
+        Self {
+            version: FORMAT_VERSION,
+            tenant_id,
+            realm_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopiedEvent {
     pub seq: i64,
@@ -40,7 +50,7 @@ pub struct CopiedEvent {
     pub envelope: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopiedHead {
     /// The compact JWS.
@@ -111,6 +121,12 @@ impl<R: BufRead> CopyReader<R> {
     #[must_use]
     pub fn header(&self) -> &CopyHeader {
         &self.header
+    }
+
+    /// How many bytes the last line that was read takes, its end included.
+    #[must_use]
+    pub fn last_line_bytes(&self) -> u64 {
+        self.line.len() as u64
     }
 
     /// Reads the next line, or nothing at the end of the file.

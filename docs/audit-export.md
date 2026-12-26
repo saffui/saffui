@@ -2,7 +2,8 @@
 
 Whoever keeps a copy of the audit chain of a realm where the owner of the
 tables cannot write can tell that the chain was hashed again over what was
-copied. `saffui chronicle verify` checks a copy with no database, no network
+copied. `saffui chronicle export` makes a copy, or goes on with one, and
+`saffui chronicle verify` checks it with no database, no network
 and no setting of saffui. [The administration
 API](admin-api.md#the-audit-chain) says how the chain is hashed and what a
 signed head says.
@@ -17,8 +18,8 @@ One JSON object a line, each line ended and of 4 MiB at most, 8 KiB for a head:
 {"head":"...","key":{"kty":"EC","crv":"P-256","x":"...","y":"..."}}
 ```
 
-The first line says whose chain it is. You write it: `saffui bootstrap` prints
-the two identifiers, and every envelope names them. Nothing signs it: each
+The first line says whose chain it is. By hand, write the two identifiers that
+`saffui bootstrap` prints and every envelope names. Nothing signs it: each
 event and each head is compared with it, and a slip there reads as `foreign`.
 Then comes each item of `GET .../audit/events` as it was answered, from the
 first event of the realm, then the answer of `GET .../audit/head`: ask for it
@@ -32,6 +33,56 @@ not covered yet.
 It carries identifiers of persons and what they did, and nothing removed from
 saffui is removed from it: whoever keeps it answers for it. Let nobody else
 read it.
+
+## Making it grow
+
+```sh
+export SAFFUI_CLIENT_ID=witness SAFFUI_CLIENT_SECRET=file:///run/secrets/witness
+export SAFFUI_SERVER=http://127.0.0.1:8080
+saffui chronicle export --realm acme --to acme.jsonl --key KID
+```
+
+It makes the file, or goes on with it, up to a head the node signs then. Its
+client needs `audit:read` alone. Each event is checked against what the file
+holds before it is written, so an export that was stopped goes on the next
+time. It never reads again what a signed head covers in the file, and says 0
+over a line damaged there: run `verify` on the file from time to time.
+
+It calls a loopback address only. Run it beside the node, carry the file away
+after each run and compare it with the one before. Or open a tunnel from the
+machine that keeps the file, if no other account uses it: when the tunnel is
+down, the secret goes to whatever listens on that port. Do not export several
+realms at once from one machine: they share the pace of its address.
+
+| Exit code | What it says | What to do |
+|---|---|---|
+| 0 | `verdict extended`: the file ends at a head signed now | |
+| 1 | Not known: the node or the file did not answer, or the end of the file was damaged, maybe with its last head, and is set aside | Run it again, alert when it lasts. Keep what is set aside: nothing compares it any more |
+| 2 | An option is wrong, or the file is not an export of this realm, may be read by others or is held by another command | Fix it |
+| 3 | The client, its secret or the realm is not known, or the realm is closed | Fix it. When no secret was changed, look into it |
+| 4 | `verdict diverged`. Without that line, the client lost its right, or the node finds that its chain does not hold | Alert at once |
+| 5 | The node has no such routes | Fix it |
+
+`verdict diverged` names the `reason` and the rank, `at_seq`. Keep the file, and
+do not start again under its name.
+
+- `key_not_named`: the last head of the file, or the one the node signs, has a
+  key you did not name. If nobody turned the key over, look into it.
+- `signature` at rank 0, on a file that has events: its last head is damaged.
+  Export to a new file, and compare the two as said below.
+- `rewritten`: the lines after the last head are moved to the file `set_aside`
+  names, or `not_set_aside` says why they are not. Keep it too: they show what
+  the node answered, and prove it to nobody else. After an exit 1 that set lines
+  aside, a signed head may have covered them: look into it the first time.
+- `gap`, `altered` and others: what the node answers does not follow the file.
+
+When an export says `shrunk`, or `rewritten` with neither `set_aside` nor
+`not_set_aside`, the chain lost or changed an event that was signed. A database
+restored to an earlier state does that, and so does a replica that took over
+without the last writes, or someone who rewrites the chain. Ask who runs the
+database which it was, and when. Then export to a new file, and run `verify`
+with `--continues` and the file you kept: it tells the first event the two do
+not share. From there on, that file is the only record of what the chain said.
 
 ## Verifying it
 
@@ -65,6 +116,8 @@ code or whole lines: a value taken from the file may say anything.
 | `key_not_named` | The last head is under a key you did not name: `kid` says which |
 | `unreadable` | A line is not one this version reads, or is too long |
 | `not_continued` | An event of the file `--continues` names is not in this one |
+| `shrunk` | To an export, the chain ends before the last signed head of the file |
+| `rewritten` | To an export, the chain no longer holds the last event of the file |
 
 ## The key to name
 

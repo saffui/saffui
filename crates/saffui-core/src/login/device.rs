@@ -16,14 +16,12 @@ use crate::app::App;
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
+use crate::login::throttle::DigestKind;
 use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
 
 /// How long a browser stays known after its last sign-in.
 pub const DEVICE_MARK_LIFETIME: Duration = Duration::days(90);
-
-/// The kind of what is digested for a mark, apart from every counter of the brake.
-const MARK_KIND: u8 = 8;
 
 /// How many marks one cookie carries: one per person who signs in on a
 /// shared browser, the latest first.
@@ -93,7 +91,7 @@ fn compute_mark_mac(
     device: Uuid,
     expires_at: i64,
 ) -> Result<Vec<u8>, Failure> {
-    let mut written = vec![MARK_KIND];
+    let mut written = vec![DigestKind::BrowserMark as u8];
     written.extend_from_slice(typed.as_bytes());
     written.push(0);
     written.extend_from_slice(device.as_bytes());
@@ -297,6 +295,20 @@ mod tests {
                 .expect("a duration"),
         ));
         assert!(!known(&mark, scope, "ada"), "expired");
+    }
+
+    #[test]
+    fn the_mark_of_a_browser_is_written_as_it_always_was() {
+        let (app, _storage) = MemoryStorage::wire();
+        let scope = complete(create_realm(&app, "acme"));
+        let device = Uuid::from_bytes(*b"browser-16-bytes");
+        let mark = issue_device_mark(&app, scope, "ada", Some(device)).expect("a mark");
+
+        let mut written = b"\x08ada\0browser-16-bytes".to_vec();
+        written.extend_from_slice(&mark.expires_at.to_be_bytes());
+        let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
+        let expected = app.sealer.digest_typed_name(tenant, realm, &written);
+        assert_eq!(Ok(mark.mac), expected);
     }
 
     #[test]

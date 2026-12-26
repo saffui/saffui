@@ -20,6 +20,7 @@ mod login;
 mod logout;
 mod par;
 mod problems;
+mod recovery_codes;
 mod registration;
 mod roles;
 mod second_factor;

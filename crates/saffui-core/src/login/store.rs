@@ -134,7 +134,7 @@ pub struct EndedOrHeld {
 ///
 /// 1. the person, by [`SessionStore::lock_person_sessions`];
 /// 2. the setup of a factor a session began;
-/// 3. the rows of her factors;
+/// 3. the rows of the factors, that of the recovery codes among them;
 /// 4. the counters of her codes;
 /// 5. the counters of the brake, the day of the name first;
 /// 6. her known browsers;
@@ -161,7 +161,9 @@ pub struct EndedOrHeld {
 ///
 /// - a sign-in forgets the counters of its browser and keeps the browser,
 ///   then takes the person without waiting: it is refused as busy while
-///   another unit holds her, and never waits for one that waits for it;
+///   another unit holds her, and never waits for one that waits for it. One
+///   by a recovery code holds by then the row of its set and the counters of
+///   the codes and of the brake too;
 /// - the proof of an address takes its challenge, then waits for the
 ///   person: a unit that holds the person never waits for a challenge.
 ///
@@ -485,6 +487,14 @@ pub struct TotpStanding {
     pub pending: bool,
 }
 
+/// The set of recovery codes a person holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryCodes {
+    /// How many are left: none once the last is spent.
+    pub left: u32,
+    pub drawn_at: OffsetDateTime,
+}
+
 #[async_trait]
 pub trait AuthenticatorStore {
     /// Keeps the secret shown to a session, in place of the one it was shown
@@ -560,9 +570,39 @@ pub trait AuthenticatorStore {
         bound: u32,
     ) -> Result<(), StorageError>;
 
-    /// Since when a person holds a confirmed application, and a security
-    /// key. One operation.
+    /// Since when a person holds a confirmed application, a security key, and
+    /// a set of recovery codes, spent or not. One operation.
     async fn read_held_factors(&mut self, person: Uuid) -> Result<HeldFactors, StorageError>;
+
+    /// The set of recovery codes a person holds, spent or not.
+    async fn read_recovery_codes(
+        &mut self,
+        person: Uuid,
+    ) -> Result<Option<RecoveryCodes>, StorageError>;
+
+    /// Keeps `digests` in place of every code left, drawn at `now`, to the
+    /// microsecond. A first set is held since `now`, or just after the last
+    /// session of the person, whichever is later; one that takes the place of
+    /// another keeps since when that one was held.
+    async fn replace_recovery_codes(
+        &mut self,
+        person: Uuid,
+        digests: &[Vec<u8>],
+        now: OffsetDateTime,
+    ) -> Result<(), StorageError>;
+
+    /// Removes the code of that digest from the set of its person, in one
+    /// operation, and answers whether it was there: of two uses of one code,
+    /// one finds it. The set stays held once its last code is spent.
+    async fn spend_recovery_code(
+        &mut self,
+        person: Uuid,
+        digest: &[u8],
+    ) -> Result<bool, StorageError>;
+
+    /// Removes the set, spent or not. Answers how many codes were left, or
+    /// that none was held.
+    async fn delete_recovery_codes(&mut self, person: Uuid) -> Result<Option<u32>, StorageError>;
 }
 
 /// A browser a person signed in from, as the realm keeps it.

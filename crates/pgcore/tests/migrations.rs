@@ -923,6 +923,7 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
                 "clients_initiate_login_uri_bounded",
             ],
         ),
+        ("0124_session_method_recovery", &["sessions_methods_known"]),
     ] {
         let set_at = EMBEDDED
             .iter()

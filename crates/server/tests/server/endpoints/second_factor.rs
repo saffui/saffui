@@ -25,19 +25,19 @@ const AUTHENTICATOR: &str = "/realms/acme/account/authenticator";
 const CONFIRM: &str = "/realms/acme/account/authenticator/confirm";
 const SECURITY_KEY: &str = "/realms/acme/account/security-key";
 const CONFIRM_KEY: &str = "/realms/acme/account/security-key/confirm";
-const LOGIN: &str = "/realms/acme/login";
+pub(super) const LOGIN: &str = "/realms/acme/login";
 
-struct Started {
-    product: saffui_core::app::App,
+pub(super) struct Started {
+    pub(super) product: saffui_core::app::App,
     storage: Arc<MemoryStorage>,
-    clock: Arc<FixedClock>,
+    pub(super) clock: Arc<FixedClock>,
     /// The session cookie of `ada`, as her browser sends it.
-    session: String,
-    scope: saffui_core::tenancy::RealmScope,
+    pub(super) session: String,
+    pub(super) scope: saffui_core::tenancy::RealmScope,
 }
 
 /// The realm `acme`, and the person `ada` signed in through `portal`.
-async fn start() -> Started {
+pub(super) async fn start() -> Started {
     let (product, storage, clock) = MemoryStorage::wire_with_clock();
     let scope = create_realm(&product, "acme").await;
     create_person(&product, scope, "ada", PASSWORD).await;
@@ -61,19 +61,19 @@ async fn start() -> Started {
     }
 }
 
-fn read_between<'a>(text: &'a str, before: &str, after: &str) -> Option<&'a str> {
+pub(super) fn read_between<'a>(text: &'a str, before: &str, after: &str) -> Option<&'a str> {
     let (_, rest) = text.split_once(before)?;
     rest.split_once(after).map(|(found, _)| found)
 }
 
-fn read_code_now(started: &Started, typed_secret: &str) -> String {
+pub(super) fn read_code_now(started: &Started, typed_secret: &str) -> String {
     let seconds = u64::try_from(started.product.now().unix_timestamp()).expect("after 1970");
     PredictableCodes::compute_from_text(typed_secret, seconds)
 }
 
 /// Enrolls an authenticator for `ada` on the hosted pages and returns its
 /// secret. The clock then moves to the next step: the first code is spent.
-async fn enroll(started: &Started) -> String {
+pub(super) async fn enroll(started: &Started) -> String {
     let cookie = [(COOKIE.as_str(), started.session.as_str())];
     let offered = post(&started.product, AUTHENTICATOR, &cookie, "").await;
     assert_eq!(offered.status, StatusCode::OK, "{}", offered.body);
@@ -101,7 +101,7 @@ fn write_authorize_path(product: &saffui_core::app::App) -> String {
 
 /// Signs `ada` in again on the hosted page, in a new browser, with her
 /// password and a code. Returns her new session cookie.
-async fn sign_in_with_code(started: &Started, secret: &str) -> String {
+pub(super) async fn sign_in_with_code(started: &Started, secret: &str) -> String {
     let sent_to_login = get(
         &started.product,
         &write_authorize_path(&started.product),
@@ -584,7 +584,7 @@ async fn add_key_in(started: &Started, session: &str, credential_id: &str) {
 
 /// Starts a sign-in in a new browser and gives the password of `ada`.
 /// Returns the request, the flow cookie and the page that came back.
-async fn give_password_in_a_new_browser(started: &Started) -> (String, String, Answer) {
+pub(super) async fn give_password_in_a_new_browser(started: &Started) -> (String, String, Answer) {
     let sent_to_login = get(
         &started.product,
         &write_authorize_path(&started.product),

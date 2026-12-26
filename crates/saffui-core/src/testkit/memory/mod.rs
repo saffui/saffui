@@ -120,6 +120,8 @@ pub(crate) struct State {
     pub(crate) totp_enrollments: HashMap<(Uuid, Uuid), crate::login::store::PendingTotp>,
     /// The codes a person typed since their last right one, by realm then person.
     pub(crate) code_attempts: HashMap<(Uuid, Uuid), u32>,
+    /// The set of recovery codes a person holds, by realm then person.
+    pub(crate) recovery_codes: HashMap<(Uuid, Uuid), KeptRecoveryCodes>,
     /// The security keys of each realm, by realm.
     pub(crate) security_keys: HashMap<Uuid, Vec<crate::login::store::SecurityKey>>,
     /// What finishes an enrollment, its person, and when it expires, by realm
@@ -207,6 +209,14 @@ pub(crate) struct KeptCode {
     pub(crate) spent_at: Option<OffsetDateTime>,
     pub(crate) family: Option<Uuid>,
     pub(crate) replayed_at: Option<OffsetDateTime>,
+}
+
+/// The recovery codes of a person as the double keeps them.
+#[derive(Clone)]
+pub(crate) struct KeptRecoveryCodes {
+    pub(crate) held_since: OffsetDateTime,
+    pub(crate) drawn_at: OffsetDateTime,
+    pub(crate) digests: Vec<Vec<u8>>,
 }
 
 /// How often units of work read what a test counts, committed or not.
@@ -1032,6 +1042,7 @@ mod tests {
     };
     use crate::testkit::contract::email::check_email_contract;
     use crate::testkit::contract::outbox::check_outbox_contract;
+    use crate::testkit::contract::recovery_codes::check_recovery_codes_contract;
     use crate::testkit::contract::webhooks::check_webhooks_contract;
     use crate::testkit::contract::{
         check_audit_contract, check_authenticators_contract, check_claims_contract,
@@ -1113,6 +1124,12 @@ mod tests {
     fn the_double_passes_the_authenticators_contract() {
         let (app, _storage) = MemoryStorage::wire();
         complete(check_authenticators_contract(&app));
+    }
+
+    #[test]
+    fn the_double_passes_the_recovery_codes_contract() {
+        let (app, _storage) = MemoryStorage::wire();
+        complete(check_recovery_codes_contract(&app));
     }
 
     #[test]

@@ -140,7 +140,7 @@ macro_rules! session_read {
 }
 
 /// The columns `session_read!` reads, ahead of those of its `$rest`.
-const SESSION_READ_COLUMNS: usize = 12;
+const SESSION_READ_COLUMNS: usize = 13;
 
 /// Constant SQL: the session `$3`.
 const READ_SESSION: &str = session_read!(
@@ -641,7 +641,7 @@ fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
     let methods: Vec<String> = row.get(5);
     let kind: String = row.get(6);
     let session = Session {
-        id: row.get(9),
+        id: row.get(10),
         person: row.get(0),
         secret_digest: row.get(1),
         // The schema holds the same list: a name unknown here was not written by this binary.
@@ -659,8 +659,9 @@ fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
         held: HeldFactors {
             application_since: row.get(7),
             keys_since: row.get(8),
+            recovery_since: row.get(9),
         },
-        policy: read_policy_columns(row, 10)?,
+        policy: read_policy_columns(row, 11)?,
     })
 }
 

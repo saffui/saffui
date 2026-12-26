@@ -552,7 +552,7 @@ fn write_level(session: &Session, required: &RequiredLevel) -> Value {
 
 /// Names what proved the person (RFC 8176), and says when it took two factors.
 fn write_methods(methods: &[AuthenticationMethod]) -> Value {
-    let mut names: Vec<&str> = methods.iter().map(|method| method.name()).collect();
+    let mut names: Vec<&str> = methods.iter().map(|method| method.amr()).collect();
     if proves_second_factor_by(methods) {
         names.push("mfa");
     }
@@ -629,17 +629,19 @@ mod tests {
 
     #[test]
     fn mfa_is_said_of_two_classes_and_never_of_two_methods_of_one() {
-        use crate::login::session::AuthenticationMethod::{OneTimeCode, Password, SecurityKey};
+        use crate::login::session::AuthenticationMethod::{
+            OneTimeCode, Password, RecoveryCode, SecurityKey,
+        };
 
         assert_eq!(write_methods(&[OneTimeCode]), json!(["otp"]));
         assert_eq!(
             write_methods(&[OneTimeCode, SecurityKey]),
             json!(["otp", "pop"])
         );
-        assert_eq!(
-            write_methods(&[Password, OneTimeCode]),
-            json!(["pwd", "otp", "mfa"])
-        );
+        for code in [OneTimeCode, RecoveryCode] {
+            let two = write_methods(&[Password, code]);
+            assert_eq!(two, json!(["pwd", "otp", "mfa"]), "{code:?}");
+        }
     }
 
     fn open_key() -> (App, MintingKey) {

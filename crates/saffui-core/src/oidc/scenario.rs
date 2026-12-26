@@ -10,9 +10,11 @@ use crate::authz::admin::{AdminCaller, authorize_admin_call};
 use crate::authz::capability::Capability;
 use crate::clients::authenticate::{PresentedProof, PresentedSecret};
 use crate::clients::subject::WantedSubject;
+use crate::error::ErrorCode;
 use crate::login::enroll::{
     begin_key_enrollment, begin_totp_enrollment, confirm_totp_enrollment, finish_key_enrollment,
 };
+use crate::login::flow::finish_sign_in_with_recovery_code;
 use crate::login::session::{FactorKind, SessionTicket, close_session};
 use crate::ports::storage::StorageError;
 use crate::secret::Secret;
@@ -394,6 +396,50 @@ impl Scenario {
         .ticket
     }
 
+    /// Draws the recovery codes of whoever holds `ticket`, in place of those
+    /// they hold.
+    pub(crate) fn draw_recovery_codes(&self, ticket: &SessionTicket) -> Vec<String> {
+        use crate::login::recovery::{
+            RecoveryDraw, describe_my_recovery_codes, draw_my_recovery_codes,
+        };
+
+        let ticket = Some(ticket);
+        let held = complete(describe_my_recovery_codes(&self.app, "acme", ticket));
+        let shown = held.expect("a factor beside").map(|set| set.drawn_at);
+        let password = Some(Secret::new(PASSWORD.as_bytes().to_vec()));
+        let drawn = draw_my_recovery_codes(&self.app, "acme", ticket, password, shown, None, &[]);
+        let RecoveryDraw::Drawn(codes) = complete(drawn).expect("a draw") else {
+            panic!("the password came with it");
+        };
+        let read = |code: &Secret| String::from_utf8(code.expose().to_vec()).expect("text");
+        codes.iter().map(read).collect()
+    }
+
+    /// Signs `ada` in with a recovery code, typed after her password, from an
+    /// address of its own: only the person is counted.
+    pub(crate) fn sign_in_with_recovery_code(
+        &self,
+        code: &str,
+    ) -> Result<SessionTicket, ErrorCode> {
+        use std::sync::atomic::{AtomicU16, Ordering};
+
+        static LAST: AtomicU16 = AtomicU16::new(0);
+        let [high, low] = LAST.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        let address = std::net::IpAddr::from([198, 18, high, low]);
+        let typed = Secret::new(code.as_bytes().to_vec());
+        let ada = self.find_ada();
+        complete(finish_sign_in_with_recovery_code(
+            &self.app,
+            self.scope,
+            ada,
+            &typed,
+            Some(address),
+            &[],
+        ))
+        .map(|signed_in| signed_in.ticket)
+        .map_err(|failure| failure.code)
+    }
+
     /// Enrolls the security key `credential_id` for whoever holds `ticket`.
     pub(crate) fn enroll_security_key(&self, ticket: &SessionTicket, credential_id: &str) {
         let options = complete(begin_key_enrollment(
@@ -424,6 +470,7 @@ impl Scenario {
             let erased = match kind {
                 FactorKind::Application => work.delete_totp(ada).await?,
                 FactorKind::SecurityKey => work.delete_security_keys(ada).await? > 0,
+                FactorKind::RecoveryCodes => work.delete_recovery_codes(ada).await?.is_some(),
             };
             work.commit().await?;
             Ok::<_, StorageError>(erased)

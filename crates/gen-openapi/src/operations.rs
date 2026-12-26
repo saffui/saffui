@@ -223,6 +223,14 @@ fn resume_person_codes() {}
 fn remove_user_security_keys() {}
 
 #[utoipa::path(
+    delete,
+    path = "/admin/v1/realms/{realm}/users/{person}/recovery-codes",
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "The recovery codes of the person are voided, all spent or not. The sessions they proved end."), NotFound)
+)]
+fn void_user_recovery_codes() {}
+
+#[utoipa::path(
     get,
     path = "/admin/v1/realms/{realm}/users/{person}/roles",
     security(("admin_token" = ["role:read"])),

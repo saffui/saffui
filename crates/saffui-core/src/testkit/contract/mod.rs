@@ -6,6 +6,7 @@ pub mod deliveries;
 pub mod email;
 pub mod notices;
 pub mod outbox;
+pub mod recovery_codes;
 mod session_clients;
 pub mod subjects;
 pub mod webhooks;
@@ -2843,7 +2844,7 @@ pub async fn check_authenticators_contract(app: &App) {
     assert_eq!(read, standing(true, true), "confirmed by another session");
     let application = HeldFactors {
         application_since: dated,
-        keys_since: None,
+        ..HeldFactors::default()
     };
     assert_eq!(
         ask_held_factors(app, work.as_mut(), ada.id).await,
@@ -4132,8 +4133,8 @@ async fn check_that_a_key_is_a_factor_of_its_person(
     use crate::login::session::HeldFactors;
 
     let keys = HeldFactors {
-        application_since: None,
         keys_since: Some(oldest),
+        ..HeldFactors::default()
     };
     assert_eq!(ask_held_factors(app, work, holder).await, [keys; 2]);
     assert_eq!(

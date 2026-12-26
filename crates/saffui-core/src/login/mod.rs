@@ -8,6 +8,7 @@ pub mod fairness;
 pub mod flow;
 pub mod manage;
 pub mod policy;
+pub mod recovery;
 pub mod session;
 pub mod steps;
 pub mod store;

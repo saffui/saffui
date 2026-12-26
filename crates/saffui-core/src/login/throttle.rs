@@ -181,6 +181,7 @@ pub(crate) enum DigestKind {
     SessionEmailCodes = 18,
     SectorReads = 19,
     ClientPushes = 20,
+    RecoveryCode = 21,
 }
 
 /// Digests what the brake counts under. Each kind starts with a byte of its
@@ -778,6 +779,7 @@ pub(crate) async fn admit_realm_email_code(
 mod tests {
     use time::OffsetDateTime;
     use uuid::Uuid;
+    use zeroize::Zeroizing;
 
     use std::net::IpAddr;
 
@@ -788,6 +790,7 @@ mod tests {
         digest_sector_read_counter, digest_session_email_code_counter, is_locked, start_bucket,
         start_window, write_address_bucket,
     };
+    use crate::login::steps::recovery::digest_recovery_code;
     use crate::oidc::scenario::Scenario;
 
     /// A kind, its byte and all that follows it, both spelled out, and the
@@ -835,6 +838,9 @@ mod tests {
             digest_session_email_code_counter(app, scope, session).expect("a counter");
         let reads = digest_sector_read_counter(app, scope).expect("a counter");
         let pushes = digest_client_push_counter(app, scope, "webapp").expect("a counter");
+        let recovery =
+            digest_recovery_code(app, scope, person, &Zeroizing::new(*b"code---15-bytes"));
+        let recovery = recovery.expect("a digest");
 
         let digest = |byte: u8, rest: &[u8]| {
             let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
@@ -861,6 +867,7 @@ mod tests {
             SessionEmailCodes: 18, b"session-16-bytes\0", Some(&session_codes);
             SectorReads: 19, b"", Some(&reads);
             ClientPushes: 20, b"webapp\0", Some(&pushes);
+            RecoveryCode: 21, b"person--16-bytescode---15-bytes", Some(&recovery);
         };
         for (kind, byte, rest, counter) in forms {
             assert_eq!(counter, Some(&digest(byte, rest)[..]), "{kind:?}");

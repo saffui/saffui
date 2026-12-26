@@ -257,10 +257,13 @@ of a [signal stream](#signal-streams) as well.
 - `person.attributes_written`: the attributes of a person were replaced.
 - `person.email_verified`: a person proved that their address is theirs.
 - `person.email_code_exhausted`: a code that proves an address has no try left.
-- `authenticator.enrolled`: a person was given a second factor.
-- `authenticator.removed`: a person lost a second factor, and with it every
-  session it proved, and with their last one every session the password alone
-  opened. `factors_left` names the kinds they still hold.
+- `authenticator.enrolled`: a person was given a second factor, or recovery
+  codes. Codes left without a factor go as the person sets a factor up:
+  `recovery_codes_voided` counts them.
+- `authenticator.removed`: a person lost a second factor or their recovery
+  codes, and with either every session it proved, and with their last factor
+  their recovery codes and every session the password alone opened.
+  `factors_left` names the kinds they still hold, recovery codes left out.
 - `authenticator.codes_suspended`: the codes of a person are no longer read.
 - `authenticator.codes_resumed`: the codes of a person are read again.
 - `authenticator.key_copy_suspected`: a security key answered as a copy would.
@@ -650,9 +653,12 @@ The signals of a factor have the person alone as their subject, the `iss_sub`
 above. `credential-change` (CAEP) says `change_type`, and `credential-compromise`
 (RISC 1.0) that a security key answered as a copy would. Both name the factor in
 `credential_type`: `app` for an application of codes, `webauthn` for a security
-key, a value CAEP does not list. A receiver that refuses one it does not know
-stops its stream at the first key. `initiating_entity` is `admin` on a `revoke`,
-which an administrator asks for, and is left out of the two others.
+key and `recovery-code` for a set of recovery codes, two values CAEP does not
+list. A receiver that refuses one it does not know stops its stream at the first
+key, or the first set. Each draw of recovery codes is a `create`. Codes that go
+with the last factor are told by the `revoke` of that factor alone.
+`initiating_entity` is `admin` on a `revoke`, which an administrator asks for,
+and is left out of the two others.
 
 A stream is pushed its own life too, its subject being its identifier: a
 `verification` event of the framework first, without a `state`, which a replay
@@ -1179,7 +1185,9 @@ realm, its client and its row, never its address nor its token.
 A sign-out, a sign-out confirmed on the page of the realm, the setting up of
 a second factor, which ends the sessions the password alone opened, the
 removal of a second factor by an administrator, which ends every session it
-proved and, with the last one, every session the password alone opened, and
+proved and, with the last one, every session a recovery code or the password
+alone opened, the voiding of recovery codes by an administrator, which ends
+every session one of them opened, and
 a sign-in past the most browser sessions a
 realm keeps open for a person, fifty, and those another request holds at that
 instant, which ends the oldest of the others. The event `session.ended` says
@@ -1244,7 +1252,9 @@ answer is decided for the session from then on: she is sent to sign in, and its
 refresh tokens are refused. An answer decided before is completed, and may
 still give a code or a token. An access token of the session is told inactive
 at introspection and refused at userinfo; a server that checks its signature
-alone takes it until it expires, five minutes at most.
+alone takes it until it expires, five minutes at most. A set of recovery codes
+counts there as held since it was first drawn, until it is voided or goes with
+the last factor of the person.
 
 The sessions the factor proved end with the removal, offline ones included,
 and the clients of the browser ones are told. One another request holds at
@@ -1264,7 +1274,8 @@ and an offline one a code opened as the factor was set up. It waits for each
 another request holds, an ending in flight included, the browser ones first,
 then in the order of their identifiers, so that none answers once they hold no
 factor. It takes the person first, then each lock it needs on the rows of the
-factor, the counters of the codes of the person, each session the password
+factor, the recovery codes and the counters of the codes of the person, each
+session the password
 alone opened and, last, the head of the audit chain, one after the other,
 and waits for each at most the time a request waits for a lock: past it for any
 one, the removal is refused, busy (503), and takes nothing away. Once it holds
@@ -1346,6 +1357,45 @@ shows, those that answer no client among them. A session that is unknown, of
 another person, ended, expired or already asked to end is told
 `auth.session_not_found` (404); a person who is unknown is told
 `user.not_found` at the list.
+
+### Recovery codes
+
+A person who set up an authenticator application or a security key draws
+recovery codes on the page `/realms/{realm}/account/recovery-codes`, from a
+session that proved two factors, giving their password again: a wrong one is
+refused as at a sign-in. Ten codes are drawn at once and shown once; drawing
+again voids every code drawn before. A page sent again, or a draw from another
+page meanwhile, draws nothing.
+
+At sign-in, after the password, a code answers the second step once, as a code
+of the application or a key would. The session it opens is proven by `pwd` and
+`recovery_code`, reaches level `2`, and its tokens carry `amr`
+`["pwd", "otp", "mfa"]`. A session a code opened can set up a security key, or
+an authenticator application when the person holds none, and draw a new set,
+which voids the codes left.
+
+A recovery code is counted with the codes of the application: ten wrong in a row
+suspend both until an administrator resumes them or takes the application away,
+or an authenticator application is set up. A right code, a key and a new draw do
+not resume them.
+
+No administration route gives the codes; whoever reads the events of the realm
+can count the draws and the sign-ins by a code. The person sees on their page how
+many are left. With `user:write`, an administrator voids them at
+`DELETE /admin/v1/realms/{realm}/users/{person}/recovery-codes`, even once all
+are spent. A person who holds no set is told `user.recovery_codes_not_found`
+(404). Once the codes are voided, or go with the last factor they stand beside,
+no session a recovery code opened answers any more, offline ones included, and
+its refresh tokens are refused; [Which endings tell](#which-endings-tell) says
+what an answer decided before and an access token already given may still do.
+Codes drawn later do not make such a session answer again. Spending the last
+code or drawing a new set stops no session.
+
+Voiding the codes takes nothing else back: a security key or an application set
+up from such a session, and the consents given in it, stay until they are taken
+away in turn. Nothing is mailed to the person: `authenticator.enrolled` and
+`authenticator.removed` of kind `recovery_codes`, and `session.opened` with its
+methods, tell a webhook.
 
 ## Pairwise subjects
 
@@ -1485,7 +1535,8 @@ response is the policy written, with `accepts_requirements`.
 
 Where a realm requires a second factor, a session answers a client only
 when its sign-in proved something the person holds, a code of their
-authenticator application or a security key, beside their password. A
+authenticator application, a security key or a recovery code, beside their
+password. A
 session opened by the password alone gives no code and no token, and the
 tokens it gave are no longer served: refresh and userinfo refuse them, and
 introspection says they are not active. A person who holds no factor and

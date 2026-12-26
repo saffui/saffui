@@ -4,12 +4,17 @@
 use async_trait::async_trait;
 use saffui_core::login::session::{HeldFactors, SessionState};
 use saffui_core::login::store::{
-    AuthenticatorStore, PendingTotp, TotpAuthenticator, TotpConfirmation, TotpStanding,
+    AuthenticatorStore, PendingTotp, RecoveryCodes, TotpAuthenticator, TotpConfirmation,
+    TotpStanding,
 };
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
+use tokio_postgres::Row;
 use uuid::Uuid;
 
+use super::recovery_codes::{
+    DELETE_RECOVERY_CODES, READ_RECOVERY_CODES, REPLACE_RECOVERY_CODES, SPEND_RECOVERY_CODE,
+};
 use crate::work::PgUnitOfWork;
 
 /// Constant SQL: removes the secret `$5` that waits in the session `$3` of
@@ -38,6 +43,12 @@ const CONFIRM_TOTP: &str = concat!(
         RETURNING 1)
     SELECT EXISTS (SELECT 1 FROM taken), EXISTS (SELECT 1 FROM kept)"
 );
+
+/// How many codes a row of the recovery codes says are left.
+fn read_count(row: &Row) -> Result<u32, StorageError> {
+    let left: i32 = row.get(0);
+    u32::try_from(left).map_err(|_| StorageError::Failed)
+}
 
 #[async_trait]
 impl AuthenticatorStore for PgUnitOfWork {
@@ -264,6 +275,59 @@ impl AuthenticatorStore for PgUnitOfWork {
         Ok(HeldFactors {
             application_since: row.get(0),
             keys_since: row.get(1),
+            recovery_since: row.get(2),
         })
+    }
+
+    async fn read_recovery_codes(
+        &mut self,
+        person: Uuid,
+    ) -> Result<Option<RecoveryCodes>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(READ_RECOVERY_CODES, &[&tenant, &realm, &person])
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(RecoveryCodes {
+            left: read_count(row)?,
+            drawn_at: row.get(1),
+        }))
+    }
+
+    async fn replace_recovery_codes(
+        &mut self,
+        person: Uuid,
+        digests: &[Vec<u8>],
+        now: OffsetDateTime,
+    ) -> Result<(), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        self.execute_raw(
+            REPLACE_RECOVERY_CODES,
+            &[&tenant, &realm, &person, &digests, &now],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn spend_recovery_code(
+        &mut self,
+        person: Uuid,
+        digest: &[u8],
+    ) -> Result<bool, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let spent = self
+            .execute_raw(SPEND_RECOVERY_CODE, &[&tenant, &realm, &person, &digest])
+            .await?;
+        Ok(spent == 1)
+    }
+
+    async fn delete_recovery_codes(&mut self, person: Uuid) -> Result<Option<u32>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(DELETE_RECOVERY_CODES, &[&tenant, &realm, &person])
+            .await?;
+        rows.first().map(read_count).transpose()
     }
 }

@@ -14,7 +14,7 @@
                 autocomplete="current-password" required></label>{# -#}
             <button type="submit">Sign in</button>{# -#}
         </form>
-    {%- when Asked::SecondFactor with { realm, request, code, key } -%}
+    {%- when Asked::SecondFactor with { realm, request, code, key, recovery } -%}
         {%- if code -%}
             <p>Enter the code your authenticator application shows.</p>{# -#}
             <form method="post" action="/realms/{{ realm }}/login">{# -#}
@@ -27,6 +27,17 @@
         {%- if let Some(key) = key -%}
             <p>Have your security key at hand.</p>
             {%- include "key_form.html" -%}
+        {%- endif -%}
+        {%- if recovery -%}
+            <details>{# -#}
+                <summary>Lost your device? Use a recovery code</summary>{# -#}
+                <form method="post" action="/realms/{{ realm }}/login">{# -#}
+                    <input type="hidden" name="request" value="{{ request }}">{# -#}
+                    <label>Recovery code<input name="recovery_code" autocomplete="off" {# -#}
+                        spellcheck="false" required></label>{# -#}
+                    <button type="submit">Continue</button>{# -#}
+                </form>{# -#}
+            </details>
         {%- endif -%}
     {%- when Asked::SetUpSecondFactor with { realm, keys_served } -%}
         <p>This realm asks for a second factor at every sign-in. Set one up, then sign in again.</p>{# -#}

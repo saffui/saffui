@@ -25,12 +25,14 @@ use crate::tenancy::RealmScope;
 /// What the secret of an authenticator is sealed for.
 pub(crate) const TOTP_SECRET_PURPOSE: &str = "totp-secret";
 
-/// How many codes in a row a person may get wrong, from whatever addresses:
-/// past it, their codes are suspended until an administrator resumes them;
-/// short of it, a key of theirs that proves itself forgets them. Ten guesses
-/// at the three codes each one is compared to leave about three chances in a
-/// hundred thousand. The person bounds the codes here, and the name by its
-/// lock; the address bounds the hashes, and a code hashes nothing.
+/// How many codes in a row a person may get wrong, of their application or
+/// among their recovery codes, from whatever addresses: past it, both are
+/// suspended until an administrator resumes them or takes the application
+/// away, or one is set up; short of it, a key of theirs that proves itself
+/// forgets them. Ten guesses at the three codes each one of the application is
+/// compared to leave about three chances in a hundred thousand. The person
+/// bounds the codes here, and the name by its lock; the address bounds the
+/// hashes, and a code hashes nothing.
 pub(crate) const MAX_CODE_FAILURES: u32 = 10;
 
 /// The count that suspends the codes of a person, one past those they may get
@@ -116,7 +118,7 @@ pub(crate) async fn judge_first_code(
 /// the count that suspends. The event comes last, after the counters, in the
 /// order the opening of a session takes them: the head of the chain stays
 /// locked from the event to the commit.
-async fn record_refusal(
+pub(super) async fn record_refusal(
     app: &App,
     work: &mut dyn UnitOfWork,
     brake: &Brake,
@@ -143,8 +145,9 @@ async fn record_refusal(
 /// counted against its address. A wrong code, a code already used and a
 /// locked name are one refusal, and so are codes suspended: ten wrong in a
 /// row, counted under a person who has an application whatever their
-/// address, and the right code too is refused until an administrator
-/// resumes them: a key the person proves does not. A locked name and
+/// address, their recovery codes with them, and the right code too is
+/// refused until they are resumed, as [`MAX_CODE_FAILURES`] says: a key the
+/// person proves does not. A locked name and
 /// suspended codes are refused before the secret is opened.
 ///
 /// An attempt is counted against the person, and committed, before its code
@@ -219,7 +222,7 @@ pub(crate) async fn verify_code(
     };
     if accepted {
         // Below the bound: attempts counted meanwhile may have suspended the
-        // codes, and only an administrator resumes them.
+        // codes, and no code resumes them.
         work.clear_code_attempts_below(person.id, SUSPENDING_COUNT)
             .await?;
     } else {

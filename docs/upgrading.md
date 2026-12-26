@@ -300,3 +300,17 @@ The role that serves executes `pg_advisory_xact_lock(bigint)` and
 both to every role. Where you took one from `PUBLIC`, grant it to the role that
 serves before you upgrade: without both, no code granted `offline_access` is
 exchanged.
+
+## Recovery codes
+
+Stop every node of the version before just before you migrate, and start the
+new nodes once none of them serves. Such a node is no longer ready once the
+first migration is applied, yet it answers what still reaches it until it
+stops: it takes the last factor of a person away without the recovery codes
+that stand beside it, and reads no session a recovery code opened. Three
+migrations: the first creates a table, and writes of people wait until it
+commits; the second changes a check on `sessions` under a brief exclusive lock;
+the third validates it under a lock that blocks no read and no write.
+
+Before you migrate, see that the receiver of each signal stream answers 2xx to a
+`credential_type` it does not know: a draw sends it `recovery-code`.

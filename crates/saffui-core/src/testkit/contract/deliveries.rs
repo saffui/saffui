@@ -88,6 +88,17 @@ fn taken(cursor: i64, on: bool) -> Settlement {
     }
 }
 
+/// So many signals of the event just after `cursor` are taken, and it has more
+/// to say.
+fn take_part(cursor: i64, signals_taken: u32, on: bool) -> Settlement {
+    Settlement::PartlyTaken {
+        cursor,
+        signals_taken,
+        status: 202,
+        held_for: on.then_some(LEASE),
+    }
+}
+
 /// The waits of a test: each told from the others.
 fn plan_waits() -> [Duration; 9] {
     [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Duration::hours)
@@ -131,13 +142,18 @@ const REFUSED: Asked = Some((false, None));
 impl Deliveries<'_> {
     /// Opens a webhook that asks for the people who are made.
     async fn open(&self, scope: RealmScope) -> Uuid {
+        self.open_for(scope, None).await
+    }
+
+    /// Opens a signal stream when it has an audience, a webhook otherwise.
+    async fn open_for(&self, scope: RealmScope, audience: Option<&str>) -> Uuid {
         let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
         let webhook = NewWebhook {
             id: mint_id(self.app).expect("an identifier"),
             host: "hooks.saffui.github.io",
             sealed_target: b"sealed",
             kinds: &["person.created", "role.created"],
-            audience: None,
+            audience,
             created_by: "operator",
         };
         let written = work.insert_webhook(&webhook).await.expect("a write");
@@ -210,8 +226,17 @@ impl Deliveries<'_> {
         Ok(Some(span.host))
     }
 
-    async fn record_pass(&self, work: &mut dyn UnitOfWork, webhook: Uuid, rank: i64) {
-        let told = json!({ "rank": rank, "webhook_id": webhook.to_string() });
+    async fn record_pass(
+        &self,
+        work: &mut dyn UnitOfWork,
+        webhook: Uuid,
+        rank: i64,
+        signal: Option<u32>,
+    ) {
+        let mut told = json!({ "rank": rank, "webhook_id": webhook.to_string() });
+        if let Some(signal) = signal {
+            told["signal"] = json!(signal);
+        }
         record_event(self.app, work, EventKind::WebhookPassed, told)
             .await
             .expect("an event");
@@ -225,7 +250,8 @@ impl Deliveries<'_> {
         assert_eq!(state.host, "hooks.saffui.github.io");
         let asked = Some((state.admitted, state.waiting));
         if asked == WRITTEN {
-            self.record_pass(work.as_mut(), webhook, rank).await;
+            self.record_pass(work.as_mut(), webhook, rank, state.signal)
+                .await;
             let found = work.request_pass(webhook, rank).await.expect("an answer");
             assert!(found.written.is_some(), "{found:?}");
             work.commit().await.expect("a commit");
@@ -250,6 +276,30 @@ impl Deliveries<'_> {
         self.write_taken(&claimed, taken(start + 5, true)).await;
         self.write_taken(&claimed, refuse(start + 7)).await;
         (scope, claimed.key, start)
+    }
+
+    /// A stream of a realm of its own, whose receiver took `place` signals of
+    /// the first of two events and refuses the next: tells the rank of the
+    /// first.
+    async fn open_failing_stream(&self, name: &str, place: u32) -> (RealmScope, WebhookKey, i64) {
+        let scope = create_realm(self.app, name).await;
+        let key = locate(scope, self.open_for(scope, Some("a-receiver")).await);
+        let rank = self.write_person(scope).await;
+        self.write_person(scope).await;
+        let claimed = self.claim(key).await;
+        if place > 0 {
+            let part = take_part(rank - 1, place, true);
+            self.write_taken(&claimed, part).await;
+        }
+        self.write_taken(&claimed, refuse(rank)).await;
+        (scope, key, rank)
+    }
+
+    /// Claims a stream, and tells where it is: its cursor and its place.
+    async fn claim_place(&self, key: WebhookKey) -> (i64, u32) {
+        let claimed = self.claim_now(key).await;
+        self.settle(&claimed, Settlement::Returned).await;
+        (claimed.cursor, claimed.signals_taken)
     }
 
     /// Claims a webhook that failed, whatever it waits for.
@@ -408,6 +458,11 @@ pub async fn check_deliveries_contract(storage: &Deliveries<'_>) {
     check_that_a_pass_is_judged_on_what_the_attempt_at_hand_came_to(storage).await;
     check_that_a_pass_that_applies_no_more_is_removed_alone(storage).await;
     check_that_a_look_that_stops_short_of_the_rank_keeps_it(storage).await;
+    check_that_a_part_of_an_event_is_taken_where_it_stands(storage).await;
+    check_that_a_replay_has_the_event_at_hand_said_again_whole(storage).await;
+    check_that_a_resume_goes_on_from_the_signal_that_fails(storage).await;
+    check_that_a_pass_lets_go_of_the_signal_that_fails_alone(storage).await;
+    check_that_a_pass_of_a_signal_taken_since_is_removed(storage).await;
     check_that_events_are_read_in_order_in_their_realm(storage).await;
     check_that_heads_are_found_window_by_window(storage).await;
     check_that_a_disabled_realm_counts_in_its_window_of_heads(storage).await;
@@ -1308,7 +1363,9 @@ async fn check_that_a_pass_lets_go_of_the_rank_that_fails_alone(storage: &Delive
         // What another unit finds once it holds the head.
         for (webhook, present, waiting) in [(webhook, true, waits), (Uuid::nil(), false, None)] {
             let mut work = storage.app.storage.begin(scope).await.expect("a unit");
-            storage.record_pass(work.as_mut(), webhook, rank).await;
+            storage
+                .record_pass(work.as_mut(), webhook, rank, None)
+                .await;
             let found = work.request_pass(webhook, rank).await.expect("an answer");
             let told = (found.written, found.present, found.waiting);
             assert_eq!(told, (None, present, waiting));
@@ -1503,6 +1560,201 @@ async fn check_that_a_look_that_stops_short_of_the_rank_keeps_it(storage: &Deliv
     assert_eq!(storage.row(webhook).await.failing_rank, Some(rank));
     assert_eq!(storage.ask_pass(scope, webhook, rank).await, WRITTEN);
     assert_eq!(storage.claim(locate(scope, webhook)).await.cursor, rank);
+}
+
+/// A signal taken while its event has more to say keeps the cursor just before
+/// the event, and the place of the next: whoever claims next goes on from
+/// there. The last of them, or what has nothing to say, goes past the event.
+async fn check_that_a_part_of_an_event_is_taken_where_it_stands(storage: &Deliveries<'_>) {
+    let (_, key, rank) = storage.open_failing_stream("contract-place", 3).await;
+    let before = rank - 1;
+    assert_eq!(storage.claim_place(key).await, (before, 3), "refused");
+    assert_eq!(storage.claim_place(key).await, (before, 3), "given back");
+
+    // The node dies in the middle of the event: the next one goes on.
+    let lost = storage.claim_now(key).await;
+    let stepped = storage.row(key.webhook).await.stepped_at;
+    storage.pass(Duration::SECOND).await;
+    storage.write_taken(&lost, take_part(before, 5, true)).await;
+    let row = storage.row(key.webhook).await;
+    assert_eq!((row.cursor, row.failures), (before, 0));
+    assert!(row.stepped_at > stepped, "it is not stuck");
+    storage.pass(LEASE + MARGIN).await;
+    let next = storage.claim(key).await;
+    assert_eq!((next.cursor, next.signals_taken), (before, 5));
+    let late = storage.settle(&lost, take_part(before, 9, false)).await;
+    assert_eq!(late, Settled::ClaimLost);
+    storage
+        .write_taken(&next, take_part(before, 6, false))
+        .await;
+    let let_go = storage.row(key.webhook).await.stepped_at;
+    assert!(let_go > row.stepped_at, "a step as well");
+    assert_eq!(storage.claim_place(key).await, (before, 6), "let go");
+
+    let after = [
+        (taken(rank, true), "the last one"),
+        (taken(rank, false), "the last one, let go"),
+        (Settlement::Skipped { cursor: rank }, "nothing left"),
+    ];
+    for (number, (settlement, told)) in after.into_iter().enumerate() {
+        let name = format!("contract-place-{number}");
+        let (_, key, rank) = storage.open_failing_stream(&name, 3).await;
+        let claimed = storage.claim_now(key).await;
+        storage.write_taken(&claimed, settlement).await;
+        storage.settle(&claimed, Settlement::Returned).await;
+        assert_eq!(storage.claim_place(key).await, (rank, 0), "{told}");
+    }
+}
+
+/// A replay that asks for the event at hand has it said from its first signal,
+/// whether it goes back before it, waited to, or starts at its very rank. One
+/// that asks for what follows leaves it where it is. Once it is not at the
+/// signal that was refused, nothing is told to fail: a pass would let go of a
+/// signal nobody refused.
+async fn check_that_a_replay_has_the_event_at_hand_said_again_whole(storage: &Deliveries<'_>) {
+    for (refused, back, place, pass) in [
+        (3, 2, 0, REFUSED),
+        (3, 1, 0, REFUSED),
+        (3, 0, 3, WRITTEN),
+        (0, 2, 0, WRITTEN),
+    ] {
+        let name = format!("contract-place-replay-{refused}-{back}");
+        let (scope, key, rank) = storage.open_failing_stream(&name, refused).await;
+        let start = storage.read_span(scope, key.webhook).await.expect("a span");
+        assert_eq!(*start.start(), rank - 2);
+        let replayed = storage.replay(scope, key.webhook, rank - back).await;
+        assert!(matches!(replayed, Ok(Some(_))), "{name}");
+        let cursor = rank - back.max(1);
+        assert_eq!(storage.claim_place(key).await, (cursor, place), "{name}");
+        let asked = storage.ask_pass(scope, key.webhook, rank).await;
+        assert_eq!(asked, pass, "{name}");
+    }
+
+    let (scope, key, rank) = storage.open_failing_stream("contract-place-waits", 3).await;
+    let replay = async || {
+        let replayed = storage.replay(scope, key.webhook, rank - 2).await;
+        assert!(matches!(replayed, Ok(Some(_))), "{replayed:?}");
+    };
+    replay().await;
+    let claimed = storage.claim(key).await;
+    storage
+        .write_taken(&claimed, take_part(rank - 1, 2, false))
+        .await;
+    replay().await;
+    let claimed = storage.claim(key).await;
+    let place = (claimed.cursor, claimed.signals_taken);
+    assert_eq!(place, (rank - 1, 2), "it waits for the one under way");
+    // Over in the middle of a later event, which it asks for as well.
+    let head = claimed.head;
+    storage
+        .write_taken(&claimed, take_part(head, 4, true))
+        .await;
+    storage.write_taken(&claimed, refuse(head + 1)).await;
+    assert_eq!(storage.claim_place(key).await, (rank - 2, 0));
+    let asked = storage.ask_pass(scope, key.webhook, head + 1).await;
+    assert_eq!(asked, REFUSED, "waited");
+}
+
+/// What was taken is not said again: nor is what was passed, which would hold
+/// the stream up once more.
+async fn check_that_a_resume_goes_on_from_the_signal_that_fails(storage: &Deliveries<'_>) {
+    let (scope, key, rank) = storage
+        .open_failing_stream("contract-place-resume", 3)
+        .await;
+    let resume = async || {
+        let asked = storage.enable(scope, key.webhook).await;
+        assert!(matches!(asked, Some(Enabled::Asked(_))), "{asked:?}");
+    };
+    resume().await;
+    let claimed = storage.claim(key).await;
+    let place = (claimed.cursor, claimed.signals_taken);
+    assert_eq!(place, (rank - 1, 3), "resumed");
+    storage.write_taken(&claimed, refuse(rank)).await;
+
+    // Both applied by one claim, then a resume alone.
+    let asked = storage.ask_pass(scope, key.webhook, rank).await;
+    assert_eq!(asked, WRITTEN);
+    resume().await;
+    let claimed = storage.claim(key).await;
+    let place = (claimed.cursor, claimed.signals_taken);
+    assert_eq!(place, (rank - 1, 4), "passed and resumed");
+    storage.write_taken(&claimed, refuse(rank)).await;
+    resume().await;
+    assert_eq!(storage.claim_place(key).await, (rank - 1, 4), "resumed");
+}
+
+/// Of a stream, a pass lets go of one signal: the others of its event are said,
+/// and those of the next one from its first. Of a webhook, of the whole event.
+async fn check_that_a_pass_lets_go_of_the_signal_that_fails_alone(storage: &Deliveries<'_>) {
+    for place in [0, 6] {
+        let name = format!("contract-place-pass-{place}");
+        let (scope, key, rank) = storage.open_failing_stream(&name, place).await;
+        let before = storage.row(key.webhook).await;
+        let asked = storage.ask_pass(scope, key.webhook, rank).await;
+        assert_eq!(asked, WRITTEN);
+        storage.pass(Duration::SECOND).await;
+        let claimed = storage.claim(key).await;
+        let passed = (claimed.cursor, claimed.signals_taken);
+        assert_eq!(passed, (rank - 1, place + 1));
+        let row = storage.row(key.webhook).await;
+        assert_eq!((row.failures, row.failing_rank), (0, None));
+        assert!(row.stepped_at > before.stepped_at, "a step");
+
+        // It was the last: nothing is left of its event, and the next is whole.
+        let gone_past = Settlement::Skipped { cursor: rank };
+        storage.write_taken(&claimed, gone_past).await;
+        let claimed = storage.claim(key).await;
+        let next = (claimed.cursor, claimed.signals_taken);
+        assert_eq!(next, (rank, 0), "of the next event");
+        storage
+            .write_taken(&claimed, take_part(rank, 1, false))
+            .await;
+        assert_eq!(storage.claim_place(key).await, (rank, 1));
+    }
+    let (scope, key, start) = storage.open_failing("contract-place-webhook").await;
+    let mut work = storage.app.storage.begin(scope).await.expect("a unit");
+    let state = work.read_pass(key.webhook, start + 7).await;
+    assert_eq!(state.expect("an answer").expect("it").signal, None);
+    drop(work);
+    let asked = storage.ask_pass(scope, key.webhook, start + 7).await;
+    assert_eq!(asked, WRITTEN);
+    assert_eq!(storage.claim_place(key).await, (start + 7, 0));
+}
+
+/// A pass names the signal that failed as it was asked: one taken since by the
+/// attempt at hand has it removed, and the next, which nobody saw refused, is
+/// not let go in its place. Nor is any by one that names none, as a node of
+/// the version before writes it.
+async fn check_that_a_pass_of_a_signal_taken_since_is_removed(storage: &Deliveries<'_>) {
+    let (scope, key, rank) = storage.open_failing_stream("contract-place-stale", 3).await;
+    let claimed = storage.claim_now(key).await;
+    let asked = storage.ask_pass(scope, key.webhook, rank).await;
+    assert_eq!(asked, WRITTEN);
+    storage
+        .write_taken(&claimed, take_part(rank - 1, 4, true))
+        .await;
+    storage.write_taken(&claimed, refuse(rank)).await;
+    let before = storage.row(key.webhook).await;
+
+    assert_eq!(storage.ask_claim(key).await, Claimed::Cancelled);
+
+    let removed = DeliveryRow {
+        pass_asked: false,
+        ..before
+    };
+    assert_eq!(storage.row(key.webhook).await, removed);
+    let mut work = storage.app.storage.begin(scope).await.expect("a unit");
+    storage
+        .record_pass(work.as_mut(), key.webhook, rank, None)
+        .await;
+    let found = work.request_pass(key.webhook, rank).await;
+    assert!(found.expect("an answer").written.is_some());
+    work.commit().await.expect("a commit");
+    assert_eq!(storage.ask_claim(key).await, Claimed::Cancelled);
+    assert_eq!(storage.row(key.webhook).await, removed, "it names none");
+    let asked = storage.ask_pass(scope, key.webhook, rank).await;
+    assert_eq!(asked, WRITTEN, "of the one that fails now");
+    assert_eq!(storage.claim_place(key).await, (rank - 1, 5));
 }
 
 /// When the cursor last went to another rank: a claim, a skip where it is,

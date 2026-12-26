@@ -694,7 +694,7 @@ fn replay_webhook() {}
     post,
     path = "/admin/v1/realms/{realm}/webhooks/{webhook}/pass",
     request_body = WebhookPass,
-    description = "Asks that the event a receiver keeps refusing be let go, so that what follows it is sent. It names the `failing_rank` the list shows: any other is refused with 409, as is one more while another waits, or a webhook a 410 stopped. The next claim of a node judges it again, and passes that rank alone; a replay that covers the rank is applied instead. A webhook its failures stopped starts again, and is sent all that came since; one a 410 stopped does not. An attempt under way may still reach the receiver. It requires `audit:read` beside `egress:write`, as its creation does.",
+    description = "Asks that the event a receiver keeps refusing be let go, so that what follows it is sent. It names the `failing_rank` the list shows: any other is refused with 409, as is one more while another waits, or a webhook a 410 stopped. The next claim of a node judges it again, and passes that rank alone, or, of a signal stream, the one signal of its event refused as the pass was asked; a replay that covers the rank is applied instead. A webhook its failures stopped starts again, and is sent all that came since; one a 410 stopped does not. An attempt under way may still reach the receiver. It requires `audit:read` beside `egress:write`, as its creation does.",
     security(("admin_token" = ["egress:write", "audit:read"])),
     responses((status = 204, description = "The pass is asked for, or one of the same rank waits already: the event itself is passed by the claim that takes it."), NotFound, Conflict)
 )]

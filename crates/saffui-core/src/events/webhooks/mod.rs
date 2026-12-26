@@ -125,7 +125,8 @@ pub struct DeliveryProgress {
     pub reached_rank: i64,
     /// The head of the chain of its realm, read with the rest.
     pub head_rank: i64,
-    /// When the cursor last moved to another rank, since the upgrade that tells it.
+    /// When the cursor last moved to another rank, or a signal after it was
+    /// taken, since the upgrade that tells it.
     pub stepped_at: Option<OffsetDateTime>,
     /// A replay that no claim took yet.
     pub replay_after: Option<i64>,
@@ -239,6 +240,9 @@ pub struct PassState {
     pub host: String,
     /// Whether the webhook fails at that rank, and no 410 stopped it.
     pub admitted: bool,
+    /// The place of the signal that fails among those of its event, for a
+    /// signal stream: it alone is passed.
+    pub signal: Option<u32>,
     /// The rank of the pass that waits, whatever its webhook became since.
     pub waiting: Option<i64>,
 }

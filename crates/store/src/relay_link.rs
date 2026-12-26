@@ -18,10 +18,10 @@ use crate::fitness::{WorkRights, read_fitness};
 
 /// What the relay takes: the rows of the outbox and the deliveries of the
 /// webhooks, what a claim and a settlement change of them, a replay and a
-/// resume they apply, the bound of a replay, when a cursor moved and the rank
-/// that fails included, the data keys that open both, of every realm, the
-/// events a webhook is sent, and which realms keep pairs of a session and its
-/// client to be signed later.
+/// resume they apply, the bound of a replay, when a cursor moved, the rank
+/// that fails and the signals taken included, the data keys that open both, of
+/// every realm, the events a webhook is sent, and which realms keep pairs of a
+/// session and its client to be signed later.
 const RELAY_RIGHTS: WorkRights = WorkRights {
     tables: &[
         ("outbox_messages", "SELECT"),
@@ -46,6 +46,7 @@ const RELAY_RIGHTS: WorkRights = WorkRights {
         ("webhook_deliveries", "stepped_at", "UPDATE"),
         ("webhook_deliveries", "replay_until", "UPDATE"),
         ("webhook_deliveries", "failing_rank", "UPDATE"),
+        ("webhook_deliveries", "signals_taken", "UPDATE"),
         ("webhook_requests", "tenant_id", "SELECT"),
         ("webhook_requests", "realm_id", "SELECT"),
         ("webhook_requests", "webhook_id", "SELECT"),
@@ -415,6 +416,10 @@ mod tests {
             tables: RELAY_RIGHTS.tables,
             columns: without(&|_, column| column == "failing_rank").leak(),
         };
+        let before_places = WorkRights {
+            tables: RELAY_RIGHTS.tables,
+            columns: without(&|_, column| column == "signals_taken").leak(),
+        };
         let a_column_less = WorkRights {
             tables: RELAY_RIGHTS.tables,
             columns: without(&|table, column| table == "webhook_requests" && column == "rank")
@@ -424,6 +429,7 @@ mod tests {
             ("a resume in a column", &requests_in_a_column),
             ("before the progress", &before_progress),
             ("before the passes", &before_passes),
+            ("before the signals taken", &before_places),
             ("a column of the requests less", &a_column_less),
         ] {
             let (_, fits) = read_fitness(&mut link, before).await.expect("a check");

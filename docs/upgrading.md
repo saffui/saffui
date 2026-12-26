@@ -165,6 +165,15 @@ before goes on: it sends to the webhooks as before, and counts a failure for
 each stream it takes, to which it sends nothing. No webhook opened before
 becomes a stream, and nothing changes in what it is sent.
 
+## Before you open a signal stream that tells of factors
+
+Have no node of the version before run from the time you migrate. A link its
+relay opened before goes on, and whatever it sends to a stream may leave signals
+of the next event unsaid. A pass of a stream asked of its API answers 204 and
+names no signal: the next claim drops it, and the signal is tried again. A
+stream opened before keeps the kinds it asked for: open another one, then delete
+the first. Until then, each says the end of a session.
+
 ## A migration that keeps writes of policies waiting
 
 0106 builds one index on authorization policies, read when a schema of

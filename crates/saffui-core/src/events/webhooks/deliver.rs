@@ -8,7 +8,9 @@
 //! posted one by one in the order of the chain, and the cursor follows each
 //! that was taken. Nothing goes past an event that was not: it is tried
 //! again, under the same identifier, until it is taken, a claim applies the
-//! pass an administrator asked for, or the webhook is stopped.
+//! pass an administrator asked for, or the webhook is stopped. What an event
+//! says to a signal stream is sent one signal at a time, and the place of the
+//! next is kept with the cursor.
 //!
 //! The token is the whole safety: whoever no longer holds it settles nothing,
 //! so that no settlement moves a cursor back, nor past what was taken. What a
@@ -41,9 +43,7 @@ use crate::app::App;
 use crate::error::Failure;
 use crate::events::backchannel::deferred::DEFERRED_PATIENCE;
 use crate::events::signals::sign::{Unsigned, sign_signals};
-use crate::events::signals::translate::{
-    Said, SignalClaims, StreamSeen, Untranslated, translate_event,
-};
+use crate::events::signals::translate::{SignalClaims, StreamSeen, Untranslated, translate_event};
 use crate::events::signals::{SignalTarget, write_push};
 use crate::ids::mint_id;
 use crate::keys::generations::read_sealed_generation;
@@ -63,6 +63,10 @@ const CLAIM_MARGIN: Duration = Duration::minutes(1);
 /// whatever they hold.
 pub const WINDOW_RANKS: i64 = 10_000;
 
+/// How many events one claim of a signal stream reads from the start of one:
+/// those it asks for may say nothing to it, and are no call.
+const MOST_EVENTS_OF_A_STREAM: u32 = 100;
+
 /// How a webhook is taken: for how long, and under which token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WebhookClaim {
@@ -78,6 +82,9 @@ pub struct ClaimedWebhook {
     pub token: Uuid,
     /// The rank of the last event that was settled.
     pub cursor: i64,
+    /// How many signals of the first event it asks for after its cursor were
+    /// taken or passed: none but of a signal stream.
+    pub signals_taken: u32,
     /// The last rank of the chain of its realm, as the claim read it.
     pub head: i64,
     pub realm_name: RealmName,
@@ -170,8 +177,16 @@ pub enum Settlement {
         status: u16,
         held_for: Option<Duration>,
     },
-    /// No event up to there is one it asks for: the claim ends, and the
-    /// webhook is due.
+    /// As `Taken`, of a signal whose event has more to say: the cursor is just
+    /// before that event, and so many of its signals were taken.
+    PartlyTaken {
+        cursor: i64,
+        signals_taken: u32,
+        status: u16,
+        held_for: Option<Duration>,
+    },
+    /// No event up to there is one it asks for, or has anything left to say:
+    /// the claim ends, and the webhook is due.
     Skipped { cursor: i64 },
     /// An attempt failed: the claim ends, and the webhook is due after the
     /// wait of as many failures in a row, or is stopped.
@@ -272,8 +287,9 @@ enum GivenBack {
     Unsigned(Unwritable),
     #[error("{0}")]
     Uncalled(CallFailure),
-    /// A newer node opened the stream: its event is not gone past.
-    #[error("it asks for a kind of event this node does not know")]
+    /// A newer node opened the stream or wrote the event, which is not gone
+    /// past.
+    #[error("an event it asks for is of a kind this node does not know, or its factor is")]
     KindUnknown,
     #[error("its signals are not signed: {0}")]
     SignalsUnsigned(Unsigned),
@@ -356,6 +372,8 @@ struct Step {
     seq: i64,
     /// Where its cursor goes once that is taken.
     cursor: i64,
+    /// How many signals of the event after the cursor are taken by then.
+    signals_taken: u32,
     /// Whether another call follows in this claim.
     follows: bool,
 }
@@ -582,13 +600,17 @@ impl Courier {
     ) -> Result<(Turn, Option<DueWebhook>), Failure> {
         let started = Instant::now();
         let last = claimed.find_window_end();
-        let events = self
-            .relay
-            .read_events(claimed, last, MOST_EVENTS_PER_PART)
-            .await?;
+        // In the middle of an event, or failing, the turn is for the event at
+        // hand: what comes after it would be read again.
+        let starts = claimed.audience.is_some() && claimed.signals_taken == 0 && !failing;
+        let most = if starts {
+            MOST_EVENTS_OF_A_STREAM
+        } else {
+            MOST_EVENTS_PER_PART
+        };
+        let events = self.relay.read_events(claimed, last, most).await?;
         // Fewer than it may be: none is left in the window after the last.
-        let whole_part =
-            usize::try_from(MOST_EVENTS_PER_PART).is_ok_and(|most| events.len() >= most);
+        let whole_part = usize::try_from(most).is_ok_and(|most| events.len() >= most);
         let end = events
             .last()
             .filter(|_| whole_part)
@@ -597,14 +619,20 @@ impl Courier {
             return self.skip(claimed, end, started).await;
         }
         if let Some(audience) = &claimed.audience {
-            let spoken = self.translate_events(claimed, audience, &events);
-            let silent = spoken.first().is_none_or(|(seq, _)| *seq != events[0].seq);
+            let left = if failing {
+                1
+            } else {
+                self.lock_waiting().turns.count_left(claimed.key.realm)
+            };
+            let left = usize::try_from(left).unwrap_or(usize::MAX);
+            let spoken = self.translate_events(claimed, audience, &events, left);
+            let silent = spoken.first().is_none_or(|said| said.seq != events[0].seq);
             if silent {
-                let cursor = find_cursor_before(&spoken, 0, end);
+                let (cursor, _) = find_place_before(&spoken, 0, end);
                 return self.skip(claimed, cursor, started).await;
             }
             return self
-                .send_signals(claimed, &spoken, end, failing, lane, stopping)
+                .send_signals(claimed, &spoken, end, left, lane, stopping)
                 .await;
         }
         let opened = match self.open_target(claimed).await {
@@ -633,6 +661,7 @@ impl Courier {
             let step = Step {
                 seq: event.seq,
                 cursor: if follows > 0 { event.seq } else { end },
+                signals_taken: 0,
                 follows: follows > 0,
             };
             let ended = self.send_one(claimed, &step, request, lane, stopping);
@@ -657,13 +686,14 @@ impl Courier {
         Ok((Turn::Taken, find_again(claimed, cursor, settled)))
     }
 
-    /// What the events a stream asked for say to it, but those that say
-    /// nothing.
+    /// What the events a stream asked for have left to say to it: `left`
+    /// signals, and the next one, before which its place goes after them.
     fn translate_events(
         &self,
         claimed: &ClaimedWebhook,
         audience: &str,
         events: &[ChainEvent],
+        left: usize,
     ) -> Vec<Spoken> {
         let stream = StreamSeen {
             id: claimed.key.webhook,
@@ -671,20 +701,42 @@ impl Courier {
             audience,
         };
         let digester = self.app.digester.as_ref();
-        let translate = |event: &ChainEvent| {
-            let envelope = event.envelope.as_deref().ok_or(Untranslated::Unreadable);
-            match envelope.and_then(|envelope| translate_event(digester, &stream, envelope)) {
-                Ok(Said::Nothing) => None,
-                Ok(Said::Signal(claims)) => Some((event.seq, Ok(claims))),
-                Err(reason) => Some((event.seq, Err(reason))),
+        let mut spoken = Vec::new();
+        let mut first = claimed.signals_taken;
+        for event in events {
+            let most = left.saturating_add(1) - spoken.len();
+            if most == 0 {
+                break;
             }
-        };
-        events.iter().filter_map(translate).collect()
+            let envelope = event.envelope.as_deref().ok_or(Untranslated::Unreadable);
+            let said = envelope
+                .and_then(|envelope| translate_event(digester, &stream, envelope, first, most));
+            let seq = event.seq;
+            match said {
+                Ok(signals) => {
+                    let placed = (first..).zip(signals);
+                    spoken.extend(placed.map(|(place, claims)| Spoken {
+                        seq,
+                        place,
+                        said: Ok(claims),
+                    }));
+                }
+                // Nothing of it was ever taken: it was passed.
+                Err(Untranslated::Unreadable) if first > 0 => {}
+                Err(reason) => spoken.push(Spoken {
+                    seq,
+                    place: first,
+                    said: Err(reason),
+                }),
+            }
+            first = 0;
+        }
+        spoken
     }
 
     /// Sends a claimed stream what its events say, up to one that this node
-    /// does not read, and no more than the part of its realm leaves it: one when
-    /// it is slow, or was `failing`. What is signed is sent, but past a call
+    /// does not read, and no more than `left`: what the part of its realm leaves
+    /// it, or one when it was failing. What is signed is sent, but past a call
     /// that fails or turns slow. Its cursor is always just before the event of
     /// the call, so that a pass of that event finds none it asks for in between.
     async fn send_signals(
@@ -692,14 +744,14 @@ impl Courier {
         claimed: &ClaimedWebhook,
         spoken: &[Spoken],
         end: i64,
-        failing: bool,
+        left: usize,
         lane: Lane,
         stopping: &AtomicBool,
     ) -> Result<(Turn, Option<DueWebhook>), Failure> {
-        match spoken.first() {
+        match spoken.first().map(|first| (first.seq, &first.said)) {
             Some((seq, Err(Untranslated::Unreadable))) => {
                 return self
-                    .fail_unsent(claimed, Unwritable::Event.into(), Some(*seq))
+                    .fail_unsent(claimed, Unwritable::Event.into(), Some(seq))
                     .await;
             }
             Some((_, Err(Untranslated::UnknownKind))) => {
@@ -720,20 +772,14 @@ impl Courier {
                 .fail_unsent(claimed, Unwritable::Target.into(), None)
                 .await;
         };
-        let (left, busy) = {
-            let waiting = self.lock_waiting();
-            let turns = &waiting.turns;
-            (turns.count_left(realm), turns.is_busy_signing(tenant))
-        };
-        let left = if failing { 1 } else { left };
         let signals: Vec<&SignalClaims> = spoken
             .iter()
-            .take(usize::try_from(left).unwrap_or(usize::MAX))
-            .map_while(|(_, said)| said.as_ref().ok())
+            .take(left)
+            .map_while(|spoken| spoken.said.as_ref().ok())
             .collect();
         // The first of a tenant in the round waits for its turn. The others
         // find a place at once, or none, once it found the tenant busy.
-        let patience = if busy {
+        let patience = if self.lock_waiting().turns.is_busy_signing(tenant) {
             std::time::Duration::ZERO
         } else {
             DEFERRED_PATIENCE
@@ -758,9 +804,11 @@ impl Courier {
         };
         let follows = (0..tokens.len()).rev();
         for ((at, token), follows) in tokens.into_iter().enumerate().zip(follows) {
+            let (cursor, signals_taken) = find_place_before(spoken, at + 1, end);
             let step = Step {
-                seq: spoken[at].0,
-                cursor: find_cursor_before(spoken, at + 1, end),
+                seq: spoken[at].seq,
+                cursor,
+                signals_taken,
                 follows: follows > 0,
             };
             let request = write_push(claimed.key, &target, token);
@@ -801,10 +849,20 @@ impl Courier {
             waiting.turns.goes_on(claimed.key.realm, lane, took)
         };
         let goes_on = goes_on && step.follows && !stopping.load(Ordering::Relaxed);
-        let taken = Settlement::Taken {
-            cursor: step.cursor,
-            status,
-            held_for: goes_on.then(|| self.plan_hold()),
+        let held_for = goes_on.then(|| self.plan_hold());
+        let taken = if step.signals_taken == 0 {
+            Settlement::Taken {
+                cursor: step.cursor,
+                status,
+                held_for,
+            }
+        } else {
+            Settlement::PartlyTaken {
+                cursor: step.cursor,
+                signals_taken: step.signals_taken,
+                status,
+                held_for,
+            }
         };
         self.count(|tally| tally.sent += 1);
         let settled = self.settle(claimed, taken).await?;
@@ -1037,14 +1095,21 @@ impl Courier {
     }
 }
 
-/// What an event says to a stream that asked for it, or why this node cannot
-/// tell, at its rank.
-type Spoken = (i64, Result<SignalClaims, Untranslated>);
+/// One thing an event says to a stream that asked for it, or why this node
+/// cannot tell.
+struct Spoken {
+    seq: i64,
+    /// Among all its event says, whatever of it was taken.
+    place: u32,
+    said: Result<SignalClaims, Untranslated>,
+}
 
-/// Just before the event at that place of those that speak, or `end` past the
-/// last of them.
-fn find_cursor_before(spoken: &[Spoken], at: usize, end: i64) -> i64 {
-    spoken.get(at).map_or(end, |(seq, _)| seq - 1)
+/// Where a stream stands just before what is said there, or past the last of
+/// it: its cursor, and the signals taken of the event after it.
+fn find_place_before(spoken: &[Spoken], at: usize, end: i64) -> (i64, u32) {
+    spoken
+        .get(at)
+        .map_or((end, 0), |next| (next.seq - 1, next.place))
 }
 
 /// What waits again of a webhook whose cursor is there: one whose chain went

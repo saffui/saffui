@@ -4340,7 +4340,7 @@
         }
       ],
       "post": {
-        "description": "Asks that the event a receiver keeps refusing be let go, so that what follows it is sent. It names the `failing_rank` the list shows: any other is refused with 409, as is one more while another waits, or a webhook a 410 stopped. The next claim of a node judges it again, and passes that rank alone; a replay that covers the rank is applied instead. A webhook its failures stopped starts again, and is sent all that came since; one a 410 stopped does not. An attempt under way may still reach the receiver. It requires `audit:read` beside `egress:write`, as its creation does.",
+        "description": "Asks that the event a receiver keeps refusing be let go, so that what follows it is sent. It names the `failing_rank` the list shows: any other is refused with 409, as is one more while another waits, or a webhook a 410 stopped. The next claim of a node judges it again, and passes that rank alone, or, of a signal stream, the one signal of its event refused as the pass was asked; a replay that covers the rank is applied instead. A webhook its failures stopped starts again, and is sent all that came since; one a 410 stopped does not. An attempt under way may still reach the receiver. It requires `audit:read` beside `egress:write`, as its creation does.",
         "operationId": "pass_webhook",
         "requestBody": {
           "content": {
@@ -6434,7 +6434,7 @@
           "stepped_at": {
             "type": "string",
             "format": "date-time",
-            "description": "When `reached_rank` last changed since the upgrade that shows it."
+            "description": "When `reached_rank` last changed since the upgrade that shows it, or a\nsignal of the event after it was taken."
           }
         }
       },

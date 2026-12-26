@@ -41,7 +41,7 @@ use crate::support::{self, connect};
 
 const OWNER: &str = "saffui_owner";
 const URL: &str = "https://hooks.saffui.github.io/in";
-const COLUMNS: [&str; 16] = [
+const COLUMNS: [&str; 17] = [
     "tenant_id",
     "realm_id",
     "webhook_id",
@@ -58,6 +58,7 @@ const COLUMNS: [&str; 16] = [
     "stepped_at",
     "replay_until",
     "failing_rank",
+    "signals_taken",
 ];
 
 /// The columns of a request, each of which the role that serves writes once
@@ -368,7 +369,7 @@ async fn a_statement_on_a_delivery_beyond_what_its_role_holds_is_refused() {
     for allowed in [
         "SELECT tenant_id, realm_id, webhook_id, cursor, failures, due_at, last_status,
              disabled_because, start_rank, replay_after, resume_asked, stepped_at, replay_until,
-             failing_rank
+             failing_rank, signals_taken
          FROM webhook_deliveries",
         // A webhook that goes takes it along, whoever may remove no delivery.
         "DELETE FROM webhooks",
@@ -594,6 +595,8 @@ async fn no_delivery_holds_what_a_relay_or_a_list_does_not_read() {
         // As a relay that does not keep it up may leave it.
         "failing_rank = cursor",
         "failing_rank = NULL",
+        "signals_taken = 2147483647",
+        "signals_taken = 0",
     ] {
         assert_eq!(change(set).await, None, "{set}");
     }
@@ -623,12 +626,19 @@ async fn no_delivery_holds_what_a_relay_or_a_list_does_not_read() {
         ("stepped_at = 'infinity'", "stepped_at_finite"),
         ("replay_until = start_rank - 1", "replay_until_start"),
         ("failing_rank = -1", "failing_rank_positive"),
+        ("signals_taken = -1", "signals_taken_positive"),
     ] {
         let refused = change(set).await;
         let rule = format!("webhook_deliveries_{rule}");
         assert_eq!(refused, Some((SqlState::CHECK_VIOLATION, rule)), "{set}");
     }
-    for column in ["cursor", "failures", "due_at", "resume_asked"] {
+    for column in [
+        "cursor",
+        "failures",
+        "due_at",
+        "resume_asked",
+        "signals_taken",
+    ] {
         let refused = change(&format!("{column} = NULL")).await;
         let code = refused.map(|(code, _)| code);
         assert_eq!(code, Some(SqlState::NOT_NULL_VIOLATION), "{column}");

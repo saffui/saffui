@@ -22,6 +22,8 @@ use crate::testkit::contract::deliveries::{DeliveryRow, Ledger};
 pub(crate) struct KeptDelivery {
     pub(crate) tenant: Uuid,
     pub(crate) cursor: i64,
+    /// The signals taken or passed of the first event it asks for after it.
+    pub(crate) signals_taken: u32,
     /// Where its cursor started, which it never goes back past.
     pub(crate) start_rank: i64,
     /// A replay that waits for the one under way, until a claim takes it.
@@ -45,6 +47,7 @@ impl KeptDelivery {
         Self {
             tenant,
             cursor,
+            signals_taken: 0,
             start_rank: cursor,
             replay_after: None,
             replay_until: None,
@@ -101,16 +104,27 @@ impl KeptDelivery {
         }
     }
 
-    /// Moves the cursor, and says when if it went to another rank.
-    fn step(&mut self, cursor: i64, now: OffsetDateTime) {
-        if cursor != self.cursor {
+    /// Moves the cursor and the signals taken after it, and says when if one
+    /// of the two changed.
+    fn step(&mut self, cursor: i64, signals_taken: u32, now: OffsetDateTime) {
+        if (cursor, signals_taken) != (self.cursor, self.signals_taken) {
             self.stepped_at = Some(now);
         }
-        self.cursor = cursor;
+        (self.cursor, self.signals_taken) = (cursor, signals_taken);
     }
 
     fn is_claimed(&self, now: OffsetDateTime) -> bool {
         self.claim.is_some_and(|(until, _)| until > now)
+    }
+
+    fn take(&mut self, status: u16, held_for: Option<time::Duration>, now: OffsetDateTime) {
+        self.failing_rank = None;
+        self.failures = 0;
+        self.last_status = Some(status);
+        match (held_for, &mut self.claim) {
+            (Some(held_for), Some((until, _))) => *until = now + held_for,
+            _ => self.let_go(now),
+        }
     }
 
     fn settle(&mut self, settlement: Settlement, now: OffsetDateTime) -> Settled {
@@ -120,17 +134,20 @@ impl KeptDelivery {
                 status,
                 held_for,
             } => {
-                self.step(cursor, now);
-                self.failing_rank = None;
-                self.failures = 0;
-                self.last_status = Some(status);
-                match (held_for, &mut self.claim) {
-                    (Some(held_for), Some((until, _))) => *until = now + held_for,
-                    _ => self.let_go(now),
-                }
+                self.step(cursor, 0, now);
+                self.take(status, held_for, now);
+            }
+            Settlement::PartlyTaken {
+                cursor,
+                signals_taken,
+                status,
+                held_for,
+            } => {
+                self.step(cursor, signals_taken, now);
+                self.take(status, held_for, now);
             }
             Settlement::Skipped { cursor } => {
-                self.step(cursor, now);
+                self.step(cursor, 0, now);
                 self.failing_rank = None;
                 self.let_go(now);
             }
@@ -241,6 +258,20 @@ impl State {
             Some((event.seq, read["kind"].as_str()?.to_owned()))
         });
         read.collect()
+    }
+
+    /// The signal the pass that waits for a webhook names, as the event that
+    /// asks for it says: none of a webhook that is no signal stream.
+    fn find_passed_signal(&self, key: WebhookKey) -> Option<u64> {
+        let of_it = |kept: &&KeptRequest| {
+            (kept.realm, kept.webhook) == (key.realm, key.webhook)
+                && matches!(kept.ask, KeptAsk::Pass(_))
+        };
+        let seq = self.webhook_requests.iter().find(of_it)?.seq;
+        let chain = self.audit.get(&key.realm)?;
+        let event = chain.iter().find(|event| event.seq == seq)?;
+        let read = serde_json::from_slice::<serde_json::Value>(&event.envelope).ok()?;
+        read["payload"]["signal"].as_u64()
     }
 
     /// The last rank of the chain of a realm, or none for one without events.
@@ -500,7 +531,7 @@ impl WebhookRelay for MemoryStorage {
                     // A webhook stopped and asked to go on is moved by its claim.
                     if kept.stopped.is_none() {
                         examined.moved += u32::from(kept.cursor < end);
-                        kept.step(kept.cursor.max(end), now);
+                        kept.step(kept.cursor.max(end), kept.signals_taken, now);
                         kept.failing_rank = kept.failing_rank.filter(|rank| *rank > end);
                     }
                     // Still behind, its claim goes on window after window; at
@@ -548,6 +579,7 @@ impl WebhookRelay for MemoryStorage {
         let fresh = starts_again(&asked);
         let after = find_lowest(kept.replay_after, &asked);
         let passed = find_pass(&asked).filter(|rank| kept.passes(*rank, after));
+        let signal = state.find_passed_signal(key);
         // A pass alone waits through the stop of a 410.
         let parked = kept.stopped == Some(StopReason::Gone) && !fresh;
         let (Some(head), Some(realm)) = (state.find_head(key.realm), state.realms.get(&key.realm))
@@ -556,7 +588,6 @@ impl WebhookRelay for MemoryStorage {
         };
         let due = kept.stopped.is_none() && kept.due_at <= now;
         let to_send = kept.cursor < head || kept.replay_after.is_some();
-        let taken = fresh || passed.is_some() || (due && to_send);
         let webhooks = state.webhooks.get(&key.realm);
         let webhook = webhooks
             .into_iter()
@@ -571,6 +602,9 @@ impl WebhookRelay for MemoryStorage {
             webhook.kinds.clone(),
             webhook.audience.clone(),
         );
+        let at_hand = Some(u64::from(kept.signals_taken));
+        let passed = passed.filter(|_| audience.is_none() || signal == at_hand);
+        let taken = fresh || passed.is_some() || (due && to_send);
         if !parked {
             let requests = &mut state.webhook_requests;
             requests.retain(|kept| (kept.realm, kept.webhook) != (key.realm, key.webhook));
@@ -590,17 +624,27 @@ impl WebhookRelay for MemoryStorage {
         // or at once if it moves nothing back: back to it, never forward.
         let over = kept.replay_until.is_none_or(|until| kept.cursor >= until);
         kept.replay_after = None;
+        // One from the very rank of the cursor asks for the event after it, and
+        // the signal refused there is no more the one at hand.
+        if after == Some(kept.cursor) && kept.signals_taken > 0 {
+            kept.signals_taken = 0;
+            kept.failing_rank = None;
+        }
         if let Some(after) = after.filter(|after| *after < kept.cursor) {
             if over {
                 kept.replay_until = Some(head);
                 kept.failing_rank = None;
-                kept.step(after, now);
+                kept.step(after, 0, now);
             } else {
                 kept.replay_after = Some(after);
             }
         }
         if let Some(rank) = passed {
-            kept.step(rank, now);
+            if audience.is_some() {
+                kept.step(rank - 1, kept.signals_taken + 1, now);
+            } else {
+                kept.step(rank, 0, now);
+            }
             kept.failing_rank = None;
         }
         // A request forgets the failures, the stop and the wait.
@@ -614,6 +658,7 @@ impl WebhookRelay for MemoryStorage {
             key,
             token: claim.token,
             cursor: kept.cursor,
+            signals_taken: kept.signals_taken,
             head,
             realm_name,
             sealed_target,
@@ -629,6 +674,7 @@ impl WebhookRelay for MemoryStorage {
         most: u32,
     ) -> Result<Vec<ChainEvent>, StorageError> {
         self.check_reachable()?;
+        lock(&self.event_reads).push(most);
         let state = lock(&self.state);
         let of_its_tenant = state
             .realms

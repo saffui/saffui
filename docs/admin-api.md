@@ -290,7 +290,8 @@ of a [signal stream](#signal-streams) as well.
   sent to again.
 - `webhook.replayed`: a webhook is to be sent again what came after a rank,
   `after`.
-- `webhook.passed`: a rank of a webhook, `rank`, is asked to be passed.
+- `webhook.passed`: a rank of a webhook, `rank`, is asked to be passed. Of a
+  signal stream, `signal` is the place, from 0, of the one signal passed.
 
 ## What a webhook is sent
 
@@ -411,7 +412,8 @@ To a caller that holds `audit:read` too, the list and the answer to a
 creation say how far each went: `progress`, by ranks of the chain.
 `start_rank` is where its sending started. Each event it asks for up to
 `reached_rank` was sent, or let go, and `head_rank` is the last of the chain.
-`stepped_at` is when `reached_rank` last changed since the upgrade that shows it.
+`stepped_at` is when `reached_rank` last changed since the upgrade that shows it,
+or when a signal stream took a signal of the event after it.
 `replay_after` is the lowest replay no node took yet, `resume_asked` tells
 that an enable or a replay waits for the next claim, and `replaying_until`,
 there while a replay is under way, is the rank it goes to. `failing_rank`,
@@ -526,11 +528,13 @@ own time.
 
 A signal stream is a webhook that is pushed security event tokens (RFC 8417, as
 the Shared Signals Framework 1.0 and CAEP 1.0 write them) in place of the events
-themselves. Its receiver learns of a session that a sign-out ended, or that the
-person or an administrator ended from elsewhere, and ends what it keeps of it.
-Each token is posted alone (RFC 8935), signed in RS256 by the realm. A realm
-without an active RS256 key is refused one (`realm.key_algorithm_unavailable`),
-until a key of that algorithm is rotated in.
+themselves. Its receiver learns of a session that a sign-out ended, that the
+person or an administrator ended from elsewhere, or that a change of factor or
+another sign-in ended, and ends what it keeps of it. It learns of the change of
+factor too, and of a security key that answers as a copy would. Each token is
+posted alone (RFC 8935), signed in RS256 by the realm. A realm without an active
+RS256 key is refused one (`realm.key_algorithm_unavailable`), until a key of that
+algorithm is rotated in.
 
 `POST /admin/v1/realms/{realm}/signal-streams` opens one. It takes `audit:read`
 beside `egress:write`:
@@ -543,8 +547,17 @@ beside `egress:write`:
 }
 ```
 
-`session.ended` is the one kind it asks for of what happens in the realm. Those
-that tell of the stream itself are added: `webhook.created`, `webhook.enabled`,
+It asks for these kinds of what happens in the realm, and for no other:
+
+| Kind | Signals, in this order |
+| --- | --- |
+| `session.ended` | `session-revoked` |
+| `session.opened` | `session-revoked` for each session named that it ended |
+| `authenticator.enrolled` | `credential-change`, `create`, then `session-revoked` for each session named that it ended or that a request held then |
+| `authenticator.removed` | `credential-change`, `revoke`, then `session-revoked` for each session named that it ended |
+| `authenticator.key_copy_suspected` | `credential-compromise` |
+
+Those of the stream itself are added: `webhook.created`, `webhook.enabled`,
 `webhook.replayed` and `webhook.passed`. `audience` is a text of 1 to 512
 printable ASCII characters, without a space. An audience is that of the stream
 alone, never that of an API: a receiver that checks the signature, `iss` and
@@ -563,6 +576,21 @@ The streams and the webhooks of one realm are sent to one call at a time, and
 each signal is a call: when one takes 60 ms, some 13 signals a second leave for
 the whole realm, half of them to each of two streams. Sign-outs past that rate
 wait in order, and `progress` shows how far each stream went.
+
+The signals of an event are sent one by one, in that order, ten at most before
+another realm has its turn. `reached_rank` stays before the event until the last
+is taken, and each that is taken moves `stepped_at`. One that is refused holds
+the rest of its event, and stops the stream after ten attempts in a row. An
+enable goes on from it. A replay from before the event says the whole event
+again.
+
+A pass lets go of one signal, the one refused as the pass is asked, and the rest
+of its event is sent. The request names the rank alone: asked again while a pass
+of that rank waits, it answers 204 and changes nothing, even when another signal
+of the event is refused by then. The next claim drops a pass whose signal was
+taken meanwhile: ask again. Of an event no node reads, it lets go of the whole.
+After a replay of an event some signals of which were taken, `failing_rank` is
+empty until one is refused again.
 
 A stream a node cannot sign for (no place to sign came, its database does not
 answer, the key of the realm does not open) or that asks for a kind of a later
@@ -614,8 +642,19 @@ when this token was signed: each attempt signs anew. `jti` stays the same from
 an attempt to the next and in a replay, and so does all the rest as long as the
 public origin of the deployment did not change. `txn` is the event of the audit
 chain it says. `initiating_entity` is `admin` or `user` when the end was
-asked by an administrator, or by the person from another session, and is left
-out otherwise. A session that ends twice in the chain is said ended twice.
+asked by an administrator, or by the person from another session, `policy` when
+another sign-in or a factor set up ended it, and is left out otherwise. A
+session that ends twice in the chain is said ended twice.
+
+The signals of a factor have the person alone as their subject, the `iss_sub`
+above. `credential-change` (CAEP) says `change_type`, and `credential-compromise`
+(RISC 1.0) that a security key answered as a copy would. Both name the factor in
+`credential_type`: `app` for an application of codes, `webauthn` for a security
+key, a value CAEP does not list. A receiver that refuses one it does not know
+stops its stream at the first key. `initiating_entity` is `admin` on a `revoke`,
+which an administrator asks for, and is left out of the two others. A `revoke`
+followed by the end of sessions tells the receiver that the person holds no
+second factor any more.
 
 A stream is pushed its own life too, its subject being its identifier: a
 `verification` event of the framework first, without a `state`, which a replay
@@ -642,16 +681,20 @@ event it does not use: anything else holds the signals that follow.
 ### What a stream does not say
 
 - That a session ended with time.
-- That the setting up or the removal of a factor, or a sign-in past the most
-  sessions a person keeps, ended some: a webhook that asks for those events
-  reads which.
-- That a session answers nothing since its person lost a factor that proved it:
-  it is not ended.
-- That an offline session ended, or that a grant was taken back.
+- The sessions an event counts and does not name: past the first hundred that
+  one sign-in ended, a webhook reads how many.
+- Whether a person takes part (RISC 1.0, section 2.8, the opt-out): saffui asks
+  nobody, and says what happens to every person of the realm.
+- That a session answers nothing, though it is not ended, since its person lost
+  a factor that proved it, or set a factor up from it, or since its realm asks
+  of every sign-in the second factor it did not prove.
+- That an offline session ended otherwise than by a change of factor, or that a
+  grant was taken back.
 - That the stream was stopped or deleted: the list does.
 - That the realm was disabled: its streams fall silent, while its sessions
   answer nothing.
-- What a later version says more: a stream opened before it is opened again.
+- What it did not ask for as it was opened: open another one for a kind it
+  lacks, or that a later version says.
 
 A signal is a proof that can be handed on: whoever holds one checks it with the
 keys of the realm, where the signature of a webhook proves something to the one

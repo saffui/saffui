@@ -1376,6 +1376,8 @@ pub(crate) mod webhook_deliveries {
     pub(crate) const REPLAY_UNTIL: Column = Column("replay_until");
     /// bigint, nullable
     pub(crate) const FAILING_RANK: Column = Column("failing_rank");
+    /// integer
+    pub(crate) const SIGNALS_TAKEN: Column = Column("signals_taken");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -1393,6 +1395,7 @@ pub(crate) mod webhook_deliveries {
         STEPPED_AT,
         REPLAY_UNTIL,
         FAILING_RANK,
+        SIGNALS_TAKEN,
     ];
 }
 

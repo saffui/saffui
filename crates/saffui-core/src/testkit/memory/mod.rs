@@ -259,6 +259,8 @@ pub struct MemoryStorage {
     /// The units of work opened and not yet dropped.
     live_units: Arc<AtomicUsize>,
     reads: Arc<CountedReads>,
+    /// How many events each claim of a webhook asked for at most.
+    event_reads: Mutex<Vec<u32>>,
     /// A unit of work that records an event of this kind is refused its commit.
     refused_commits: Arc<Mutex<Option<EventKind>>>,
     /// How many of the next webhooks written find their place taken.
@@ -592,6 +594,13 @@ impl MemoryStorage {
     #[must_use]
     pub fn count_pending_reads(&self) -> usize {
         self.reads.pending_authorizations.load(Ordering::Relaxed)
+    }
+
+    /// How many events each claim of a webhook asked for at most, since the
+    /// last time this was asked.
+    #[must_use]
+    pub fn take_event_reads(&self) -> Vec<u32> {
+        std::mem::take(&mut lock(&self.event_reads))
     }
 
     /// How many statements read a client alone, by its identifier.

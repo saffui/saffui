@@ -83,14 +83,20 @@ const REVOKE_FAMILY: &str = "
         WHERE tenant_id = $1 AND realm_id = $2 AND family_id = $3 AND revoked_at IS NULL
         ORDER BY issued_at DESC
         LIMIT 1),
-    revoked AS (
-        UPDATE refresh_tokens SET revoked_at = $4
+    taken AS (
+        SELECT token_digest FROM refresh_tokens
         WHERE tenant_id = $1 AND realm_id = $2 AND family_id = $3 AND revoked_at IS NULL
           AND (used_at IS NULL OR token_digest = (SELECT token_digest FROM live))
           AND NOT EXISTS (
               SELECT 1 FROM refresh_tokens AS kin
               WHERE kin.tenant_id = $1 AND kin.realm_id = $2
                 AND kin.family_id = $3 AND kin.revoked_at IS NOT NULL)
+        ORDER BY token_digest
+        FOR NO KEY UPDATE),
+    revoked AS (
+        UPDATE refresh_tokens SET revoked_at = $4
+        WHERE tenant_id = $1 AND realm_id = $2
+          AND token_digest = ANY (ARRAY(SELECT token_digest FROM taken))
         RETURNING 1)
     SELECT tokens, issued_at, last_used_at FROM live WHERE EXISTS (SELECT 1 FROM revoked)";
 
@@ -98,12 +104,18 @@ const REVOKE_FAMILY: &str = "
 /// found by the sessions of the person, each by an index. They end before
 /// their tokens are revoked, as `end_grant` of the core ends one grant.
 const END_OFFLINE_SESSIONS_OF_CLIENT: &str = "
-    UPDATE sessions AS held SET state = $5
-    WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND kind = $6 AND state = $7
-      AND EXISTS (
-          SELECT 1 FROM refresh_tokens AS token
-          WHERE token.tenant_id = $1 AND token.realm_id = $2
-            AND token.session_id = held.session_id AND token.client_id = $4)
+    WITH taken AS (
+        SELECT session_id FROM sessions AS held
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND kind = $6 AND state = $7
+          AND EXISTS (
+              SELECT 1 FROM refresh_tokens AS token
+              WHERE token.tenant_id = $1 AND token.realm_id = $2
+                AND token.session_id = held.session_id AND token.client_id = $4)
+        ORDER BY session_id
+        FOR NO KEY UPDATE)
+    UPDATE sessions SET state = $5
+    WHERE tenant_id = $1 AND realm_id = $2
+      AND session_id = ANY (ARRAY(SELECT session_id FROM taken))
     RETURNING session_id";
 
 /// Constant SQL: the tokens of a person are reached through their sessions,
@@ -121,8 +133,8 @@ const REVOKE_FAMILIES_OF_CLIENT: &str = "
               SELECT session_id FROM sessions
               WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3))
         ORDER BY family_id, issued_at DESC),
-    revoked AS (
-        UPDATE refresh_tokens AS token SET revoked_at = $5
+    taken AS (
+        SELECT token_digest FROM refresh_tokens AS token
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND client_id = $4
           AND revoked_at IS NULL
           AND session_id = ANY (ARRAY(
@@ -133,6 +145,12 @@ const REVOKE_FAMILIES_OF_CLIENT: &str = "
               SELECT 1 FROM refresh_tokens AS kin
               WHERE kin.tenant_id = $1 AND kin.realm_id = $2
                 AND kin.family_id = token.family_id AND kin.revoked_at IS NOT NULL)
+        ORDER BY token_digest
+        FOR NO KEY UPDATE),
+    revoked AS (
+        UPDATE refresh_tokens SET revoked_at = $5
+        WHERE tenant_id = $1 AND realm_id = $2
+          AND token_digest = ANY (ARRAY(SELECT token_digest FROM taken))
         RETURNING family_id),
     ended AS (SELECT DISTINCT family_id FROM revoked)
     SELECT (SELECT count(*) FROM ended),
@@ -146,12 +164,18 @@ const REVOKE_FAMILIES_OF_CLIENT: &str = "
 /// their tokens are revoked. It answers one row: how many ended, and the
 /// first `$7` of them, however many there were.
 const END_OFFLINE_SESSIONS_OF_EVERY_PERSON: &str = "
-    WITH ended AS (
-        UPDATE sessions SET state = $4
+    WITH taken AS (
+        SELECT session_id FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND kind = $5 AND state = $6
           AND session_id = ANY (ARRAY(
               SELECT session_id FROM refresh_tokens
               WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND revoked_at IS NULL))
+        ORDER BY session_id
+        FOR NO KEY UPDATE),
+    ended AS (
+        UPDATE sessions SET state = $4
+        WHERE tenant_id = $1 AND realm_id = $2
+          AND session_id = ANY (ARRAY(SELECT session_id FROM taken))
         RETURNING session_id)
     SELECT (SELECT count(*) FROM ended),
            ARRAY(SELECT session_id FROM ended ORDER BY session_id LIMIT $7)";
@@ -166,14 +190,20 @@ const REVOKE_FAMILIES_OF_EVERY_PERSON: &str = "
         FROM refresh_tokens
         WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND revoked_at IS NULL
         ORDER BY family_id, issued_at DESC),
-    revoked AS (
-        UPDATE refresh_tokens AS token SET revoked_at = $4
+    taken AS (
+        SELECT token_digest FROM refresh_tokens AS token
         WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND revoked_at IS NULL
           AND (used_at IS NULL OR token_digest IN (SELECT token_digest FROM latest))
           AND NOT EXISTS (
               SELECT 1 FROM refresh_tokens AS kin
               WHERE kin.tenant_id = $1 AND kin.realm_id = $2
                 AND kin.family_id = token.family_id AND kin.revoked_at IS NOT NULL)
+        ORDER BY token_digest
+        FOR NO KEY UPDATE),
+    revoked AS (
+        UPDATE refresh_tokens SET revoked_at = $4
+        WHERE tenant_id = $1 AND realm_id = $2
+          AND token_digest = ANY (ARRAY(SELECT token_digest FROM taken))
         RETURNING family_id),
     ended AS (SELECT DISTINCT family_id FROM revoked)
     SELECT (SELECT count(*) FROM ended),
@@ -192,14 +222,20 @@ const REVOKE_FAMILIES_OF_SESSIONS: &str = "
         FROM refresh_tokens
         WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($4) AND revoked_at IS NULL
         ORDER BY family_id, issued_at DESC),
-    revoked AS (
-        UPDATE refresh_tokens AS token SET revoked_at = $3
+    taken AS (
+        SELECT token_digest FROM refresh_tokens AS token
         WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($4) AND revoked_at IS NULL
           AND (used_at IS NULL OR token_digest IN (SELECT token_digest FROM latest))
           AND NOT EXISTS (
               SELECT 1 FROM refresh_tokens AS kin
               WHERE kin.tenant_id = $1 AND kin.realm_id = $2
                 AND kin.family_id = token.family_id AND kin.revoked_at IS NOT NULL)
+        ORDER BY token_digest
+        FOR NO KEY UPDATE),
+    revoked AS (
+        UPDATE refresh_tokens SET revoked_at = $3
+        WHERE tenant_id = $1 AND realm_id = $2
+          AND token_digest = ANY (ARRAY(SELECT token_digest FROM taken))
         RETURNING family_id)
     SELECT count(*) FROM refresh_tokens
     WHERE tenant_id = $1 AND realm_id = $2 AND revoked_at IS NULL
@@ -208,18 +244,24 @@ const REVOKE_FAMILIES_OF_SESSIONS: &str = "
 /// Constant SQL, on the sessions alone: the offline sessions a client holds
 /// tokens in for a person, newest first, past the `kept` first, end.
 const END_OLDEST_OFFLINE_SESSIONS: &str = "
+    WITH taken AS (
+        SELECT session_id FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND state = $8
+          AND session_id = ANY (ARRAY(
+              SELECT held.session_id FROM sessions AS held
+              WHERE held.tenant_id = $1 AND held.realm_id = $2 AND held.person_id = $3
+                AND held.kind = $7 AND held.state = $8 AND held.expires_at > $5
+                AND EXISTS (
+                    SELECT 1 FROM refresh_tokens AS token
+                    WHERE token.tenant_id = $1 AND token.realm_id = $2
+                      AND token.session_id = held.session_id AND token.client_id = $4)
+              ORDER BY held.expires_at DESC, held.session_id
+              OFFSET $9))
+        ORDER BY session_id
+        FOR NO KEY UPDATE)
     UPDATE sessions SET state = $6
-    WHERE tenant_id = $1 AND realm_id = $2 AND state = $8
-      AND session_id = ANY (ARRAY(
-          SELECT held.session_id FROM sessions AS held
-          WHERE held.tenant_id = $1 AND held.realm_id = $2 AND held.person_id = $3
-            AND held.kind = $7 AND held.state = $8 AND held.expires_at > $5
-            AND EXISTS (
-                SELECT 1 FROM refresh_tokens AS token
-                WHERE token.tenant_id = $1 AND token.realm_id = $2
-                  AND token.session_id = held.session_id AND token.client_id = $4)
-          ORDER BY held.expires_at DESC, held.session_id
-          OFFSET $9))
+    WHERE tenant_id = $1 AND realm_id = $2
+      AND session_id = ANY (ARRAY(SELECT session_id FROM taken))
     RETURNING session_id";
 
 /// Reads a token from the first nine columns of a row: what it is, then
@@ -505,7 +547,33 @@ mod tests {
     use time::OffsetDateTime;
     use uuid::Uuid;
 
-    use super::{READ_TOKEN, REVOKE_FAMILY, SPEND_TOKEN};
+    use super::{
+        END_OFFLINE_SESSIONS_OF_CLIENT, END_OFFLINE_SESSIONS_OF_EVERY_PERSON,
+        END_OLDEST_OFFLINE_SESSIONS, READ_TOKEN, REVOKE_FAMILIES_OF_CLIENT,
+        REVOKE_FAMILIES_OF_EVERY_PERSON, REVOKE_FAMILIES_OF_SESSIONS, REVOKE_FAMILY, SPEND_TOKEN,
+    };
+
+    /// What waits for several tokens, or for several offline sessions, takes
+    /// them in the order `SessionStore` says: no plan is trusted with it.
+    #[test]
+    fn several_tokens_or_offline_sessions_are_locked_in_the_order_the_core_says() {
+        for (statement, key) in [
+            (REVOKE_FAMILY, "token_digest"),
+            (REVOKE_FAMILIES_OF_CLIENT, "token_digest"),
+            (REVOKE_FAMILIES_OF_EVERY_PERSON, "token_digest"),
+            (REVOKE_FAMILIES_OF_SESSIONS, "token_digest"),
+            (END_OFFLINE_SESSIONS_OF_CLIENT, "session_id"),
+            (END_OFFLINE_SESSIONS_OF_EVERY_PERSON, "session_id"),
+            (END_OLDEST_OFFLINE_SESSIONS, "session_id"),
+        ] {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            let taken = format!("ORDER BY {key} FOR NO KEY UPDATE)");
+            let written = format!("= ANY (ARRAY(SELECT {key} FROM taken))");
+            for part in [taken, written] {
+                assert!(words.join(" ").contains(&part), "{part} in {statement}");
+            }
+        }
+    }
 
     /// A realm whose families were revoked by the hundred, and one family
     /// that grew a thousand tokens long and never was: whether it was is read

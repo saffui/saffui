@@ -15,6 +15,7 @@ mod relay;
 mod retention;
 mod support;
 mod tenancy;
+mod tokens;
 
 use std::path::Path;
 

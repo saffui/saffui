@@ -391,13 +391,13 @@ const END_SESSIONS_PROVEN_ONLY_BY: &str = "
     FROM wanted";
 
 /// Constant SQL: ends those of the sessions `$3` that are `$4`, and returns
-/// them. Their rows are locked in the order of their identifiers, each
-/// another request holds waited for.
+/// them. Their rows are locked the browser ones first, then in the order of
+/// their identifiers, each another request holds waited for.
 const END_SESSIONS: &str = "
     WITH taken AS (
         SELECT session_id FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($3) AND state = $4
-        ORDER BY session_id
+        ORDER BY kind, session_id
         FOR NO KEY UPDATE)
     UPDATE sessions AS session SET state = $5
     FROM taken
@@ -407,14 +407,14 @@ const END_SESSIONS: &str = "
 
 /// Constant SQL: ends the sessions of the person `$3` that are `$4`, proven
 /// by the methods `$6` alone, and returns each with its kind. Their rows are
-/// locked in the order of their identifiers, each another request holds
-/// waited for: one it ended meanwhile is read again, and left out.
+/// locked as those of `END_SESSIONS`, each another request holds waited for:
+/// one it ended meanwhile is read again, and left out.
 const END_EVERY_SESSION_PROVEN_ONLY_BY: &str = "
     WITH taken AS (
         SELECT session_id, kind FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
           AND state = $4 AND methods = $6
-        ORDER BY session_id
+        ORDER BY kind, session_id
         FOR NO KEY UPDATE)
     UPDATE sessions AS session SET state = $5
     FROM taken
@@ -1128,7 +1128,8 @@ mod tests {
         END_BROWSER_SESSIONS_PAST, END_EVERY_SESSION_PROVEN_ONLY_BY, END_MARKED_SESSIONS,
         END_SESSIONS, FIND_SESSION_OF_CLIENT_SID, LIST_LIVE_BROWSER_SESSIONS, LOCK_PERSON_SESSIONS,
         MARK_SESSION_ENDING, READ_SESSION, READ_SESSION_SEEN_BY, RECORD_SERVED_CLIENT,
-        RECORD_SERVED_CLIENT_AND_SID, SESSION_READ_COLUMNS, compute_oldest_live_opening,
+        RECORD_SERVED_CLIENT_AND_SID, SESSION_READ_COLUMNS, SessionKind,
+        compute_oldest_live_opening,
     };
 
     const SESSION_READS: [&str; 3] = [
@@ -1478,15 +1479,17 @@ mod tests {
     }
 
     /// The removal of the last factor locks the sessions it waits for in the
-    /// order of their identifiers: no plan is trusted with it.
+    /// order `SessionStore` says, `browser` before `offline`: no plan is
+    /// trusted with it.
     #[test]
-    fn the_sessions_a_removal_waits_for_are_locked_in_the_order_of_their_identifiers() {
+    fn the_sessions_a_removal_waits_for_are_locked_the_browser_ones_first() {
+        assert!(SessionKind::Browser.name() < SessionKind::Offline.name());
         let words: Vec<&str> = END_EVERY_SESSION_PROVEN_ONLY_BY
             .split_whitespace()
             .collect();
         let statement = words.join(" ");
         assert!(
-            statement.contains("ORDER BY session_id FOR NO KEY UPDATE)"),
+            statement.contains("ORDER BY kind, session_id FOR NO KEY UPDATE)"),
             "{statement}"
         );
     }
@@ -1494,13 +1497,13 @@ mod tests {
     /// The end of the sessions a setup left behind waits for them in the
     /// order the removal of the last factor does, and ends none of another realm.
     #[test]
-    fn the_sessions_a_setup_left_are_locked_in_the_order_of_their_identifiers() {
+    fn the_sessions_a_setup_left_are_locked_the_browser_ones_first() {
         let statement = END_SESSIONS
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            statement.contains("ORDER BY session_id FOR NO KEY UPDATE)")
+            statement.contains("ORDER BY kind, session_id FOR NO KEY UPDATE)")
                 && statement.contains("WHERE session.tenant_id = $1 AND session.realm_id = $2"),
             "{statement}"
         );

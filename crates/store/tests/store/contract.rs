@@ -313,6 +313,8 @@ enum Revocation {
     Session,
     /// The families of its client for the person, as a withdrawal does.
     Client,
+    /// The families of its client for whoever they are, as its removal does.
+    EveryPerson,
 }
 
 /// A rotation still in flight when its family is revoked writes a token the
@@ -389,6 +391,10 @@ async fn race_a_rotation_against_a_revocation(revocation: Revocation, used_befor
                 .revoke_refresh_families_of_client(person, "webapp", now, 10)
                 .await
                 .map(|revoked| revoked.tokens),
+            Revocation::EveryPerson => work
+                .revoke_every_refresh_family_of_client("webapp", now, 10)
+                .await
+                .map(|revoked| revoked.tokens),
         };
         work.commit().await.expect("a commit");
         counted
@@ -439,6 +445,11 @@ async fn a_token_written_while_its_session_was_closed_is_not_spent() {
 #[tokio::test]
 async fn a_token_written_while_its_client_was_withdrawn_is_not_spent() {
     race_a_rotation_against_a_revocation(Revocation::Client, 3_000).await;
+}
+
+#[tokio::test]
+async fn a_token_written_while_its_client_was_removed_is_not_spent() {
+    race_a_rotation_against_a_revocation(Revocation::EveryPerson, 3_000).await;
 }
 
 /// How many tokens of a family are written revoked, and one used token of it
@@ -729,7 +740,12 @@ async fn a_family_taken_back_is_not_written_again_however_often_it_comes_back() 
         Application, CodeFlow, create_person, create_realm, register_application, run_code_flow,
     };
 
-    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    // What comes back gives its connection back before it takes another.
+    let pool = PoolSettings {
+        max_size: 1,
+        ..PoolSettings::default()
+    };
+    let (app, database) = support::wire_on_postgres(pool).await;
     let scope = create_realm(&app, "acme").await;
     create_person(&app, scope, "ada", "correct horse battery").await;
     let webapp = Application {
@@ -752,10 +768,12 @@ async fn a_family_taken_back_is_not_written_again_however_often_it_comes_back() 
     let signed_in = run_code_flow(&app, flow).await;
     let first = signed_in.tokens.refresh_token.expect("a refresh token");
     assert_eq!(refresh_as_webapp(&app, &first).await, Ok(()), "a rotation");
+    let taken_back = Err(OAuthError::InvalidGrant);
+    assert_eq!(refresh_as_webapp(&app, &first).await, taken_back);
     assert_eq!(
         exchange_as_webapp(&app, &signed_in.code).await,
         Err(OAuthError::InvalidGrant),
-        "the code presented again takes its family back"
+        "the code presented again"
     );
 
     // From now on, a statement that revokes a refresh token fails.
@@ -1318,6 +1336,83 @@ async fn a_factor_set_up_and_an_offline_replay_at_once_both_finish() {
         "its family revoked already, refused at once for what it is"
     );
     assert_eq!(enrollment.await.expect("the enrollment"), Ok(()));
+}
+
+/// An offline token presented again while its rotation is in flight, and the
+/// consent of its client withdrawn meanwhile: the replay takes the session
+/// first, then its tokens, as the withdrawal does. Each has its own answer,
+/// and the token the rotation wrote is refused.
+#[tokio::test]
+async fn a_replay_takes_the_session_before_its_tokens_as_a_withdrawal_does() {
+    use saffui_core::consent::manage::withdraw_my_consent;
+    use saffui_core::oidc::errors::OAuthError;
+    use saffui_core::testkit::fixtures::{
+        Application, CodeFlow, create_person, create_realm, register_application,
+        run_consented_code_flow,
+    };
+    use saffui_core::tokens::store::RefreshToken;
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let observer = support::connect(&database, pgcore::APP_ROLE).await;
+    let scope = create_realm(&app, "acme").await;
+    create_person(&app, scope, "ada", "correct horse battery").await;
+    let webapp = Application {
+        client_id: "webapp",
+        redirect_uri: CALLBACK,
+        post_logout_redirect_uri: None,
+        public: true,
+        requires_consent: true,
+    };
+    register_application(&app, scope, webapp).await;
+    let flow = CodeFlow {
+        realm: "acme",
+        client_id: "webapp",
+        client_secret: None,
+        redirect_uri: CALLBACK,
+        scope: "openid offline_access",
+        username: "ada",
+        password: "correct horse battery",
+    };
+    let granted = run_consented_code_flow(&app, flow).await;
+    let first = granted.tokens.refresh_token.expect("a refresh token");
+
+    let mut rotation = app.storage.begin(scope).await.expect("a unit of work");
+    let spent = rotation
+        .spend_refresh_token(&app.digester.sha256(first.as_bytes()), "webapp", app.now())
+        .await
+        .expect("a spending")
+        .expect("the first token");
+    let next = RefreshToken {
+        token_digest: app.digester.sha256(b"the next token").to_vec(),
+        ..spent
+    };
+    rotation.insert_refresh_token(&next).await.expect("a token");
+    let replay = {
+        let app = app.clone();
+        tokio::spawn(async move { refresh_as_webapp(&app, &first).await })
+    };
+    assert!(
+        wait_for_waiters(&observer, &replay, 1).await,
+        "the replay waits for the rotation"
+    );
+    let withdrawal = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            withdraw_my_consent(&app, "acme", Some(&granted.ticket), "webapp")
+                .await
+                .map_err(|failure| failure.code)
+        })
+    };
+    assert!(
+        wait_for_waiters(&observer, &withdrawal, 2).await,
+        "and the withdrawal behind it"
+    );
+    rotation.commit().await.expect("a commit");
+
+    assert_eq!(withdrawal.await.expect("the withdrawal"), Ok(()));
+    let refused = Err(OAuthError::InvalidGrant);
+    assert_eq!(replay.await.expect("the replay"), refused);
+    assert_eq!(refresh_as_webapp(&app, "the next token").await, refused);
 }
 
 /// Setting up a factor ends the offline session the password alone opened,

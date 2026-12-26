@@ -111,6 +111,11 @@ pub(super) async fn rotate_refresh_token(
             });
         if let Some(replayed) = replayed {
             let token = &replayed.token;
+            // An ending takes the session before its tokens: this unit may
+            // hold the token still, and gives it up first.
+            let scope = work.scope();
+            work.abandon().await;
+            let mut work = app.storage.begin(scope).await.map_err(Failure::from)?;
             end_grant(
                 app,
                 work.as_mut(),
@@ -183,6 +188,7 @@ mod tests {
     use serde_json::Value;
     use uuid::Uuid;
 
+    use crate::audit::EventKind;
     use crate::instant::write_instant;
     use crate::oidc::errors::OAuthError;
     use crate::oidc::scenario::Scenario;
@@ -387,6 +393,12 @@ mod tests {
             .refresh_token
             .expect("the third refresh token");
         scenario.clock.advance(Duration::from_mins(1));
+        // An ending that fails leaves the family to the next presentation.
+        let storage = &scenario.storage;
+        storage.refuse_commits_recording(EventKind::TokenRevoked);
+        let failed = scenario.refresh(&first).map(|tokens| tokens.scope);
+        assert_eq!(failed, Err(OAuthError::TemporarilyUnavailable));
+        storage.refuse_commits_recording(EventKind::RealmCreated);
 
         let replayed = scenario.refresh(&first).map(|tokens| tokens.scope);
 

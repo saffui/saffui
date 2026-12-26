@@ -4007,7 +4007,7 @@
         "operationId": "end_user_session",
         "responses": {
           "204": {
-            "description": "No answer is decided for the session from now on, and its refresh tokens are revoked. Its clients with a back-channel address are told once it ends."
+            "description": "No answer is decided for the session from now on, and its refresh tokens are refused. Its clients with a back-channel address are told once it ends."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"

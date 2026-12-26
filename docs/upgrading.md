@@ -244,8 +244,9 @@ with their refresh tokens: they answer again until they expire.
 A client that holds `user:read` or `user:write` lists or ends the browser
 sessions of people from this version on.
 
-`authenticator.removed` no longer carries `refresh_tokens_revoked`: a webhook
-receiver that reads it must do without.
+`authenticator.removed`, `authenticator.enrolled`, `session.opened` and the
+`session.ended` of an end asked from elsewhere no longer carry
+`refresh_tokens_revoked`: a webhook receiver that reads it must do without.
 
 ## What `audit:read` opens
 

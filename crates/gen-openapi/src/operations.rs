@@ -276,7 +276,7 @@ fn list_user_sessions() {}
     delete,
     path = "/admin/v1/realms/{realm}/users/{person}/sessions/{session}",
     security(("admin_token" = ["user:write"])),
-    responses((status = 204, description = "No answer is decided for the session from now on, and its refresh tokens are revoked. Its clients with a back-channel address are told once it ends."), NotFound)
+    responses((status = 204, description = "No answer is decided for the session from now on, and its refresh tokens are refused. Its clients with a back-channel address are told once it ends."), NotFound)
 )]
 fn end_user_session() {}
 

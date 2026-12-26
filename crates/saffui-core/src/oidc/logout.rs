@@ -589,6 +589,7 @@ mod tests {
     fn a_sign_in_past_the_most_sessions_of_a_person_ends_the_oldest_and_keeps_its_clients() {
         use std::sync::Arc;
 
+        use crate::login::enroll::tests::is_revoked;
         use crate::login::session::MOST_BROWSER_SESSIONS;
         use crate::testkit::crypto::WeakSigner;
 
@@ -601,11 +602,10 @@ mod tests {
                 let signed_in = scenario.sign_in("openid");
                 let granted =
                     scenario.grant_in_session("posted", "openid", None, &signed_in.ticket);
-                (signed_in, granted.refresh_token.is_some())
+                (signed_in, granted.refresh_token)
             })
             .collect();
-        let (opened, refreshed): (Vec<_>, Vec<bool>) = opened.into_iter().unzip();
-        assert!(refreshed[0], "a refresh token of the oldest");
+        let (opened, granted): (Vec<_>, Vec<_>) = opened.into_iter().unzip();
         scenario.app.signer = Arc::new(WeakSigner::busy());
         scenario.clock.advance(std::time::Duration::from_secs(1));
 
@@ -628,10 +628,11 @@ mod tests {
         let ended = [opened[0].ticket.session.to_string()];
         assert_eq!(said["payload"]["ended_session_ids"], json!(ended));
         assert_eq!(said["payload"]["backchannel_notices_deferred"], 1);
-        assert_eq!(
-            said["payload"]["refresh_tokens_revoked"], 2,
-            "those of its sign-in and of its grant"
-        );
+        assert_eq!(said["payload"].get("refresh_tokens_revoked"), None);
+        for given in [&opened[0].tokens.refresh_token, &granted[0]] {
+            let token = given.as_deref().expect("a refresh token of the oldest");
+            assert!(is_revoked(&scenario, token), "revoked at the answer");
+        }
         scenario.app.signer = Arc::new(WeakSigner::default());
         let written = complete(write_deferred_notices(
             &scenario.app,

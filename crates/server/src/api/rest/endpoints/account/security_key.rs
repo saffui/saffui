@@ -18,6 +18,7 @@ use crate::api::rest::endpoints::login::page::{
     Frame, is_posted_from_elsewhere, is_realm_label, render_page, render_refusal,
     render_scripted_page,
 };
+use crate::api::rest::endpoints::task::run_in_a_task;
 use crate::extract::form::read_posted_form;
 use crate::middleware::caller_address::read_caller_address;
 
@@ -242,7 +243,12 @@ pub async fn finish_enrollment(
             StartAgain::Offered,
         );
     };
-    match finish_key_enrollment(&product, &realm, ticket.as_ref(), &answer).await {
+    let (app, asked_realm) = (web::Data::clone(&product), realm.clone());
+    let finished = run_in_a_task(async move {
+        finish_key_enrollment(&app, &asked_realm, ticket.as_ref(), &answer).await
+    })
+    .await;
+    match finished {
         Ok(()) => render_note(
             &product,
             &realm,

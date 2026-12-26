@@ -151,10 +151,11 @@ pub struct EndedOrHeld {
 /// of their identifiers, and several refresh tokens in that of their digests.
 /// A statement that waited for a row and then found it refused holds it still.
 /// A lock a row takes on the key of another, as an insertion takes, is not
-/// taken here. For that reason [`SessionStore::end_sessions_proven_with`]
-/// may mark a held session after it took the free ones: the mark waits for
-/// nothing but the same mark being written, by a unit that takes neither the
-/// person nor a session.
+/// taken here. For that reason [`SessionStore::end_sessions_proven_only_by`]
+/// and [`SessionStore::end_sessions_proven_with`] may mark a held session
+/// after they took the free ones: the mark waits for nothing but the same
+/// mark being written, by a unit that takes neither the person, nor a
+/// session, nor a token.
 ///
 /// Two units take the person after other rows, and no other may:
 ///
@@ -213,16 +214,18 @@ pub trait SessionStore {
     /// explainable until then.
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError>;
 
-    /// Ends, in one go, every active session of a person proven by exactly
-    /// `methods`, but `kept`, waiting for none: one another request holds at
-    /// that instant is passed over, and said held, as is one another request
-    /// ended meanwhile. A token of a session written meanwhile does not hold
-    /// it.
+    /// Ends, in one go, every active session of a person unexpired at `now`
+    /// proven by exactly `methods`, but `kept`, waiting for none: one another
+    /// request holds at that instant is passed over, and said held, as is one
+    /// another request ended meanwhile, and asked to end as
+    /// [`Self::end_sessions_proven_with`] asks it. A token of a session
+    /// written meanwhile does not hold it.
     async fn end_sessions_proven_only_by(
         &mut self,
         person: Uuid,
         methods: &[AuthenticationMethod],
         kept: Option<Uuid>,
+        now: OffsetDateTime,
     ) -> Result<EndedOrHeld, StorageError>;
 
     /// Ends those of `sessions` still active, the browser ones first, then in
@@ -373,12 +376,12 @@ pub trait SessionStore {
     /// Ends those of `sessions` that are active, unexpired at `now` and asked
     /// to end, and returns them, in the order of their identifiers.
     ///
-    /// Ending a session from elsewhere takes no person, in two units, each in
+    /// Ending a session from elsewhere takes no person, in three units, each in
     /// the order this trait says. The first writes the mark of the session,
-    /// which waits for no answer, then revokes its refresh tokens and takes,
-    /// last, the head of the chain with the event. The second takes the
-    /// sessions it ends, waiting only for the answers decided before their
-    /// mark, then the pairs kept for their clients.
+    /// which waits for no answer, and takes, last, the head of the chain with
+    /// the event. The second takes the sessions it ends, waiting only for the
+    /// answers decided before their mark, then the pairs kept for their
+    /// clients. The third takes their refresh tokens.
     async fn end_marked_sessions(
         &mut self,
         sessions: &[Uuid],

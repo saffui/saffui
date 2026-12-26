@@ -1209,9 +1209,9 @@ async fn a_session_answer_that_comes_during_a_withdrawal_waits_for_it_and_signs_
 }
 
 /// A factor set up and an offline token replayed at once, while the offline
-/// session is held. The first passes it over, revokes its tokens and is set
-/// up, then waits to end it; the second finds its family revoked, and is
-/// refused at once. Neither waits on the other in a circle, and both finish.
+/// session is held. The first passes it over and is set up, then waits to end
+/// it; the second waits for it too, and is refused. Neither waits on the
+/// other in a circle, and both finish.
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "one race, read from top to bottom")]
 async fn a_factor_set_up_and_an_offline_replay_at_once_both_finish() {
@@ -1325,15 +1325,28 @@ async fn a_factor_set_up_and_an_offline_replay_at_once_both_finish() {
         wait_for_waiters(&observer, &enrollment, 1).await,
         "set up, the factor waits to end the session"
     );
-    let replayed = refresh(first).await;
+    let spent = app.digester.sha256(first.as_bytes());
+    let replay = tokio::spawn(refresh(first));
+    assert!(
+        wait_for_waiters(&observer, &replay, 2).await,
+        "and the replay with it"
+    );
     holder.rollback().await.expect("the session let go");
 
-    assert_eq!(
-        replayed,
-        Err(OAuthError::InvalidGrant),
-        "its family revoked already, refused at once for what it is"
-    );
+    let refused = Err(OAuthError::InvalidGrant);
+    assert_eq!(replay.await.expect("the replay"), refused);
     assert_eq!(enrollment.await.expect("the enrollment"), Ok(()));
+    let left = "SELECT (SELECT state FROM sessions WHERE session_id = $1), count(*)
+                FROM refresh_tokens WHERE session_id = $1";
+    let superuser = support::connect(&database, "postgres").await;
+    let offline: uuid::Uuid = held[0].get(0);
+    let left = superuser.query_one(left, &[&offline]).await;
+    let left = left.expect("what is left");
+    let left: (&str, i64) = (left.get(0), left.get(1));
+    assert_eq!(left, ("ended", 2), "no token more");
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let family = work.read_refresh_token(&spent).await.expect("a read");
+    assert!(family.expect("the token spent").revoked_at.is_some());
 }
 
 /// An offline token presented again while its rotation is in flight, and the
@@ -1415,7 +1428,7 @@ async fn a_replay_takes_the_session_before_its_tokens_as_a_withdrawal_does() {
 
 /// Setting up a factor ends the offline session the password alone opened,
 /// and its family as a revocation does: a row or two written, whatever its
-/// length, and the chain counts the tokens the family still held.
+/// length.
 #[tokio::test]
 async fn setting_up_a_factor_writes_a_row_or_two_for_an_offline_family_of_thousands() {
     use saffui_core::login::enroll::{begin_totp_enrollment, confirm_totp_enrollment};
@@ -1498,26 +1511,6 @@ async fn setting_up_a_factor_writes_a_row_or_two_for_an_offline_family_of_thousa
         .expect("a read")
         .expect("the token");
     assert!(stored.revoked_at.is_some(), "it reads as revoked");
-    drop(work);
-    let maintenance = database
-        .plan(pgcore::MAINTENANCE_ROLE)
-        .connect_directly()
-        .await
-        .expect("a connection");
-    let envelope: String = maintenance
-        .query_one(
-            "SELECT convert_from(envelope, 'UTF8') FROM audit_events
-             WHERE kind = 'authenticator.enrolled'",
-            &[],
-        )
-        .await
-        .expect("the enrollment in the chain")
-        .get(0);
-    let told: serde_json::Value = serde_json::from_str(&envelope).expect("an envelope of JSON");
-    assert_eq!(
-        told["payload"]["refresh_tokens_revoked"], 3_001,
-        "the tokens the family still held: {told}"
-    );
 }
 
 /// Two exchanges that open an offline grant for one person and one client at

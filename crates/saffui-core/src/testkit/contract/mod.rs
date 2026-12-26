@@ -3944,6 +3944,9 @@ pub async fn check_ended_sessions_contract(app: &App) {
         ],
     );
     let of_bob = open(bob.id, &password);
+    let mut past = open(ada.id, &password);
+    past.authenticated_at = now - Duration::hours(1);
+    past.expires_at = now;
     let mint = |digest: u8, session: &Session| RefreshToken {
         token_digest: vec![digest; 32],
         family: mint_id(app).expect("an identifier"),
@@ -3964,7 +3967,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
     ];
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    for session in opened.iter().chain([&kept, &proven, &of_bob]) {
+    for session in opened.iter().chain([&kept, &proven, &of_bob, &past]) {
         work.insert_session(session).await.expect("a session");
     }
     for token in &tokens {
@@ -3976,7 +3979,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(
         elsewhere
-            .end_sessions_proven_only_by(ada.id, &password, None)
+            .end_sessions_proven_only_by(ada.id, &password, None, now)
             .await,
         Ok(EndedOrHeld::default())
     );
@@ -3992,7 +3995,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let found = work
-        .end_sessions_proven_only_by(ada.id, &password, Some(kept.id))
+        .end_sessions_proven_only_by(ada.id, &password, Some(kept.id), now)
         .await
         .expect("an end");
     assert!(found.held.is_empty(), "nothing else holds them");
@@ -4016,7 +4019,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
     );
     check_that_a_late_token_is_left(work.as_mut(), &late, now).await;
     assert_eq!(
-        work.end_sessions_proven_only_by(ada.id, &password, Some(kept.id))
+        work.end_sessions_proven_only_by(ada.id, &password, Some(kept.id), now)
             .await,
         Ok(EndedOrHeld::default()),
         "an ended session is not ended twice"
@@ -4026,6 +4029,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
         (&kept, SessionState::Active),
         (&proven, SessionState::Active),
         (&of_bob, SessionState::Active),
+        (&past, SessionState::Active),
     ] {
         let read = work.read_session(session.id).await.expect("a read");
         assert_eq!(read.map(|read| read.session.state), Some(state));

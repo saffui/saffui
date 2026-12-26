@@ -2,7 +2,8 @@
 //! setting up and the removal of a factor are ordered by the lock of their
 //! person, and the removal of the last factor waits for every session the
 //! password alone opened, or removes nothing. A removal waits for no session
-//! the factor proved, nor for a token, before it commits.
+//! the factor proved, nor for a token, before it commits; nor for a token do
+//! the other ends of a session.
 
 use std::sync::Arc;
 
@@ -16,9 +17,10 @@ use saffui_core::login::enroll::{
     begin_key_enrollment, begin_totp_enrollment, confirm_totp_enrollment, finish_key_enrollment,
     remove_security_keys, remove_totp,
 };
+use saffui_core::login::manage::end_person_session;
 use saffui_core::login::session::{
-    AuthenticationMethod, ServedFactor, Session, SessionKind, SessionState, SessionTicket,
-    open_session,
+    AuthenticationMethod, MOST_BROWSER_SESSIONS, ServedFactor, Session, SessionKind, SessionState,
+    SessionTicket, open_session,
 };
 use saffui_core::login::store::ServedRecord;
 use saffui_core::secret::Secret;
@@ -274,7 +276,7 @@ async fn the_removal_of_the_last_factor_waits_for_an_ending_in_flight_and_ends_w
     let owner = sign_in(&app).await;
     let code = begin_application(&app, &owner).await;
     assert_eq!(confirm_application(&app, &owner, &code).await, Ok(()));
-    let proved = write_password_session(&app, scope, person).await;
+    let proved = write_password_session(&app, scope, person).await.id;
     let by_code = format!("UPDATE sessions SET methods = '{{otp}}' WHERE session_id = '{proved}'");
     support::run_as_superuser(&database, &by_code).await;
     let ending = hold_an_ending(&database, scope, owner.session).await;
@@ -339,7 +341,7 @@ async fn a_removal_that_waits_too_long_for_a_session_takes_nothing_away() {
 }
 
 /// Writes a session of `person` the password alone opened, and returns it.
-async fn write_password_session(app: &App, scope: RealmScope, person: Uuid) -> Uuid {
+async fn write_password_session(app: &App, scope: RealmScope, person: Uuid) -> Session {
     let now = app.now();
     let session = Session {
         id: saffui_core::ids::mint_id(app).expect("an identifier"),
@@ -354,7 +356,7 @@ async fn write_password_session(app: &App, scope: RealmScope, person: Uuid) -> U
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     work.insert_session(&session).await.expect("a session");
     work.commit().await.expect("a commit");
-    session.id
+    session
 }
 
 /// Signs `ada` in and sets up her application, and returns the secret it is
@@ -508,6 +510,134 @@ async fn a_removal_waits_for_a_rotation_once_it_has_let_go_of_the_person() {
     assert!(first.revoked_at.is_some(), "its family is revoked");
 }
 
+/// A token of a session the password alone opened is rotated as the session
+/// ends: by the setting up of a factor, by an end asked from elsewhere, or by
+/// a sign-in past the most. Each commits, and holds the person no more, before
+/// the rotation does, whose token is refused then. An offline session held as
+/// the factor is set up is named, and not asked to end.
+#[tokio::test]
+async fn each_end_of_a_session_commits_before_a_rotation_of_its_tokens_does() {
+    for by in ["a factor", "elsewhere", "a sign-in"] {
+        let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+        let (scope, person, caller) = prepare(&app).await;
+        let owner = sign_in(&app).await;
+        let code = begin_application(&app, &owner).await;
+        let oldest = write_password_session(&app, scope, person).await;
+        let older = "UPDATE sessions SET authenticated_at = authenticated_at - interval '1 minute'";
+        let older = format!("{older} WHERE session_id = '{}'", oldest.id);
+        support::run_as_superuser(&database, &older).await;
+        for _ in 2..MOST_BROWSER_SESSIONS {
+            write_password_session(&app, scope, person).await;
+        }
+        let offline = Session {
+            id: saffui_core::ids::mint_id(&app).expect("an identifier"),
+            secret_digest: Vec::new(),
+            kind: SessionKind::Offline,
+            ..oldest.clone()
+        };
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        work.insert_session(&offline).await.expect("a session");
+        work.commit().await.expect("a commit");
+        let holding = hold_an_ending(&database, scope, offline.id).await;
+        let (first, next) = mint_two(&app, &oldest);
+        let rotation = rotate_in_flight(&app, scope, &first, &next).await;
+        let ending = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                match by {
+                    "a factor" => confirm_application(&app, &owner, &code).await,
+                    "elsewhere" => end_person_session(&app, &caller, person, oldest.id)
+                        .await
+                        .map_err(|failure| failure.code),
+                    _ => {
+                        sign_in(&app).await;
+                        Ok(())
+                    }
+                }
+            })
+        };
+
+        let observer = connect(&database, APP_ROLE).await;
+        let waited = wait_for_waiter(&observer, ON_A_ROW, &ending).await;
+        let superuser = connect(&database, "postgres").await;
+        let facts = "SELECT state, ARRAY(SELECT session_id FROM session_endings)
+                     FROM sessions WHERE session_id = $1";
+        let facts = superuser.query_one(facts, &[&oldest.id]).await;
+        let facts = facts.expect("the row and the marks");
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let signed_in = open_session(&app, work.as_mut(), person, None).await;
+        let signed_in = signed_in.map(|_| ()).map_err(|failure| failure.code);
+        drop(work);
+        holding.batch_execute("ROLLBACK").await.expect("undone");
+        rotation.commit().await.expect("a commit");
+
+        assert_eq!(ending.await.expect("the end"), Ok(()), "{by}");
+        assert!(waited, "{by}: what is left waits");
+        assert_eq!(facts.get::<_, &str>(0), "ended", "{by}: its row, before");
+        let (signs_in, asked) = match by {
+            "a factor" => (Err(ErrorCode::SecondFactorNowRequired), vec![]),
+            "elsewhere" => (Ok(()), vec![oldest.id]),
+            _ => (Ok(()), vec![]),
+        };
+        assert_eq!(signed_in, signs_in, "{by}: nothing holds the person");
+        assert_eq!(facts.get::<_, Vec<Uuid>>(1), asked, "{by}: asked to end");
+        if by == "a factor" {
+            let told = read_last_payload(&database, "authenticator.enrolled").await;
+            assert_eq!(told["held_session_ids"], serde_json::json!([offline.id]));
+        }
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        let spending = work.spend_refresh_token(&next.token_digest, "portal", app.now());
+        assert_eq!(spending.await, Ok(None), "{by}");
+        let family = work.read_refresh_token(&first.token_digest).await;
+        let first = family.expect("a read").expect("the token spent");
+        assert!(first.revoked_at.is_some(), "{by}: its family is revoked");
+    }
+}
+
+/// An answer holds a session the application proved, a rotation one of its
+/// tokens, and the end of the session is asked: the application is taken away
+/// all the same, before either is done.
+#[tokio::test]
+async fn a_removal_commits_while_an_end_asked_of_a_session_it_found_held_waits() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let (scope, person, caller) = prepare(&app).await;
+    let proved = open_by_code(&app, scope, person).await;
+    let (first, next) = mint_two(&app, &proved);
+    let rotation = rotate_in_flight(&app, scope, &first, &next).await;
+    let mut answer = app.storage.begin(scope).await.expect("a unit of work");
+    let holding = answer.record_served_client(proved.id, "portal", app.now());
+    assert_eq!(holding.await, Ok(ServedRecord::Written));
+    let asking = {
+        let (app, caller) = (app.clone(), caller.clone());
+        tokio::spawn(async move { end_person_session(&app, &caller, person, proved.id).await })
+    };
+    let observer = connect(&database, APP_ROLE).await;
+    let waited = wait_for_waiter(&observer, ON_A_ROW, &asking).await;
+    let removing = {
+        let app = app.clone();
+        tokio::spawn(async move { remove_totp(&app, &caller, person).await })
+    };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut kept = true;
+    while kept && std::time::Instant::now() < deadline {
+        let mut work = app.storage.begin(scope).await.expect("a unit of work");
+        kept = work.read_totp(person).await.expect("a read").is_some();
+    }
+    let still_wait = !asking.is_finished() && !removing.is_finished();
+    answer.commit().await.expect("a commit");
+    rotation.commit().await.expect("a commit");
+
+    assert!(waited && still_wait, "both wait for the answer");
+    assert!(!kept, "the removal committed before it");
+    for done in [asking, removing] {
+        let done = done.await.expect("an end");
+        assert_eq!(done.map_err(|failure| failure.code), Ok(()));
+    }
+    let told = read_last_payload(&database, "authenticator.removed").await;
+    assert_eq!(told["held_session_ids"], serde_json::json!([proved.id]));
+}
+
 /// Sets up the application of `ada`, then a key from a session her code
 /// proved, and returns a session the password alone opened, written since.
 async fn set_up_both_factors(app: &App, scope: RealmScope, person: Uuid) -> Uuid {
@@ -517,7 +647,7 @@ async fn set_up_both_factors(app: &App, scope: RealmScope, person: Uuid) -> Uuid
     let (_, proven) = opened.expect("a session her code proved");
     let answer = begin_key(app, &proven).await;
     assert_eq!(finish_key(app, &proven, &answer).await, Ok(()));
-    write_password_session(app, scope, person).await
+    write_password_session(app, scope, person).await.id
 }
 
 /// A unit holds the person and takes her application away: the removal of
@@ -695,7 +825,7 @@ async fn a_session_the_password_alone_proves_is_not_opened_once_a_factor_committ
 /// written.
 #[tokio::test]
 async fn the_factors_read_again_see_one_committed_since_the_session_was_written() {
-    use saffui_core::login::session::{HeldFactors, MOST_BROWSER_SESSIONS, SessionKind};
+    use saffui_core::login::session::{HeldFactors, SessionKind};
 
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
     let (scope, person, _) = prepare(&app).await;

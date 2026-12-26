@@ -1187,17 +1187,16 @@ how many tokens were written (`backchannel_notices_queued`), kept to be
 signed after, and left untold, and `authenticator.enrolled` and
 `authenticator.removed` the same of the sessions they ended, by the same
 rules, which they count (`sessions_ended`) and name (`ended_session_ids`).
-`authenticator.enrolled` counts the refresh tokens it revoked too
-(`refresh_tokens_revoked`); a removal revokes them after its event, which
-does not say how many. An end asked from
-another session of the person, or by an administrator, tells too. Its event
+An end asked from another session of the person, or by an administrator,
+tells too. Its event
 `session.ended` is written as the end is accepted, before its clients are
-told: it names who asked (`actor`) and counts the refresh tokens revoked
-(`refresh_tokens_revoked`), and says nothing of the clients. A sign-in signs
-nothing: every pair of the sessions it ends is kept for a node to sign,
-their refresh tokens are revoked, and `session.opened` counts those sessions
+told: it names who asked (`actor`), and says nothing of the clients. A sign-in
+signs nothing: every pair of the sessions it ends is kept for a node to sign,
+and `session.opened` counts those sessions
 (`ended_sessions`), names a hundred of them at most (`ended_session_ids`),
-and counts the pairs and the tokens.
+and counts the pairs. All of these but a sign-out, whose event counts them
+(`refresh_tokens_revoked`), revoke the refresh tokens of the sessions they end
+after their event, and answer then.
 Of two sign-ins of a person at once, the second is told at once that the
 node is busy (503). A session held at the instant of a sign-in is ended by
 the next. The first sign-in, after an upgrade, of a person who holds more
@@ -1213,14 +1212,18 @@ the cookie of a session can so keep it from being signed out for as long as
 they repeat requests with it, twelve hours at most. The setting up of a
 factor waits for no session either: one another request holds at that
 instant is passed over, counted and named in its event (`sessions_held`,
-`held_session_ids`), and its tokens are revoked. No answer is decided for it
-once the setting up commits; one decided before, on a session that existed,
-is completed. Once the request that held it is done it ends, in a
+`held_session_ids`), and its refresh tokens are refused from the commit of
+the setting up on. No answer is decided for it once the setting up commits;
+one decided before, on a session that existed, is completed. Once the request
+that held it is done it ends, in a
 transaction of its own, and every pair of it and a client is kept for a node
-to tell, before the setting up answers. Should that end fail, or the request
-that sets the factor up be cut before it, the session stays active,
-answering nothing while the person keeps a factor, and none of its clients
-is told; the journal of the node says so when the end fails. A session
+to tell, before the setting up answers. A call cut meanwhile does not stop
+it. Should that end fail, the session still answers nothing while the person
+keeps a factor, and the journal of the node says so unless the node stops
+first. The clients of a browser session are told when a later sign-in of the
+person ends it; should the person not sign in again before it expires, the
+clients are not told. An offline one, which has no client to tell, ends at the
+latest with the last factor of the person, or expires. A session
 another request ended meanwhile is told by that request alone.
 
 A sign-in and the setting up of a factor of the same person are ordered by a
@@ -1311,9 +1314,10 @@ not ended there: signing out ends it.
 
 Ending a session from another session, or as an administrator, takes effect
 once the end is accepted: no answer is decided for the session from then on,
-its refresh tokens are revoked, and the event `session.ended` is written
-then, naming who asked (`actor`). An answer decided before is completed, and
-may still give a code or a token. An access token of the session is told
+its refresh tokens are refused, and the event `session.ended` is written,
+naming who asked (`actor`). The tokens are revoked just after. An answer
+decided before is completed, and may still give a code or a token. An access
+token of the session is told
 inactive at introspection and refused at userinfo; a server that checks its
 signature alone takes it until it expires, five minutes at most. The session
 then ends, and its clients with a back-channel address are told; one without,

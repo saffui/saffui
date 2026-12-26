@@ -453,7 +453,12 @@ impl MemoryStorage {
         *lock(&self.outage) = Some(reason);
     }
 
-    /// Has another request hold `session` as a factor is taken away: it is
+    /// Has the storage answer again, after [`Self::fail_with`].
+    pub fn recover(&self) {
+        *lock(&self.outage) = None;
+    }
+
+    /// Has another request hold `session` as a person's factors change: it is
     /// passed over, and its end, asked after, finds it let go.
     pub fn hold_session(&self, session: Uuid) {
         lock(&self.held_reads).sessions.push(session);

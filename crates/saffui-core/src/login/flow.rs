@@ -9,7 +9,10 @@ use uuid::Uuid;
 
 use super::assurance::Assurance;
 use super::device::{DeviceMark, MOST_BROWSERS_PER_PERSON, issue_device_mark};
-use super::session::{MOST_NAMED_ENDED_SESSIONS, ServedFactor, SessionTicket, open_session};
+use super::session::{
+    MOST_NAMED_ENDED_SESSIONS, ServedFactor, SessionTicket, open_session,
+    revoke_tokens_of_ended_sessions,
+};
 use super::steps::password::{ProvenPassword, verify_password};
 use super::steps::totp::verify_code;
 use super::steps::webauthn::{KeyProofStart, start_key_proof, verify_key};
@@ -102,12 +105,12 @@ async fn open_session_for(
         let ended: Vec<String> = ended.map(Uuid::to_string).collect();
         opened["ended_sessions"] = json!(past.sessions.len());
         opened["ended_session_ids"] = json!(ended);
-        opened["refresh_tokens_revoked"] = json!(past.refresh_tokens);
         opened["backchannel_clients_untold"] = json!(past.announced.untold);
         opened["backchannel_notices_deferred"] = json!(past.announced.deferred);
     }
     record_event(app, work.as_mut(), EventKind::SessionOpened, opened).await?;
     work.commit().await?;
+    revoke_tokens_of_ended_sessions(app, scope, &past.sessions).await;
     Ok(SignedIn {
         person,
         session: session.id,
@@ -404,6 +407,50 @@ mod tests {
             matches!(next, FirstStep::SecondFactorRequired(_)),
             "{next:?}"
         );
+    }
+
+    /// The database is lost as a sign-in past the most sessions of its person
+    /// commits: it stands, the node says which session its tokens are left of,
+    /// and they are refused with it. One that ends none opens no unit for them.
+    #[test]
+    fn a_sign_in_stands_though_the_tokens_of_the_session_it_ended_are_left() {
+        use crate::audit::EventKind;
+        use crate::login::enroll::tests::is_revoked;
+        use crate::login::manage::tests::Journal;
+        use crate::login::session::{MOST_BROWSER_SESSIONS, find_answering_session};
+        use crate::ports::storage::StorageUnavailable::PoolExhausted;
+
+        let scenario = Scenario::start();
+        let kept = &scenario.storage;
+        let oldest = scenario.sign_in("openid");
+        for _ in 1..MOST_BROWSER_SESSIONS {
+            scenario.clock.advance(Duration::from_secs(1));
+            let begun = kept.count_units_of_work();
+            give_password(&scenario, PASSWORD, &[]).expect("a right password");
+            assert_eq!(kept.count_units_of_work() - begun, 3, "none ended");
+        }
+        scenario.clock.advance(Duration::from_secs(1));
+        let storage = scenario.storage.clone();
+        let lose = Box::new(move || storage.fail_with(PoolExhausted));
+        kept.run_after_commit_recording(EventKind::SessionOpened, lose);
+        let journal = Journal::default();
+        let capture = tracing::subscriber::set_default(journal.clone());
+
+        let signed_in = give_password(&scenario, PASSWORD, &[]);
+
+        drop(capture);
+        kept.recover();
+        let signed_in = signed_in.expect("a right password").into_signed_in();
+        let opened = signed_in.expect("no factor").ticket;
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let found = find_answering_session(&scenario.app, work.as_mut(), &opened);
+        assert!(complete(found).expect("a read").is_some(), "it answers");
+        let said = journal.0.lock().expect("the journal");
+        let of = format!("sessions=[{}]", oldest.ticket.session);
+        assert!(said.len() == 1 && said[0].contains(&of), "{said:?}");
+        let token = oldest.tokens.refresh_token.expect("a refresh token");
+        assert!(!is_revoked(&scenario, &token), "left as it was");
+        assert!(scenario.refresh(&token).is_err(), "refused all the same");
     }
 
     /// The application `ada` holds now, as a code of it serves a sign-in.

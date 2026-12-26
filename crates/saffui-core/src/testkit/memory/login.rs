@@ -66,6 +66,31 @@ impl MemoryUnitOfWork {
         }
     }
 
+    /// Ends the active sessions that are `wanted`, but those another request
+    /// holds: said held, the browser ones are asked to end.
+    fn end_or_ask_to_end(&mut self, wanted: impl Fn(&Session) -> bool) -> EndedOrHeld {
+        let realm = self.scope.realm().as_uuid();
+        let held = lock(&self.held_reads).sessions.clone();
+        let mut found = EndedOrHeld::default();
+        let sessions = self.working.sessions.entry(realm).or_default();
+        for session in sessions
+            .iter_mut()
+            .filter(|session| session.state == SessionState::Active && wanted(session))
+        {
+            if !held.contains(&session.id) {
+                session.state = SessionState::Ended;
+                found.ended.push((session.id, session.kind));
+                continue;
+            }
+            found.held.push((session.id, session.kind));
+            if session.kind == SessionKind::Browser {
+                let marks = &mut self.working.session_endings;
+                marks.entry(realm).or_default().insert(session.id);
+            }
+        }
+        found
+    }
+
     fn persons_of_the_realm(&self) -> &[Person] {
         self.working
             .persons
@@ -464,26 +489,16 @@ impl SessionStore for MemoryUnitOfWork {
         person: Uuid,
         methods: &[AuthenticationMethod],
         kept: Option<Uuid>,
+        now: OffsetDateTime,
     ) -> Result<EndedOrHeld, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
-        // A factor set up finds none held here.
-        let mut ended = Vec::new();
-        if let Some(sessions) = self.working.sessions.get_mut(&self.scope.realm().as_uuid()) {
-            for session in sessions.iter_mut().filter(|session| {
-                session.person == person
-                    && session.state == SessionState::Active
-                    && session.methods == methods
-                    && Some(session.id) != kept
-            }) {
-                session.state = SessionState::Ended;
-                ended.push((session.id, session.kind));
-            }
-        }
-        Ok(EndedOrHeld {
-            ended,
-            held: Vec::new(),
-        })
+        Ok(self.end_or_ask_to_end(|session| {
+            session.person == person
+                && session.methods == methods
+                && Some(session.id) != kept
+                && session.expires_at > now
+        }))
     }
 
     async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError> {
@@ -510,28 +525,11 @@ impl SessionStore for MemoryUnitOfWork {
     ) -> Result<EndedOrHeld, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
-        let realm = self.scope.realm().as_uuid();
-        let held = lock(&self.held_reads).sessions.clone();
-        let mut found = EndedOrHeld::default();
-        let sessions = self.working.sessions.entry(realm).or_default();
-        for session in sessions.iter_mut().filter(|session| {
+        Ok(self.end_or_ask_to_end(|session| {
             session.person == person
-                && session.state == SessionState::Active
                 && session.expires_at > now
                 && session.methods.iter().any(|by| methods.contains(by))
-        }) {
-            if !held.contains(&session.id) {
-                session.state = SessionState::Ended;
-                found.ended.push((session.id, session.kind));
-                continue;
-            }
-            found.held.push((session.id, session.kind));
-            if session.kind == SessionKind::Browser {
-                let marks = &mut self.working.session_endings;
-                marks.entry(realm).or_default().insert(session.id);
-            }
-        }
-        Ok(found)
+        }))
     }
 
     async fn end_every_session_proven_only_by(

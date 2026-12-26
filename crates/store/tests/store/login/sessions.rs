@@ -335,8 +335,9 @@ async fn a_factor_ends_an_offline_session_at_once_while_a_token_of_it_is_written
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let started = std::time::Instant::now();
+    let password = [AuthenticationMethod::Password];
     let ended = work
-        .end_sessions_proven_only_by(browser.person, &[AuthenticationMethod::Password], None)
+        .end_sessions_proven_only_by(browser.person, &password, None, app.now())
         .await;
     let took = started.elapsed();
 

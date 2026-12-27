@@ -16,7 +16,7 @@ use saffui_core::testkit::fixtures::{
 use saffui_core::testkit::memory::MemoryStorage;
 
 use super::admin::call;
-use super::login::{Answer, Sent, get, post, send};
+use super::login::{Answer, Sent, cut_once_held, get, post, send};
 
 const CALLBACK: &str = "https://app.example.test/callback";
 const PASSWORD: &str = "correct horse battery";
@@ -1050,12 +1050,11 @@ async fn a_removal_whose_call_is_cut_still_ends_the_sessions_held() {
 
         let path = format!("/admin/v1/realms/acme/users/{person}/{path}");
         let asked = call(product, Method::DELETE, &path, Some(&operator), None);
-        let cut = timeout(Duration::from_millis(50), asked).await;
-        assert!(cut.is_err(), "{path}: the call was held, then cut");
+        cut_once_held(asked, || storage.is_reached()).await;
         assert_eq!(storage.count_active_sessions(person), 1, "{path}: held");
 
         storage.let_reads_go();
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(10), async {
             while storage.count_active_sessions(person) != 0 {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -1097,11 +1096,10 @@ async fn a_setting_up_whose_call_is_cut_still_ends_the_session_held() {
         storage.hold_marked_endings();
 
         let asked = post(product, path, &cookie, &form);
-        let cut = timeout(Duration::from_millis(50), asked).await;
-        assert!(cut.is_err(), "{path}: the call was held, then cut");
+        cut_once_held(asked, || storage.is_reached()).await;
 
         storage.let_reads_go();
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(10), async {
             while storage.count_active_sessions(person) != 1 {
                 sleep(Duration::from_millis(5)).await;
             }

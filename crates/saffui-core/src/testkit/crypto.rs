@@ -396,6 +396,13 @@ impl HoldingHasher {
         self.holding.store(true, Ordering::SeqCst);
     }
 
+    /// Whether a call has reached the hash held here.
+    #[must_use]
+    pub fn is_reached(&self) -> bool {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.is_some()
+    }
+
     /// Ends the hash held: its guard is dropped.
     pub fn finish_held(&self) {
         drop(

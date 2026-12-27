@@ -593,6 +593,12 @@ impl MemoryStorage {
         lock(&self.held_reads).marked_endings = true;
     }
 
+    /// Whether a call has reached a read or an end held here.
+    #[must_use]
+    pub fn is_reached(&self) -> bool {
+        !lock(&self.held_reads).waiting.is_empty()
+    }
+
     pub fn let_reads_go(&self) {
         let waiting = {
             let mut held = lock(&self.held_reads);

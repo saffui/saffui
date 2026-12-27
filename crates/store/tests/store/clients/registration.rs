@@ -1074,15 +1074,13 @@ async fn an_administrator_and_a_registration_at_once_count_the_clients_one_after
 async fn a_pool_that_waits_less_than_a_second_bounds_the_wait_for_held_settings() {
     use saffui_core::ports::storage::{StorageError, StorageUnavailable};
 
-    let pool = PoolSettings {
-        wait_timeout: Duration::from_millis(300),
-        ..PoolSettings::default()
-    };
-    let (app, _database) = support::wire_on_postgres(pool).await;
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;
     let mut holding = app.storage.begin(scope).await.expect("a unit");
     assert_eq!(holding.lock_realm_settings().await, Ok(json!({})));
-    let mut waiting = app.storage.begin(scope).await.expect("a competing unit");
+    let hurried = support::wait_at_most(&app, &database, Duration::from_millis(300)).await;
+    let competing = hurried.storage.begin(scope).await;
+    let mut waiting = competing.expect("a competing unit");
     let started = std::time::Instant::now();
     assert_eq!(
         waiting.lock_realm_settings().await,
@@ -1100,11 +1098,7 @@ async fn a_pool_that_waits_less_than_a_second_bounds_the_wait_for_held_settings(
 /// live initial token is refused before that count.
 #[tokio::test]
 async fn a_first_look_at_the_bounds_that_times_out_answers_unavailable() {
-    let pool = PoolSettings {
-        wait_timeout: Duration::from_millis(300),
-        ..PoolSettings::default()
-    };
-    let (app, database) = support::wire_on_postgres(pool).await;
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let bounds = json!({ "registration": "initial_token", "max_registered_clients": 10 });
     let scope = open_realm_with(&app, bounds).await;
     let operator = connect(&database, "saffui_owner").await;
@@ -1126,7 +1120,8 @@ async fn a_first_look_at_the_bounds_that_times_out_answers_unavailable() {
         .expect("settings");
     work.commit().await.expect("a commit");
     let metadata = json!({ "redirect_uris": ["https://registered.example.org/cb"] });
-    let answered = register(&app, metadata).await;
+    let hurried = support::wait_at_most(&app, &database, Duration::from_millis(300)).await;
+    let answered = register(&hurried, metadata).await;
     operator
         .batch_execute("ROLLBACK")
         .await

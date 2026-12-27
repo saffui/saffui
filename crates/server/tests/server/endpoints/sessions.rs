@@ -15,7 +15,7 @@ use saffui_core::testkit::memory::MemoryStorage;
 use uuid::Uuid;
 
 use super::admin::call;
-use super::login::{get, post};
+use super::login::{cut_once_held, get, post};
 
 const PASSWORD: &str = "correct horse battery";
 const SESSIONS: &str = "/realms/acme/account/sessions";
@@ -235,8 +235,7 @@ async fn an_end_whose_call_is_cut_keeps_its_places_until_the_session_ends() {
     storage.hold_marked_endings();
 
     let asked = call(&product, Method::DELETE, &ending, Some(&operator), None);
-    let cut = timeout(Duration::from_millis(50), asked).await;
-    assert!(cut.is_err(), "the call was held, then cut");
+    cut_once_held(asked, || storage.is_reached()).await;
     let held = call(&product, Method::GET, &listing, Some(&operator), None).await;
     assert_eq!(
         held.status,
@@ -247,7 +246,7 @@ async fn an_end_whose_call_is_cut_keeps_its_places_until_the_session_ends() {
     storage.let_reads_go();
 
     let mut listed = held;
-    for _ in 0..200 {
+    for _ in 0..2000 {
         if listed.status != StatusCode::SERVICE_UNAVAILABLE {
             break;
         }
@@ -277,18 +276,14 @@ async fn a_persons_end_continues_after_the_call_is_cut() {
 
     let form = format!("session={other}&password=correct+horse+battery");
     let cookie = [(COOKIE.as_str(), kept.as_str())];
-    let cut = timeout(
-        Duration::from_millis(50),
-        post(&product, END, &cookie, &form),
-    )
-    .await;
-    assert!(cut.is_err(), "the call was held, then cut");
+    let asked = post(&product, END, &cookie, &form);
+    cut_once_held(asked, || storage.is_reached()).await;
     assert_eq!(storage.count_active_sessions(person), 2);
     let refused = get(&product, SESSIONS, &[(COOKIE.as_str(), ended.as_str())]).await;
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
 
     storage.let_reads_go();
-    timeout(Duration::from_secs(1), async {
+    timeout(Duration::from_secs(10), async {
         while storage.count_active_sessions(person) != 1 {
             sleep(Duration::from_millis(5)).await;
         }

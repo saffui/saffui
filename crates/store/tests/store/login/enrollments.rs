@@ -310,11 +310,7 @@ async fn the_removal_of_the_last_factor_waits_for_an_ending_in_flight_and_ends_w
 /// up, busy, and takes nothing away.
 #[tokio::test]
 async fn a_removal_that_waits_too_long_for_a_session_takes_nothing_away() {
-    let settings = PoolSettings {
-        wait_timeout: std::time::Duration::from_millis(300),
-        ..PoolSettings::default()
-    };
-    let (app, _database) = support::wire_on_postgres(settings).await;
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let (scope, person, caller) = prepare(&app).await;
     let owner = sign_in(&app).await;
     let code = begin_application(&app, &owner).await;
@@ -323,7 +319,9 @@ async fn a_removal_that_waits_too_long_for_a_session_takes_nothing_away() {
     let holding = holder.record_served_client(owner.session, "portal", app.now());
     assert!(holding.await.is_ok(), "the session held");
 
-    let removed = remove_totp(&app, &caller, person).await;
+    let patience = std::time::Duration::from_millis(300);
+    let hurried = support::wait_at_most(&app, &database, patience).await;
+    let removed = remove_totp(&hurried, &caller, person).await;
     holder.commit().await.expect("a commit");
 
     assert_eq!(

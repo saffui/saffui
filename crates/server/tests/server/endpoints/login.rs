@@ -1,8 +1,13 @@
+use std::pin::pin;
+use std::time::Duration;
+
 use actix_web::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE};
 use actix_web::http::{Method, StatusCode};
+use actix_web::rt::time::{sleep, timeout};
 use actix_web::{App, test, web};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::future::{Either, select};
 use saffui_core::clients::subject::WantedSubject;
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::fixtures::{
@@ -132,6 +137,20 @@ pub(crate) async fn post(
         form: Some(form),
     };
     send(product, sent).await
+}
+
+/// Drives `call` until it reaches what the test holds, then cuts it. After a
+/// fixed time, a machine that has much to do would cut it before that.
+pub(crate) async fn cut_once_held(call: impl Future, is_reached: impl Fn() -> bool) {
+    let call = pin!(call);
+    let held = pin!(async {
+        while !is_reached() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let first = timeout(Duration::from_secs(10), select(call, held)).await;
+    let first = first.expect("the call reaches what is held");
+    assert!(matches!(first, Either::Right(_)), "the call is held");
 }
 
 /// The realm `acme`, the person `ada`, and the public application `portal`.

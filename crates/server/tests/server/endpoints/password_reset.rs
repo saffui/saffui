@@ -15,7 +15,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::admin::call;
-use super::login::{Answer, get, post};
+use super::login::{Answer, cut_once_held, get, post};
 use super::sign_in_link::{ADA, LOGIN, NOBODY, Node, read_text};
 
 const SETTINGS: &str = "/admin/v1/realms/acme/settings";
@@ -148,8 +148,7 @@ async fn a_new_password_is_set_after_the_call_is_cut() {
     let secret = receive_link(&node).await;
     let events = node.list_events().len();
     hasher.hold_next();
-    let cut = timeout(Duration::from_millis(50), reset(&node, &secret, NEXT)).await;
-    assert!(cut.is_err(), "the call was held, then cut");
+    cut_once_held(reset(&node, &secret, NEXT), || hasher.is_reached()).await;
     assert_eq!(node.list_events().len(), events);
 
     hasher.resume_held();
@@ -158,12 +157,12 @@ async fn a_new_password_is_set_after_the_call_is_cut() {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    let set = timeout(Duration::from_secs(1), set).await;
+    let set = timeout(Duration::from_secs(10), set).await;
     set.expect("the password is set");
     let told = node.list_events().pop().expect("an event");
     assert_eq!(told["kind"], "person.password_reset");
     hasher.hold_next();
-    let again = timeout(Duration::from_secs(1), reset(&node, &secret, NEXT)).await;
+    let again = timeout(Duration::from_secs(10), reset(&node, &secret, NEXT)).await;
     let again = again.expect("it waits for no hash").body;
     assert!(again.contains("This link works no more."), "{again}");
 }

@@ -6,6 +6,7 @@ pub mod locks;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use deadpool_postgres::Timeouts;
 use pgcore::APP_ROLE;
 use pgcore::migrate::EMBEDDED;
 use pgcore::migrate::window::SchemaWindow;
@@ -84,6 +85,23 @@ pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
         decoy_hash: Arc::new(OnceLock::new()),
     };
     (app, database)
+}
+
+/// `app` on a pool of its own, which waits `patience` at most, for the one
+/// call a test measures: what comes before goes through `app`. `patience`
+/// bounds the opening of a connection too, so one is open already.
+pub async fn wait_at_most(app: &App, database: &TestDatabase, patience: Duration) -> App {
+    let settings = PoolSettings {
+        wait_timeout: patience,
+        ..PoolSettings::default()
+    };
+    let pool = build_pool(&database.plan(APP_ROLE), settings).expect("a pool");
+    let opened = pool.timeout_get(&Timeouts::default()).await;
+    drop(opened.expect("a connection"));
+    App {
+        storage: Arc::new(PgStorage::new(pool, SchemaWindow::of_exactly(EMBEDDED))),
+        ..app.clone()
+    }
 }
 
 /// As [`wire_on_postgres`], on the clock of the machine: the database judges

@@ -22,33 +22,33 @@ use super::admin::call;
 use super::login::{Answer, get, post, register_portal, write_authorize_path};
 
 const SETTING: &str = "/admin/v1/realms/acme/settings/sign-in-link";
-const LOGIN: &str = "/realms/acme/login";
+pub(super) const LOGIN: &str = "/realms/acme/login";
 const LINK: &str = "/realms/acme/login/link";
-const ADA: &str = "ada%40example.org";
-const NOBODY: &str = "nobody%40example.org";
+pub(super) const ADA: &str = "ada%40example.org";
+pub(super) const NOBODY: &str = "nobody%40example.org";
 const OFFER: &str = "Send me a link";
 const UNUSABLE: &str = "This link does not sign you in here.";
 
 /// `acme`, open to links on a node that serves them, and `ada`, whose
 /// address is verified.
-struct Node {
-    product: saffui_core::app::App,
-    storage: Arc<MemoryStorage>,
+pub(super) struct Node {
+    pub(super) product: saffui_core::app::App,
+    pub(super) storage: Arc<MemoryStorage>,
     clock: Arc<FixedClock>,
-    mailer: RecordingMailer,
-    scope: RealmScope,
-    operator: String,
+    pub(super) mailer: RecordingMailer,
+    pub(super) scope: RealmScope,
+    pub(super) operator: String,
 }
 
 /// A request, the cookie that binds it, and whether its page offers a link.
-struct Asked {
-    request: String,
-    cookie: String,
+pub(super) struct Asked {
+    pub(super) request: String,
+    pub(super) cookie: String,
     offered: bool,
 }
 
 impl Node {
-    async fn open() -> Self {
+    pub(super) async fn open() -> Self {
         let (mut product, storage, clock) = MemoryStorage::wire_with_clock();
         product.settings.mail = MailService::Served;
         product.features = serve_sign_in_links();
@@ -96,7 +96,7 @@ impl Node {
         written.await.body
     }
 
-    async fn ask_page(&self) -> Asked {
+    pub(super) async fn ask_page(&self) -> Asked {
         let sent = get(&self.product, &write_authorize_path(&self.product, ""), &[]).await;
         let request = sent.read_location_parameter("request");
         Asked {
@@ -117,7 +117,7 @@ impl Node {
     }
 
     /// Relays what waits, and gives the address of the page of its link.
-    async fn read_link(&self) -> Option<String> {
+    pub(super) async fn read_link(&self) -> Option<String> {
         let (storage, mailer) = (self.storage.as_ref(), Some(&self.mailer as _));
         let relayed = run_unhurried_pass(&self.product, storage, mailer).await;
         relayed.expect("a pass");
@@ -137,13 +137,13 @@ impl Node {
         (asked, format!("token={secret}"))
     }
 
-    fn list_events(&self) -> Vec<Value> {
+    pub(super) fn list_events(&self) -> Vec<Value> {
         self.storage.read_audit_envelopes(self.scope.realm())
     }
 }
 
 /// A page without what each one draws anew.
-fn read_text(page: &Answer) -> String {
+pub(super) fn read_text(page: &Answer) -> String {
     let nonce = page.body.split("nonce=\"").nth(1).unwrap_or_default();
     let nonce = nonce.split('"').next().unwrap_or_default();
     page.body.replace(nonce, "")

@@ -20,6 +20,7 @@ mod lists;
 mod login;
 mod logout;
 mod par;
+mod password_reset;
 mod problems;
 mod recovery_codes;
 mod registration;

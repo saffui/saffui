@@ -243,7 +243,7 @@ query, which are sealed, never in the host. `webhook.created` says the audience
 of a [signal stream](#signal-streams) as well.
 
 - `realm.created`: the realm was made, before any webhook of it.
-- `realm.settings_changed`: a part of the settings of the realm was replaced, which `part` names: `registration`, `quotas`, `mail`, `sign_in` or `sign_in_link`. Those recorded before this version name no part: those that carry `max_persons` and `max_clients` replaced the quotas, those that carry `mail_locale` the language of mail, the others the registration settings.
+- `realm.settings_changed`: a part of the settings of the realm was replaced, which `part` names: `registration`, `quotas`, `mail`, `sign_in`, `sign_in_link` or `password_reset`. Those recorded before this version name no part: those that carry `max_persons` and `max_clients` replaced the quotas, those that carry `mail_locale` the language of mail, the others the registration settings.
 - `key.created`: a signing key was made.
 - `key.retired`: a signing key no longer signs, and still verifies.
 - `key.deleted`: a signing key was removed, and no longer verifies.
@@ -265,6 +265,8 @@ of a [signal stream](#signal-streams) as well.
 - `person.attributes_written`: the attributes of a person were replaced.
 - `person.email_verified`: a person proved that their address is theirs.
 - `person.email_code_exhausted`: a code that proves an address has no try left.
+- `person.password_reset`: a person set a new password from a mailed link, and
+  every session of theirs ended.
 - `authenticator.enrolled`: a person was given a second factor, or recovery
   codes. Codes left without a factor go as the person sets a factor up:
   `recovery_codes_voided` counts them.
@@ -540,9 +542,9 @@ own time.
 A signal stream is a webhook that is pushed security event tokens (RFC 8417, as
 the Shared Signals Framework 1.0 and CAEP 1.0 write them) in place of the events
 themselves. Its receiver learns of a session that a sign-out ended, that the
-person or an administrator ended from elsewhere, or that a change of factor or
-another sign-in ended, and ends what it keeps of it. It learns of the change of
-factor too, and of a security key that answers as a copy would. Each token is
+person or an administrator ended from elsewhere, or that a change of factor, a
+new password or another sign-in ended, and ends what it keeps of it. It learns
+of the change too, and of a security key that answers like a copy. Each token is
 posted alone (RFC 8935), signed in RS256 by the realm. A realm without an active
 RS256 key is refused one (`realm.key_algorithm_unavailable`), until a key of that
 algorithm is rotated in.
@@ -567,6 +569,7 @@ It asks for these kinds of what happens in the realm, and for no other:
 | `authenticator.enrolled` | `credential-change`, `create`, then `session-revoked` for each session named that it ended or that a request held then |
 | `authenticator.removed` | `credential-change`, `revoke`, then `session-revoked` for each session named that it ended or that a request held then |
 | `authenticator.key_copy_suspected` | `credential-compromise` |
+| `person.password_reset` | `credential-change`, `update`, then `session-revoked` for each session named that it ended or that a request held then |
 
 Those of the stream itself are added: `webhook.created`, `webhook.enabled`,
 `webhook.replayed` and `webhook.passed`. `audience` is a text of 1 to 512
@@ -654,7 +657,7 @@ an attempt to the next and in a replay, and so does all the rest as long as the
 public origin of the deployment did not change. `txn` is the event of the audit
 chain it says. `initiating_entity` is `admin` or `user` when the end was
 asked by an administrator, or by the person from another session, `policy` when
-another sign-in or a factor set up ended it, and is left out otherwise. A
+another sign-in, a new factor or password ended it, and is left out otherwise. A
 session that ends twice in the chain is said ended twice.
 
 The signals of a factor have the person alone as their subject, the `iss_sub`
@@ -666,7 +669,8 @@ list. A receiver that refuses one it does not know stops its stream at the first
 key, or the first set. Each draw of recovery codes is a `create`. Codes that go
 with the last factor are told by the `revoke` of that factor alone.
 `initiating_entity` is `admin` on a `revoke`, which an administrator asks for,
-and is left out of the two others.
+and is left out of the two others. A new password is told alike, by an `update`:
+`credential_type` is `password`, and `initiating_entity` is `user`.
 
 A stream is pushed its own life too, its subject being its identifier: a
 `verification` event of the framework first, without a `state`, which a replay
@@ -700,8 +704,8 @@ event it does not use: anything else holds the signals that follow.
 - That a session answers nothing, though it is not ended, since its person set
   a factor up from it, or since its realm asks of every sign-in the second
   factor it did not prove.
-- That an offline session ended otherwise than by a change of factor, or that a
-  grant was taken back.
+- That an offline session ended otherwise than by a change of factor or of
+  password, or that a grant was taken back.
 - That the stream was stopped or deleted: the list does.
 - That the realm was disabled: its streams fall silent, while its sessions
   answer nothing.
@@ -1200,14 +1204,15 @@ a second factor, which ends the sessions the password alone, or a link alone,
 opened, the removal of a second factor by an administrator, which ends every
 session it proved and, with the last one, every session a recovery code, the
 password alone or a link alone opened, the voiding of recovery codes by an
-administrator, which ends every session one of them opened, and
+administrator, which ends every session one of them opened, a new password set
+from a mailed link, which ends every session, and
 a sign-in past the most browser sessions a
 realm keeps open for a person, fifty, and those another request holds at that
 instant, which ends the oldest of the others. The event `session.ended` says
 how many tokens were written (`backchannel_notices_queued`), kept to be
-signed after, and left untold, and `authenticator.enrolled` and
-`authenticator.removed` the same of the sessions they ended, by the same
-rules, which they count (`sessions_ended`) and name (`ended_session_ids`).
+signed after, and left untold, and by the same rules `authenticator.enrolled`,
+`authenticator.removed` and `person.password_reset` the same of the sessions
+they ended, which they count (`sessions_ended`) and name (`ended_session_ids`).
 An end asked from another session of the person, or by an administrator,
 tells too. Its event
 `session.ended` is written as the end is accepted, before its clients are
@@ -1687,6 +1692,14 @@ this rule: it is made in place, on every version served, even when it
 refuses what was accepted or removes a route, it changes no more than that
 takes, and no notice is promised. The notes of the release, and the advisory
 when there is one, say what breaks and what to do.
+
+## A forgotten password
+
+Open or close [a new password by a mailed link](password-reset.md) in a realm
+with `PUT /admin/v1/realms/{realm}/settings/password-reset`, `realm:write` and
+`{"open":true}` or `{"open":false}`. The settings of the realm show it as
+`password_reset`. The audit chain records a change as `realm.settings_changed`,
+with `part` set to `password_reset`.
 
 ## Realm creation quotas
 

@@ -50,6 +50,7 @@ use crate::clients::registration::InitialAccessToken;
 use crate::clients::store::ListDirection;
 use crate::consent::Consent;
 use crate::directory::Person;
+use crate::directory::store::StoredPassword;
 use crate::events::webhooks::Webhook;
 use crate::keys::SealedSigningKey;
 use crate::login::session::Session;
@@ -92,7 +93,7 @@ pub(crate) struct State {
     /// The people of each realm, by realm.
     pub(crate) persons: HashMap<Uuid, Vec<Person>>,
     /// The password of each person, by person.
-    pub(crate) passwords: HashMap<Uuid, String>,
+    pub(crate) passwords: HashMap<Uuid, StoredPassword>,
     /// The sessions of each realm, by realm.
     pub(crate) sessions: HashMap<Uuid, Vec<Session>>,
     /// The sessions asked to end, by realm.
@@ -116,6 +117,10 @@ pub(crate) struct State {
     pub(crate) known_browsers: HashMap<Uuid, Vec<crate::login::store::KnownBrowser>>,
     /// The refresh tokens of each realm, with what became of them.
     pub(crate) refresh_tokens: HashMap<Uuid, Vec<StoredRefreshToken>>,
+    /// The links to set a password, by realm then digest.
+    pub(crate) reset_links: HashMap<(Uuid, Vec<u8>), KeptResetLink>,
+    /// Whether what a realm was mailed of them today is held by another unit.
+    pub(crate) reset_links_busy: bool,
     /// The authenticator of each person, by realm then person.
     pub(crate) totp: HashMap<(Uuid, Uuid), crate::login::store::TotpAuthenticator>,
     /// The secret that waits for its first code, by realm then session.
@@ -223,6 +228,14 @@ pub(crate) struct KeptSignInLink {
     pub(crate) address_digest: Vec<u8>,
     pub(crate) sends: u32,
     pub(crate) sent_at: OffsetDateTime,
+    pub(crate) expires_at: OffsetDateTime,
+}
+
+/// A link to set a password as the double keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeptResetLink {
+    pub(crate) person: Uuid,
+    pub(crate) password_changed_at: OffsetDateTime,
     pub(crate) expires_at: OffsetDateTime,
 }
 
@@ -1072,6 +1085,7 @@ mod tests {
     };
     use crate::testkit::contract::email::check_email_contract;
     use crate::testkit::contract::outbox::check_outbox_contract;
+    use crate::testkit::contract::password_resets::check_password_resets_contract;
     use crate::testkit::contract::recovery_codes::check_recovery_codes_contract;
     use crate::testkit::contract::sign_in_links::check_sign_in_links_contract;
     use crate::testkit::contract::webhooks::check_webhooks_contract;
@@ -1255,6 +1269,12 @@ mod tests {
     fn the_double_passes_the_email_contract() {
         let (app, _storage) = MemoryStorage::wire();
         complete(check_email_contract(&app));
+    }
+
+    #[test]
+    fn the_double_passes_the_password_resets_contract() {
+        let (app, _storage) = MemoryStorage::wire();
+        complete(check_password_resets_contract(&app));
     }
 
     #[test]

@@ -6,4 +6,5 @@ mod links;
 mod name_locks;
 mod policies;
 mod recovery_codes;
+mod resets;
 mod sessions;

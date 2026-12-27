@@ -6,6 +6,7 @@ pub mod deliveries;
 pub mod email;
 pub mod notices;
 pub mod outbox;
+pub mod password_resets;
 pub mod recovery_codes;
 mod session_clients;
 pub mod sign_in_links;
@@ -1479,7 +1480,10 @@ pub async fn check_persons_contract(app: &App) {
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     assert_eq!(
         work.read_password(ada.id).await,
-        Ok(Some("$first".to_owned()))
+        Ok(Some(crate::directory::store::StoredPassword {
+            phc: "$first".to_owned(),
+            changed_at: now,
+        }))
     );
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(elsewhere.read_password(ada.id).await, Ok(None));
@@ -1538,7 +1542,10 @@ pub async fn check_sign_in_contract(app: &App) {
             work.read_session(kept.id).await,
             Ok(Some(ReadSession {
                 session: kept.clone(),
-                held: HeldFactors::default(),
+                held: HeldFactors {
+                    password_since: Some(now),
+                    ..HeldFactors::default()
+                },
                 policy: SignInPolicy::default(),
                 links_since: None,
             }))
@@ -1881,27 +1888,33 @@ async fn check_that_a_first_factor_is_kept(
     person: Uuid,
 ) -> crate::oidc::code::PendingAuthorization {
     let now = app.now();
+    let set_at = now - time::Duration::hours(1);
+    let password = crate::login::session::PasswordProof::of_password_set_at(set_at);
     let key_proof = crate::oidc::code::PendingKeyProof {
         state: vec![5; 12],
         options: serde_json::json!({ "challenge": "c" }),
     };
     assert_eq!(
-        work.mark_first_factor(pending.id, person, None, pending.expires_at)
+        work.mark_first_factor(pending.id, person, password, None, pending.expires_at)
+            .await,
+        Ok(false)
+    );
+    let absent = mint_id(app).expect("an identifier");
+    assert_eq!(
+        work.mark_first_factor(absent, person, password, None, now)
             .await,
         Ok(false)
     );
     assert_eq!(
-        work.mark_first_factor(mint_id(app).expect("an identifier"), person, None, now)
-            .await,
-        Ok(false)
-    );
-    assert_eq!(
-        work.mark_first_factor(pending.id, person, Some(&key_proof), now)
+        work.mark_first_factor(pending.id, person, password, Some(&key_proof), now)
             .await,
         Ok(true)
     );
     let pending = crate::oidc::code::PendingAuthorization {
-        first_factor: Some(person),
+        first_factor: Some(crate::oidc::code::FirstFactor {
+            person,
+            password_changed_at: Some(set_at),
+        }),
         key_proof: Some(key_proof),
         ..pending
     };
@@ -2665,7 +2678,8 @@ async fn write_password_session(
 }
 
 /// Asks twice since when `person` holds each kind of second factor: alone,
-/// and with a session of theirs written in `work` and read back.
+/// and with a session of theirs written in `work` and read back. Both read
+/// the date of their password too, which is none and left out here.
 async fn ask_held_factors(
     app: &App,
     work: &mut dyn crate::ports::storage::UnitOfWork,
@@ -2678,7 +2692,15 @@ async fn ask_held_factors(
         .expect("a read")
         .expect("the session");
     let alone = work.read_held_factors(person).await.expect("an answer");
-    [alone, read.held]
+    let stored = work.read_password(person).await.expect("a read");
+    let set_at = stored.map(|stored| stored.changed_at);
+    [alone, read.held].map(|held| {
+        assert_eq!(held.password_since, set_at, "when their password was set");
+        crate::login::session::HeldFactors {
+            password_since: None,
+            ..held
+        }
+    })
 }
 
 /// What any storage owes to the authenticator of a person: a secret waits in
@@ -4380,7 +4402,8 @@ pub async fn check_security_keys_contract(app: &App) {
     );
     assert_eq!(work.delete_security_keys(ada.id).await, Ok(2));
     assert_eq!(work.list_security_keys(ada.id).await, Ok(vec![]));
-    assert_eq!(work.read_held_factors(ada.id).await, nothing);
+    let held = work.read_held_factors(ada.id).await;
+    assert!(held.is_ok_and(|held| !held.holds_any()));
     work.commit().await.expect("a commit");
 
     check_that_a_factor_is_dated_after_every_session_of_its_person(app, (scope, other)).await;

@@ -468,7 +468,9 @@ async fn a_grant_to_a_client_as_itself_records_no_session_client() {
 async fn two_sign_ins_at_once_leave_a_person_the_most_sessions_and_no_more() {
     use std::sync::Arc;
 
-    use saffui_core::login::session::{MOST_BROWSER_SESSIONS, open_session};
+    use saffui_core::login::session::MOST_BROWSER_SESSIONS;
+
+    use crate::support::open_session;
 
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let scope = create_realm(&app, "acme").await;

@@ -148,6 +148,9 @@ pub(crate) mod authorization_requests {
     pub(crate) const RESPONSE_MODE: Column = Column("response_mode");
     /// jsonb, nullable
     pub(crate) const CLAIMS: Column = Column("claims");
+    /// timestamp with time zone, nullable
+    pub(crate) const FIRST_FACTOR_PASSWORD_CHANGED_AT: Column =
+        Column("first_factor_password_changed_at");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -169,6 +172,7 @@ pub(crate) mod authorization_requests {
         RESPONSE_TYPE,
         RESPONSE_MODE,
         CLAIMS,
+        FIRST_FACTOR_PASSWORD_CHANGED_AT,
     ];
 }
 
@@ -756,6 +760,26 @@ pub(crate) mod password_credentials {
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[PERSON_ID, PHC, CHANGED_AT];
+}
+
+pub(crate) mod password_resets {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "password_resets",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// bytea
+    pub(crate) const TOKEN_DIGEST: Column = Column("token_digest");
+    /// uuid
+    pub(crate) const PERSON_ID: Column = Column("person_id");
+    /// timestamp with time zone
+    pub(crate) const PASSWORD_CHANGED_AT: Column = Column("password_changed_at");
+    /// timestamp with time zone
+    pub(crate) const EXPIRES_AT: Column = Column("expires_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[TOKEN_DIGEST, PERSON_ID, PASSWORD_CHANGED_AT, EXPIRES_AT];
 }
 
 pub(crate) mod person_roles {
@@ -1541,6 +1565,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     (login_failures::TABLE, login_failures::ALL),
     (outbox_messages::TABLE, outbox_messages::ALL),
     (password_credentials::TABLE, password_credentials::ALL),
+    (password_resets::TABLE, password_resets::ALL),
     (person_roles::TABLE, person_roles::ALL),
     (persons::TABLE, persons::ALL),
     (pushed_requests::TABLE, pushed_requests::ALL),

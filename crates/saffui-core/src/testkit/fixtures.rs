@@ -198,6 +198,48 @@ pub async fn create_person(
     create(app, scope, wanted).await.expect("a person")
 }
 
+/// The proof of the password `person` has, as a sign-in that read it just now
+/// makes it. A person written without one is given one first.
+///
+/// # Panics
+///
+/// Panics when the storage refuses.
+pub async fn prove_password_of(
+    app: &App,
+    work: &mut dyn crate::ports::storage::UnitOfWork,
+    person: uuid::Uuid,
+) -> crate::login::session::PasswordProof {
+    let stored = work.read_password(person).await.expect("a read");
+    let set_at = if let Some(stored) = stored {
+        stored.changed_at
+    } else {
+        let written = work.insert_password(person, "$kept", app.now()).await;
+        written.expect("a password");
+        let stored = work.read_password(person).await.expect("a read");
+        stored.expect("the password just written").changed_at
+    };
+    crate::login::session::PasswordProof::of_password_set_at(set_at)
+}
+
+/// What a pending request keeps of `person`, who just proved the password
+/// they have.
+///
+/// # Panics
+///
+/// Panics when the storage refuses.
+pub async fn read_first_factor(
+    storage: &dyn crate::ports::storage::Storage,
+    scope: RealmScope,
+    person: uuid::Uuid,
+) -> crate::oidc::code::FirstFactor {
+    let mut work = storage.begin(scope).await.expect("a unit of work");
+    let stored = work.read_password(person).await.expect("a read");
+    crate::oidc::code::FirstFactor {
+        person,
+        password_changed_at: stored.map(|stored| stored.changed_at),
+    }
+}
+
 /// As many attributes as a person may have, whose compact JSON is `bytes`
 /// long: at `MAX_DOCUMENT_BYTES`, the largest the rules admit.
 ///

@@ -12,6 +12,7 @@ use saffui_core::login::device::DeviceMark;
 use saffui_core::login::device::{
     DEVICE_MARK_LIFETIME, keep_device_marks, read_device_marks, write_device_marks,
 };
+use saffui_core::login::reset::require_resets;
 use saffui_core::oidc::authorize::{
     OwedSecondFactor, SentBackWithoutSession, SetUpOwed, SignInAnswer, SignInStep,
     SignedInForConsent, SignedInForRequest, TypedSignIn, describe_owed_second_factor,
@@ -120,6 +121,8 @@ enum Asked<'a> {
         realm: &'a str,
         request: Uuid,
         links_offered: bool,
+        /// Whether this node sets a new password by a mailed link.
+        resets_offered: bool,
     },
     /// What the person owes after their password: a code, the answer of a
     /// security key or a recovery code, any of those they hold.
@@ -250,7 +253,9 @@ pub(crate) fn render_refusal(product: &Product, failure: &Failure) -> HttpRespon
     })
 }
 
-/// Shows the first form, with the field of an address when a link is offered.
+/// Shows the first form, with the field of an address when a link is offered,
+/// and the way to a new password when the node serves it, whatever the realm
+/// says: nothing is read to show it.
 pub(super) fn render_form(
     product: &Product,
     realm: &str,
@@ -263,6 +268,7 @@ pub(super) fn render_form(
         realm,
         request,
         links_offered,
+        resets_offered: require_resets(product).is_ok(),
     };
     render_page(product, status, |frame| SignInPage {
         frame,
@@ -723,7 +729,7 @@ pub async fn submit_sign_in(
         Ok(step) => answer_step(&product, &http, &realm, request, step, &known_browsers),
         // The request still waits: the person tries again on the same step.
         // A factor set up since the password was read is asked for after
-        // the password, given again.
+        // the password, given again; so is a password replaced since.
         Err(failure)
             if matches!(
                 failure.code,
@@ -732,6 +738,7 @@ pub async fn submit_sign_in(
                     | ErrorCode::KeyRejected
                     | ErrorCode::HashingBusy
                     | ErrorCode::SecondFactorNowRequired
+                    | ErrorCode::PasswordReplaced
             ) && is_realm_label(&realm) =>
         {
             let waiting = WaitingRequest {
@@ -739,6 +746,10 @@ pub async fn submit_sign_in(
                 request,
                 browser_secret: &browser_secret,
                 links_offered: form.link.is_some(),
+            };
+            let answered = match failure.code {
+                ErrorCode::PasswordReplaced => AnsweredStep::Password,
+                _ => answered,
             };
             show_refused_answer(&product, &waiting, &failure, answered).await
         }
@@ -897,8 +908,9 @@ pub(crate) mod tests {
                     realm: HOSTILE,
                     request: Uuid::nil(),
                     links_offered: true,
+                    resets_offered: true,
                 },
-                3,
+                4,
             ),
             (
                 Asked::SecondFactor {

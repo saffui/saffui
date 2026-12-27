@@ -719,6 +719,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0111_sign_in_policies",
         "0115_session_endings",
         "0126_sign_in_links",
+        "0130_password_resets",
     ];
     let first = EMBEDDED
         .iter()
@@ -926,6 +927,10 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
         ),
         ("0124_session_method_recovery", &["sessions_methods_known"]),
         ("0127_session_method_email", &["sessions_methods_known"]),
+        (
+            "0132_first_factor_password",
+            &["authorization_requests_first_factor_password"],
+        ),
     ] {
         let set_at = EMBEDDED
             .iter()

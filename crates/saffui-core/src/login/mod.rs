@@ -10,6 +10,7 @@ pub mod link;
 pub mod manage;
 pub mod policy;
 pub mod recovery;
+pub mod reset;
 pub mod session;
 pub mod steps;
 pub mod store;

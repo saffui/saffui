@@ -286,13 +286,13 @@ mod tests {
         use crate::login::flow::finish_sign_in_with_code;
 
         let address = std::net::IpAddr::from([203, 0, 113, 7]);
-        let (ada, address) = (scenario.find_ada(), Some(address));
+        let ada = scenario.name_first_factor(scenario.find_ada());
         complete(finish_sign_in_with_code(
             &scenario.app,
             scenario.scope,
             ada,
             code,
-            address,
+            Some(address),
             &[],
         ))
         .map(|_| ())
@@ -393,7 +393,8 @@ mod tests {
         use crate::login::flow::finish_sign_in_with_recovery_code;
 
         let address = Some(std::net::IpAddr::from([203, 0, 113, 7]));
-        let (app, scope, ada) = (&scenario.app, scenario.scope, scenario.find_ada());
+        let (app, scope) = (&scenario.app, scenario.scope);
+        let ada = scenario.name_first_factor(scenario.find_ada());
         let typed = Secret::new(code.as_bytes().to_vec());
         let given = finish_sign_in_with_recovery_code(app, scope, ada, &typed, address, &[]);
         complete(given).map(|_| ()).map_err(|failure| failure.code)

@@ -1,6 +1,6 @@
 /// Constant SQL: since when `$person` holds each kind of second factor, a
 /// column each: the application, the oldest of the keys, then the recovery
-/// codes.
+/// codes; and since when they have the password they have.
 macro_rules! held_since {
     ($person:literal) => {
         concat!(
@@ -14,6 +14,10 @@ macro_rules! held_since {
             " ORDER BY k.created_at LIMIT 1),
              (SELECT r.held_since FROM recovery_codes AS r
               WHERE r.tenant_id = $1 AND r.realm_id = $2 AND r.person_id = ",
+            $person,
+            "),
+             (SELECT c.changed_at FROM password_credentials AS c
+              WHERE c.tenant_id = $1 AND c.realm_id = $2 AND c.person_id = ",
             $person,
             ")"
         )
@@ -44,6 +48,7 @@ mod authenticators;
 mod browsers;
 pub(super) mod links;
 mod recovery_codes;
+mod resets;
 mod security_keys;
 mod sessions;
 mod throttle;

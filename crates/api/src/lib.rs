@@ -869,6 +869,23 @@ pub struct RealmSettingsView {
     /// The preferred mail language, or null for the default.
     #[cfg_attr(feature = "openapi", schema(required))]
     pub mail_locale: Option<String>,
+    pub password_reset: PasswordResetView,
+}
+
+/// Whether a person of the realm sets a new password through a mailed link,
+/// on a node open to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PasswordResetView {
+    pub open: bool,
+}
+
+/// Opens or closes a new password by link: a body without the field is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewPasswordReset {
+    pub open: bool,
 }
 
 /// A capability of the node answering this request, as its registry

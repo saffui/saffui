@@ -36,7 +36,7 @@ use crate::support::locks::{ON_A_TABLE, wait_for_waiter};
 const TIME_ENOUGH: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// Writes, in one realm, a row past its keeping and a row still of use in
-/// each of the twelve tables retention reads.
+/// each of the thirteen tables retention reads.
 #[expect(clippy::too_many_lines, reason = "one realm, filled table by table")]
 async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: OffsetDateTime) {
     let identify = || mint_id(app).expect("an identifier");
@@ -228,6 +228,21 @@ async fn fill_realm(app: &App, database: &TestDatabase, scope: RealmScope, now: 
     for minutes in [61, 59] {
         plant_message(database, scope, now - Duration::minutes(minutes)).await;
     }
+    // Two links to set a password: one expired a minute ago, one still serves.
+    let owner = support::begin_as_owner(database, scope).await;
+    let planted = owner
+        .execute(
+            "INSERT INTO password_resets (tenant_id, realm_id, token_digest, person_id,
+                                          password_changed_at, expires_at)
+             SELECT p.tenant_id, p.realm_id, sha256(minutes::text::bytea), p.person_id, $1::timestamptz,
+                    $1 + minutes * interval '1 minute'
+             FROM persons AS p, unnest(ARRAY[-1, 5]) AS minutes
+             WHERE p.username = 'ada'",
+            &[&now],
+        )
+        .await;
+    assert_eq!(planted.expect("two links"), 2);
+    owner.batch_execute("COMMIT").await.expect("a commit");
 }
 
 /// Writes, as the owner would, a message of the outbox that expires then.
@@ -263,7 +278,7 @@ async fn plant_message(database: &TestDatabase, scope: RealmScope, expires_at: O
     planting.commit().await.expect("a commit");
 }
 
-const TABLES: [&str; 12] = [
+const TABLES: [&str; 13] = [
     "authorization_requests",
     "authorization_codes",
     "refresh_tokens",
@@ -276,13 +291,14 @@ const TABLES: [&str; 12] = [
     "client_assertions",
     "clients",
     "pushed_requests",
+    "password_resets",
 ];
 
 /// What a pass removed from each table and how each came out, in the order
 /// of `TABLES`.
 fn summarize(
     report: Result<Option<PurgeReport>, StorageError>,
-) -> Result<Option<[(u64, PurgeOutcome); 12]>, StorageError> {
+) -> Result<Option<[(u64, PurgeOutcome); 13]>, StorageError> {
     report.map(|report| {
         report.map(|report| {
             report
@@ -296,13 +312,13 @@ const DONE: PurgeOutcome = PurgeOutcome::Done;
 
 /// Counted under the role that purges: it reads each table, and no other
 /// role that reads across tenants does.
-async fn count_rows(database: &TestDatabase) -> [i64; 12] {
+async fn count_rows(database: &TestDatabase) -> [i64; 13] {
     let client = database
         .plan(RETENTION_ROLE)
         .connect_directly()
         .await
         .expect("a connection");
-    let mut counted = [0; 12];
+    let mut counted = [0; 13];
     for (slot, table) in TABLES.into_iter().enumerate() {
         counted[slot] = client
             .query_one(&format!("SELECT count(*) FROM {table}"), &[])
@@ -321,19 +337,19 @@ async fn a_pass_removes_what_expired_in_every_realm_and_leaves_what_is_still_of_
         let scope = create_realm(&app, realm).await;
         fill_realm(&app, &database, scope, now).await;
     }
-    assert_eq!(count_rows(&database).await, [4; 12]);
+    assert_eq!(count_rows(&database).await, [4; 13]);
     let retention = PgRetention::new(database.plan(RETENTION_ROLE));
 
     let first = run_retention_pass(&retention, now, TIME_ENOUGH).await;
 
     assert_eq!(
         summarize(first),
-        Ok(Some([(2, DONE); 12])),
+        Ok(Some([(2, DONE); 13])),
         "two of each, one in each realm"
     );
     assert_eq!(
         count_rows(&database).await,
-        [2; 12],
+        [2; 13],
         "what is still of use stays, in both realms"
     );
     assert_eq!(
@@ -354,7 +370,7 @@ async fn a_pass_under_the_role_that_serves_is_refused_and_removes_nothing() {
     let refused = run_retention_pass(&under_the_serving_role, now, TIME_ENOUGH).await;
 
     assert_eq!(refused, Err(StorageError::Failed));
-    assert_eq!(count_rows(&database).await, [2; 12]);
+    assert_eq!(count_rows(&database).await, [2; 13]);
 }
 
 #[tokio::test]
@@ -374,7 +390,7 @@ async fn a_pass_under_a_role_that_may_do_more_than_purge_is_refused_and_removes_
         under_maintenance.verify_role().await,
         Err(StorageError::Failed)
     );
-    assert_eq!(count_rows(&database).await, [2; 12]);
+    assert_eq!(count_rows(&database).await, [2; 13]);
     let under_retention = PgRetention::new(database.plan(RETENTION_ROLE));
     assert_eq!(under_retention.verify_role().await, Ok(()));
 }
@@ -983,7 +999,7 @@ async fn a_table_that_fails_is_reported_and_the_pass_goes_on_with_the_others() {
 
     let report = run_retention_pass(&retention, now, TIME_ENOUGH).await;
 
-    let mut all_but_codes = [(1, DONE); 12];
+    let mut all_but_codes = [(1, DONE); 13];
     all_but_codes[1] = (0, PurgeOutcome::Failed);
     assert_eq!(
         summarize(report),
@@ -992,7 +1008,7 @@ async fn a_table_that_fails_is_reported_and_the_pass_goes_on_with_the_others() {
     );
     assert_eq!(
         count_rows(&database).await,
-        [1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
         "both codes stay"
     );
 }
@@ -1606,7 +1622,7 @@ async fn a_pass_whose_link_closes_is_a_failure_and_stops_there() {
     );
     assert_eq!(
         count_rows(&database).await,
-        [2; 12],
+        [2; 13],
         "nothing was removed after the link closed"
     );
 }

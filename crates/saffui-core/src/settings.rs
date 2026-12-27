@@ -6,9 +6,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::authz::admin_brake::{AdminBounds, Pace};
 use crate::egress::EgressRanges;
 use crate::login::throttle::{
-    MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_DAILY_SIGN_IN_LINKS_PER_REALM,
-    MAX_PENDING_SIGN_INS_PER_ADDRESS, MAX_RECENT_ATTEMPTS_PER_ADDRESS,
-    MAX_RECENT_PUSHES_PER_CLIENT, MAX_RECENT_REGISTRATIONS_PER_ADDRESS,
+    MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_DAILY_PASSWORD_RESETS_PER_REALM,
+    MAX_DAILY_SIGN_IN_LINKS_PER_REALM, MAX_PENDING_SIGN_INS_PER_ADDRESS,
+    MAX_RECENT_ATTEMPTS_PER_ADDRESS, MAX_RECENT_PUSHES_PER_CLIENT,
+    MAX_RECENT_REGISTRATIONS_PER_ADDRESS,
 };
 use crate::oidc::push_pace::REALM_PUSH_PACE;
 
@@ -237,6 +238,17 @@ pub enum SignInPolicySwitch {
     Open,
 }
 
+/// Whether a person may set a new password from a mailed link on this node,
+/// in a realm that offers it. Closed until each node of the deployment weighs
+/// when a password was set: on one of a version before, a session a new
+/// password silenced would still answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PasswordResets {
+    #[default]
+    Closed,
+    Open,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub public_origin: PublicOrigin,
@@ -249,6 +261,11 @@ pub struct Settings {
     pub email_codes_per_realm: u32,
     /// How many links to sign in one realm may be mailed in a day.
     pub sign_in_links_per_realm: u32,
+    /// Closed, no link to set a password is mailed nor taken, whatever a
+    /// realm offers. One sent while open works again once it is.
+    pub password_resets: PasswordResets,
+    /// How many links to set a password one realm may be mailed in a day.
+    pub password_resets_per_realm: u32,
     /// What the operator opens and closes to the calls the administrators of
     /// every realm ask for.
     pub egress: EgressRanges,
@@ -282,6 +299,8 @@ impl Settings {
             mail: MailService::Off,
             email_codes_per_realm: MAX_DAILY_EMAIL_CODES_PER_REALM,
             sign_in_links_per_realm: MAX_DAILY_SIGN_IN_LINKS_PER_REALM,
+            password_resets: PasswordResets::Closed,
+            password_resets_per_realm: MAX_DAILY_PASSWORD_RESETS_PER_REALM,
             egress: EgressRanges::default(),
             pairwise_subjects: PairwiseSubjects::Closed,
             registration_parity: RegistrationParity::Closed,

@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{%- block body -%}
+<h1>Set a new password</h1>
+{%- if !message.is_empty() -%}
+    <p class="error">{{ message }}</p>
+{%- endif -%}
+{%- match token -%}
+    {%- when Some with (token) -%}
+        <form id="link-form" method="post" action="/realms/{{ realm }}/password/reset?set" autocomplete="off">{# Not where links point, so that one pasted on the answer loads. -#}
+            <input type="hidden" name="token" value="{{ token }}">{# -#}
+            <label>New password<input name="password" type="password" {# -#}
+                autocomplete="new-password" required></label>{# -#}
+            <label>New password, again<input name="confirmation" type="password" {# -#}
+                autocomplete="new-password" required></label>{# -#}
+            <button type="submit" disabled>Set the password</button>{# -#}
+        </form>{# -#}
+        <p id="link-note" class="error" hidden>The link is incomplete: open it again from your mail.</p>{# -#}
+        <noscript><p>This page needs JavaScript to read your link.</p></noscript>
+    {%- when None -%}
+        <p><a href="/realms/{{ realm }}/password/forgot">Ask for another link</a></p>
+{%- endmatch -%}
+{%- endblock %}

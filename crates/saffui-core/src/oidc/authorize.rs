@@ -1769,6 +1769,7 @@ async fn prove_answer(
                         .mark_first_factor(
                             pending.id,
                             owed.person.id,
+                            owed.password,
                             key_proof.as_ref(),
                             app.now(),
                         )
@@ -1786,21 +1787,21 @@ async fn prove_answer(
             }
         }
         SignInAnswer::Code(code) => {
-            let person = pending.first_factor.ok_or_else(expired)?;
-            finish_sign_in_with_code(app, scope, person, code, caller, marks)
+            let owed = pending.first_factor.ok_or_else(expired)?;
+            finish_sign_in_with_code(app, scope, owed, code, caller, marks)
                 .await
                 .map(Ok)
         }
         SignInAnswer::Key(answer) => {
-            let person = pending.first_factor.ok_or_else(expired)?;
+            let owed = pending.first_factor.ok_or_else(expired)?;
             let proof = pending.key_proof.as_ref().ok_or_else(expired)?;
-            finish_sign_in_with_key(app, scope, person, &proof.state, answer, caller, marks)
+            finish_sign_in_with_key(app, scope, owed, &proof.state, answer, caller, marks)
                 .await
                 .map(Ok)
         }
         SignInAnswer::RecoveryCode(code) => {
-            let person = pending.first_factor.ok_or_else(expired)?;
-            finish_sign_in_with_recovery_code(app, scope, person, code, caller, marks)
+            let owed = pending.first_factor.ok_or_else(expired)?;
+            finish_sign_in_with_recovery_code(app, scope, owed, code, caller, marks)
                 .await
                 .map(Ok)
         }
@@ -1816,9 +1817,9 @@ async fn prove_answer(
 /// unknown, expired, was started by another browser, or is given a code
 /// before any password: all answer alike. Returns [`ErrorCode::SignInFailed`]
 /// or [`ErrorCode::CodeRejected`] when the person is refused, and
-/// [`ErrorCode::SecondFactorNowRequired`] when a factor was set up since
-/// her password was read: the request then still waits. Returns the storage
-/// failure otherwise.
+/// [`ErrorCode::SecondFactorNowRequired`] when a factor was set up, or
+/// [`ErrorCode::PasswordReplaced`] another password, since theirs was read:
+/// the request then still waits. Returns the storage failure otherwise.
 pub async fn finish_sign_in(
     app: &App,
     realm: &str,
@@ -2138,10 +2139,10 @@ pub async fn describe_owed_second_factor(
     let Some(pending) = pending.filter(|_| same_browser) else {
         return Err(Failure::new(ErrorCode::AuthorizationRequestExpired));
     };
-    let Some(person) = pending.first_factor else {
+    let Some(owed) = pending.first_factor else {
         return Ok(None);
     };
-    let held = work.read_held_factors(person).await?;
+    let held = work.read_held_factors(owed.person).await?;
     Ok(Some(OwedSecondFactor {
         code: held.application_since.is_some(),
         key: pending.key_proof.map(|proof| proof.options),

@@ -4,35 +4,37 @@ use std::sync::atomic::Ordering;
 use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::outbox::read_clock;
 use super::{
-    KeptCode, KeptPair, KeptRecoveryCodes, KeptSignInLink, MemoryUnitOfWork, ServedLine, lock,
-    orient_ordering,
+    KeptCode, KeptPair, KeptRecoveryCodes, KeptResetLink, KeptSignInLink, MemoryUnitOfWork,
+    ServedLine, lock, orient_ordering,
 };
 use crate::claims::store::ClaimStore;
 use crate::clients::store::ListWindow;
 use crate::clients::subject::SubjectType;
 use crate::directory::Person;
 use crate::directory::email::{EmailChallenge, EmailProof};
-use crate::directory::store::{LinkRecipient, PersonOrder, PersonStore};
+use crate::directory::store::{LinkRecipient, PersonOrder, PersonStore, StoredPassword};
 use crate::events::store::OutboxStore;
 use crate::login::policy::{SignInPolicy, check_sign_in_policy};
 use crate::login::session::{
-    AuthenticationMethod, HeldFactors, ReadSession, Session, SessionKind, SessionState,
-    compute_oldest_live_opening,
+    AuthenticationMethod, HeldFactors, PasswordProof, ReadSession, Session, SessionKind,
+    SessionState, compute_oldest_live_opening,
 };
 use crate::login::store::{
     AuthenticatorStore, ClientAllowances, DeferredPair, DeferredPairs, EndedOrHeld, EndingClients,
-    Keeping, KnownBrowser, KnownBrowserStore, LiveBrowserSession, PendingTotp, RecoveryCodes,
-    SecurityKey, SecurityKeyStore, ServedClient, ServedClients, ServedRecord, SessionStore,
-    ThrottleStore, TotpAuthenticator, TotpConfirmation, TotpStanding,
+    Keeping, KnownBrowser, KnownBrowserStore, LiveBrowserSession, NewResetLink, PendingTotp,
+    RecoveryCodes, ResetKept, ResetRecipient, SecurityKey, SecurityKeyStore, ServedClient,
+    ServedClients, ServedRecord, SessionStore, ThrottleStore, TotpAuthenticator, TotpConfirmation,
+    TotpStanding,
 };
 use crate::oidc::code::{
-    AuthorizationCode, CodeStore, KeptLink, LastLink, LinkCounters, LinkStanding, NewLink,
-    PendingAuthorization, PendingKeyProof, PushedRequest, ReplayedCode, SpentLink,
+    AuthorizationCode, CodeStore, FirstFactor, KeptLink, LastLink, LinkCounters, LinkStanding,
+    NewLink, PendingAuthorization, PendingKeyProof, PushedRequest, ReplayedCode, SpentLink,
 };
-use crate::ports::storage::StorageError;
+use crate::ports::storage::{StorageError, StorageUnavailable};
 
 impl MemoryUnitOfWork {
     /// Gives `person` the key a test armed for her lock, committed as
@@ -139,11 +141,40 @@ impl MemoryUnitOfWork {
         let keys = self.working.security_keys.get(&realm).into_iter().flatten();
         let hers = keys.filter(|key| key.person == person);
         let recovery = self.working.recovery_codes.get(&(realm, person));
+        // Only a person of this realm: the scope binds the password too.
+        let mut known = self.persons_of_the_realm().iter();
+        let password = known
+            .any(|known| known.id == person)
+            .then(|| self.working.passwords.get(&person));
         HeldFactors {
             application_since: application.and_then(|known| known.confirmed_at),
             keys_since: hers.map(|key| key.created_at).min(),
             recovery_since: recovery.map(|set| set.held_since),
+            password_since: password.flatten().map(|stored| stored.changed_at),
         }
+    }
+
+    /// A person who may be mailed a link to set the password they have.
+    fn find_who_may_reset(&self, person: Uuid) -> Option<(Person, &StoredPassword)> {
+        let mut persons = self.persons_of_the_realm().iter();
+        let person = persons
+            .find(|known| known.id == person)
+            .filter(|known| known.enabled && known.email_verified)?;
+        let stored = self.working.passwords.get(&person.id)?;
+        Some((person.clone(), stored))
+    }
+
+    /// Whose password the link of that digest sets at `now`, while it lives.
+    fn find_whose_password_a_link_sets(
+        &self,
+        token_digest: &[u8],
+        now: OffsetDateTime,
+    ) -> Option<Person> {
+        let key = (self.scope.realm().as_uuid(), token_digest.to_vec());
+        let link = self.working.reset_links.get(&key)?;
+        let (person, stored) = self.find_who_may_reset(link.person)?;
+        let lives = link.expires_at > now && link.password_changed_at == stored.changed_at;
+        lives.then_some(person)
     }
 
     /// The date of a factor `person` sets up at `now`: past every session of
@@ -196,7 +227,12 @@ impl MemoryUnitOfWork {
         self.is_session_active(session, person, now) && !self.is_marked(session)
     }
 
-    fn keep_password(&mut self, person: Uuid, phc: &str) -> Result<(), StorageError> {
+    fn keep_password(
+        &mut self,
+        person: Uuid,
+        phc: &str,
+        changed_at: OffsetDateTime,
+    ) -> Result<(), StorageError> {
         self.refuse_in_snapshot()?;
         let known = self
             .persons_of_the_realm()
@@ -206,7 +242,9 @@ impl MemoryUnitOfWork {
         if !known || self.working.passwords.contains_key(&person) {
             return Err(StorageError::Failed);
         }
-        self.working.passwords.insert(person, phc.to_owned());
+        let phc = phc.to_owned();
+        let stored = StoredPassword { phc, changed_at };
+        self.working.passwords.insert(person, stored);
         Ok(())
     }
 }
@@ -241,6 +279,10 @@ impl PersonStore for MemoryUnitOfWork {
             locales,
             data_key: self.working.find_latest_data_key(realm),
         })
+    }
+
+    async fn read_reset_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError> {
+        self.read_link_recipient(address).await
     }
 
     async fn read_person_by_username(
@@ -283,13 +325,16 @@ impl PersonStore for MemoryUnitOfWork {
         &mut self,
         person: Uuid,
         phc: &str,
-        _changed_at: OffsetDateTime,
+        changed_at: OffsetDateTime,
     ) -> Result<(), StorageError> {
-        let outcome = self.keep_password(person, phc);
+        let outcome = self.keep_password(person, phc, changed_at);
         self.record_refusal(outcome)
     }
 
-    async fn read_password(&mut self, person: Uuid) -> Result<Option<String>, StorageError> {
+    async fn read_password(
+        &mut self,
+        person: Uuid,
+    ) -> Result<Option<StoredPassword>, StorageError> {
         // Only a person of this realm: the scope binds the password too.
         let known = self
             .persons_of_the_realm()
@@ -1324,11 +1369,12 @@ impl CodeStore for MemoryUnitOfWork {
             return Ok(None);
         };
         kept.link_digest = None;
-        let (person, address_digest) = (kept.person, kept.address_digest.clone());
+        let kept = kept.clone();
         let mut persons = self.persons_of_the_realm().iter();
         Ok(Some(SpentLink {
-            address_digest,
-            person: persons.find(|known| Some(known.id) == person).cloned(),
+            address_digest: kept.address_digest,
+            sent_at: kept.sent_at,
+            person: persons.find(|known| Some(known.id) == kept.person).cloned(),
         }))
     }
 
@@ -1370,6 +1416,7 @@ impl CodeStore for MemoryUnitOfWork {
         &mut self,
         id: Uuid,
         person: Uuid,
+        password: PasswordProof,
         key_proof: Option<&PendingKeyProof>,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
@@ -1385,7 +1432,10 @@ impl CodeStore for MemoryUnitOfWork {
                     .find(|request| request.id == id && request.expires_at > now)
             });
         Ok(waiting.is_some_and(|request| {
-            request.first_factor = Some(person);
+            request.first_factor = Some(FirstFactor {
+                person,
+                password_changed_at: Some(password.set_at()),
+            });
             request.key_proof = key_proof.cloned();
             true
         }))
@@ -1880,6 +1930,84 @@ impl AuthenticatorStore for MemoryUnitOfWork {
         let place = (self.scope.realm().as_uuid(), person);
         let removed = self.working.recovery_codes.remove(&place);
         Ok(removed.as_ref().map(count_codes))
+    }
+
+    async fn keep_reset_link(&mut self, link: &NewResetLink) -> Result<ResetKept, StorageError> {
+        let mail = String::from_utf8_lossy(&link.mail.sealed_content);
+        let sealed = mail.contains("/password/reset#").then_some("keep");
+        lock(&self.reads.link_steps).extend(sealed);
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let person = self.find_who_may_reset(link.person);
+        let address = Some(link.address.as_str());
+        let Some((person, password)) =
+            person.filter(|(person, _)| person.email.as_deref() == address)
+        else {
+            return Ok(ResetKept::NobodyMailed);
+        };
+        let (person, password_changed_at) = (person.id, password.changed_at);
+        if self.working.reset_links_busy {
+            return Err(StorageUnavailable::TimedOut.into());
+        }
+        let mailed = self.count_login_failures(&link.counter, link.window_start);
+        let mailed = mailed.await?;
+        if mailed >= link.most_mailed {
+            return Ok(ResetKept::BudgetSpent);
+        }
+        self.record_login_failure(&link.counter, link.bucket_start)
+            .await?;
+        let key = (self.scope.realm().as_uuid(), link.token_digest.clone());
+        let kept = KeptResetLink {
+            person,
+            password_changed_at,
+            expires_at: link.expires_at,
+        };
+        self.working.reset_links.insert(key, kept);
+        self.insert_outbox_message(&link.mail).await?;
+        Ok(ResetKept::Mailed)
+    }
+
+    async fn read_reset_link(
+        &mut self,
+        token_digest: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<Option<ResetRecipient>, StorageError> {
+        let Some(person) = self.find_whose_password_a_link_sets(token_digest, now) else {
+            return Ok(None);
+        };
+        let realm = self.scope.realm().as_uuid();
+        Ok(Some(ResetRecipient {
+            person: person.id,
+            address: Zeroizing::new(person.email.unwrap_or_default()),
+            locales: self.read_mail_locales(person.id).await?,
+            data_key: self.working.find_latest_data_key(realm),
+        }))
+    }
+
+    async fn replace_password(
+        &mut self,
+        token_digest: &[u8],
+        person: Uuid,
+        phc: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let whose = self.find_whose_password_a_link_sets(token_digest, now);
+        if whose.is_none_or(|whose| whose.id != person) {
+            return Ok(None);
+        }
+        let stored = self.working.passwords.get(&person);
+        let links = self.working.sign_in_links.values();
+        let sent = links.filter(|link| link.person == Some(person));
+        let before = sent.map(|link| link.sent_at);
+        let last = before.chain(stored.map(|stored| stored.changed_at)).max();
+        let changed_at = last.map(|last| last + Duration::MICROSECOND);
+        let changed_at = changed_at.max(Some(self.date_factor(person, now)));
+        let phc = phc.to_owned();
+        let stored = changed_at.map(|changed_at| (person, StoredPassword { phc, changed_at }));
+        self.working.passwords.extend(stored);
+        Ok(changed_at)
     }
 }
 

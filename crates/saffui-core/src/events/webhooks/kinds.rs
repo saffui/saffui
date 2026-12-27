@@ -70,6 +70,7 @@ list_kinds! {
     49 => WebhookEnabled,
     50 => WebhookReplayed,
     51 => WebhookPassed,
+    52 => PersonPasswordReset,
 }
 
 /// Each kind is where the list says.

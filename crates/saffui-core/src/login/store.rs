@@ -1,11 +1,14 @@
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::policy::SignInPolicy;
 use super::session::{AuthenticationMethod, HeldFactors, ReadSession, Session, SessionKind};
+use crate::claims::store::MailLocales;
 use crate::clients::subject::SubjectType;
-use crate::ports::crypto::SignatureAlgorithm;
+use crate::events::OutboxMessage;
+use crate::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
 use crate::ports::storage::StorageError;
 
 /// What became of a client recorded on a session.
@@ -134,11 +137,14 @@ pub struct EndedOrHeld {
 ///
 /// 1. the person, by [`SessionStore::lock_person_sessions`];
 /// 2. the setup of a factor a session began;
-/// 3. the rows of the factors, that of the recovery codes among them;
+/// 3. the rows of their factors, that of the recovery codes among them, and
+///    their password;
 /// 4. the counters of her codes;
 /// 5. the counters of the brake, the day of the name first; those of the
 ///    links to sign in in the order of `admit_sign_in_link`, then the pending
-///    request, the counter of the realm, and the link of the request;
+///    request, the counter of the realm, and the link of the request; those
+///    of the links to set a password in the order of `count_password_reset`,
+///    then, in another unit, the counter of the realm;
 /// 6. her known browsers;
 /// 7. the mark of a session asked to end, then her sessions, then their
 ///    refresh tokens;
@@ -168,6 +174,9 @@ pub struct EndedOrHeld {
 ///   the codes and of the brake too;
 /// - the proof of an address takes its challenge, then waits for the
 ///   person: a unit that holds the person never waits for a challenge.
+///
+/// The key of a link takes them in `FOR KEY SHARE`, which none of these waits
+/// for.
 ///
 /// A unit a session reaches with nothing more, no secret and no brake,
 /// never takes the person: while it held her, each sign-in of hers would
@@ -513,6 +522,43 @@ pub struct RecoveryCodes {
     pub drawn_at: OffsetDateTime,
 }
 
+/// A link to set a password, with the mail that carries it and the count of
+/// the day of its realm it is mailed under.
+pub struct NewResetLink {
+    /// Whoever had the address, or an identifier nobody has.
+    pub person: Uuid,
+    /// The address typed: it must still be theirs, and verified.
+    pub address: Zeroizing<String>,
+    pub token_digest: Vec<u8>,
+    pub expires_at: OffsetDateTime,
+    pub mail: OutboxMessage,
+    pub counter: Vec<u8>,
+    pub bucket_start: OffsetDateTime,
+    pub window_start: OffsetDateTime,
+    /// How many links the realm may be mailed in the window.
+    pub most_mailed: u32,
+}
+
+/// What became of a link to set a password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetKept {
+    Mailed,
+    /// Nobody may be mailed one at this address: nothing was written.
+    NobodyMailed,
+    /// The realm was mailed as many as it may be: nothing was written.
+    BudgetSpent,
+}
+
+/// Whose password a live link sets, and what the mail that tells them is
+/// written and sealed with, read in one go.
+pub struct ResetRecipient {
+    pub person: Uuid,
+    pub address: Zeroizing<String>,
+    pub locales: MailLocales,
+    /// The latest data key of the realm.
+    pub data_key: Option<WrappedDataKey>,
+}
+
 #[async_trait]
 pub trait AuthenticatorStore {
     /// Keeps the secret shown to a session, in place of the one it was shown
@@ -589,7 +635,8 @@ pub trait AuthenticatorStore {
     ) -> Result<(), StorageError>;
 
     /// Since when a person holds a confirmed application, a security key, and
-    /// a set of recovery codes, spent or not. One operation.
+    /// a set of recovery codes, spent or not, and has the password they have.
+    /// One operation.
     async fn read_held_factors(&mut self, person: Uuid) -> Result<HeldFactors, StorageError>;
 
     /// The set of recovery codes a person holds, spent or not.
@@ -621,6 +668,42 @@ pub trait AuthenticatorStore {
     /// Removes the set, spent or not. Answers how many codes were left, or
     /// that none was held.
     async fn delete_recovery_codes(&mut self, person: Uuid) -> Result<Option<u32>, StorageError>;
+
+    /// Keeps a link to set the password of a person as it stands, and its
+    /// mail, while they are enabled, have a password, and `address` is theirs
+    /// and verified, unless the realm was mailed as many as it may be. One
+    /// operation, the same whoever has the address, which writes nothing for
+    /// nobody. A lock waited for too long fails as
+    /// `StorageUnavailable::TimedOut`.
+    async fn keep_reset_link(&mut self, link: &NewResetLink) -> Result<ResetKept, StorageError>;
+
+    /// Whose password the link of that digest sets, while
+    /// [`Self::replace_password`] would take it at `now`. It locks nothing.
+    async fn read_reset_link(
+        &mut self,
+        token_digest: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<Option<ResetRecipient>, StorageError>;
+
+    /// Replaces the password of a person by the link of that digest, and
+    /// answers when it is dated, or nothing for a link that is dead at `now`:
+    /// expired, sent for another password than the one they have, or whose
+    /// person is disabled or their address not verified. To be called once
+    /// the person is held by [`SessionStore::lock_person_sessions`].
+    ///
+    /// The date is put past every session the person opened and every link to
+    /// sign in sent to them: from the commit on, none of them answers. Whoever
+    /// writes that date ends the sessions of the person in the same unit, and
+    /// tells their clients. A password only hashed again keeps its date. The
+    /// row is never taken away: without a date, what it silenced would answer
+    /// again.
+    async fn replace_password(
+        &mut self,
+        token_digest: &[u8],
+        person: Uuid,
+        phc: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StorageError>;
 }
 
 /// A browser a person signed in from, as the realm keeps it.

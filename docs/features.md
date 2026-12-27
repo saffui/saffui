@@ -32,7 +32,9 @@ Turning `session-management` on asks for a public origin over TLS, and it
 alone does. Turning a capability off never asks for one. What each of the
 two experimental capabilities needs beside its name is on its own page:
 [browser session management](session-management.md) and
-[sign-in by a mailed link](sign-in-link.md).
+[sign-in by a mailed link](sign-in-link.md). Setting
+[a new password from a mailed link](password-reset.md) has no name here: a
+variable of its own, `SAFFUI_PASSWORD_RESETS`, opens it on a node.
 
 ## The stages
 

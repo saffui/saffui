@@ -2840,6 +2840,78 @@
         ]
       }
     },
+    "/admin/v1/realms/{realm}/settings/password-reset": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "write_password_reset_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewPasswordReset"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings of the realm, open or closed to a new password by a mailed link.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RealmSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/ContentTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "realm:write"
+            ]
+          }
+        ]
+      }
+    },
     "/admin/v1/realms/{realm}/settings/quotas": {
       "parameters": [
         {
@@ -5704,6 +5776,19 @@
         },
         "additionalProperties": false
       },
+      "NewPasswordReset": {
+        "type": "object",
+        "description": "Opens or closes a new password by link: a body without the field is refused.",
+        "required": [
+          "open"
+        ],
+        "properties": {
+          "open": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "NewPolicy": {
         "type": "object",
         "description": "A policy to write for a client that guards resources.",
@@ -6227,6 +6312,18 @@
           }
         }
       },
+      "PasswordResetView": {
+        "type": "object",
+        "description": "Whether a person of the realm sets a new password through a mailed link,\non a node open to it.",
+        "required": [
+          "open"
+        ],
+        "properties": {
+          "open": {
+            "type": "boolean"
+          }
+        }
+      },
       "PolicyView": {
         "type": "object",
         "required": [
@@ -6344,7 +6441,8 @@
           "registered_clients_pkce",
           "max_persons",
           "max_clients",
-          "mail_locale"
+          "mail_locale",
+          "password_reset"
         ],
         "properties": {
           "features": {
@@ -6394,6 +6492,9 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "password_reset": {
+            "$ref": "#/components/schemas/PasswordResetView"
           },
           "registered_clients_pkce": {
             "type": "string",

@@ -46,7 +46,7 @@ use saffui_core::testkit::crypto::PredictableCodes;
 use saffui_core::testkit::delivery::{RecordingCaller, RecordingMailer, run_unhurried_pass};
 use saffui_core::testkit::fixtures::{
     CodeFlow, check_and_register_client, create_administrator, create_application, create_person,
-    hold_data_key, run_code_flow, sign_client_assertion,
+    hold_data_key, read_first_factor, run_code_flow, sign_client_assertion,
 };
 use store::notice_relay::PgNoticeRelay;
 use store::relay::PgRelay;
@@ -258,7 +258,8 @@ async fn an_authenticator_enrolled_before_the_latest_data_key_proves_codes_while
             panic!("ada owes a code");
         };
         let code = read_code();
-        let given = finish_sign_in_with_code(&app, scope, owed.person.id, &code, None, &[]);
+        let first = read_first_factor(app.storage.as_ref(), scope, owed.person.id).await;
+        let given = finish_sign_in_with_code(&app, scope, first, &code, None, &[]);
         given.await.map(|_| ()).map_err(|failure| failure.code)
     };
 

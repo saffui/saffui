@@ -12,8 +12,11 @@ use pgcore::migrate::window::SchemaWindow;
 use pgcore::pool::{PoolSettings, build_pool};
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
+use saffui_core::error::Failure;
 use saffui_core::events::webhooks::StopReason;
+use saffui_core::login::session::{self, EndedPast, ServedFactor, Session, SessionTicket};
 use saffui_core::ports::documents::{RegistrationDocuments, SelfRegisteredDocuments};
+use saffui_core::ports::storage::UnitOfWork;
 use saffui_core::settings::{PublicOrigin, Settings};
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::clock::{FixedClock, MachineClock};
@@ -23,12 +26,26 @@ use saffui_core::testkit::crypto::{
     InstantHasher, PredictableCodes, TransparentSealer, TrustingKeys, WeakSigner,
 };
 use saffui_core::testkit::digest::WeakDigester;
+use saffui_core::testkit::fixtures::prove_password_of;
 use saffui_core::testkit::random::CountingRandom;
 use store::PgStorage;
 use store::notice_relay::PgNoticeRelay;
 use store::relay::PgRelay;
 use store::webhook_relay::PgWebhookRelay;
 use tokio_postgres::Client;
+use uuid::Uuid;
+
+/// Opens a session as the core does, for a person who just proved the
+/// password they have, one given to them when they have none.
+pub async fn open_session(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    person: Uuid,
+    served: Option<ServedFactor>,
+) -> Result<(Session, SessionTicket, EndedPast), Failure> {
+    let password = prove_password_of(app, work, person).await;
+    session::open_session(app, work, person, password, served).await
+}
 
 pub async fn wire_on_postgres(pool: PoolSettings) -> (App, TestDatabase) {
     let database = TestDatabase::create(EMBEDDED).await;
@@ -276,7 +293,8 @@ const PURGED_TABLES: &str = "authorization_requests, authorization_codes, refres
 pub fn write_retention_grants(role: &str) -> String {
     format!(
         "GRANT SELECT, DELETE ON {PURGED_TABLES} TO {role};
-         GRANT DELETE, SELECT (ctid, expires_at) ON outbox_messages, pushed_requests TO {role};
+         GRANT DELETE, SELECT (ctid, expires_at)
+             ON outbox_messages, pushed_requests, password_resets TO {role};
          GRANT UPDATE (tenant_id) ON sessions, refresh_tokens, login_failures TO {role};
          GRANT SELECT (tenant_id, realm_id, session_id, expires_at) ON backchannel_deferred
              TO {role};"

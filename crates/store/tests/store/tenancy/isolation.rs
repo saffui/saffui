@@ -671,8 +671,8 @@ async fn a_statement_under_one_scope_removes_no_consent_of_another_realm() {
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "two realms, then each statement")]
 async fn a_statement_under_one_scope_reaches_no_challenge_of_another_realm() {
+    use crate::support::open_session;
     use saffui_core::directory::email::EmailChallenge;
-    use saffui_core::login::session::open_session;
     use saffui_core::tenancy::RealmScope;
     use saffui_core::testkit::fixtures::{create_person, create_realm};
 

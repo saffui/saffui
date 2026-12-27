@@ -34,11 +34,11 @@ use crate::tenancy::{RealmName, RealmScope};
 /// # Errors
 ///
 /// Returns [`ErrorCode::SignInLinkInvalid`] for a link that is unknown,
-/// spent, replaced, expired, older than the opening of its realm, or whose
-/// person changed, all alike, [`ErrorCode::AuthorizationRequestExpired`] for
-/// a request that is gone or of another browser,
-/// [`ErrorCode::SignInLinkClosed`] in a realm that takes no link,
-/// [`ErrorCode::SignInRequestsTooFrequent`] past the bound of the caller,
+/// spent, replaced, expired, older than the opening of its realm or than the
+/// password of its person, or whose person changed, all alike,
+/// [`ErrorCode::AuthorizationRequestExpired`] for a request that is gone or of
+/// another browser, [`ErrorCode::SignInLinkClosed`] in a realm that takes no
+/// link, [`ErrorCode::SignInRequestsTooFrequent`] past the bound of the caller,
 /// [`ErrorCode::SignInLinkNotEnough`] for a person who holds a second factor,
 /// or the storage failure.
 pub async fn finish_sign_in_by_link(
@@ -56,7 +56,8 @@ pub async fn finish_sign_in_by_link(
     let token = read_link_token(presented).ok_or_else(invalid)?;
     let (realm, scope) = resolve_realm(app, realm).await?;
     let spent = spend_link(app, scope, request, browser_secret, &token, caller).await?;
-    let signed_in = sign_in_by_link(app, scope, spent.person, spent.open_since)
+    let (since, sent_at) = (spent.open_since, spent.sent_at);
+    let signed_in = sign_in_by_link(app, scope, spent.person, since, sent_at)
         .await
         .map_err(tell_held_factor)?;
     answer_link_sign_in(app, &realm, scope, &spent.pending, signed_in).await
@@ -68,6 +69,7 @@ struct Spent {
     person: Person,
     /// Since when the realm takes links, as it was read before the link.
     open_since: OffsetDateTime,
+    sent_at: OffsetDateTime,
 }
 
 async fn spend_link(
@@ -116,6 +118,7 @@ async fn spend_link(
         pending: standing.pending,
         person,
         open_since,
+        sent_at: spent.sent_at,
     })
 }
 

@@ -13,6 +13,7 @@ use crate::claims::request::ClaimsRequest;
 use crate::clients::AssertionAlgorithm;
 use crate::directory::Person;
 use crate::events::OutboxMessage;
+use crate::login::session::PasswordProof;
 use crate::ports::storage::StorageError;
 
 /// An authorization request that waits for its person to sign in, or to
@@ -41,7 +42,7 @@ pub struct PendingAuthorization {
     pub expected_subject: Option<Uuid>,
     /// The person who proved their password for this request and owes a
     /// second factor. Nobody yet, when the request is made.
-    pub first_factor: Option<Uuid>,
+    pub first_factor: Option<FirstFactor>,
     /// The proof by a security key that person may give next, when they
     /// hold one.
     pub key_proof: Option<PendingKeyProof>,
@@ -52,6 +53,15 @@ pub struct PendingAuthorization {
     pub consent_session: Option<Uuid>,
     /// The claims the request named one by one, when it named any.
     pub claims: Option<ClaimsRequest>,
+}
+
+/// Who proved their password for a pending request, and which password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstFactor {
+    pub person: Uuid,
+    /// When that password had been set. None: a node of a version before
+    /// wrote the request, and the password is asked again.
+    pub password_changed_at: Option<OffsetDateTime>,
 }
 
 /// A proof by a security key that was started and waits for its answer.
@@ -247,6 +257,7 @@ pub enum KeptLink {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpentLink {
     pub address_digest: Vec<u8>,
+    pub sent_at: OffsetDateTime,
     /// Its person as they stand now. None for nobody, or somebody gone.
     pub person: Option<Person>,
 }
@@ -292,13 +303,14 @@ pub trait CodeStore {
         now: OffsetDateTime,
     ) -> Result<Option<PendingAuthorization>, StorageError>;
 
-    /// Writes on a pending request who proved their password for it, and the
-    /// proof by a security key they may give next. Answers whether the
-    /// request was still waiting at `now`.
+    /// Writes on a pending request who proved their password for it, which
+    /// password, and the proof by a security key they may give next. Answers
+    /// whether the request was still waiting at `now`.
     async fn mark_first_factor(
         &mut self,
         id: Uuid,
         person: Uuid,
+        password: PasswordProof,
         key_proof: Option<&PendingKeyProof>,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError>;

@@ -241,7 +241,7 @@ impl FactorKind {
 }
 
 /// Since when a person holds each kind of second factor. `None`: she holds
-/// none of that kind.
+/// none of that kind. And since when their password is the one they have.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeldFactors {
     /// When her authenticator application was confirmed.
@@ -251,6 +251,9 @@ pub struct HeldFactors {
     /// Since when they hold a set of recovery codes, the spent ones
     /// included. No factor alone: a set stands beside one.
     pub recovery_since: Option<OffsetDateTime>,
+    /// When their password was last set. No session opened before it answers,
+    /// whatever proved it. None: they have no password. It is no factor.
+    pub password_since: Option<OffsetDateTime>,
 }
 
 impl HeldFactors {
@@ -316,13 +319,18 @@ pub struct ReadSession {
 }
 
 impl ReadSession {
-    /// Whether a factor that proved the session is held no more, or was set
-    /// up again since, or a link opened it that the realm, or a node of
-    /// these `features`, takes no more: it answers nothing, whatever is held.
+    /// Whether the password of its person was set since it opened, a factor
+    /// that proved the session is held no more, or was set up again since,
+    /// or a link opened it that the realm, or a node of these `features`,
+    /// takes no more: it answers nothing, whatever is held.
     pub(crate) fn has_lapsed(&self, features: Features) -> bool {
+        let opened_at = self.session.authenticated_at;
+        let replaced = self.held.password_since;
+        if replaced.is_some_and(|since| opened_at < since) {
+            return true;
+        }
         let served = features.enabled(Feature::EmailSignIn);
         let links_since = self.links_since.filter(|_| served);
-        let opened_at = self.session.authenticated_at;
         let mut methods = self.session.methods.iter();
         methods.any(|method| !self.held.still_proves(*method, opened_at, links_since))
     }
@@ -369,54 +377,80 @@ pub struct EndedPast {
     pub announced: Announced,
 }
 
+/// Which password a person proved, by when it was set: it opens a session
+/// while it is still the one they have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasswordProof(OffsetDateTime);
+
+impl PasswordProof {
+    /// Made where the password was judged, or read back from its request.
+    pub(crate) fn of_password_set_at(changed_at: OffsetDateTime) -> Self {
+        Self(changed_at)
+    }
+
+    /// When the password that was judged had been set.
+    #[must_use]
+    pub fn set_at(self) -> OffsetDateTime {
+        self.0
+    }
+}
+
 /// What a person just proved who they are by.
 enum Proof {
     /// Their password, and a factor when they owed one.
-    Password(Option<ServedFactor>),
-    /// A link mailed to them, in a realm that takes them since then.
-    MailedLink { since: OffsetDateTime },
+    Password(PasswordProof, Option<ServedFactor>),
+    /// A link mailed to them then, in a realm that takes them since `since`.
+    MailedLink {
+        since: OffsetDateTime,
+        sent_at: OffsetDateTime,
+    },
 }
 
 /// Opens a session for a person who just proved who they are: by their
-/// password, and by `served` when they owed a second factor. Past
-/// [`MOST_BROWSER_SESSIONS`] of them, the oldest end, their clients told as
-/// [`announce_ended_browser_sessions`] does, every token signed later by a
-/// node: a sign-in never waits for a place to sign, nor for a session another
-/// request holds, which the next one ends. The caller revokes the refresh
-/// tokens they gave once it committed.
+/// password, which `password` tells from any set since, and by `served` when
+/// they owed a second factor. Past [`MOST_BROWSER_SESSIONS`] of them, the
+/// oldest end, their clients told as [`announce_ended_browser_sessions`] does,
+/// every token signed later by a node: a sign-in never waits for a place to
+/// sign, nor for a session another request holds, which the next one ends. The
+/// caller revokes the refresh tokens they gave once it committed.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::SecondFactorNowRequired`] when the password alone
-/// proved it and the person holds a factor now, set up since her factors
-/// were read, and [`ErrorCode::CodeRejected`] or [`ErrorCode::KeyRejected`]
-/// when they no longer hold the application, the recovery codes or the key
-/// that served: nothing is written. Returns [`ErrorCode::RandomUnavailable`]
-/// or the storage failure.
+/// Returns [`ErrorCode::PasswordReplaced`] when another password was set since
+/// that one was judged, [`ErrorCode::SecondFactorNowRequired`] when the
+/// password alone proved it and the person holds a factor now, set up since
+/// theirs were read, and [`ErrorCode::CodeRejected`] or
+/// [`ErrorCode::KeyRejected`] when they no longer hold the application, the
+/// recovery codes or the key that served: nothing is written. Returns
+/// [`ErrorCode::RandomUnavailable`] or the storage failure.
 pub async fn open_session(
     app: &App,
     work: &mut dyn UnitOfWork,
     person: Uuid,
+    password: PasswordProof,
     served: Option<ServedFactor>,
 ) -> Result<(Session, SessionTicket, EndedPast), Failure> {
-    open_session_proven_by(app, work, person, Proof::Password(served)).await
+    open_session_proven_by(app, work, person, Proof::Password(password, served)).await
 }
 
-/// As [`open_session`], for a person a mailed link just proved, in a realm
-/// that takes links since `since`: the session is opened no earlier.
+/// As [`open_session`], for a person a link mailed at `sent_at` just proved,
+/// in a realm that takes links since `since`: the session is opened no
+/// earlier.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::SecondFactorNowRequired`] when the person holds a
-/// factor: a link alone opens no session of theirs. Otherwise as
+/// Returns [`ErrorCode::SignInLinkInvalid`] when the person set a password
+/// since the link was sent, and [`ErrorCode::SecondFactorNowRequired`] when
+/// they hold a factor: a link alone opens no session of theirs. Otherwise as
 /// [`open_session`].
 pub(crate) async fn open_session_from_mail(
     app: &App,
     work: &mut dyn UnitOfWork,
     person: Uuid,
     since: OffsetDateTime,
+    sent_at: OffsetDateTime,
 ) -> Result<(Session, SessionTicket, EndedPast), Failure> {
-    open_session_proven_by(app, work, person, Proof::MailedLink { since }).await
+    open_session_proven_by(app, work, person, Proof::MailedLink { since, sent_at }).await
 }
 
 async fn open_session_proven_by(
@@ -431,9 +465,9 @@ async fn open_session_proven_by(
         .map_err(|_| Failure::new(ErrorCode::RandomUnavailable))?;
     let now = app.now();
     let id = mint_id(app)?;
-    // The person is locked before her factors are read again: a factor set
-    // up or taken away holds her from the first statement of the unit that
-    // writes it, so it committed before this read, or finds this session.
+    // The person is locked before their factors and password are read
+    // again: what sets or takes one away holds them from the first statement
+    // of its unit, so it committed before this read, or finds this session.
     let sessions = work
         .end_browser_sessions_past(person, id, MOST_BROWSER_SESSIONS, now)
         .await?;
@@ -500,25 +534,47 @@ pub(super) async fn revoke_tokens_of_ended_sessions(
 }
 
 /// What proved a sign-in, read again while its person is locked: the methods
-/// of its session, and since when the kind of factor that served is held, or
-/// a mailed link is taken.
+/// of its session, and since when it may be opened, the latest of when their
+/// password was set, the kind of factor that served is held, and a mailed
+/// link is taken.
 async fn read_proof_again(
     work: &mut dyn UnitOfWork,
     person: Uuid,
     proof: Proof,
 ) -> Result<(Vec<AuthenticationMethod>, Option<OffsetDateTime>), Failure> {
-    let password = AuthenticationMethod::Password;
-    let served = match proof {
-        Proof::Password(Some(served)) => served,
-        Proof::Password(None) => {
-            refuse_a_held_factor(work, person).await?;
-            return Ok((vec![password], None));
+    let held = work.read_held_factors(person).await?;
+    let set_at = held.password_since;
+    let (methods, since) = match proof {
+        Proof::MailedLink { sent_at, .. } if set_at.is_some_and(|set_at| sent_at < set_at) => {
+            return Err(Failure::new(ErrorCode::SignInLinkInvalid));
         }
-        Proof::MailedLink { since } => {
-            refuse_a_held_factor(work, person).await?;
-            return Ok((vec![AuthenticationMethod::Email], Some(since)));
+        Proof::MailedLink { since, .. } => {
+            refuse_a_held_factor(&held)?;
+            (vec![AuthenticationMethod::Email], Some(since))
+        }
+        Proof::Password(password, _) if set_at != Some(password.set_at()) => {
+            return Err(Failure::new(ErrorCode::PasswordReplaced));
+        }
+        Proof::Password(_, None) => {
+            refuse_a_held_factor(&held)?;
+            (vec![AuthenticationMethod::Password], None)
+        }
+        Proof::Password(_, Some(served)) => {
+            let (method, since) = read_served_factor(work, person, &held, served).await?;
+            (vec![AuthenticationMethod::Password, method], since)
         }
     };
+    Ok((methods, since.max(set_at)))
+}
+
+/// The method of the factor that served, and since when one of its kind is
+/// held, while the person still holds it.
+async fn read_served_factor(
+    work: &mut dyn UnitOfWork,
+    person: Uuid,
+    held: &HeldFactors,
+    served: ServedFactor,
+) -> Result<(AuthenticationMethod, Option<OffsetDateTime>), Failure> {
     match served {
         ServedFactor::Application { sealed_secret } => {
             let known = work.read_totp(person).await?;
@@ -526,10 +582,7 @@ async fn read_proof_again(
                 .filter(|known| known.sealed_secret == sealed_secret)
                 .and_then(|known| known.confirmed_at)
                 .ok_or(Failure::new(ErrorCode::CodeRejected))?;
-            Ok((
-                vec![password, AuthenticationMethod::OneTimeCode],
-                Some(since),
-            ))
+            Ok((AuthenticationMethod::OneTimeCode, Some(since)))
         }
         ServedFactor::SecurityKey { credential_id } => {
             let keys = work.list_security_keys(person).await?;
@@ -538,23 +591,19 @@ async fn read_proof_again(
             }
             // Listed from the oldest: since when she holds a key at all.
             let since = keys.first().map(|key| key.created_at);
-            Ok((vec![password, AuthenticationMethod::SecurityKey], since))
+            Ok((AuthenticationMethod::SecurityKey, since))
         }
         ServedFactor::RecoveryCode => {
-            let held = work.read_held_factors(person).await?;
             let since = held.recovery_since.filter(|_| held.holds_any());
             let since = since.ok_or(Failure::new(ErrorCode::CodeRejected))?;
-            Ok((
-                vec![password, AuthenticationMethod::RecoveryCode],
-                Some(since),
-            ))
+            Ok((AuthenticationMethod::RecoveryCode, Some(since)))
         }
     }
 }
 
 /// What was proven alone opens no session of a person who holds a factor.
-async fn refuse_a_held_factor(work: &mut dyn UnitOfWork, person: Uuid) -> Result<(), Failure> {
-    if work.read_held_factors(person).await?.holds_any() {
+fn refuse_a_held_factor(held: &HeldFactors) -> Result<(), Failure> {
+    if held.holds_any() {
         return Err(Failure::new(ErrorCode::SecondFactorNowRequired));
     }
     Ok(())
@@ -649,8 +698,9 @@ pub(crate) fn proves_second_factor_by(methods: &[AuthenticationMethod]) -> bool 
 /// proved while they hold its set, the last code spent or not. One a mailed
 /// link opened answers as one the password alone opened does, and only while
 /// the realm takes links, since no later than it opened, on a node whose
-/// `features` serve them. One place for the rule: every reader that judges
-/// calls it.
+/// `features` serve them. None opened before the password of its person was
+/// last set answers, whatever proved it. One place for the rule: every reader
+/// that judges calls it.
 pub(crate) fn answers_for_its_person(read: &ReadSession, features: Features) -> bool {
     !read.has_lapsed(features)
         && (proves_second_factor(&read.session)
@@ -693,8 +743,9 @@ pub(crate) enum SignedInStanding {
     /// The person holds a factor the session does not prove.
     OwesSecondFactor,
     /// Ended, by a sign-out, past the most sessions a person keeps or from
-    /// elsewhere, or expired since it opened, or proved by a factor its
-    /// person no longer holds or a link the realm no longer takes.
+    /// elsewhere, or expired since it opened, or opened before another
+    /// password was set, or proved by a factor its person no longer holds or
+    /// a link the realm no longer takes.
     Gone,
 }
 
@@ -1613,7 +1664,7 @@ mod tests {
         let of = |application_since, keys_since| HeldFactors {
             application_since,
             keys_since,
-            recovery_since: None,
+            ..nothing
         };
         for (links_since, features, answers) in [
             (before, served, [true, false]),
@@ -1681,10 +1732,47 @@ mod tests {
                 application_since,
                 keys_since,
                 recovery_since,
+                password_since: None,
             };
             let judged = judge(methods, held, None, Features::default());
             assert_eq!(judged, answers, "{methods:?} {held:?}");
         }
+    }
+
+    /// Whatever proved it, a link that proved no password included; and a
+    /// person without a password is bound by none.
+    #[test]
+    fn no_session_opened_before_the_password_of_its_person_was_set_answers() {
+        use AuthenticationMethod::{Email, OneTimeCode, Password, RecoveryCode, SecurityKey};
+
+        let opened = time::OffsetDateTime::UNIX_EPOCH;
+        let (before, at) = (Some(opened - time::Duration::MICROSECOND), Some(opened));
+        let after = Some(opened + time::Duration::MICROSECOND);
+        for (methods, application_since, keys_since) in [
+            (&[Password][..], None, None),
+            (&[Email], None, None),
+            (&[Password, OneTimeCode], before, None),
+            (&[Password, SecurityKey], None, before),
+            (&[Password, RecoveryCode], before, None),
+        ] {
+            for (password_since, answers) in
+                [(None, true), (before, true), (at, true), (after, false)]
+            {
+                let held = HeldFactors {
+                    application_since,
+                    keys_since,
+                    recovery_since: before,
+                    password_since,
+                };
+                let [optional, _] = judge(methods, held, before, serve_sign_in_links());
+                assert_eq!(optional, answers, "{methods:?} {password_since:?}");
+            }
+        }
+        let alone = HeldFactors {
+            password_since: before,
+            ..HeldFactors::default()
+        };
+        assert!(!alone.holds_any(), "a password is no factor");
     }
 
     #[test]

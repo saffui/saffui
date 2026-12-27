@@ -3,6 +3,9 @@
 
 use std::sync::Arc;
 
+use uuid::Uuid;
+
+use super::code::FirstFactor;
 use super::errors::OAuthError;
 use super::token::{TokenRequest, TokenResponse, grant_token};
 use crate::app::App;
@@ -24,7 +27,7 @@ use crate::testkit::crypto::{PredictableCodes, TrustingKeys};
 use crate::testkit::drive::complete;
 use crate::testkit::fixtures::{
     Application, CodeFlow, SignedInApplication, create_administrator, create_person, create_realm,
-    create_service_client, register_application, run_code_flow,
+    create_service_client, read_first_factor, register_application, run_code_flow,
 };
 use crate::testkit::memory::MemoryStorage;
 
@@ -367,6 +370,11 @@ impl Scenario {
         offered.typed_secret
     }
 
+    /// What a request keeps of `person`, who proved the password they have.
+    pub(crate) fn name_first_factor(&self, person: Uuid) -> FirstFactor {
+        complete(read_first_factor(self.storage.as_ref(), self.scope, person))
+    }
+
     /// Signs `ada` in again with her password, then the code of the
     /// application holding `typed_secret`, and returns the new ticket.
     pub(crate) fn sign_in_with_code(&self, typed_secret: &str) -> SessionTicket {
@@ -387,7 +395,7 @@ impl Scenario {
         complete(finish_sign_in_with_code(
             &self.app,
             self.scope,
-            owed.person.id,
+            self.name_first_factor(owed.person.id),
             &self.read_code_now(typed_secret),
             None,
             &[],
@@ -427,7 +435,7 @@ impl Scenario {
         let [high, low] = LAST.fetch_add(1, Ordering::Relaxed).to_be_bytes();
         let address = std::net::IpAddr::from([198, 18, high, low]);
         let typed = Secret::new(code.as_bytes().to_vec());
-        let ada = self.find_ada();
+        let ada = self.name_first_factor(self.find_ada());
         complete(finish_sign_in_with_recovery_code(
             &self.app,
             self.scope,
@@ -500,7 +508,7 @@ impl Scenario {
         complete(finish_sign_in_with_key(
             &self.app,
             self.scope,
-            owed.person.id,
+            self.name_first_factor(owed.person.id),
             &asked.state,
             &answer,
             None,

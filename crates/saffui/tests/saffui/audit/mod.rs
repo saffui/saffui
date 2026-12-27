@@ -500,6 +500,7 @@ async fn the_code_that_suspends_the_codes_counts_its_failure_before_it_waits_on_
     use saffui_core::login::flow::finish_sign_in_with_code;
     use saffui_core::secret::Secret;
     use saffui_core::testkit::crypto::PredictableCodes;
+    use saffui_core::testkit::fixtures::read_first_factor;
 
     let (mut app, database) = wire_on_postgres().await;
     app.one_time_codes = Arc::new(PredictableCodes::default());
@@ -524,7 +525,8 @@ async fn the_code_that_suspends_the_codes_counts_its_failure_before_it_waits_on_
     let guess_code = |last: u8| {
         let app = app.clone();
         async move {
-            finish_sign_in_with_code(&app, scope, person, "000000", Some(name_address(last)), &[])
+            let first = read_first_factor(app.storage.as_ref(), scope, person).await;
+            finish_sign_in_with_code(&app, scope, first, "000000", Some(name_address(last)), &[])
                 .await
                 .map(|_| ())
                 .map_err(|failure| failure.code)
@@ -553,6 +555,7 @@ async fn a_copy_of_a_key_counts_its_failure_before_it_waits_on_the_head() {
     use saffui_core::login::flow::finish_sign_in_with_key;
     use saffui_core::secret::Secret;
     use saffui_core::testkit::crypto::TrustingKeys;
+    use saffui_core::testkit::fixtures::read_first_factor;
 
     let (mut app, database) = wire_on_postgres().await;
     app.security_keys = Arc::new(TrustingKeys::default());
@@ -581,7 +584,8 @@ async fn a_copy_of_a_key_counts_its_failure_before_it_waits_on_the_head() {
         let app = app.clone();
         async move {
             let answer = TrustingKeys::answer_proof(&asked.options, "k1", counter);
-            finish_sign_in_with_key(&app, scope, person, &asked.state, &answer, None, &[])
+            let first = read_first_factor(app.storage.as_ref(), scope, person).await;
+            finish_sign_in_with_key(&app, scope, first, &asked.state, &answer, None, &[])
                 .await
                 .map(|_| ())
                 .map_err(|failure| failure.code)

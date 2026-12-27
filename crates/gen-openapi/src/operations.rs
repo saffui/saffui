@@ -13,11 +13,11 @@ use api::{
     CreatedClient, CreatedInitialToken, CreatedWebhook, EventParameters, FeatureView, GrantTerms,
     GrantView, GroupSortKey, GroupView, HeldRoleView, InitialTokenSortKey, InitialTokenView, Items,
     KeyView, ListParameters, MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup,
-    NewInitialToken, NewKey, NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings,
-    NewRelationSchema, NewRole, NewSignInLink, NewSignInPolicy, NewSignalStream, NewUser,
-    NewWebhook, Page, PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey,
-    RoleView, RotatedSecret, SessionView, SignInLinkView, SignInPolicyView, SortKey, UserSortKey,
-    UserView, WebhookPass, WebhookReplay, WebhookView, WrittenRelationSchema,
+    NewInitialToken, NewKey, NewMapper, NewPasswordReset, NewPolicy, NewRealmMail, NewRealmQuotas,
+    NewRealmSettings, NewRelationSchema, NewRole, NewSignInLink, NewSignInPolicy, NewSignalStream,
+    NewUser, NewWebhook, Page, PolicyView, RealmSettingsView, RealmView, RelationSchemaView,
+    RoleSortKey, RoleView, RotatedSecret, SessionView, SignInLinkView, SignInPolicyView, SortKey,
+    UserSortKey, UserView, WebhookPass, WebhookReplay, WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -532,6 +532,15 @@ fn write_quotas() {}
     responses((status = 200, description = "The settings of the realm with its new mail preference.", body = RealmSettingsView), Conflict)
 )]
 fn write_mail_settings() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/settings/password-reset",
+    request_body = NewPasswordReset,
+    security(("admin_token" = ["realm:write"])),
+    responses((status = 200, description = "The settings of the realm, open or closed to a new password by a mailed link.", body = RealmSettingsView), Conflict)
+)]
+fn write_password_reset_settings() {}
 
 #[utoipa::path(
     get,

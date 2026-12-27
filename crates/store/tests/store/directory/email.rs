@@ -23,7 +23,7 @@ use saffui_core::directory::email::{
     confirm_email_code, describe_email, send_email_code,
 };
 use saffui_core::error::ErrorCode;
-use saffui_core::login::session::{SessionTicket, open_session};
+use saffui_core::login::session::SessionTicket;
 use saffui_core::ports::crypto::{CryptoFailure, Digester};
 use saffui_core::ports::delivery::{MailBody, MailLanguage};
 use saffui_core::secret::Secret;
@@ -41,7 +41,7 @@ use uuid::Uuid;
 use crate::support::locks::{
     ON_A_ROW, ON_A_TABLE, count_waiters, race_two_writers, wait_for_waiter,
 };
-use crate::support::{self, connect};
+use crate::support::{self, connect, open_session};
 
 /// The realm `acme`, which sends mail, and `ada` signed in.
 struct Scene {

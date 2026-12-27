@@ -56,6 +56,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     NewInitialToken,
     NewKey,
     NewMapper,
+    NewPasswordReset,
     NewPolicy,
     NewRealmMail,
     NewRealmQuotas,
@@ -67,6 +68,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     NewSignalStream,
     NewUser,
     NewWebhook,
+    PasswordResetView,
     PolicyView,
     Problem,
     ProblemWithFaults,
@@ -692,7 +694,8 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
              create_role create_signal_stream create_user create_webhook delete_group \
              delete_role list_audit_events list_user_roles pass_webhook read_audit_head \
              read_settings remove_key replay_webhook rotate_client_secret rotate_key \
-             write_mail_settings write_quotas write_registration_settings write_schema"
+             write_mail_settings write_password_reset_settings write_quotas \
+             write_registration_settings write_schema"
         )
     );
     // These read neither a body, nor a query string, nor a value that the

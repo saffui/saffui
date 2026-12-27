@@ -20,11 +20,11 @@ use crate::fitness::{WorkRights, read_fitness};
 pub const RETENTION_LOCK: i64 = 0x7361_6666_7569_0003;
 
 /// What a pass takes: to read and remove the rows of each table it purges,
-/// and of the outbox and the pushed requests, whose content it has no
-/// business with, to read when a row expired and where it is; to lock the
-/// sessions, the refresh tokens and the counters it may remove, by a column
-/// that can take no other value; and to read which sessions keep notices for
-/// their clients, and until when.
+/// and of the outbox, the pushed requests and the links to set a password,
+/// whose content it has no business with, to read when a row expired and where
+/// it is; to lock the sessions, the refresh tokens and the counters it may
+/// remove, by a column that can take no other value; and to read which sessions
+/// keep notices for their clients, and until when.
 const RETENTION_RIGHTS: WorkRights = WorkRights {
     tables: &[
         ("authorization_requests", "SELECT"),
@@ -51,12 +51,15 @@ const RETENTION_RIGHTS: WorkRights = WorkRights {
         ("clients", "DELETE"),
         ("outbox_messages", "DELETE"),
         ("pushed_requests", "DELETE"),
+        ("password_resets", "DELETE"),
     ],
     columns: &[
         ("outbox_messages", "ctid", "SELECT"),
         ("outbox_messages", "expires_at", "SELECT"),
         ("pushed_requests", "ctid", "SELECT"),
         ("pushed_requests", "expires_at", "SELECT"),
+        ("password_resets", "ctid", "SELECT"),
+        ("password_resets", "expires_at", "SELECT"),
         ("sessions", "tenant_id", "UPDATE"),
         ("refresh_tokens", "tenant_id", "UPDATE"),
         ("login_failures", "tenant_id", "UPDATE"),
@@ -132,7 +135,7 @@ const BATCH_ROWS: i64 = 1_000;
 /// with a session it removes, it waits for. Those rows are locked FOR UPDATE,
 /// not FOR NO KEY UPDATE: the row goes, and a key share taken meanwhile would
 /// make its removal wait.
-pub(crate) const PURGES: [(&str, &str); 12] = [
+pub(crate) const PURGES: [(&str, &str); 13] = [
     (
         "authorization_requests",
         "DELETE FROM public.authorization_requests
@@ -273,13 +276,24 @@ pub(crate) const PURGES: [(&str, &str); 12] = [
          WHERE client.tenant_id = ended.tenant_id AND client.realm_id = ended.realm_id
            AND client.client_id = ended.client_id",
     ),
-    // Last: a realm that pushes removes its own as it goes, and what is left
-    // here is of realms that stopped. In the words of its index, on an
-    // expression no push writes: written otherwise, the whole table is read.
+    // A realm that pushes removes its own as it goes, and what is left here
+    // is of realms that stopped. In the words of its index, on an expression
+    // no push writes: written otherwise, the whole table is read. So is the
+    // one of the links to set a password, after it.
     (
         "pushed_requests",
         "DELETE FROM public.pushed_requests
          WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.pushed_requests
+                                 WHERE (expires_at AT TIME ZONE 'UTC')
+                                       < ($1::timestamptz AT TIME ZONE 'UTC')
+                                 ORDER BY expires_at AT TIME ZONE 'UTC'
+                                 LIMIT $2))
+           AND expires_at < $1",
+    ),
+    (
+        "password_resets",
+        "DELETE FROM public.password_resets
+         WHERE ctid = ANY (ARRAY(SELECT ctid FROM public.password_resets
                                  WHERE (expires_at AT TIME ZONE 'UTC')
                                        < ($1::timestamptz AT TIME ZONE 'UTC')
                                  ORDER BY expires_at AT TIME ZONE 'UTC'
@@ -395,13 +409,14 @@ impl PgRetention {
             cutoffs.expired_before,
             cutoffs.registrations_ended_before,
             cutoffs.expired_before,
+            cutoffs.expired_before,
         ];
         let started = Instant::now();
-        let mut purged = [TablePurge::default(); 12];
+        let mut purged = [TablePurge::default(); 13];
         // Each table is given an equal part of what is left: one that anybody
         // can fill spends its own part only, and one done early leaves its
         // part to the tables after it. Each gets a batch at least.
-        let mut tables_left = 12_u32;
+        let mut tables_left = 13_u32;
         let tables = PURGES.into_iter().zip(cutoff_of_each);
         for (slot, ((table, statement), before)) in purged.iter_mut().zip(tables) {
             let share = budget.saturating_sub(started.elapsed()) / tables_left;
@@ -431,6 +446,7 @@ impl PgRetention {
             client_assertions,
             registered_clients,
             pushed_requests,
+            password_resets,
         ] = purged;
         Ok(PurgeReport {
             pending_requests,
@@ -445,6 +461,7 @@ impl PgRetention {
             client_assertions,
             registered_clients,
             pushed_requests,
+            password_resets,
         })
     }
 }

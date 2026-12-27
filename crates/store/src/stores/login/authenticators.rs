@@ -4,8 +4,8 @@
 use async_trait::async_trait;
 use saffui_core::login::session::{HeldFactors, SessionState};
 use saffui_core::login::store::{
-    AuthenticatorStore, PendingTotp, RecoveryCodes, TotpAuthenticator, TotpConfirmation,
-    TotpStanding,
+    AuthenticatorStore, NewResetLink, PendingTotp, RecoveryCodes, ResetKept, ResetRecipient,
+    TotpAuthenticator, TotpConfirmation, TotpStanding,
 };
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
@@ -15,6 +15,7 @@ use uuid::Uuid;
 use super::recovery_codes::{
     DELETE_RECOVERY_CODES, READ_RECOVERY_CODES, REPLACE_RECOVERY_CODES, SPEND_RECOVERY_CODE,
 };
+use super::resets;
 use crate::work::PgUnitOfWork;
 
 /// Constant SQL: removes the secret `$5` that waits in the session `$3` of
@@ -276,6 +277,7 @@ impl AuthenticatorStore for PgUnitOfWork {
             application_since: row.get(0),
             keys_since: row.get(1),
             recovery_since: row.get(2),
+            password_since: row.get(3),
         })
     }
 
@@ -329,5 +331,27 @@ impl AuthenticatorStore for PgUnitOfWork {
             .read_raw(DELETE_RECOVERY_CODES, &[&tenant, &realm, &person])
             .await?;
         rows.first().map(read_count).transpose()
+    }
+
+    async fn keep_reset_link(&mut self, link: &NewResetLink) -> Result<ResetKept, StorageError> {
+        resets::keep_reset_link(self, link).await
+    }
+
+    async fn read_reset_link(
+        &mut self,
+        token_digest: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<Option<ResetRecipient>, StorageError> {
+        resets::read_reset_link(self, token_digest, now).await
+    }
+
+    async fn replace_password(
+        &mut self,
+        token_digest: &[u8],
+        person: Uuid,
+        phc: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StorageError> {
+        resets::replace_password(self, token_digest, person, phc, now).await
     }
 }

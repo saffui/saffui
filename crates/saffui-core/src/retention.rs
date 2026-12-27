@@ -4,9 +4,9 @@
 //! browser kept past its mark proves nothing, the enrollment of a key
 //! nobody finished in time finishes nothing, a message of the outbox past its
 //! expiry is sent by no relay, the identifier of an assertion past its expiry
-//! guards nothing, and a counter of the brake older than every window that
-//! reads it counts for nothing. A code sent to an address goes with the
-//! session that asked for it.
+//! guards nothing, a link past its expiry sets no password, and a counter of
+//! the brake older than every window that reads it counts for nothing. A code
+//! sent to an address goes with the session that asked for it.
 //! A spent code is kept while what it obtained could still be taken back.
 //! A client whose registration ended goes a month later, with what its keys
 //! take along: until then it counts against the bound of its realm.
@@ -44,8 +44,8 @@ pub const ENDED_REGISTRATIONS_KEPT: Duration = Duration::days(30);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PurgeCutoffs {
     /// Pending requests, sessions, refresh tokens, known browsers,
-    /// enrollments of keys and identifiers of assertions that expired
-    /// before this.
+    /// enrollments of keys, identifiers of assertions and links to set a
+    /// password that expired before this.
     pub expired_before: OffsetDateTime,
     /// Codes that expired before this.
     pub codes_before: OffsetDateTime,
@@ -108,12 +108,14 @@ pub struct PurgeReport {
     pub registered_clients: TablePurge,
     /// Requests clients pushed and no browser took.
     pub pushed_requests: TablePurge,
+    /// Links to set a password, used or not.
+    pub password_resets: TablePurge,
 }
 
 impl PurgeReport {
     /// Each table under the name the journal gives it, in the order of a pass.
     #[must_use]
-    pub fn list_tables(&self) -> [(&'static str, TablePurge); 12] {
+    pub fn list_tables(&self) -> [(&'static str, TablePurge); 13] {
         [
             ("pending_requests", self.pending_requests),
             ("codes", self.codes),
@@ -127,6 +129,7 @@ impl PurgeReport {
             ("client_assertions", self.client_assertions),
             ("registered_clients", self.registered_clients),
             ("pushed_requests", self.pushed_requests),
+            ("password_resets", self.password_resets),
         ]
     }
 }

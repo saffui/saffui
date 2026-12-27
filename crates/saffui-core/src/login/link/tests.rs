@@ -25,7 +25,7 @@ use crate::login::session::{AuthenticationMethod, Session, SessionState, Session
 use crate::login::store::TotpAuthenticator;
 use crate::login::throttle::{MAX_DAILY_SIGN_IN_LINKS_PER_ADDRESS, list_link_counters};
 use crate::oidc::authorize::{Authorization, SignInAnswer, SignInStep, SignedInForRequest};
-use crate::oidc::code::PendingAuthorization;
+use crate::oidc::code::{FirstFactor, PendingAuthorization};
 use crate::oidc::scenario::Scenario;
 use crate::ports::delivery::{Mail, MailBody};
 use crate::secret::Secret;
@@ -451,7 +451,10 @@ fn a_link_refused_on_the_first_read_counts_nothing_and_writes_nothing() {
 }
 
 fn prove_password(request: &mut PendingAuthorization) {
-    request.first_factor = Some(Uuid::nil());
+    request.first_factor = Some(FirstFactor {
+        person: Uuid::nil(),
+        password_changed_at: None,
+    });
 }
 
 fn owe_consent(request: &mut PendingAuthorization) {

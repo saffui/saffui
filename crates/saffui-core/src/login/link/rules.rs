@@ -26,8 +26,15 @@ pub const MAX_SENDS_PER_REQUEST: u32 = 3;
 /// 32 bytes in base64url without padding.
 const TOKEN_CHARS: usize = 43;
 
-/// The secret of a link, as the link writes it.
-pub(super) struct LinkToken(Zeroizing<String>);
+/// The secret of a link, as the link writes it: one to sign in, or one to set
+/// a password.
+pub(in crate::login) struct LinkToken(Zeroizing<String>);
+
+impl LinkToken {
+    pub(in crate::login) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 // Written by hand: what it holds signs somebody in.
 impl fmt::Debug for LinkToken {
@@ -36,7 +43,7 @@ impl fmt::Debug for LinkToken {
     }
 }
 
-pub(super) fn draw_link_token(app: &App) -> Result<LinkToken, Failure> {
+pub(in crate::login) fn draw_link_token(app: &App) -> Result<LinkToken, Failure> {
     let mut drawn = Zeroizing::new([0_u8; 32]);
     app.random
         .fill(drawn.as_mut_slice())
@@ -47,7 +54,7 @@ pub(super) fn draw_link_token(app: &App) -> Result<LinkToken, Failure> {
 
 /// Reads the secret of a link as a browser hands it over. None for what
 /// [`draw_link_token`] writes none like: nothing is read for it.
-pub(super) fn read_link_token(presented: &Secret) -> Option<LinkToken> {
+pub(in crate::login) fn read_link_token(presented: &Secret) -> Option<LinkToken> {
     let written = std::str::from_utf8(presented.expose()).ok()?;
     let is_written_so = written.len() == TOKEN_CHARS
         && written
@@ -64,7 +71,7 @@ pub(super) fn write_link_url(
     request: Uuid,
     token: &LinkToken,
 ) -> Zeroizing<String> {
-    let secret = token.0.as_str();
+    let secret = token.as_str();
     Zeroizing::new(format!(
         "{origin}/realms/{realm}/login/link?request={request}#{secret}"
     ))

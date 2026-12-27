@@ -26,8 +26,8 @@ use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::clock::FixedClock;
 use saffui_core::testkit::crypto::PredictableCodes;
 use saffui_core::testkit::fixtures::{
-    Application, CodeFlow, create_administrator, create_person, create_realm, register_application,
-    run_code_flow,
+    Application, CodeFlow, create_administrator, create_person, create_realm, read_first_factor,
+    register_application, run_code_flow,
 };
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -169,7 +169,8 @@ impl Scene {
         let caller = Some(IpAddr::from([192, 0, 2, last]));
         let code = code.to_owned();
         async move {
-            finish_sign_in_with_code(&app, scope, person, &code, caller, &[])
+            let first = read_first_factor(app.storage.as_ref(), scope, person).await;
+            finish_sign_in_with_code(&app, scope, first, &code, caller, &[])
                 .await
                 .map(|_| ())
                 .map_err(|failure| failure.code)

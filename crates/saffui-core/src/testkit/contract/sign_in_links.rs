@@ -5,7 +5,9 @@ use crate::app::App;
 use crate::events::{Channel, OutboxMessage};
 use crate::ids::mint_id;
 use crate::login::policy::{SecondFactorRule, SignInPolicy};
-use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+use crate::login::session::{
+    AuthenticationMethod, PasswordProof, Session, SessionKind, SessionState,
+};
 use crate::oidc::code::{KeptLink, LastLink, LinkCounters, NewLink, PendingAuthorization};
 use crate::oidc::response::{ResponseMode, ResponseType};
 use crate::ports::storage::UnitOfWork;
@@ -15,7 +17,7 @@ const COUNTER: [u8; 32] = [7; 32];
 /// How many links the day of the realm holds in the contract.
 const MOST_MAILED: u32 = 4;
 
-async fn write_request(app: &App, work: &mut dyn UnitOfWork) -> PendingAuthorization {
+pub(super) async fn write_request(app: &App, work: &mut dyn UnitOfWork) -> PendingAuthorization {
     let pending = PendingAuthorization {
         id: mint_id(app).expect("an identifier"),
         browser_digest: vec![4; 32],
@@ -207,7 +209,9 @@ async fn check_that_no_link_is_kept_for_a_request_that_went_further(app: &App) {
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let proven = write_request(app, work.as_mut()).await.id;
     let owed = write_request(app, work.as_mut()).await;
-    let marked = work.mark_first_factor(proven, ada.id, None, now).await;
+    let password = PasswordProof::of_password_set_at(now);
+    let marked = work.mark_first_factor(proven, ada.id, password, None, now);
+    let marked = marked.await;
     assert_eq!(marked, Ok(true));
     let absent = mint_id(app).expect("an identifier");
     for (request, sent_at) in [(proven, now), (absent, now), (owed.id, owed.expires_at)] {
@@ -236,7 +240,7 @@ async fn check_that_the_recipient_of_an_address_is_read_whoever_has_it(app: &App
 }
 
 /// Writes a session of `person` proven by their password at `at`.
-async fn write_session(
+pub(super) async fn write_session(
     app: &App,
     work: &mut dyn UnitOfWork,
     person: Uuid,

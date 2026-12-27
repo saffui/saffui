@@ -11,6 +11,7 @@ use saffui_core::testkit::contract::deliveries::{
 use saffui_core::testkit::contract::email::check_email_contract;
 use saffui_core::testkit::contract::notices::check_notices_contract;
 use saffui_core::testkit::contract::outbox::check_outbox_contract;
+use saffui_core::testkit::contract::password_resets::check_password_resets_contract;
 use saffui_core::testkit::contract::recovery_codes::check_recovery_codes_contract;
 use saffui_core::testkit::contract::sign_in_links::check_sign_in_links_contract;
 use saffui_core::testkit::contract::webhooks::check_webhooks_contract;
@@ -38,6 +39,13 @@ async fn postgres_passes_the_sign_in_links_contract() {
     let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
 
     check_sign_in_links_contract(&app).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_the_password_resets_contract() {
+    let (app, _database) = support::wire_on_postgres(PoolSettings::default()).await;
+
+    check_password_resets_contract(&app).await;
 }
 
 #[tokio::test]

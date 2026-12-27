@@ -2,8 +2,8 @@
 
 use api::{
     ClientView, ConsentView, FeatureView, GrantView, GroupView, HeldRoleView, InitialTokenView,
-    KeyView, MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, SessionView,
-    SignInPolicyView, UserView, WebhookProgress, WebhookView,
+    KeyView, MapperView, PasswordResetView, PolicyView, RealmSettingsView, RealmView, RoleView,
+    SessionView, SignInPolicyView, UserView, WebhookProgress, WebhookView,
 };
 use saffui_core::authz::grants::{Grant, HeldRole};
 use saffui_core::authz::policy::Policy;
@@ -44,6 +44,9 @@ pub(super) fn show_realm_settings(
         mail_locale: settings
             .mail_locale
             .map(|language| language.tag().to_owned()),
+        password_reset: PasswordResetView {
+            open: settings.password_reset.open,
+        },
         registration: settings.registration.name().to_owned(),
         registrable_scopes: settings.registrable_scopes.clone(),
         max_registered_clients: settings.max_registered_clients,

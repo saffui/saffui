@@ -108,10 +108,10 @@ const READ_CLIENT_SID: &str = "
     WHERE tenant_id = $1 AND realm_id = $2 AND session_id = $3 AND client_id = $4";
 
 /// A session as [`read_session_row`] reads it and, in the same statement,
-/// since when its person holds each kind of second factor and what the realm
-/// asks of every sign-in: both asked at each use of a session, at no trip of
-/// their own. The policy is probed once, ahead of the session. A session
-/// asked to end is read as ended.
+/// since when its person holds each kind of second factor and their password,
+/// and what the realm asks of every sign-in: all asked at each use of a
+/// session, at no trip of their own. The policy is probed once, ahead of the
+/// session. A session asked to end is read as ended.
 macro_rules! session_read {
     ($rest:literal) => {
         concat!(
@@ -141,7 +141,7 @@ macro_rules! session_read {
 }
 
 /// The columns `session_read!` reads, ahead of those of its `$rest`.
-const SESSION_READ_COLUMNS: usize = 14;
+const SESSION_READ_COLUMNS: usize = 15;
 
 /// Constant SQL: the session `$3`.
 const READ_SESSION: &str = session_read!(
@@ -673,7 +673,7 @@ fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
     let methods: Vec<String> = row.get(5);
     let kind: String = row.get(6);
     let session = Session {
-        id: row.get(10),
+        id: row.get(11),
         person: row.get(0),
         secret_digest: row.get(1),
         // The schema holds the same list: a name unknown here was not written by this binary.
@@ -692,9 +692,10 @@ fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
             application_since: row.get(7),
             keys_since: row.get(8),
             recovery_since: row.get(9),
+            password_since: row.get(10),
         },
-        policy: read_policy_columns(row, 11)?,
-        links_since: row.get(13),
+        policy: read_policy_columns(row, 12)?,
+        links_since: row.get(14),
     })
 }
 

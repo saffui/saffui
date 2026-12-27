@@ -1,3 +1,5 @@
+use std::fmt;
+
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -32,6 +34,23 @@ pub struct LinkRecipient {
     pub data_key: Option<WrappedDataKey>,
 }
 
+/// The password of a person, as it is kept.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredPassword {
+    pub phc: String,
+    /// When it was set, which tells it from any set before or after.
+    pub changed_at: OffsetDateTime,
+}
+
+// Written by hand: a hash is not to be shown either.
+impl fmt::Debug for StoredPassword {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = formatter.debug_struct("StoredPassword");
+        shown.field("changed_at", &self.changed_at);
+        shown.finish_non_exhaustive()
+    }
+}
+
 #[async_trait]
 pub trait PersonStore {
     /// Fails with `Taken("username")` or `Taken("email")`.
@@ -42,6 +61,11 @@ pub trait PersonStore {
     /// The person whose address is `address`, normalized, with the language
     /// of a mail to them and the key it is sealed under.
     async fn read_link_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError>;
+
+    /// As [`Self::read_link_recipient`], for a unit of work that runs the same
+    /// statements whoever has the address: its commit is set to wait for no disk,
+    /// and each statement in between to end within 250 ms, in the same operation.
+    async fn read_reset_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError>;
 
     async fn read_person_by_username(
         &mut self,
@@ -59,7 +83,8 @@ pub trait PersonStore {
     /// Counts at most `limit` rows of the scoped realm.
     async fn count_persons_at_most(&mut self, limit: u32) -> Result<u64, StorageError>;
 
-    /// Keeps the first password of a person. Nothing replaces it yet.
+    /// Keeps the first password of a person. Whatever replaces it follows
+    /// the rule of `AuthenticatorStore::replace_password`.
     async fn insert_password(
         &mut self,
         person: Uuid,
@@ -67,7 +92,8 @@ pub trait PersonStore {
         changed_at: OffsetDateTime,
     ) -> Result<(), StorageError>;
 
-    async fn read_password(&mut self, person: Uuid) -> Result<Option<String>, StorageError>;
+    async fn read_password(&mut self, person: Uuid)
+    -> Result<Option<StoredPassword>, StorageError>;
 
     /// Keeps a challenge in its session, with no attempt counted, in place of
     /// the one the session had, unless that one was sent after `sent_until`

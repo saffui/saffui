@@ -6,7 +6,7 @@
 {%- endif -%}
 {%- match asked -%}
     {%- when Asked::Nothing -%}
-    {%- when Asked::Password with { realm, request, links_offered } -%}
+    {%- when Asked::Password with { realm, request, links_offered, resets_offered } -%}
         <form method="post" action="/realms/{{ realm }}/login">{# -#}
             <input type="hidden" name="request" value="{{ request }}">
             {%- if *links_offered -%}
@@ -23,6 +23,9 @@
                 <label>Email<input name="email" type="email" autocomplete="email" required></label>{# -#}
                 <button type="submit">Send me a link</button>{# -#}
             </form>
+        {%- endif -%}
+        {%- if *resets_offered -%}
+            <p><a href="/realms/{{ realm }}/password/forgot">Forgot your password?</a></p>
         {%- endif -%}
     {%- when Asked::SecondFactor with { realm, request, code, key, recovery } -%}
         {%- if code -%}

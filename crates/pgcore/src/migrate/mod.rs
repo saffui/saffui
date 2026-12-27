@@ -152,6 +152,10 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(127, "0127_session_method_email"),
     embed!(128, "0128_session_method_email_valid"),
     embed!(129, "0129_sign_in_links_since"),
+    embed!(130, "0130_password_resets"),
+    embed!(131, "0131_password_replaced"),
+    embed!(132, "0132_first_factor_password"),
+    embed!(133, "0133_first_factor_password_checked"),
 ];
 
 /// One numbered step of the schema, as SQL text.

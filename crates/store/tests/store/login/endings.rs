@@ -13,9 +13,7 @@ use saffui_core::authz::capability::Capability;
 use saffui_core::error::ErrorCode;
 use saffui_core::ids::mint_id;
 use saffui_core::login::manage::end_person_session;
-use saffui_core::login::session::{
-    AuthenticationMethod, Session, SessionKind, SessionState, open_session,
-};
+use saffui_core::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
 use saffui_core::login::store::ServedRecord;
 use saffui_core::retention::run_retention_pass;
 use saffui_core::tenancy::RealmScope;
@@ -29,7 +27,7 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::support::locks::{ON_A_ROW, count_waiters, wait_for_waiter};
-use crate::support::{self, connect};
+use crate::support::{self, connect, open_session};
 
 /// The realm `name`, its application `portal`, an operator who writes
 /// people, and a browser session of `ada`.

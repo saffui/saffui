@@ -30,8 +30,8 @@ use saffui_core::testkit::clock::FixedClock;
 use saffui_core::testkit::contract::sign_in_links::describe_link;
 use saffui_core::testkit::crypto::PredictableCodes;
 use saffui_core::testkit::fixtures::{
-    Application, CodeFlow, create_administrator, create_person, create_realm, register_application,
-    run_code_flow, serve_sign_in_links,
+    Application, CodeFlow, create_administrator, create_person, create_realm, prove_password_of,
+    register_application, run_code_flow, serve_sign_in_links,
 };
 use store::retention::PgRetention;
 use tokio::task::JoinHandle;
@@ -44,35 +44,39 @@ use crate::support::locks::{
 };
 use crate::support::{self, connect};
 
-const CALLBACK: &str = "https://app.example.org/cb";
-const PASSWORD: &str = "correct horse battery";
-const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-const ADA: &str = "ada@example.org";
+pub(super) const CALLBACK: &str = "https://app.example.org/cb";
+pub(super) const PASSWORD: &str = "correct horse battery";
+pub(super) const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+pub(super) const ADA: &str = "ada@example.org";
 const LINK_ROW: &str = "SELECT 1 FROM sign_in_links FOR UPDATE";
 const COUNTER_ROWS: &str = "SELECT 1 FROM login_failures ORDER BY identifier_digest FOR UPDATE";
 /// Read by anyone, and no event written but by its holder.
 const CHAIN_READ_ONLY: &str = "LOCK TABLE audit_events IN EXCLUSIVE MODE";
 
-type Refused<T> = Result<T, ErrorCode>;
+pub(super) type Refused<T> = Result<T, ErrorCode>;
 
 /// `acme`, open to links, `ada`, `bob` and the portal they sign in through.
-struct Scene {
-    app: App,
-    clock: Arc<FixedClock>,
-    database: TestDatabase,
-    scope: RealmScope,
-    operator: AdminCaller,
+pub(super) struct Scene {
+    pub(super) app: App,
+    pub(super) clock: Arc<FixedClock>,
+    pub(super) database: TestDatabase,
+    pub(super) scope: RealmScope,
+    pub(super) operator: AdminCaller,
     /// Of the serving role: it sees what the sessions of the node wait on.
-    observer: Client,
-    superuser: Client,
+    pub(super) observer: Client,
+    pub(super) superuser: Client,
 }
 
 /// A request, and the secret of its browser.
-type Browser = (Uuid, Vec<u8>);
+pub(super) type Browser = (Uuid, Vec<u8>);
 
 impl Scene {
-    async fn start() -> Self {
-        let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    pub(super) async fn start() -> Self {
+        let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+        Self::start_on(app, database).await
+    }
+
+    pub(super) async fn start_on(mut app: App, database: TestDatabase) -> Self {
         let clock = Arc::new(FixedClock::default());
         app.clock = clock.clone();
         app.features = serve_sign_in_links();
@@ -116,7 +120,7 @@ impl Scene {
         }
     }
 
-    async fn ask_page(&self) -> Browser {
+    pub(super) async fn ask_page(&self) -> Browser {
         let digest = self.app.digester.sha256(VERIFIER.as_bytes());
         let encode = "SELECT translate(encode($1, 'base64'), '+/=', '-_')";
         let digest = digest.as_slice();
@@ -159,7 +163,7 @@ impl Scene {
     }
 
     /// Uses a link, for the code its request is answered with.
-    fn spend(
+    pub(super) fn spend(
         &self,
         browser: &Browser,
         token: &str,
@@ -178,15 +182,20 @@ impl Scene {
 
     /// The secret of the last link mailed for a request.
     async fn read_token(&self, browser: &Browser) -> String {
+        self.read_secret(&format!("request={}", browser.0)).await
+    }
+
+    /// What follows the `#` of the last link mailed whose address ends so.
+    pub(super) async fn read_secret(&self, address: &str) -> String {
         let read = "SELECT substring(encode(sealed_content, 'escape') from $1)
                     FROM outbox_messages WHERE encode(sealed_content, 'escape') ~ $1
-                    ORDER BY message_id DESC LIMIT 1";
-        let link = format!("request={}#([A-Za-z0-9_-]{{43}})", browser.0);
+                    ORDER BY created_at DESC, message_id DESC LIMIT 1";
+        let link = format!("{address}#([A-Za-z0-9_-]{{43}})");
         let mail = self.superuser.query_one(read, &[&link]).await;
         mail.expect("a mail").get(0)
     }
 
-    async fn find_person(&self, name: &str) -> Uuid {
+    pub(super) async fn find_person(&self, name: &str) -> Uuid {
         let mut work = self.app.storage.begin(self.scope).await.expect("a unit");
         let found = work.read_person_by_username(name).await;
         found.expect("a read").expect("a person").id
@@ -194,7 +203,7 @@ impl Scene {
 
     /// Begins setting up the application of `ada` in a session of theirs,
     /// and gives what confirms it.
-    async fn begin_set_up(&self) -> impl Future<Output = Refused<()>> + Send + use<> {
+    pub(super) async fn begin_set_up(&self) -> impl Future<Output = Refused<()>> + Send + use<> {
         let flow = CodeFlow {
             realm: "acme",
             client_id: "portal",
@@ -219,7 +228,7 @@ impl Scene {
     }
 
     /// A browser that asked for a link of `ada`, and its secret.
-    async fn ask_link(&self) -> (Browser, String) {
+    pub(super) async fn ask_link(&self) -> (Browser, String) {
         let browser = self.ask_page().await;
         assert_eq!(self.send(&browser, 1, ADA).await, Ok(()));
         let token = self.read_token(&browser).await;
@@ -251,7 +260,7 @@ impl Scene {
 
     /// Plays two writers behind the rows `held` locks: both are stopped, the
     /// first ahead of the second, before the rows are let go.
-    async fn race<A: Send + 'static, B: Send + 'static>(
+    pub(super) async fn race<A: Send + 'static, B: Send + 'static>(
         &self,
         held: &str,
         first: impl Future<Output = A> + Send + 'static,
@@ -268,7 +277,7 @@ impl Scene {
     }
 
     /// Whether `task` waits on a row, `waiters` of them in all.
-    async fn is_held<T>(&self, task: &JoinHandle<T>, waiters: i64) -> bool {
+    pub(super) async fn is_held<T>(&self, task: &JoinHandle<T>, waiters: i64) -> bool {
         for _ in 0..300 {
             if count_waiters(&self.observer, ON_A_ROW).await == waiters {
                 return !task.is_finished();
@@ -423,7 +432,8 @@ async fn a_link_waits_for_its_request_to_be_taken_and_for_nothing_else() {
 
     let mut going_further = begin().await.expect("a unit of work");
     let bob = scene.find_person("bob").await;
-    let marked = going_further.mark_first_factor(beside.0, bob, None, now);
+    let password = prove_password_of(&scene.app, going_further.as_mut(), bob).await;
+    let marked = going_further.mark_first_factor(beside.0, bob, password, None, now);
     assert_eq!(marked.await, Ok(true));
     let sent = scene.send(&beside, 2, "bob@example.org").await;
     assert_eq!(sent, Ok(()), "it waited for nothing");

@@ -14,12 +14,13 @@ use crate::login::session::FactorKind;
 use crate::ports::crypto::Digester;
 
 /// The kinds of the people of the realm that a stream may ask for.
-const ASKED_KINDS: [EventKind; 5] = [
+const ASKED_KINDS: [EventKind; 6] = [
     EventKind::SessionOpened,
     EventKind::SessionEnded,
     EventKind::AuthenticatorEnrolled,
     EventKind::AuthenticatorRemoved,
     EventKind::KeyCopySuspected,
+    EventKind::PersonPasswordReset,
 ];
 
 /// The kinds that tell of the stream itself, which every stream asks for.
@@ -189,6 +190,16 @@ fn list_signals(
                 }
             };
             [vec![changed], list_revoked(payload, "admin", why)?].concat()
+        }
+        EventKind::PersonPasswordReset => {
+            let changed = Signal::CredentialChange {
+                person: person()?,
+                credential: "password",
+                change: "update",
+                by: Some("user"),
+            };
+            let why = "The person set a new password.";
+            [vec![changed], list_revoked(payload, "policy", why)?].concat()
         }
         EventKind::KeyCopySuspected => vec![Signal::CredentialCompromise {
             person: person()?,
@@ -634,6 +645,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_new_password_is_told_then_each_session_ended_then_each_held() {
+        let payload = json!({
+            "person_id": PERSON,
+            "ended_session_ids": [SESSION],
+            "held_session_ids": [EVENT],
+        });
+        let changed = json!({ super::CREDENTIAL_CHANGE: {
+            "change_type": "update",
+            "credential_type": "password",
+            "event_timestamp": HAPPENED,
+            "initiating_entity": "user",
+        } });
+        let revoked = json!({ super::SESSION_REVOKED: {
+            "event_timestamp": HAPPENED,
+            "initiating_entity": "policy",
+            "reason_admin": { "en": "The person set a new password." },
+        } });
+
+        let told = tell_kind(EventKind::PersonPasswordReset, &payload).expect("signals");
+
+        let read = |said: &Value| (said["sub_id"].clone(), said["events"].clone());
+        let told: Vec<(Value, Value)> = told.iter().map(read).collect();
+        let person = json!({ "format": "iss_sub", "iss": ISSUER, "sub": PERSON });
+        let (ended, held) = (name_session(SESSION), name_session(EVENT));
+        let expected = [(person, changed), (ended, revoked.clone()), (held, revoked)];
+        assert_eq!(told, expected);
+    }
+
     /// The sessions held are named by the events of some versions alone, and
     /// most sessions open without ending one.
     #[test]
@@ -641,6 +681,7 @@ mod tests {
         for (kind, factor, signals) in [
             (EventKind::AuthenticatorEnrolled, "totp", 1),
             (EventKind::AuthenticatorRemoved, "security_key", 1),
+            (EventKind::PersonPasswordReset, "none", 1),
             (EventKind::SessionOpened, "none", 0),
         ] {
             let bare = json!({ "kind": factor, "person_id": PERSON, "sessions_ended": 3 });
@@ -699,7 +740,8 @@ mod tests {
                 assert_eq!(told, Err(Untranslated::UnknownKind), "{}", kind.name());
             }
         }
-        assert_eq!(translated, 9, "sessions, factors, and the stream itself");
+        let what = "sessions, factors, passwords, and the stream itself";
+        assert_eq!(translated, 10, "{what}");
         assert_eq!(
             tell(STREAM, &write(EVENT, "session.of_tomorrow", &payload)),
             Err(Untranslated::UnknownKind)

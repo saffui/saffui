@@ -66,6 +66,7 @@ pub enum EventKind {
     WebhookEnabled,
     WebhookReplayed,
     WebhookPassed,
+    PersonPasswordReset,
 }
 
 impl EventKind {
@@ -124,6 +125,7 @@ impl EventKind {
             Self::WebhookEnabled => "webhook.enabled",
             Self::WebhookReplayed => "webhook.replayed",
             Self::WebhookPassed => "webhook.passed",
+            Self::PersonPasswordReset => "person.password_reset",
         }
     }
 }
@@ -170,5 +172,7 @@ mod tests {
         assert_eq!(EventKind::WebhookDeleted.name(), "webhook.deleted");
         assert_eq!(EventKind::WebhookEnabled.name(), "webhook.enabled");
         assert_eq!(EventKind::WebhookPassed.name(), "webhook.passed");
+        let reset = EventKind::PersonPasswordReset;
+        assert_eq!(reset.name(), "person.password_reset");
     }
 }

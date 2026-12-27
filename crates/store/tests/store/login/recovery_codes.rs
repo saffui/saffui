@@ -22,7 +22,9 @@ use saffui_core::login::session::{
 };
 use saffui_core::secret::Secret;
 use saffui_core::tenancy::RealmScope;
-use saffui_core::testkit::fixtures::{create_administrator, create_person, create_realm};
+use saffui_core::testkit::fixtures::{
+    create_administrator, create_person, create_realm, read_first_factor,
+};
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
@@ -135,7 +137,8 @@ impl Beside {
         let scene = Scene::start().await;
         let (app, scope) = (&scene.app, scene.scope);
         let code = scene.read_code_now();
-        let signed_in = finish_sign_in_with_code(app, scope, scene.person, &code, None, &[]).await;
+        let first = read_first_factor(app.storage.as_ref(), scope, scene.person).await;
+        let signed_in = finish_sign_in_with_code(app, scope, first, &code, None, &[]).await;
         let capabilities = [Capability::UserWrite];
         let token = create_administrator(app, "acme", scope, "operator", &capabilities).await;
         let operator = authorize_admin_call(app, "acme", Some(&token), Capability::UserWrite).await;
@@ -183,7 +186,8 @@ impl Beside {
         let typed = Secret::new(code.as_bytes().to_vec());
         let caller = Some(IpAddr::from([198, 51, 100, 7]));
         async move {
-            finish_sign_in_with_recovery_code(&app, scope, person, &typed, caller, &[])
+            let first = read_first_factor(app.storage.as_ref(), scope, person).await;
+            finish_sign_in_with_recovery_code(&app, scope, first, &typed, caller, &[])
                 .await
                 .map(|signed_in| signed_in.ticket)
                 .map_err(|failure| failure.code)

@@ -114,6 +114,19 @@ pub const MAX_HOURLY_SIGN_IN_LINKS_PER_NETWORK: u32 = 60;
 /// together, unless the node sets another bound.
 pub const MAX_DAILY_SIGN_IN_LINKS_PER_REALM: u32 = 1_000;
 
+/// How many links to set a password one caller may ask for in the window,
+/// whatever addresses it types, and how many from the /48 of an IPv6 caller.
+pub const MAX_RECENT_PASSWORD_RESETS_PER_CALLER: u32 = 10;
+pub const MAX_RECENT_PASSWORD_RESETS_PER_NETWORK: u32 = 30;
+
+/// How many links to set a password may be asked for one typed address in a
+/// day, from wherever they are asked and whether or not it is anybody's.
+pub const MAX_DAILY_PASSWORD_RESETS_PER_ADDRESS: u32 = 10;
+
+/// How many links to set a password the people of one realm may be mailed in
+/// a day together, unless the node sets another bound.
+pub const MAX_DAILY_PASSWORD_RESETS_PER_REALM: u32 = 5_000;
+
 /// How many links to sign in one caller may try to spend in an hour.
 pub const MAX_HOURLY_LINK_SPENDS_PER_CALLER: u32 = 30;
 
@@ -207,6 +220,11 @@ pub(crate) enum DigestKind {
     SignInLinkCaller = 23,
     SignInLinkNetwork = 24,
     RealmSignInLinks = 25,
+    PasswordResetCaller = 26,
+    PasswordResetNetwork = 27,
+    PasswordResetAddress = 28,
+    RealmPasswordResets = 29,
+    // 30 is kept for a browser the realm knows, which asks for a password.
     SignInLinkSpend = 31,
 }
 
@@ -892,6 +910,71 @@ pub(crate) async fn admit_sign_in_link(
     }
 }
 
+/// A counter, and the most its window holds.
+type Counted = (Vec<u8>, u32);
+
+/// The counters a link to set a password is asked under, each of a kind of its
+/// own: the address of `caller` and the /48 of an IPv6 one, then the address
+/// `typed`, whose window is the day.
+fn list_reset_counters(
+    app: &App,
+    scope: RealmScope,
+    caller: Option<IpAddr>,
+    typed: &str,
+) -> Result<(Vec<Counted>, Counted), Failure> {
+    let count = |kind, counted: &str, most| -> Result<_, Failure> {
+        let counter = digest_counter(app, scope, kind, &[counted.as_bytes()])?;
+        Ok((counter, most))
+    };
+    let mut callers = Vec::with_capacity(2);
+    if let Some(caller) = caller.map(write_address_bucket) {
+        let most = MAX_RECENT_PASSWORD_RESETS_PER_CALLER;
+        callers.push(count(DigestKind::PasswordResetCaller, &caller, most)?);
+    }
+    if let Some(network) = caller.and_then(write_network_bucket) {
+        let most = MAX_RECENT_PASSWORD_RESETS_PER_NETWORK;
+        callers.push(count(DigestKind::PasswordResetNetwork, &network, most)?);
+    }
+    let most = MAX_DAILY_PASSWORD_RESETS_PER_ADDRESS;
+    let address = count(DigestKind::PasswordResetAddress, typed, most)?;
+    Ok((callers, address))
+}
+
+/// Counts one more link to set a password asked for by `caller` for `typed`,
+/// whether or not it is anybody's, and answers whether each count had room.
+/// The first that had none stops it, and those before stay counted: the unit
+/// of work is to be committed either way. A caller unknown is not counted.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest, or
+/// the storage failure.
+pub(crate) async fn count_password_reset(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    caller: Option<IpAddr>,
+    typed: &str,
+) -> Result<bool, Failure> {
+    let (callers, (address, most)) = list_reset_counters(app, work.scope(), caller, typed)?;
+    let now = app.now();
+    for (counter, most) in callers {
+        if !count_one_more(work, &counter, now, most).await? {
+            return Ok(false);
+        }
+    }
+    count_one_more_in_day(work, &address, now, most).await
+}
+
+/// The counter of the links to set a password mailed to the people of the
+/// realm, of a kind of its own.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest.
+pub(crate) fn digest_realm_reset_counter(app: &App, scope: RealmScope) -> Result<Vec<u8>, Failure> {
+    digest_counter(app, scope, DigestKind::RealmPasswordResets, &[])
+}
+
 /// The counter of the links `caller` tries to spend, of a kind of its own.
 fn digest_link_spend_counter(
     app: &App,
@@ -941,9 +1024,10 @@ mod tests {
         Brake, DigestKind, digest_client_change_counter, digest_client_push_counter,
         digest_email_code_counter, digest_link_caller_counters, digest_link_spend_counter,
         digest_pending_sign_in_counter, digest_realm_email_code_counter,
-        digest_registration_changes_counter, digest_registration_counters,
-        digest_sector_read_counter, digest_session_email_code_counter, is_locked,
-        list_link_counters, start_bucket, start_window, write_address_bucket,
+        digest_realm_reset_counter, digest_registration_changes_counter,
+        digest_registration_counters, digest_sector_read_counter,
+        digest_session_email_code_counter, is_locked, list_link_counters, list_reset_counters,
+        start_bucket, start_window, write_address_bucket,
     };
     use crate::login::steps::recovery::digest_recovery_code;
     use crate::oidc::scenario::Scenario;
@@ -1003,6 +1087,12 @@ mod tests {
             panic!("the /48, then the address");
         };
         let spends = digest_link_spend_counter(app, scope, caller).expect("a counter");
+        let resets = list_reset_counters(app, scope, Some(caller), "ada@example.org");
+        let (resets, (reset_of, _)) = resets.expect("the counters");
+        let [(reset_by, 10), (reset_from, 30)] = &resets[..] else {
+            panic!("the address, then its /48");
+        };
+        let realm_resets = digest_realm_reset_counter(app, scope).expect("a counter");
 
         let digest = |byte: u8, rest: &[u8]| {
             let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
@@ -1034,6 +1124,10 @@ mod tests {
             SignInLinkCaller: 23, b"2001:db8:1:2::/64\0", Some(asked_by);
             SignInLinkNetwork: 24, b"2001:db8:1::/48\0", Some(asked_from);
             RealmSignInLinks: 25, b"", Some(&links.realm);
+            PasswordResetCaller: 26, b"2001:db8:1:2::/64\0", Some(reset_by);
+            PasswordResetNetwork: 27, b"2001:db8:1::/48\0", Some(reset_from);
+            PasswordResetAddress: 28, b"ada@example.org\0", Some(&reset_of);
+            RealmPasswordResets: 29, b"", Some(&realm_resets);
             SignInLinkSpend: 31, b"2001:db8:1:2::/64\0", Some(&spends);
         };
         for (kind, byte, rest, counter) in forms {
@@ -1047,6 +1141,8 @@ mod tests {
             Ok(vec![(digest(12, b"203.0.113.7\0"), most)]),
             "an IPv4 address has no network beyond itself"
         );
+        let resets = list_reset_counters(app, scope, Some(ipv4), "").expect("the counters");
+        assert_eq!(resets.0, [(digest(26, b"203.0.113.7\0"), 10)]);
     }
 
     fn at(seconds: i64) -> OffsetDateTime {

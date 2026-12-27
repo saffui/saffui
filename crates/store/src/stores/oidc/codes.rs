@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use saffui_core::clients::AssertionAlgorithm;
+use saffui_core::login::session::PasswordProof;
 use saffui_core::oidc::code::{
-    AuthorizationCode, CodeStore, KeptLink, KeptRequest, LinkCounters, LinkStanding, NewLink,
-    PendingAuthorization, PendingKeyProof, PushedRequest, ReplayedCode, SpentLink,
+    AuthorizationCode, CodeStore, FirstFactor, KeptLink, KeptRequest, LinkCounters, LinkStanding,
+    NewLink, PendingAuthorization, PendingKeyProof, PushedRequest, ReplayedCode, SpentLink,
 };
 use saffui_core::oidc::response::{ResponseMode, ResponseType};
 use saffui_core::ports::storage::StorageError;
@@ -92,6 +93,7 @@ const PENDING: &[Column] = &[
     authorization_requests::RESPONSE_TYPE,
     authorization_requests::RESPONSE_MODE,
     authorization_requests::CLAIMS,
+    authorization_requests::FIRST_FACTOR_PASSWORD_CHANGED_AT,
 ];
 
 /// The proof by a key a row keeps, when the two columns hold one.
@@ -126,7 +128,10 @@ pub(in crate::stores) fn read_pending_row(
         code_challenge: row.get(6),
         expires_at: row.get(7),
         expected_subject: row.get(8),
-        first_factor: row.get(9),
+        first_factor: row.get::<_, Option<Uuid>>(9).map(|person| FirstFactor {
+            person,
+            password_changed_at: row.get(17),
+        }),
         key_proof: read_key_proof(row.get(10), row.get(11)),
         consent_prompted: row.get(12),
         consent_session: row.get(13),
@@ -170,6 +175,10 @@ impl CodeStore for PgUnitOfWork {
         let response_type = pending.response_type.name();
         let response_mode = pending.response_mode.name();
         let claims = write_kept_claims(pending.claims.as_ref());
+        let first_factor = pending.first_factor.map(|factor| factor.person);
+        let password_changed_at = pending
+            .first_factor
+            .and_then(|factor| factor.password_changed_at);
         let insert = Insert::into(
             authorization_requests::TABLE,
             vec![
@@ -196,7 +205,11 @@ impl CodeStore for PgUnitOfWork {
                 ),
                 col(
                     authorization_requests::FIRST_FACTOR_PERSON_ID,
-                    &pending.first_factor,
+                    &first_factor,
+                ),
+                col(
+                    authorization_requests::FIRST_FACTOR_PASSWORD_CHANGED_AT,
+                    &password_changed_at,
                 ),
                 col(authorization_requests::KEY_PROOF_STATE, &key_state),
                 col(authorization_requests::KEY_PROOF_OPTIONS, &key_options),
@@ -237,6 +250,7 @@ impl CodeStore for PgUnitOfWork {
         &mut self,
         id: Uuid,
         person: Uuid,
+        password: PasswordProof,
         key_proof: Option<&PendingKeyProof>,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
@@ -246,7 +260,8 @@ impl CodeStore for PgUnitOfWork {
         let marked = self
             .execute_raw(
                 "UPDATE authorization_requests
-                 SET first_factor_person_id = $4, key_proof_state = $6, key_proof_options = $7
+                 SET first_factor_person_id = $4, key_proof_state = $6, key_proof_options = $7,
+                     first_factor_password_changed_at = $8
                  WHERE tenant_id = $1 AND realm_id = $2 AND request_id = $3 AND expires_at > $5",
                 &[
                     &tenant,
@@ -256,6 +271,7 @@ impl CodeStore for PgUnitOfWork {
                     &now,
                     &key_state,
                     &key_options,
+                    &password.set_at(),
                 ],
             )
             .await?;
@@ -299,7 +315,8 @@ impl CodeStore for PgUnitOfWork {
                  RETURNING browser_digest, client_id, redirect_uri, scopes, state, nonce,
                            code_challenge, expires_at, expected_person, first_factor_person_id,
                            key_proof_state, key_proof_options, consent_prompted,
-                           consent_session_id, response_type, response_mode, claims",
+                           consent_session_id, response_type, response_mode, claims,
+                           first_factor_password_changed_at",
                 &[&tenant, &realm, &id, &now],
             )
             .await?;

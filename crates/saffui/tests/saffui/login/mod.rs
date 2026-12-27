@@ -30,6 +30,7 @@ mod link;
 mod pairwise;
 mod policy;
 mod recovery;
+mod reset;
 mod signals;
 
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
@@ -637,6 +638,12 @@ fn read_unix_seconds() -> u64 {
 /// Starts a sign-in in a browser that has no session and gives the password.
 /// Returns the pending request and its cookie: a code is owed next.
 fn give_password_then_owe_a_code(node: &node::Node) -> (String, String) {
+    give_then_owe_a_code(node, PASSWORD)
+}
+
+/// As [`give_password_then_owe_a_code`], with the password they have now.
+fn give_then_owe_a_code(node: &node::Node, password: &str) -> (String, String) {
+    let typed = password.replace(' ', "+");
     let sent_to_login = http::get(node.data, &write_authorize_path()).expect("an answer");
     let login = read_header(&sent_to_login, "location")
         .expect("a location")
@@ -648,7 +655,7 @@ fn give_password_then_owe_a_code(node: &node::Node) -> (String, String) {
         "POST",
         "/realms/acme/login",
         &[FORM, ("Cookie", &flow), ("Origin", node::PUBLIC_ORIGIN)],
-        &format!("request={request}&username=ada&password=correct+horse+battery"),
+        &format!("request={request}&username=ada&password={typed}"),
     )
     .expect("an answer");
     assert_eq!(asked.status, 200, "{}", asked.body);

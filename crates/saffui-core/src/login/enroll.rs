@@ -574,6 +574,20 @@ impl ClosedSessions {
             .map(|(session, _)| session.to_string())
             .collect()
     }
+
+    /// What the event of a new password says: whose it is, and what it ended.
+    pub(super) fn describe_ends(&self, person: Uuid) -> serde_json::Value {
+        json!({
+            "person_id": person.to_string(),
+            "ended_session_ids": self.name_sessions(),
+            "sessions_ended": self.sessions.len(),
+            "sessions_held": self.held.len(),
+            "held_session_ids": self.name_held(),
+            "backchannel_notices_queued": self.notices,
+            "backchannel_clients_untold": self.untold,
+            "backchannel_notices_deferred": self.deferred,
+        })
+    }
 }
 
 /// Which sessions of its person a change of factor ends.
@@ -1734,7 +1748,7 @@ pub(crate) mod tests {
         complete(finish_sign_in_with_code(
             &scenario.app,
             scenario.scope,
-            person,
+            scenario.name_first_factor(person),
             code,
             None,
             &[],
@@ -1892,7 +1906,10 @@ pub(crate) mod tests {
     /// A session of `ada` that `method` alone opened, the password or a link,
     /// and that answers for nothing, as one born beside the setting up of
     /// their factor is left.
-    fn open_muted_session(scenario: &Scenario, method: AuthenticationMethod) -> uuid::Uuid {
+    pub(crate) fn open_muted_session(
+        scenario: &Scenario,
+        method: AuthenticationMethod,
+    ) -> uuid::Uuid {
         use crate::login::session::{Session, SessionKind};
 
         let now = scenario.app.now();

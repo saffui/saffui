@@ -2,7 +2,7 @@
 //! whoever uses it read that mail, and works in the browser that asked alone.
 
 pub mod opening;
-mod rules;
+pub(in crate::login) mod rules;
 pub mod send;
 pub mod spend;
 #[cfg(test)]

@@ -85,6 +85,10 @@ pub enum ErrorCode {
     EmailRealmCodesSpent = 217,
     EmailSessionCodesSpent = 218,
     RecoveryCodesNotFound = 219,
+    PasswordResetsTooFrequent = 220,
+    PasswordResetLinkDead = 221,
+    PasswordResetNotOffered = 222,
+    PasswordMismatch = 223,
     ClientAuthenticationFailed = 300,
     ClientIdentifierInvalid = 301,
     ClientIdentifierTaken = 302,
@@ -147,6 +151,7 @@ pub enum ErrorCode {
     SignInLinkNotEnough = 422,
     SignInLinkClosed = 423,
     SignInLinksSpent = 424,
+    PasswordReplaced = 425,
     TokenInvalid = 500,
     GrantInvalid = 501,
     TokenScopeInsufficient = 502,
@@ -177,7 +182,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 139] = [
+    pub const ALL: [Self; 144] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -316,6 +321,11 @@ impl ErrorCode {
         Self::SignInLinkNotEnough,
         Self::SignInLinkClosed,
         Self::SignInLinksSpent,
+        Self::PasswordResetsTooFrequent,
+        Self::PasswordResetLinkDead,
+        Self::PasswordResetNotOffered,
+        Self::PasswordMismatch,
+        Self::PasswordReplaced,
         Self::FeatureOff,
     ];
 
@@ -340,7 +350,9 @@ impl ErrorCode {
             | Self::ClientDocumentsBusy
             | Self::PushesTooFrequent
             | Self::AdminBusy => ErrorKind::Unavailable,
-            Self::AdminRequestsTooFrequent | Self::SignInLinkTooSoon => ErrorKind::TooFrequent,
+            Self::AdminRequestsTooFrequent
+            | Self::SignInLinkTooSoon
+            | Self::PasswordResetsTooFrequent => ErrorKind::TooFrequent,
             Self::Conflict
             | Self::RealmNameTaken
             | Self::RealmSettingsUnreadable
@@ -407,6 +419,7 @@ impl ErrorCode {
             | Self::CodeRejected
             | Self::EmailCodeRejected
             | Self::RegistrationTokenInvalid
+            | Self::PasswordReplaced
             | Self::KeyRejected => ErrorKind::Unauthenticated,
             Self::GrantNotAllowed
             | Self::CapabilityMissing
@@ -419,6 +432,7 @@ impl ErrorCode {
             | Self::RegistrationChangesSpent
             | Self::SignInLinkNotEnough
             | Self::SignInLinkClosed
+            | Self::PasswordResetNotOffered
             | Self::SecurityKeysNotServed
             | Self::FeatureOff => ErrorKind::Forbidden,
             Self::RealmNameInvalid
@@ -463,6 +477,8 @@ impl ErrorCode {
             | Self::AnswerPostedToDeployment
             | Self::RequestObjectInvalid
             | Self::SignInLinkInvalid
+            | Self::PasswordResetLinkDead
+            | Self::PasswordMismatch
             | Self::AuthMethodInvalid => ErrorKind::Invalid,
             Self::RequestTooLarge => ErrorKind::TooLarge,
             Self::MediaTypeUnsupported => ErrorKind::MediaTypeUnsupported,
@@ -581,6 +597,11 @@ impl ErrorCode {
             Self::SignInLinkNotEnough => "auth.sign_in_link_not_enough",
             Self::SignInLinkClosed => "auth.sign_in_link_closed",
             Self::SignInLinksSpent => "auth.sign_in_links_spent",
+            Self::PasswordReplaced => "auth.password_replaced",
+            Self::PasswordResetsTooFrequent => "user.password_resets_too_frequent",
+            Self::PasswordResetLinkDead => "user.password_reset_link_dead",
+            Self::PasswordResetNotOffered => "user.password_reset_not_offered",
+            Self::PasswordMismatch => "user.password_mismatch",
             Self::SecurityKeyNotFound => "user.security_key_not_found",
             Self::AttributesInvalid => "user.attributes_invalid",
             Self::EmailMissing => "user.email_missing",
@@ -702,6 +723,15 @@ impl ErrorCode {
             Self::SignInLinksSpent => {
                 "As many sign-in links as may be in a day were sent here. Sign in with your password, or try again later."
             }
+            Self::PasswordReplaced => "Your password was changed. Sign in with the new one.",
+            Self::PasswordResetsTooFrequent => {
+                "Too many links were asked for from here or for this address. Try again later."
+            }
+            Self::PasswordResetLinkDead => "This link works no more. Ask for another.",
+            Self::PasswordResetNotOffered => {
+                "A new password cannot be set from here. Ask an administrator."
+            }
+            Self::PasswordMismatch => "The two passwords differ. Type the same one twice.",
             Self::ConsentPageOutdated => {
                 "The application changed since this page was shown. Read it again before you answer."
             }
@@ -1131,7 +1161,12 @@ mod tests {
         SignInLinkNotEnough => 135,
         SignInLinkClosed => 136,
         SignInLinksSpent => 137,
-        FeatureOff => 138,
+        PasswordResetsTooFrequent => 138,
+        PasswordResetLinkDead => 139,
+        PasswordResetNotOffered => 140,
+        PasswordMismatch => 141,
+        PasswordReplaced => 142,
+        FeatureOff => 143,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

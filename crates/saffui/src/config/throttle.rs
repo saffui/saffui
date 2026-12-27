@@ -1,14 +1,14 @@
 //! What one address may do in a realm in the window of the brake, how many
-//! codes and links to sign in a realm may be sent in a day, and what the
-//! brake of the administration plane lets through. Read from the process
-//! alone, never from an option nor from a realm: the bound holds for every
-//! realm of the node, and the node pays for each hash it lets in, each
-//! message and each connection.
+//! codes, links to sign in and links to set a password a realm may be sent in
+//! a day, and what the brake of the administration plane lets through. Read
+//! from the process alone, never from an option nor from a realm: the bound
+//! holds for every realm of the node, and the node pays for each hash it lets
+//! in, each message and each connection.
 
 use saffui_core::authz::admin_brake::{AdminBounds, Pace};
 use saffui_core::login::throttle::{
-    MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_DAILY_SIGN_IN_LINKS_PER_REALM,
-    MAX_RECENT_PUSHES_PER_CLIENT,
+    MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_DAILY_PASSWORD_RESETS_PER_REALM,
+    MAX_DAILY_SIGN_IN_LINKS_PER_REALM, MAX_RECENT_PUSHES_PER_CLIENT,
 };
 use saffui_core::oidc::push_pace::REALM_PUSH_PACE;
 use saffui_core::settings::AddressBounds;
@@ -18,6 +18,7 @@ pub(crate) const PENDING_SIGN_INS_PER_ADDRESS: &str = "SAFFUI_PENDING_SIGN_INS_P
 pub(crate) const REGISTRATIONS_PER_ADDRESS: &str = "SAFFUI_REGISTRATIONS_PER_ADDRESS";
 pub(crate) const EMAIL_CODES_PER_REALM: &str = "SAFFUI_EMAIL_CODES_PER_REALM";
 pub(crate) const SIGN_IN_LINKS_PER_REALM: &str = "SAFFUI_SIGN_IN_LINKS_PER_REALM";
+pub(crate) const PASSWORD_RESETS_PER_REALM: &str = "SAFFUI_PASSWORD_RESETS_PER_REALM";
 pub(crate) const PUSHES_PER_CLIENT: &str = "SAFFUI_PUSHES_PER_CLIENT";
 pub(crate) const PUSHES_PER_REALM: &str = "SAFFUI_PUSHES_PER_REALM";
 
@@ -42,6 +43,9 @@ const MOST_EMAIL_CODES: u32 = 100_000;
 
 /// The highest bound: a realm where a million sign-ins a day go by a link.
 const MOST_SIGN_IN_LINKS: u32 = 1_000_000;
+
+/// The highest bound: a realm where a million people a day set a password.
+const MOST_PASSWORD_RESETS: u32 = 1_000_000;
 
 /// The highest bound of the pushes of a client in ten minutes.
 const MOST_PUSHES_PER_CLIENT: u32 = 100_000;
@@ -198,6 +202,19 @@ pub(crate) fn resolve_sign_in_links_per_realm(
     )
 }
 
+/// Reads how many links to set a password a realm may be mailed in a day.
+/// The lower the bound, the fewer known addresses use it up.
+pub(crate) fn resolve_password_resets_per_realm(
+    read_variable: impl Fn(&str) -> Option<String>,
+) -> Result<u32, BoundError> {
+    resolve_bound(
+        read_variable,
+        PASSWORD_RESETS_PER_REALM,
+        MAX_DAILY_PASSWORD_RESETS_PER_REALM,
+        MOST_PASSWORD_RESETS,
+    )
+}
+
 /// Reads how many requests a client may push in ten minutes, and the pace,
 /// in a second, of the pushes of a realm on this node: its burst is twice
 /// its rate.
@@ -226,6 +243,7 @@ pub(crate) fn list_changed_bounds(
     bounds: AddressBounds,
     email_codes_per_realm: u32,
     sign_in_links_per_realm: u32,
+    password_resets_per_realm: u32,
     pushes_per_client: u32,
     push_pace: Pace,
 ) -> Vec<(&'static str, u32, u32)> {
@@ -257,6 +275,11 @@ pub(crate) fn list_changed_bounds(
             MAX_DAILY_SIGN_IN_LINKS_PER_REALM,
         ),
         (
+            PASSWORD_RESETS_PER_REALM,
+            password_resets_per_realm,
+            MAX_DAILY_PASSWORD_RESETS_PER_REALM,
+        ),
+        (
             PUSHES_PER_CLIENT,
             pushes_per_client,
             MAX_RECENT_PUSHES_PER_CLIENT,
@@ -280,10 +303,11 @@ mod tests {
     use super::{
         ADMIN_ADDRESS_BURST, ADMIN_ADDRESS_RATE, ADMIN_CALLS, ADMIN_CALLS_PER_TENANT,
         ADMIN_REALM_BURST, ADMIN_REALM_RATE, ADMIN_UNAUTHENTICATED, EMAIL_CODES_PER_REALM,
-        PENDING_SIGN_INS_PER_ADDRESS, PUSHES_PER_CLIENT, PUSHES_PER_REALM, REALM_PUSH_PACE,
-        REGISTRATIONS_PER_ADDRESS, SIGN_IN_ATTEMPTS_PER_ADDRESS, SIGN_IN_LINKS_PER_REALM,
-        list_changed_bounds, resolve_address_bounds, resolve_admin_bounds,
-        resolve_email_codes_per_realm, resolve_push_bounds, resolve_sign_in_links_per_realm,
+        PASSWORD_RESETS_PER_REALM, PENDING_SIGN_INS_PER_ADDRESS, PUSHES_PER_CLIENT,
+        PUSHES_PER_REALM, REALM_PUSH_PACE, REGISTRATIONS_PER_ADDRESS, SIGN_IN_ATTEMPTS_PER_ADDRESS,
+        SIGN_IN_LINKS_PER_REALM, list_changed_bounds, resolve_address_bounds, resolve_admin_bounds,
+        resolve_email_codes_per_realm, resolve_password_resets_per_realm, resolve_push_bounds,
+        resolve_sign_in_links_per_realm,
     };
 
     fn read_admin_bounds(
@@ -341,6 +365,7 @@ mod tests {
                     bounds,
                     5_000,
                     1_000,
+                    5_000,
                     1_200,
                     REALM_PUSH_PACE
                 )
@@ -360,7 +385,7 @@ mod tests {
         let defaults = AddressBounds::default();
 
         assert!(
-            list_changed_bounds(defaults, 5_000, 1_000, 1_200, REALM_PUSH_PACE).is_empty(),
+            list_changed_bounds(defaults, 5_000, 1_000, 5_000, 1_200, REALM_PUSH_PACE).is_empty(),
             "a node at the defaults"
         );
         assert_eq!(
@@ -371,6 +396,7 @@ mod tests {
                 },
                 5_000,
                 1_000,
+                5_000,
                 1_200,
                 REALM_PUSH_PACE
             ),
@@ -378,10 +404,11 @@ mod tests {
             "the bound raised, with its default"
         );
         assert_eq!(
-            list_changed_bounds(defaults, 4_999, 999, 1_200, REALM_PUSH_PACE),
+            list_changed_bounds(defaults, 4_999, 999, 50, 1_200, REALM_PUSH_PACE),
             vec![
                 (EMAIL_CODES_PER_REALM, 4_999, 5_000),
-                (SIGN_IN_LINKS_PER_REALM, 999, 1_000)
+                (SIGN_IN_LINKS_PER_REALM, 999, 1_000),
+                (PASSWORD_RESETS_PER_REALM, 50, 5_000)
             ]
         );
         let paced = Pace {
@@ -389,7 +416,7 @@ mod tests {
             burst: 2,
         };
         assert_eq!(
-            list_changed_bounds(defaults, 5_000, 1_000, 1_201, paced),
+            list_changed_bounds(defaults, 5_000, 1_000, 5_000, 1_201, paced),
             vec![(PUSHES_PER_CLIENT, 1_201, 1_200), (PUSHES_PER_REALM, 1, 10)]
         );
     }
@@ -433,6 +460,24 @@ mod tests {
                 told.starts_with("SAFFUI_SIGN_IN_LINKS_PER_REALM:"),
                 "{told}"
             );
+            assert!(told.ends_with("from 1 to 1000000"), "{told}");
+        }
+    }
+
+    #[test]
+    fn a_realm_is_mailed_5000_links_to_set_a_password_unless_its_variable_says_otherwise() {
+        let read = |written: Option<&'static str>| {
+            resolve_password_resets_per_realm(move |name| {
+                assert_eq!(name, "SAFFUI_PASSWORD_RESETS_PER_REALM");
+                written.map(str::to_owned)
+            })
+        };
+
+        assert_eq!(read(None), Ok(5_000));
+        assert_eq!(read(Some("1")), Ok(1));
+        assert_eq!(read(Some("1000000")), Ok(1_000_000));
+        for refused in ["0", "1000001"] {
+            let told = read(Some(refused)).expect_err("a refusal").to_string();
             assert!(told.ends_with("from 1 to 1000000"), "{told}");
         }
     }

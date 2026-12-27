@@ -9,6 +9,7 @@ pub(crate) mod origin;
 pub(crate) mod parity;
 pub(crate) mod proxy;
 pub(crate) mod ranges;
+pub(crate) mod resets;
 pub(crate) mod serving;
 pub(crate) mod sign_in;
 pub(crate) mod subjects;

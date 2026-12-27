@@ -20,7 +20,7 @@ use saffui_core::login::enroll::{
 use saffui_core::login::manage::end_person_session;
 use saffui_core::login::session::{
     AuthenticationMethod, MOST_BROWSER_SESSIONS, ServedFactor, Session, SessionKind, SessionState,
-    SessionTicket, open_session,
+    SessionTicket,
 };
 use saffui_core::login::store::ServedRecord;
 use saffui_core::secret::Secret;
@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use super::sessions::{mint_two, rotate_in_flight};
 use crate::support::locks::{ON_A_ROW, wait_for_waiter};
-use crate::support::{self, connect};
+use crate::support::{self, connect, open_session};
 
 const CALLBACK: &str = "https://app.example.org/cb";
 const PASSWORD: &str = "correct horse battery";
@@ -845,7 +845,11 @@ async fn the_factors_read_again_see_one_committed_since_the_session_was_written(
     let mut opening = app.storage.begin(scope).await.expect("a unit of work");
     opening.insert_session(&born).await.expect("a session");
     let before = opening.read_held_factors(person).await;
-    assert_eq!(before, Ok(HeldFactors::default()));
+    let password_alone = HeldFactors {
+        password_since: Some(now),
+        ..HeldFactors::default()
+    };
+    assert_eq!(before, Ok(password_alone));
 
     assert_eq!(confirm_application(&app, &owner, &code).await, Ok(()));
     let locked = opening

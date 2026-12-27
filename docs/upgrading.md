@@ -405,3 +405,13 @@ with one open means the wrong role, since row security hides the rows, without
 an error, from the role that migrates and from those saffui connects as. Nothing
 is written to the audit chain: keep your own record. No session is ended, no
 client told, no consent withdrawn.
+
+## A forgotten password
+
+Four migrations: the first holds the writes of people until it commits, the
+third locks `authorization_requests` briefly, and none rewrites a table. A
+sign-in waiting for its second factor meanwhile asks for the password again.
+Leave `SAFFUI_PASSWORD_RESETS` closed until every node runs this version (see [a
+forgotten password](password-reset.md)). Before going back to an earlier
+version, close it: a session that a new password silenced without ending it
+could answer again there.

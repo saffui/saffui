@@ -16,7 +16,7 @@ use actix_rt::signal::unix::{SignalKind, signal};
 use clap::Args;
 use pgcore::connect::{Authorities, ConnectionPlan};
 use saffui_core::events::webhooks::deliver::Courier;
-use saffui_core::settings::{MailService, RegistrationParity, Settings};
+use saffui_core::settings::{MailService, PasswordResets, RegistrationParity, Settings};
 use server::serve::{
     BindError, BoundPlanes, DEFAULT_DRAIN_TIMEOUT_SECONDS, PlaneAddresses, ShutdownOptions,
     bind_planes,
@@ -37,12 +37,13 @@ use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_pub
 use crate::config::parity::{ParitySettingError, REGISTRATION_PARITY, resolve_registration_parity};
 use crate::config::proxy::resolve_trusted_proxies;
 use crate::config::ranges::RangesError;
+use crate::config::resets::{PASSWORD_RESETS, ResetsSettingError, resolve_password_resets};
 use crate::config::sign_in::{SignInPolicySettingError, resolve_sign_in_policy};
 use crate::config::subjects::{PairwiseSettingError, resolve_pairwise_subjects};
 use crate::config::throttle::{
     ADMIN_UNAUTHENTICATED, AdminBoundsError, BoundError, list_changed_bounds,
     resolve_address_bounds, resolve_admin_bounds, resolve_email_codes_per_realm,
-    resolve_push_bounds, resolve_sign_in_links_per_realm,
+    resolve_password_resets_per_realm, resolve_push_bounds, resolve_sign_in_links_per_realm,
 };
 use crate::config::trust::{TrustRootsError, resolve_trust_roots};
 use crate::jobs::{self, Relaying};
@@ -136,6 +137,7 @@ enum ServeError {
     Relay(RelaySettingError),
     Pairwise(PairwiseSettingError),
     Parity(ParitySettingError),
+    Resets(ResetsSettingError),
     SignInPolicy(SignInPolicySettingError),
     Mail(MailSettingsError),
     TrustRoots(TrustRootsError),
@@ -163,6 +165,7 @@ impl ServeError {
             | Self::Relay(_)
             | Self::Pairwise(_)
             | Self::Parity(_)
+            | Self::Resets(_)
             | Self::SignInPolicy(_)
             | Self::Mail(_)
             | Self::TrustRoots(_)
@@ -190,6 +193,7 @@ impl fmt::Display for ServeError {
             Self::Relay(error) => error.fmt(formatter),
             Self::Pairwise(error) => error.fmt(formatter),
             Self::Parity(error) => error.fmt(formatter),
+            Self::Resets(error) => error.fmt(formatter),
             Self::SignInPolicy(error) => error.fmt(formatter),
             Self::Mail(error) => error.fmt(formatter),
             Self::TrustRoots(error) => error.fmt(formatter),
@@ -238,6 +242,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         resolve_email_codes_per_realm(read_variable).map_err(ServeError::Bounds)?;
     let sign_in_links_per_realm =
         resolve_sign_in_links_per_realm(read_variable).map_err(ServeError::Bounds)?;
+    let password_resets_per_realm =
+        resolve_password_resets_per_realm(read_variable).map_err(ServeError::Bounds)?;
     let admin_bounds =
         resolve_admin_bounds(read_variable, pool.max_size).map_err(ServeError::AdminBounds)?;
     let (pushes_per_client, push_pace) =
@@ -263,6 +269,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     };
     let pairwise = resolve_pairwise_subjects(read_variable).map_err(ServeError::Pairwise)?;
     let parity = resolve_registration_parity(read_variable).map_err(ServeError::Parity)?;
+    let password_resets = resolve_password_resets(read_variable).map_err(ServeError::Resets)?;
     let sign_in_policy = resolve_sign_in_policy(read_variable).map_err(ServeError::SignInPolicy)?;
     telemetry::start_journal();
     let settings_of_the_product = Settings {
@@ -272,6 +279,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         mail: mail_service,
         email_codes_per_realm,
         sign_in_links_per_realm,
+        password_resets,
+        password_resets_per_realm,
         egress,
         pairwise_subjects: pairwise,
         registration_parity: parity,
@@ -411,8 +420,10 @@ fn say_served_features(features: saffui_core::features::Features) {
 fn say_changed_settings(settings: &Settings, library_roots: &[String]) {
     let (bounds, codes) = (settings.address_bounds, settings.email_codes_per_realm);
     let links = settings.sign_in_links_per_realm;
+    let resets = settings.password_resets_per_realm;
     let (pushes, pace) = (settings.pushes_per_client, settings.push_pace);
-    for (variable, bound, default) in list_changed_bounds(bounds, codes, links, pushes, pace) {
+    let changed = list_changed_bounds(bounds, codes, links, resets, pushes, pace);
+    for (variable, bound, default) in changed {
         warn!("{variable} is {bound} in every realm of this node, where the default is {default}");
     }
     for said in describe_egress(&settings.egress) {
@@ -426,6 +437,11 @@ fn say_changed_settings(settings: &Settings, library_roots: &[String]) {
     if settings.registration_parity == RegistrationParity::Open {
         warn!(
             "{REGISTRATION_PARITY} is open: a client that registers itself is judged by its realm"
+        );
+    }
+    if settings.password_resets == PasswordResets::Open {
+        warn!(
+            "{PASSWORD_RESETS} is open: a link mailed to their address lets a person set a new password, in each realm that allows it"
         );
     }
     for said in library_roots {

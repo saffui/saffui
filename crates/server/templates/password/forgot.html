@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{%- block body -%}
+<h1>Set a new password</h1>
+{%- if sent -%}
+    <p>If an account of this realm holds this address and may use it, a link is on its way. {# -#}
+        It works for thirty minutes.</p>
+{%- else -%}
+    {%- if !message.is_empty() -%}
+        <p class="error">{{ message }}</p>
+    {%- endif -%}
+    <p>Type the address of your account: a link to set a new password is sent to it.</p>{# -#}
+    <form method="post" action="/realms/{{ realm }}/password/forgot">{# -#}
+        <label>Email<input name="email" type="email" autocomplete="email" required autofocus></label>{# -#}
+        <button type="submit">Send me a link</button>{# -#}
+    </form>
+{%- endif -%}
+{%- endblock %}

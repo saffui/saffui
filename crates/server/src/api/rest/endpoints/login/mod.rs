@@ -5,3 +5,4 @@ pub mod consent;
 pub(crate) mod key_form;
 pub mod link;
 pub mod page;
+pub mod password;

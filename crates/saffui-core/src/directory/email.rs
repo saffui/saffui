@@ -413,7 +413,7 @@ mod tests {
     use crate::testkit::delivery::{RecordingMailer, find_unlisted_markup, run_unhurried_pass};
     use crate::testkit::digest::WeakDigester;
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::{create_person, create_realm};
+    use crate::testkit::fixtures::{create_person, create_realm, prove_password_of};
 
     const ADDRESS: &str = "ada@example.org";
 
@@ -1227,7 +1227,8 @@ mod tests {
         let person = complete(create_person(app, scope, name, "a password")).id;
         complete(async {
             let mut work = app.storage.begin(scope).await?;
-            let (_, ticket, _) = open_session(app, work.as_mut(), person, None).await?;
+            let password = prove_password_of(app, work.as_mut(), person).await;
+            let (_, ticket, _) = open_session(app, work.as_mut(), person, password, None).await?;
             work.commit().await?;
             Ok::<_, Failure>(ticket)
         })
@@ -1274,7 +1275,8 @@ mod tests {
         let ticket = complete(async {
             let app = &scene.scenario.app;
             let mut work = app.storage.begin(globex).await?;
-            let (_, ticket, _) = open_session(app, work.as_mut(), person, None).await?;
+            let password = prove_password_of(app, work.as_mut(), person).await;
+            let (_, ticket, _) = open_session(app, work.as_mut(), person, password, None).await?;
             work.commit().await?;
             Ok::<_, Failure>(ticket)
         })

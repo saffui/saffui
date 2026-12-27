@@ -136,6 +136,36 @@ pub struct RealmSettings {
         deserialize_with = "read_mail_locale"
     )]
     pub mail_locale: Option<MailLanguage>,
+    /// Unwritten closed. One that cannot be read reads closed, alone: the
+    /// rest of the settings stands.
+    #[serde(
+        skip_serializing_if = "is_closed",
+        deserialize_with = "read_password_reset"
+    )]
+    pub password_reset: PasswordReset,
+}
+
+/// Whether the people of the realm may set a new password from a mailed link,
+/// where the node lets them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordReset {
+    pub open: bool,
+}
+
+fn read_password_reset<'de, D>(reader: D) -> Result<PasswordReset, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let written = Value::deserialize(reader)?;
+    Ok(PasswordReset::deserialize(&written).unwrap_or_default())
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands over the field by reference"
+)]
+fn is_closed(offered: &PasswordReset) -> bool {
+    !offered.open
 }
 
 fn read_mail_locale<'de, D>(reader: D) -> Result<Option<MailLanguage>, D::Error>
@@ -162,6 +192,7 @@ impl Default for RealmSettings {
             max_persons: None,
             max_clients: None,
             mail_locale: None,
+            password_reset: PasswordReset::default(),
         }
     }
 }
@@ -216,6 +247,7 @@ impl WantedSettings {
             max_persons: None,
             max_clients: None,
             mail_locale: None,
+            password_reset: PasswordReset::default(),
         }
     }
 }
@@ -547,6 +579,40 @@ pub async fn change_mail_locale(
     Ok(settings)
 }
 
+/// Replaces only whether the people of the realm may set a new password from
+/// a mailed link.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::RealmSettingsUnreadable`], or the storage failure.
+pub async fn change_password_reset(
+    app: &App,
+    caller: &AdminCaller,
+    wanted: PasswordReset,
+) -> Result<RealmSettings, Failure> {
+    let mut work = app.storage.begin(caller.scope).await?;
+    let mut document = work.lock_realm_settings().await?;
+    read_stored_settings(caller.scope, Some(&document))?;
+    let fields = document
+        .as_object_mut()
+        .ok_or(ErrorCode::RealmSettingsUnreadable)?;
+    if wanted.open {
+        fields.insert("password_reset".into(), json!(wanted));
+    } else {
+        fields.remove("password_reset");
+    }
+    let settings = read_stored_settings(caller.scope, Some(&document))?;
+    work.write_realm_settings(&document).await?;
+    let told = json!({
+        "part": "password_reset",
+        "actor": describe_actor(caller),
+        "open": wanted.open,
+    });
+    record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
+    work.commit().await?;
+    Ok(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -554,10 +620,10 @@ mod tests {
     use serde::Deserialize;
 
     use super::{
-        RealmSettings, RegisteredClientsPkce, RegistrationPolicy, WantedSettings,
-        change_mail_locale, change_realm_quotas, change_realm_settings, check_realm_settings,
-        check_registration_budget, check_registration_quota, list_scopes_handed_out,
-        name_unusable_settings, read_realm_settings, read_settings_closed,
+        PasswordReset, RealmSettings, RegisteredClientsPkce, RegistrationPolicy, WantedSettings,
+        change_mail_locale, change_password_reset, change_realm_quotas, change_realm_settings,
+        check_realm_settings, check_registration_budget, check_registration_quota,
+        list_scopes_handed_out, name_unusable_settings, read_realm_settings, read_settings_closed,
     };
     use crate::app::App;
     use crate::authz::admin::authorize_admin_call;
@@ -1131,5 +1197,59 @@ mod tests {
             changed.map(|settings| settings.mail_locale).ok(),
             Some(Some(MailLanguage::Fr))
         );
+    }
+
+    /// Closed, it leaves the document as one that never had it, and what is
+    /// beside it is kept both ways.
+    #[test]
+    fn new_passwords_are_closed_until_a_realm_opens_them_and_that_changes_nothing_else() {
+        let scenario = Scenario::start();
+        let app = &scenario.app;
+        let operator = scenario.name_operator(&[Capability::RealmWrite]);
+        let begin = || complete(app.storage.begin(scenario.scope)).expect("a unit");
+        let write = |document| {
+            let mut work = begin();
+            complete(work.write_realm_settings(&document)).expect("settings");
+            complete(work.commit()).expect("a commit");
+        };
+        let change = |open| {
+            let changed = change_password_reset(app, &operator, PasswordReset { open });
+            let changed = complete(changed).map_err(|failure| failure.code);
+            let read = |read: RealmSettings| (read.password_reset.open, read.max_persons);
+            let stored = complete(begin().read_realm_settings());
+            (changed.map(read), stored)
+        };
+        let read = || complete(read_realm_settings(app, &operator)).expect("readable");
+        assert_eq!(complete(begin().read_realm_settings()), Ok(Some(json!({}))));
+        assert!(!read().password_reset.open, "unwritten");
+        complete(change_realm_quotas(app, &operator, Some(3), None)).expect("the quotas");
+        let (_, before) = change(false);
+
+        let (opened, stored) = change(true);
+        assert_eq!(opened, Ok((true, Some(3))));
+        let stored = stored.expect("a read").expect("settings");
+        assert_eq!(stored["password_reset"], json!({ "open": true }));
+        let french = complete(change_mail_locale(app, &operator, Some("fr"))).expect("a change");
+        assert!(french.password_reset.open, "kept by another part");
+        complete(change_mail_locale(app, &operator, None)).expect("a change");
+        assert_eq!(change(false), (Ok((false, Some(3))), before));
+
+        let unread = json!(["open", {}, { "open": "yes" }, null]);
+        for unread in unread.as_array().expect("four") {
+            write(json!({ "max_persons": 3, "password_reset": unread }));
+            let read = read();
+            let read = (read.password_reset.open, read.max_persons);
+            assert_eq!(read, (false, Some(3)), "{unread}");
+        }
+        write(json!({ "max_persons": "many" }));
+        assert_eq!(change(true).0, Err(ErrorCode::RealmSettingsUnreadable));
+
+        let (storage, realm) = (&scenario.storage, scenario.scope.realm());
+        let events = storage.read_audit_envelopes(realm);
+        let mut told: Vec<_> = events.iter().map(|event| &event["payload"]).collect();
+        told.retain(|told| told["part"] == "password_reset");
+        let actor = json!({ "client_id": "operator" });
+        let said = |open| json!({ "part": "password_reset", "actor": actor, "open": open });
+        assert_eq!(told, [&said(false), &said(true), &said(false)]);
     }
 }

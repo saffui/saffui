@@ -3,7 +3,7 @@ use saffui_core::claims::store::MailLocales;
 use saffui_core::clients::store::ListWindow;
 use saffui_core::directory::Person;
 use saffui_core::directory::email::{EmailChallenge, EmailProof};
-use saffui_core::directory::store::{LinkRecipient, PersonOrder, PersonStore};
+use saffui_core::directory::store::{LinkRecipient, PersonOrder, PersonStore, StoredPassword};
 use saffui_core::login::session::SessionState;
 use saffui_core::ports::crypto::WrappedDataKey;
 use saffui_core::ports::storage::StorageError;
@@ -32,7 +32,7 @@ const PERSON: &[Column] = &[
     persons::ENABLED,
     persons::CREATED_AT,
 ];
-const PASSWORD: &[Column] = &[password_credentials::PHC];
+const PASSWORD: &[Column] = &[password_credentials::PHC, password_credentials::CHANGED_AT];
 
 /// Constant SQL: keeps the challenge of the session `$3` of the person `$4`,
 /// or replaces the one the session has, judged on its row as it is locked:
@@ -88,21 +88,76 @@ const SPEND_EMAIL_CHALLENGE: &str = "
 
 /// Constant SQL: the person whose address is `$3`, if any, the language of a
 /// mail to them, then the one the realm prefers, and the latest data key of
-/// the realm. It answers one row whoever has the address.
-const READ_LINK_RECIPIENT: &str = "
+/// the realm, then the columns `$rest`. It answers one row whoever has the
+/// address.
+macro_rules! recipient_read {
+    ($rest:literal) => {
+        concat!(
+            "
     SELECT person.person_id, person.username, person.email, person.email_verified,
            person.display_name, person.enabled, person.created_at,
            person.attributes -> 'locale',
            (SELECT settings -> 'mail_locale' FROM realm_settings
             WHERE tenant_id = $1 AND realm_id = $2),
-           data_key.generation, data_key.wrapped
+           data_key.generation, data_key.wrapped",
+            $rest,
+            "
     FROM (SELECT 1) AS one
     LEFT JOIN persons AS person
       ON person.tenant_id = $1 AND person.realm_id = $2 AND person.email = $3
     LEFT JOIN LATERAL (
         SELECT generation, wrapped FROM realm_data_keys
         WHERE tenant_id = $1 AND realm_id = $2
-        ORDER BY generation DESC LIMIT 1) AS data_key ON true";
+        ORDER BY generation DESC LIMIT 1) AS data_key ON true"
+        )
+    };
+}
+
+const READ_LINK_RECIPIENT: &str = recipient_read!("");
+
+/// Constant SQL: as [`READ_LINK_RECIPIENT`], and the unit of work then commits
+/// without waiting for the disk. Each statement between this one and that
+/// commit ends within 250 ms, whatever it waited for.
+const READ_RESET_RECIPIENT: &str = recipient_read!(
+    ",
+           pg_catalog.set_config('synchronous_commit', 'off', true),
+           pg_catalog.set_config('statement_timeout', '250', true)"
+);
+
+/// The latest data key of a realm, read from two columns, the first at `at`.
+pub(in crate::stores) fn read_data_key_columns(
+    row: &Row,
+    at: usize,
+) -> Result<Option<WrappedDataKey>, StorageError> {
+    let Some(generation) = row.get::<_, Option<i32>>(at) else {
+        return Ok(None);
+    };
+    Ok(Some(WrappedDataKey {
+        generation: u32::try_from(generation).map_err(|_| StorageError::Failed)?,
+        wrapped: row.get(at + 1),
+    }))
+}
+
+async fn read_recipient(
+    work: &mut PgUnitOfWork,
+    statement: &str,
+    address: &str,
+) -> Result<LinkRecipient, StorageError> {
+    let failed = |_| StorageError::Failed;
+    let (tenant, realm) = work.scope_keys();
+    let rows = work
+        .read_raw(statement, &[&tenant, &realm, &address])
+        .await?;
+    let row = rows.first().ok_or(StorageError::Failed)?;
+    Ok(LinkRecipient {
+        person: row.get::<_, Option<Uuid>>(0).map(|_| read_person_row(row)),
+        locales: MailLocales {
+            locale: row.try_get(7).map_err(failed)?,
+            mail_locale: row.try_get(8).map_err(failed)?,
+        },
+        data_key: read_data_key_columns(row, 9)?,
+    })
+}
 
 /// A person read in the order of [`PERSON`].
 pub(in crate::stores) fn read_person_row(row: &Row) -> Person {
@@ -144,27 +199,11 @@ impl PersonStore for PgUnitOfWork {
     }
 
     async fn read_link_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError> {
-        let failed = |_| StorageError::Failed;
-        let (tenant, realm) = self.scope_keys();
-        let rows = self
-            .read_raw(READ_LINK_RECIPIENT, &[&tenant, &realm, &address])
-            .await?;
-        let row = rows.first().ok_or(StorageError::Failed)?;
-        let data_key = match row.get::<_, Option<i32>>(9) {
-            Some(generation) => Some(WrappedDataKey {
-                generation: u32::try_from(generation).map_err(|_| StorageError::Failed)?,
-                wrapped: row.get(10),
-            }),
-            None => None,
-        };
-        Ok(LinkRecipient {
-            person: row.get::<_, Option<Uuid>>(0).map(|_| read_person_row(row)),
-            locales: MailLocales {
-                locale: row.try_get(7).map_err(failed)?,
-                mail_locale: row.try_get(8).map_err(failed)?,
-            },
-            data_key,
-        })
+        read_recipient(self, READ_LINK_RECIPIENT, address).await
+    }
+
+    async fn read_reset_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError> {
+        read_recipient(self, READ_RESET_RECIPIENT, address).await
     }
 
     async fn read_person_by_username(
@@ -240,11 +279,17 @@ impl PersonStore for PgUnitOfWork {
         self.execute(&insert).await.map(|_| ())
     }
 
-    async fn read_password(&mut self, person: Uuid) -> Result<Option<String>, StorageError> {
+    async fn read_password(
+        &mut self,
+        person: Uuid,
+    ) -> Result<Option<StoredPassword>, StorageError> {
         let select = Select::from(password_credentials::TABLE, PASSWORD)
             .filter(Criteria::new().where_equal(password_credentials::PERSON_ID, &person))
             .build();
-        Ok(self.read_one(&select).await?.map(|row| row.get(0)))
+        Ok(self.read_one(&select).await?.map(|row| StoredPassword {
+            phc: row.get(0),
+            changed_at: row.get(1),
+        }))
     }
 
     async fn replace_email_challenge(

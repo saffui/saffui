@@ -6,8 +6,8 @@
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use pgcore::APP_ROLE;
@@ -39,9 +39,23 @@ const POSTED: &str = "https://rp.saffui.github.io/backchannel";
 
 /// Counts the statements that cross it: each simple query, and each sync of
 /// the extended protocol, is one round trip.
-struct Counted {
+pub(super) struct Counted {
     address: SocketAddr,
     statements: Arc<AtomicUsize>,
+    /// Each simple query, and the name of each statement run, in order.
+    pub(super) sent: Arc<Mutex<Vec<String>>>,
+}
+
+/// What a message of a frontend runs, if anything: its text, or the name it
+/// was prepared under, after that of its portal.
+fn read_statement(message: &[u8]) -> Option<String> {
+    let part = match message[0] {
+        b'Q' => 0,
+        b'B' => 1,
+        _ => return None,
+    };
+    let named = message[5..].split(|byte| *byte == 0).nth(part)?;
+    Some(String::from_utf8_lossy(named).into_owned())
 }
 
 /// Reads one message of a frontend, its type first unless it is the first.
@@ -59,7 +73,8 @@ fn start_counting(target: SocketAddr) -> Counted {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let address = listener.local_addr().expect("an address");
     let statements = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&statements);
+    let sent = Arc::<Mutex<Vec<String>>>::default();
+    let (counted, kept) = (Arc::clone(&statements), Arc::clone(&sent));
     thread::spawn(move || {
         for client in listener.incoming().flatten() {
             let Ok(server) = TcpStream::connect(target) else {
@@ -73,13 +88,16 @@ fn start_counting(target: SocketAddr) -> Counted {
                 let _ = std::io::copy(&mut from_server, &mut to_client);
                 let _ = to_client.shutdown(Shutdown::Both);
             });
-            let counted = Arc::clone(&counted);
+            let (counted, kept) = (Arc::clone(&counted), Arc::clone(&kept));
             thread::spawn(move || {
                 let (mut client, mut server) = (client, server);
                 let mut first = true;
                 while let Some(message) = read_message(&mut client, first) {
                     if !first && (message[0] == b'S' || message[0] == b'Q') {
                         counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if !first && let Some(statement) = read_statement(&message) {
+                        kept.lock().expect("no panic").push(statement);
                     }
                     first = false;
                     if server.write_all(&message).is_err() {
@@ -93,11 +111,12 @@ fn start_counting(target: SocketAddr) -> Counted {
     Counted {
         address,
         statements,
+        sent,
     }
 }
 
 /// A product on Postgres whose pool reaches it through `counted`.
-async fn wire_counted() -> (App, TestDatabase, Counted) {
+pub(super) async fn wire_counted() -> (App, TestDatabase, Counted) {
     let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;
     let written = database.connection_string(APP_ROLE);
     let port = written

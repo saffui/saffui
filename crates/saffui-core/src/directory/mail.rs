@@ -1,6 +1,6 @@
-//! The mails that carry a code or a link to sign in, in each language of the
-//! catalog, of values their flow supplies alone, and the language they are
-//! written in.
+//! The mails that carry a code or a link, and the one that says a password
+//! was changed, in each language of the catalog, of values their flow supplies
+//! alone, and the language they are written in.
 
 use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset};
@@ -11,7 +11,7 @@ use crate::events::mail::{RenderedMail, render_mail};
 use crate::ports::delivery::MailLanguage;
 use crate::settings::PublicOrigin;
 
-/// The day and the hour a mail was asked for, as its text says them.
+/// The day and the hour of an instant, as the text of a mail says them.
 fn write_ask(asked_at: OffsetDateTime) -> (String, String) {
     let asked_at = asked_at.to_offset(UtcOffset::UTC);
     let day = asked_at.date();
@@ -98,6 +98,75 @@ pub(crate) fn render_sign_in_link(
                 ),
                 "Il ne marche qu'une fois, dix minutes au plus, et seulement dans ce navigateur. Ne le collez jamais dans une autre page et ne le donnez \u{e0} personne.".to_owned(),
                 "Si vous n'avez pas demand\u{e9} \u{e0} vous connecter, quelqu'un d'autre a saisi votre adresse. Le lien ne marche que dans son navigateur, et seulement s'il peut lire ce message aussi : ne le transf\u{e9}rez pas. Si quelqu'un d'autre peut lire votre courrier, pr\u{e9}venez votre administrateur.".to_owned(),
+            ],
+        ),
+    };
+    render_mail(language, subject, paragraphs)
+}
+
+/// Renders the mail that carries the link `url` to set a password, in the
+/// language `locales` choose, as text in both parts.
+pub(crate) fn render_password_reset(
+    locales: &MailLocales,
+    origin: &PublicOrigin,
+    url: &str,
+    asked_at: OffsetDateTime,
+) -> RenderedMail {
+    let language = choose_mail_language(locales);
+    let (date, hour) = write_ask(asked_at);
+    let (subject, paragraphs) = match language {
+        MailLanguage::En => (
+            "Set a new password",
+            [
+                format!(
+                    "Someone asked on {date} at {hour} to set a new password on {origin} for this address. To set one, open: {url}"
+                ),
+                "It works for thirty minutes, until a new password is set. Give it to nobody: whoever opens it can set the password.".to_owned(),
+                "If you did not ask for it, ignore this message: nothing has changed. If it keeps coming, tell your administrator.".to_owned(),
+            ],
+        ),
+        MailLanguage::Fr => (
+            "Choisir un nouveau mot de passe",
+            [
+                format!(
+                    "Quelqu'un a demand\u{e9} le {date} \u{e0} {hour} un nouveau mot de passe sur {origin} pour cette adresse. Pour en choisir un, ouvrez : {url}"
+                ),
+                "Il marche trente minutes, jusqu'\u{e0} ce qu'un nouveau mot de passe soit choisi. Ne le donnez \u{e0} personne : qui l'ouvre peut choisir le mot de passe.".to_owned(),
+                "Si vous ne l'avez pas demand\u{e9}, ignorez ce message : rien n'a chang\u{e9}. S'il revient souvent, pr\u{e9}venez votre administrateur.".to_owned(),
+            ],
+        ),
+    };
+    render_mail(language, subject, paragraphs)
+}
+
+/// Renders the mail that tells a person their password was changed at
+/// `changed_at`, in the language `locales` choose.
+pub(crate) fn render_password_replaced(
+    locales: &MailLocales,
+    origin: &PublicOrigin,
+    changed_at: OffsetDateTime,
+) -> RenderedMail {
+    let language = choose_mail_language(locales);
+    let (date, hour) = write_ask(changed_at);
+    let (subject, paragraphs) = match language {
+        MailLanguage::En => (
+            "Your password was changed",
+            [
+                format!(
+                    "The password of your account on {origin} was changed on {date} at {hour}, from a link sent to this address."
+                ),
+                "No session opened before works any more. Sign in again with the new password.".to_owned(),
+                "If it was not you, someone else can read your mail: change the password of your mailbox first, then tell your administrator.".to_owned(),
+            ],
+        ),
+        MailLanguage::Fr => (
+            "Votre mot de passe a \u{e9}t\u{e9} chang\u{e9}",
+            [
+                format!(
+                    "Le mot de passe de votre compte sur {origin} a \u{e9}t\u{e9} chang\u{e9} le {date} \u{e0} {hour}, depuis un lien envoy\u{e9} \u{e0} cette adresse."
+                ),
+                "Aucune session ouverte avant ne marche plus. Reconnectez-vous avec le nouveau mot de passe.".to_owned(),
+                "Si ce n'\u{e9}tait pas vous, quelqu'un d'autre peut lire votre courrier : changez d'abord le mot de passe de votre bo\u{ee}te, puis pr\u{e9}venez votre administrateur.".to_owned(),
             ],
         ),
     };

@@ -13,7 +13,7 @@ use crate::work::PgUnitOfWork;
 
 /// The columns [`READ_LINK_STANDING`] reads of the request, ahead of those of
 /// its link.
-const PENDING_COLUMNS: usize = 17;
+const PENDING_COLUMNS: usize = 18;
 
 /// Constant SQL: the request `$3` unexpired at `$4`, its columns in the order
 /// a pending request is read in, its link, since when links sign in to the
@@ -25,6 +25,7 @@ const READ_LINK_STANDING: &str = "
            request.expected_person, request.first_factor_person_id, request.key_proof_state,
            request.key_proof_options, request.consent_prompted, request.consent_session_id,
            request.response_type, request.response_mode, request.claims,
+           request.first_factor_password_changed_at,
            link.link_digest IS NULL, link.sends, link.sent_at,
            policy.sign_in_links_since,
            (SELECT COALESCE(sum(failures), 0)::int8 FROM login_failures
@@ -111,9 +112,10 @@ pub(super) const SPEND_SIGN_IN_LINK: &str = "
         WHERE link.tenant_id = $1::uuid AND link.realm_id = $2::uuid
           AND link.request_id = $3::uuid AND link.link_digest = $4::bytea
           AND link.expires_at > $5::timestamptz
-        RETURNING link.person_id, link.address_digest)
+        RETURNING link.person_id, link.address_digest, link.sent_at)
     SELECT person.person_id, person.username, person.email, person.email_verified,
-           person.display_name, person.enabled, person.created_at, spent.address_digest
+           person.display_name, person.enabled, person.created_at, spent.address_digest,
+           spent.sent_at
     FROM spent
     LEFT JOIN LATERAL (
         SELECT * FROM persons
@@ -224,6 +226,7 @@ pub(in crate::stores) async fn spend_sign_in_link(
         .await?;
     Ok(rows.first().map(|row| SpentLink {
         address_digest: row.get(7),
+        sent_at: row.get(8),
         person: row.get::<_, Option<Uuid>>(0).map(|_| read_person_row(row)),
     }))
 }

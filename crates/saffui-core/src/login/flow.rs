@@ -10,8 +10,8 @@ use uuid::Uuid;
 use super::assurance::Assurance;
 use super::device::{DeviceMark, MOST_BROWSERS_PER_PERSON, issue_device_mark};
 use super::session::{
-    EndedPast, MOST_NAMED_ENDED_SESSIONS, ServedFactor, Session, SessionTicket, open_session,
-    open_session_from_mail, revoke_tokens_of_ended_sessions,
+    EndedPast, MOST_NAMED_ENDED_SESSIONS, PasswordProof, ServedFactor, Session, SessionTicket,
+    open_session, open_session_from_mail, revoke_tokens_of_ended_sessions,
 };
 use super::steps::password::{ProvenPassword, verify_password};
 use super::steps::recovery::{SpentCode, verify_recovery_code};
@@ -24,6 +24,7 @@ use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
+use crate::oidc::code::FirstFactor;
 use crate::ports::crypto::KeyCeremony;
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
@@ -46,6 +47,8 @@ pub struct SignedIn {
 #[derive(Debug)]
 pub struct SecondFactor {
     pub person: Person,
+    /// Which password they proved: the second factor adds to that one alone.
+    pub password: PasswordProof,
     /// They set up an authenticator application: one of its codes will do.
     pub code: bool,
     /// They hold a security key, and keys are served here: its answer to
@@ -76,19 +79,22 @@ impl FirstStep {
     }
 }
 
+/// Who proved their password, and which one.
+type ProvenPerson = (Person, PasswordProof);
+
 /// Opens the session of a person who proved all they owe, in a unit of its
 /// own.
 async fn open_session_for(
     app: &App,
     scope: RealmScope,
-    person: Person,
+    proven: ProvenPerson,
     typed: &str,
     brake: &Brake,
     served: Option<ServedFactor>,
 ) -> Result<SignedIn, Failure> {
     let mut work = app.storage.begin(scope).await?;
     let (signed_in, past) =
-        open_session_in(app, work.as_mut(), person, typed, brake, served).await?;
+        open_session_in(app, work.as_mut(), proven, typed, brake, served).await?;
     work.commit().await?;
     revoke_tokens_of_ended_sessions(app, scope, &past.sessions).await;
     Ok(signed_in)
@@ -101,7 +107,7 @@ async fn open_session_for(
 async fn open_session_in(
     app: &App,
     work: &mut dyn UnitOfWork,
-    person: Person,
+    (person, password): ProvenPerson,
     typed: &str,
     brake: &Brake,
     served: Option<ServedFactor>,
@@ -117,26 +123,26 @@ async fn open_session_in(
     };
     work.remember_browser(&browser, MOST_BROWSERS_PER_PERSON)
         .await?;
-    let opened = open_session(app, work, person.id, served).await?;
+    let opened = open_session(app, work, person.id, password, served).await?;
     record_opened_session(app, work, person, opened, Some(device_mark)).await
 }
 
-/// Signs in, in a unit of its own, a person a mailed link proved in a realm
-/// that takes links since `since`. No password was typed: no mark is given to
-/// the browser, and no failed password is forgotten.
+/// Signs in, in a unit of its own, a person a link mailed at `sent_at` proved
+/// in a realm that takes links since `since`. No password was typed: no mark
+/// is given to the browser, and no failed password is forgotten.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::SecondFactorNowRequired`] when the person holds a
-/// factor, and otherwise as [`open_session`].
+/// As [`open_session_from_mail`].
 pub(crate) async fn sign_in_by_link(
     app: &App,
     scope: RealmScope,
     person: Person,
     since: OffsetDateTime,
+    sent_at: OffsetDateTime,
 ) -> Result<SignedIn, Failure> {
     let mut work = app.storage.begin(scope).await?;
-    let opened = open_session_from_mail(app, work.as_mut(), person.id, since).await?;
+    let opened = open_session_from_mail(app, work.as_mut(), person.id, since, sent_at).await?;
     let (signed_in, past) = record_opened_session(app, work.as_mut(), person, opened, None).await?;
     work.commit().await?;
     revoke_tokens_of_ended_sessions(app, scope, &past.sessions).await;
@@ -188,7 +194,8 @@ async fn record_opened_session(
 /// As [`verify_password`], [`ErrorCode::SecurityKeysNotServed`] after the
 /// right password of a person whose only factor is a key where keys are not
 /// served, [`ErrorCode::SecondFactorNowRequired`] when a factor was set up
-/// since her factors were read, or the storage failure.
+/// since theirs were read, [`ErrorCode::PasswordReplaced`] when another
+/// password was set since that one was read, or the storage failure.
 pub async fn sign_in_with_password(
     app: &App,
     scope: RealmScope,
@@ -199,6 +206,7 @@ pub async fn sign_in_with_password(
 ) -> Result<FirstStep, Failure> {
     let ProvenPassword {
         person,
+        password,
         typed,
         brake,
     } = verify_password(app, scope, typed_name, password, caller, known_browsers).await?;
@@ -215,28 +223,36 @@ pub async fn sign_in_with_password(
     if code || key.is_some() {
         return Ok(FirstStep::SecondFactorRequired(SecondFactor {
             person,
+            password,
             code,
             key,
             recovery: held.recovery_since.is_some(),
         }));
     }
-    open_session_for(app, scope, person, &typed, &brake, None)
+    open_session_for(app, scope, (person, password), &typed, &brake, None)
         .await
         .map(FirstStep::SignedIn)
 }
 
-/// Reads the person who owes a second factor, as long as they still may sign in.
+/// Reads the person who owes a second factor, as long as they still may sign
+/// in, by the password they proved: told replaced before any answer counts.
 async fn read_person_who_owes(
     app: &App,
     scope: RealmScope,
-    person: Uuid,
+    owed: FirstFactor,
     refusal: ErrorCode,
-) -> Result<Person, Failure> {
+) -> Result<ProvenPerson, Failure> {
     let mut work = app.storage.begin(scope).await?;
-    work.read_person(person)
-        .await?
+    let person = work.read_person(owed.person).await?;
+    let person = person
         .filter(|person| person.enabled)
-        .ok_or(Failure::new(refusal))
+        .ok_or(Failure::new(refusal))?;
+    let stored = work.read_password(person.id).await?;
+    let proven = owed
+        .password_changed_at
+        .filter(|set_at| stored.is_some_and(|stored| stored.changed_at == *set_at))
+        .ok_or(Failure::new(ErrorCode::PasswordReplaced))?;
+    Ok((person, PasswordProof::of_password_set_at(proven)))
 }
 
 /// Takes the answer of a security key a person owes after their password,
@@ -245,22 +261,23 @@ async fn read_person_who_owes(
 /// # Errors
 ///
 /// Returns [`ErrorCode::KeyRejected`] when the person is gone or disabled
-/// since their password, or no longer holds the key that answered, and
+/// since their password, or no longer holds the key that answered,
+/// [`ErrorCode::PasswordReplaced`] when that password is theirs no more, and
 /// otherwise as [`verify_key`].
 pub async fn finish_sign_in_with_key(
     app: &App,
     scope: RealmScope,
-    person: Uuid,
+    owed: FirstFactor,
     state: &[u8],
     answer: &serde_json::Value,
     caller: Option<IpAddr>,
     known_browsers: &[DeviceMark],
 ) -> Result<SignedIn, Failure> {
-    let person = read_person_who_owes(app, scope, person, ErrorCode::KeyRejected).await?;
+    let proven = read_person_who_owes(app, scope, owed, ErrorCode::KeyRejected).await?;
     let (brake, served) =
-        verify_key(app, scope, &person, state, answer, caller, known_browsers).await?;
-    let typed = person.username.clone();
-    open_session_for(app, scope, person, &typed, &brake, Some(served)).await
+        verify_key(app, scope, &proven.0, state, answer, caller, known_browsers).await?;
+    let typed = proven.0.username.clone();
+    open_session_for(app, scope, proven, &typed, &brake, Some(served)).await
 }
 
 /// Takes the code a person owes after their password, and signs them in.
@@ -269,19 +286,20 @@ pub async fn finish_sign_in_with_key(
 ///
 /// Returns [`ErrorCode::CodeRejected`] when the person is gone or disabled
 /// since their password, or no longer holds the application that made the
-/// code, and otherwise as [`verify_code`].
+/// code, [`ErrorCode::PasswordReplaced`] when that password is theirs no
+/// more, the code then uncounted, and otherwise as [`verify_code`].
 pub async fn finish_sign_in_with_code(
     app: &App,
     scope: RealmScope,
-    person: Uuid,
+    owed: FirstFactor,
     code: &str,
     caller: Option<IpAddr>,
     known_browsers: &[DeviceMark],
 ) -> Result<SignedIn, Failure> {
-    let person = read_person_who_owes(app, scope, person, ErrorCode::CodeRejected).await?;
-    let (brake, served) = verify_code(app, scope, &person, code, caller, known_browsers).await?;
-    let typed = person.username.clone();
-    open_session_for(app, scope, person, &typed, &brake, Some(served)).await
+    let proven = read_person_who_owes(app, scope, owed, ErrorCode::CodeRejected).await?;
+    let (brake, served) = verify_code(app, scope, &proven.0, code, caller, known_browsers).await?;
+    let typed = proven.0.username.clone();
+    open_session_for(app, scope, proven, &typed, &brake, Some(served)).await
 }
 
 /// Takes a recovery code of a person who owes a second factor after their
@@ -291,22 +309,23 @@ pub async fn finish_sign_in_with_code(
 /// # Errors
 ///
 /// Returns [`ErrorCode::CodeRejected`] when the person is gone or disabled
-/// since their password, and otherwise as [`verify_recovery_code`].
+/// since their password, [`ErrorCode::PasswordReplaced`] when that password
+/// is theirs no more, and otherwise as [`verify_recovery_code`].
 pub async fn finish_sign_in_with_recovery_code(
     app: &App,
     scope: RealmScope,
-    person: Uuid,
+    owed: FirstFactor,
     recovery_code: &Secret,
     caller: Option<IpAddr>,
     known_browsers: &[DeviceMark],
 ) -> Result<SignedIn, Failure> {
-    let person = read_person_who_owes(app, scope, person, ErrorCode::CodeRejected).await?;
-    let spent = verify_recovery_code(app, scope, &person, recovery_code, caller, known_browsers);
+    let proven = read_person_who_owes(app, scope, owed, ErrorCode::CodeRejected).await?;
+    let spent = verify_recovery_code(app, scope, &proven.0, recovery_code, caller, known_browsers);
     let SpentCode { brake, mut work } = spent.await?;
-    let typed = person.username.clone();
+    let typed = proven.0.username.clone();
     let served = Some(ServedFactor::RecoveryCode);
     let (signed_in, past) =
-        open_session_in(app, work.as_mut(), person, &typed, &brake, served).await?;
+        open_session_in(app, work.as_mut(), proven, &typed, &brake, served).await?;
     work.commit().await?;
     revoke_tokens_of_ended_sessions(app, scope, &past.sessions).await;
     Ok(signed_in)
@@ -341,7 +360,7 @@ mod tests {
     use crate::tenancy::RealmScope;
     use crate::testkit::crypto::{PredictableCodes, TransparentSealer, TrustingKeys, UnservedKeys};
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::hold_data_key;
+    use crate::testkit::fixtures::{hold_data_key, prove_password_of};
     use crate::testkit::memory::MemoryStorage;
 
     /// A person with an authenticator, and the secret their application holds.
@@ -388,7 +407,7 @@ mod tests {
         complete(finish_sign_in_with_code(
             &scenario.app,
             scenario.scope,
-            person,
+            scenario.name_first_factor(person),
             code,
             None,
             marks,
@@ -558,9 +577,11 @@ mod tests {
         let ada = scenario.find_ada();
         let before = scenario.storage.count_active_sessions(ada);
         let opened = complete(async {
-            let mut work = scenario.app.storage.begin(scenario.scope).await?;
+            let app = &scenario.app;
+            let mut work = app.storage.begin(scenario.scope).await?;
+            let password = prove_password_of(app, work.as_mut(), ada).await;
             let (session, _, _) =
-                open_session(&scenario.app, work.as_mut(), ada, Some(served)).await?;
+                open_session(app, work.as_mut(), ada, password, Some(served)).await?;
             let read = work.read_session(session.id).await?;
             work.commit().await?;
             Ok::<_, Failure>(read.expect("the session"))
@@ -757,7 +778,7 @@ mod tests {
             complete(finish_sign_in_with_code(
                 &scenario.app,
                 scenario.scope,
-                person,
+                scenario.name_first_factor(person),
                 code,
                 addresses.next(),
                 &[],
@@ -1048,7 +1069,7 @@ mod tests {
         complete(finish_sign_in_with_key(
             &scenario.app,
             scenario.scope,
-            person,
+            scenario.name_first_factor(person),
             &asked.state,
             &answer,
             None,
@@ -1152,7 +1173,7 @@ mod tests {
             let refused = complete(finish_sign_in_with_key(
                 &scenario.app,
                 scenario.scope,
-                person,
+                scenario.name_first_factor(person),
                 &asked.state,
                 &of_another,
                 None,
@@ -1211,7 +1232,7 @@ mod tests {
             let refused = complete(finish_sign_in_with_code(
                 &scenario.app,
                 scenario.scope,
-                person,
+                scenario.name_first_factor(person),
                 "000000",
                 Some(address),
                 &[],
@@ -1295,7 +1316,7 @@ mod tests {
         let by_code = complete(finish_sign_in_with_code(
             &scenario.app,
             scenario.scope,
-            person,
+            scenario.name_first_factor(person),
             &scenario.read_code_now(&secret),
             Some(address),
             &[],
@@ -1312,7 +1333,7 @@ mod tests {
         let by_key = complete(finish_sign_in_with_key(
             &scenario.app,
             scenario.scope,
-            person,
+            scenario.name_first_factor(person),
             &asked.state,
             &TrustingKeys::answer_proof(&asked.options, "k1", 1),
             Some(address),

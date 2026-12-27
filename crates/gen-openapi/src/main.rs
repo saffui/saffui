@@ -110,6 +110,7 @@ the repository.";
         operations::write_registration_settings,
         operations::write_quotas,
         operations::write_mail_settings,
+        operations::write_password_reset_settings,
         operations::read_sign_in_settings,
         operations::write_sign_in_settings,
         operations::read_sign_in_link_settings,

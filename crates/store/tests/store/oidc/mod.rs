@@ -52,7 +52,7 @@ async fn push(app: &App, scope: RealmScope, pushed: &PushedRequest, now: OffsetD
 }
 
 /// A session of `role` bound to `scope` until it ends.
-async fn connect_in(database: &TestDatabase, role: &str, scope: RealmScope) -> Client {
+pub(crate) async fn connect_in(database: &TestDatabase, role: &str, scope: RealmScope) -> Client {
     let client = support::connect(database, role).await;
     client
         .execute(

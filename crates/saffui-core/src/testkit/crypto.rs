@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -380,11 +381,12 @@ impl PasswordHasher for InstantHasher {
 }
 
 /// A hasher that answers as [`InstantHasher`] until it is told to hold: it
-/// then keeps the guard of the next hash and never answers, as a hasher still
-/// at work after its caller gave up.
+/// then keeps the guard of the next hash and answers no sooner than told, as a
+/// hasher still at work after its caller gave up.
 #[derive(Default)]
 pub struct HoldingHasher {
     holding: AtomicBool,
+    resuming: AtomicBool,
     held: Mutex<Option<HashingGuard>>,
 }
 
@@ -404,12 +406,25 @@ impl HoldingHasher {
         );
     }
 
+    /// Lets the hash held be done, and whoever waits for it be answered.
+    pub fn resume_held(&self) {
+        self.resuming.store(true, Ordering::SeqCst);
+    }
+
     async fn hold_if_told(&self, guard: HashingGuard) -> HashingGuard {
-        if self.holding.swap(false, Ordering::SeqCst) {
-            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
-            return std::future::pending().await;
+        if !self.holding.swap(false, Ordering::SeqCst) {
+            return guard;
         }
-        guard
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+        std::future::poll_fn(|context| {
+            context.waker().wake_by_ref();
+            if !self.resuming.swap(false, Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            held.take().map_or(Poll::Pending, Poll::Ready)
+        })
+        .await
     }
 }
 

@@ -9,6 +9,7 @@ use crate::directory::create::translate_hashing_failure;
 use crate::directory::{PASSWORD_MAX_BYTES, Person, normalize_username};
 use crate::error::{ErrorCode, Failure};
 use crate::login::device::{DeviceMark, find_known_browser, prove_device_marks};
+use crate::login::session::PasswordProof;
 use crate::login::throttle::{Brake, write_network_bucket};
 use crate::secret::Secret;
 use crate::tenancy::RealmScope;
@@ -17,6 +18,8 @@ use crate::tenancy::RealmScope;
 /// attempt was counted under, which the flow clears.
 pub(crate) struct ProvenPassword {
     pub person: Person,
+    /// Which password it was: another may be set while it is judged.
+    pub password: PasswordProof,
     /// What was typed, trimmed and in lower case: what a mark is made for.
     pub typed: String,
     pub brake: Brake,
@@ -107,9 +110,9 @@ pub(crate) async fn verify_password(
         .ok_or_else(|| Failure::new(ErrorCode::HashingBusy))?;
     work.commit().await?;
 
-    let against = match stored {
-        Some(hash) => hash,
-        None => app.read_decoy_hash().await?,
+    let (against, set_at) = match stored {
+        Some(stored) => (stored.phc, Some(stored.changed_at)),
+        None => (app.read_decoy_hash().await?, None),
     };
     let verified = app
         .hasher
@@ -117,9 +120,11 @@ pub(crate) async fn verify_password(
         .await
         .map_err(translate_hashing_failure)?;
 
-    if let Some(person) = person.filter(|person| verified && person.enabled) {
+    let person = person.filter(|person| verified && person.enabled);
+    if let Some((person, set_at)) = person.zip(set_at) {
         return Ok(ProvenPassword {
             person,
+            password: PasswordProof::of_password_set_at(set_at),
             typed,
             brake,
         });

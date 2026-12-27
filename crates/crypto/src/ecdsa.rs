@@ -1,11 +1,12 @@
 use openssl::bn::BigNum;
 use openssl::ecdsa::EcdsaSig;
+use openssl::error::ErrorStack;
 
 use crate::provider::{CryptoError, Result};
 
 /// A raw `r‖s` ECDSA signature re-encoded as the DER the signer verifies.
 ///
-/// A PKCS#11 token and an XML signature both write the two halves side by
+/// A JWS, a PKCS#11 token and an XML signature write the two halves side by
 /// side, equal and fixed by the curve. An empty or odd length is no signature
 /// from any curve, and is refused rather than split.
 pub fn der_from_raw_signature(raw: &[u8]) -> Result<Vec<u8>> {
@@ -21,38 +22,40 @@ pub fn der_from_raw_signature(raw: &[u8]) -> Result<Vec<u8>> {
     signature.to_der().map_err(|_| CryptoError::OperationFailed)
 }
 
+/// The raw `r || s` a JWS carries, from the DER OpenSSL signs in: each half takes
+/// `half_len` bytes, zeros in front.
+pub fn raw_from_der_signature(der: &[u8], half_len: usize) -> Result<Vec<u8>> {
+    let width = i32::try_from(half_len).map_err(|_| CryptoError::InvalidParams)?;
+    let split = || {
+        let signature = EcdsaSig::from_der(der)?;
+        let mut raw = signature.r().to_vec_padded(width)?;
+        raw.extend(signature.s().to_vec_padded(width)?);
+        Ok::<_, ErrorStack>(raw)
+    };
+    split().map_err(|_| CryptoError::OperationFailed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::der_from_raw_signature;
-    use crate::provider::openssl::signer::OpenSslSigner;
-    use crate::provider::{PrivateKey, PublicKey, SignAlg, SignerProvider};
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::ecdsa::EcdsaSig;
-    use openssl::nid::Nid;
-    use openssl::pkey::PKey;
+    use super::{der_from_raw_signature, raw_from_der_signature};
 
-    /// A signature split into its two halves verifies once re-encoded, and a
-    /// length no curve writes is refused.
+    /// Each half keeps its length whatever its first bytes, and a length no
+    /// curve writes is refused both ways.
     #[test]
-    fn a_raw_signature_verifies_once_re_encoded() {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("P-256");
-        let key = PKey::from_ec_key(EcKey::generate(&group).expect("a key")).expect("a key");
-        let private = PrivateKey::from_der(key.private_key_to_pkcs8().expect("PKCS#8"));
-        let public = PublicKey::from_der(key.public_key_to_der().expect("SPKI"));
-        let signed = OpenSslSigner
-            .sign(SignAlg::Es256, &private, b"message")
-            .expect("a signature");
-        let halves = EcdsaSig::from_der(&signed).expect("DER");
-        let mut raw = halves.r().to_vec_padded(32).expect("r");
-        raw.extend(halves.s().to_vec_padded(32).expect("s"));
+    fn a_signature_keeps_its_halves_from_one_form_to_the_other() {
+        for short in [0, 32] {
+            // One half starts with zeros, which DER drops; the other with a bit
+            // that DER would read as a sign.
+            let mut raw = [0x91_u8; 64];
+            raw[short..short + 3].fill(0);
 
-        let re_encoded = der_from_raw_signature(&raw).expect("re-encoded");
-        assert!(
-            OpenSslSigner
-                .verify(SignAlg::Es256, &public, b"message", &re_encoded)
-                .expect("a verdict")
-        );
-        assert!(der_from_raw_signature(&raw[..63]).is_err());
+            let der = der_from_raw_signature(&raw).expect("DER");
+            assert_eq!(der[0], 0x30, "a sequence");
+            assert_eq!(raw_from_der_signature(&der, 32).expect("raw"), raw);
+            assert!(raw_from_der_signature(&der, 31).is_err(), "halves too long");
+            assert!(raw_from_der_signature(&raw, 32).is_err(), "not DER");
+        }
+        assert!(der_from_raw_signature(&[1; 63]).is_err());
         assert!(der_from_raw_signature(&[]).is_err());
     }
 }

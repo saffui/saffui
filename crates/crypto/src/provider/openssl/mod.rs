@@ -31,7 +31,7 @@ use key_transport::OpenSslKeyTransport;
 use legacy_digest::OpenSslLegacyDigest;
 use password::OpenSslPassword;
 #[cfg(feature = "pq-hybrid")]
-use pq::{OpenSslMlDsa, OpenSslMlKem};
+use pq::OpenSslMlKem;
 use rand::OpenSslRand;
 use signer::OpenSslSigner;
 
@@ -55,8 +55,6 @@ pub struct OpenSslProvider {
     key_store: Box<dyn KeyStoreProvider>,
     legacy_digest: OpenSslLegacyDigest,
     digest: OpenSslDigest,
-    #[cfg(feature = "pq-hybrid")]
-    pq_signature: OpenSslMlDsa,
     #[cfg(feature = "pq-hybrid")]
     pq_kem: OpenSslMlKem,
 }
@@ -107,8 +105,6 @@ impl OpenSslProvider {
             key_store: Self::key_store(config)?,
             legacy_digest: OpenSslLegacyDigest,
             digest: OpenSslDigest,
-            #[cfg(feature = "pq-hybrid")]
-            pq_signature: OpenSslMlDsa,
             #[cfg(feature = "pq-hybrid")]
             pq_kem: OpenSslMlKem,
         })
@@ -195,11 +191,6 @@ impl CryptoProvider for OpenSslProvider {
     }
 
     #[cfg(feature = "pq-hybrid")]
-    fn pq_signature(&self) -> &dyn crate::provider::PqSignatureProvider {
-        &self.pq_signature
-    }
-
-    #[cfg(feature = "pq-hybrid")]
     fn pq_kem(&self) -> &dyn crate::provider::PqKemProvider {
         &self.pq_kem
     }
@@ -269,6 +260,13 @@ mod tests {
 
         let mut buf = [0u8; 16];
         provider.rand().fill(&mut buf).unwrap();
+
+        let alg = crate::provider::SignAlg::Es256;
+        let (private, public) = provider.signer().generate(alg).unwrap();
+        let opened = provider.signer().open_private(alg, &private).unwrap();
+        let signature = opened.sign(b"data").unwrap();
+        let read = provider.signer().open_public(alg, &public).unwrap();
+        assert!(read.verify(b"data", &signature).unwrap());
 
         assert_eq!(
             provider

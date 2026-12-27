@@ -5,10 +5,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use openssl::ec::{EcGroup, EcKey};
-use openssl::nid::Nid;
-use openssl::pkey::PKey;
-use openssl::rsa::Rsa;
 use zeroize::Zeroizing;
 
 use crate::provider::openssl::rand::OpenSslRand;
@@ -19,9 +15,8 @@ use crate::provider::{
 };
 
 pub struct SoftwareKeyStore {
-    // PKCS#8 DER, the form the seam carries, so signing goes through exactly
-    // the code a caller-supplied key would. The buffers are scrubbed when the
-    // store drops them.
+    // The DER the seam carries, so signing goes through exactly the code a
+    // caller-supplied key would. Each buffer is scrubbed as it is dropped.
     keys: Mutex<HashMap<String, Zeroizing<Vec<u8>>>>,
 }
 
@@ -44,36 +39,6 @@ impl SoftwareKeyStore {
             KeyHandle::Token { .. } => Err(CryptoError::KeyStore),
         }
     }
-
-    fn generate_der(alg: SignAlg) -> Result<Zeroizing<Vec<u8>>> {
-        let pkey = match alg {
-            SignAlg::Rs256
-            | SignAlg::Rs384
-            | SignAlg::Rs512
-            | SignAlg::Ps256
-            | SignAlg::Ps384
-            | SignAlg::Ps512 => {
-                let rsa = Rsa::generate(2048).map_err(|_| CryptoError::OperationFailed)?;
-                PKey::from_rsa(rsa).map_err(|_| CryptoError::OperationFailed)?
-            }
-            SignAlg::Es256 | SignAlg::Es384 | SignAlg::Es512 => {
-                let nid = match alg {
-                    SignAlg::Es256 => Nid::X9_62_PRIME256V1,
-                    SignAlg::Es384 => Nid::SECP384R1,
-                    _ => Nid::SECP521R1,
-                };
-                let group =
-                    EcGroup::from_curve_name(nid).map_err(|_| CryptoError::OperationFailed)?;
-                let ec = EcKey::generate(&group).map_err(|_| CryptoError::OperationFailed)?;
-                PKey::from_ec_key(ec).map_err(|_| CryptoError::OperationFailed)?
-            }
-            SignAlg::EdDsa => PKey::generate_ed25519().map_err(|_| CryptoError::OperationFailed)?,
-        };
-
-        pkey.private_key_to_pkcs8()
-            .map(Zeroizing::new)
-            .map_err(|_| CryptoError::OperationFailed)
-    }
 }
 
 impl Default for SoftwareKeyStore {
@@ -93,7 +58,8 @@ impl KeyStoreProvider for SoftwareKeyStore {
     }
 
     async fn create_key(&self, spec: KeyGenSpec) -> Result<KeyHandle> {
-        let der = Self::generate_der(spec.alg)?;
+        let (private, _) = OpenSslSigner.generate(spec.alg)?;
+        let der = Zeroizing::new(private.der().to_vec());
 
         // The id is random rather than derived from the label: labels are
         // caller-chosen and repeat, and a repeated id would overwrite a key.
@@ -135,7 +101,9 @@ impl KeyStoreProvider for SoftwareKeyStore {
         };
         // Through the signer, not around it: the family check and the PSS
         // parameters apply to a stored key exactly as to a supplied one.
-        OpenSslSigner.sign(alg, &PrivateKey::from_der(der.to_vec()), data)
+        OpenSslSigner
+            .open_private(alg, &PrivateKey::from_der(der.to_vec()))?
+            .sign(data)
     }
 
     fn supports_attestation(&self) -> bool {
@@ -155,7 +123,7 @@ mod tests {
 
     use openssl::pkey::PKey;
 
-    use crate::provider::PublicKey;
+    use crate::provider::openssl::signer::write_public_numbers;
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         // The store's futures never park, so a poll loop with a no-op waker is
@@ -258,13 +226,14 @@ mod tests {
         let public = {
             let keys = store.keys.lock().unwrap();
             let pkey = PKey::private_key_from_pkcs8(keys.get(id).unwrap()).unwrap();
-            PublicKey::from_der(pkey.public_key_to_der().unwrap())
+            write_public_numbers(SignAlg::EdDsa, &pkey).unwrap()
         };
 
         let sig = block_on(store.sign_with_key(&handle, SignAlg::EdDsa, b"payload")).unwrap();
         assert!(
             OpenSslSigner
-                .verify(SignAlg::EdDsa, &public, b"payload", &sig)
+                .open_public(SignAlg::EdDsa, &public)
+                .and_then(|read| read.verify(b"payload", &sig))
                 .unwrap()
         );
     }

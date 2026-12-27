@@ -7,6 +7,7 @@ use serde_cbor_2::Value as Cbor;
 use serde_json::{Value, json};
 
 use super::{SharedProvider, open_provider};
+use crate::ecdsa::der_from_raw_signature;
 use crate::jose::jwk::alg::ec::EcKeyPair;
 use crate::jose::jwk::{KeyPair, P_256};
 use crate::provider::{HashAlg, PrivateKey, SignAlg};
@@ -143,8 +144,10 @@ impl SoftKey {
         let signature = self
             .provider
             .signer()
-            .sign(SignAlg::Es256, &self.signing, &signed)
-            .expect("a signature");
+            .open_private(SignAlg::Es256, &self.signing)
+            .and_then(|key| key.sign(&signed))
+            .and_then(|raw| der_from_raw_signature(&raw))
+            .expect("a signature in DER, as an authenticator writes it");
 
         json!({
             "id": self.name_credential(),

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -19,21 +20,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::task::spawn_blocking;
 
 use super::SharedProvider;
-use crate::jose::jwk::alg::ec::{EcCurve, EcKeyPair};
-use crate::jose::jwk::alg::ed::{EdCurve, EdKeyPair};
-use crate::jose::jwk::alg::rsa::RsaKeyPair;
-use crate::jose::jwk::{Jwk, KeyPair};
-use crate::jose::jws::alg::ecdsa::EcdsaJwsAlgorithm;
-use crate::jose::jws::alg::eddsa::EddsaJwsAlgorithm;
-use crate::jose::jws::alg::rsassa::RsassaJwsAlgorithm;
-use crate::jose::jws::alg::rsassa_pss::RsassaPssJwsAlgorithm;
-use crate::jose::jws::{JwsSigner, JwsVerifier};
-use crate::provider::CryptoProvider;
+use crate::jose::jwk::Jwk;
+use crate::provider::{
+    CryptoProvider, EcCurve, OpenedPrivate, OpenedPublic, PrivateKey, PublicNumbers, SignAlg,
+};
 use crate::thumbprint::jwk_sha256_thumbprint;
-
-/// The length of a generated RSA key: above the floor of [`RSA_MODULUS_BITS`],
-/// for keys that outlive their first years.
-const RSA_KEY_BITS: u32 = 3072;
 
 /// How many keys are made, or keys of clients checked, at once: an RSA key
 /// keeps a core busy while it is found or its modulus checked.
@@ -55,13 +46,11 @@ const PUBLISHED_CHECKERS: usize = 2;
 /// keys of 4096 bits keeps one core some 110 ms: nine sets a second at most.
 const SELF_REGISTERED_CHECKERS: usize = 1;
 
-/// The lengths of an RSA modulus read, in bits, the zeros in front aside. The
-/// JOSE layer counts its floor in bytes, and 2041 bits fill 256 of them.
+/// The lengths of an RSA modulus read, in bits, the zeros in front aside.
 const RSA_MODULUS_BITS: RangeInclusive<usize> = 2048..=4096;
 
-/// The keys and signatures of the JOSE layer of this crate, behind the
-/// signing port of the core. A private key is carried as PKCS#8 DER, a
-/// public key as a JWK.
+/// The keys and signatures of the provider, behind the signing port of the
+/// core: a private key as the DER the provider writes, a public one as a JWK.
 pub struct JoseSigner {
     provider: SharedProvider,
     makers: Arc<Semaphore>,
@@ -161,38 +150,51 @@ fn admits(algorithm: SignatureAlgorithm) -> bool {
     }
 }
 
-/// Generates a key pair for `algorithm`. A PS256 key is an RSA-PSS key: it
-/// signs in PS256 and in nothing else, and is read in place to sign. Its
-/// public half is the JWK of an RSA key, and its `alg` says which one reads it.
-fn generate_pair(algorithm: SignatureAlgorithm) -> Result<Box<dyn KeyPair>, CryptoFailure> {
-    let pair: Box<dyn KeyPair> = match algorithm {
-        SignatureAlgorithm::Es256 => {
-            Box::new(EcKeyPair::generate(EcCurve::P256).map_err(|_| CryptoFailure)?)
+/// The algorithm of the provider that `algorithm` names.
+fn find_provider_algorithm(algorithm: SignatureAlgorithm) -> SignAlg {
+    match algorithm {
+        SignatureAlgorithm::Es256 => SignAlg::Es256,
+        SignatureAlgorithm::Es384 => SignAlg::Es384,
+        SignatureAlgorithm::Rs256 => SignAlg::Rs256,
+        SignatureAlgorithm::Ps256 => SignAlg::Ps256,
+        SignatureAlgorithm::EdDsa => SignAlg::EdDsa,
+    }
+}
+
+/// Writes the numbers of a public key as a JWK (RFC 7518, 6; RFC 8037, 2). That
+/// of a PS256 key is the JWK of an RSA key: its `alg` says which one reads it.
+fn write_public_jwk(numbers: &PublicNumbers<'_>) -> Result<Jwk, CryptoFailure> {
+    let encode = |number: &[u8]| URL_SAFE_NO_PAD.encode(number);
+    let (kty, members) = match numbers {
+        PublicNumbers::Rsa { n, e } => ("RSA", vec![("n", encode(n)), ("e", encode(e))]),
+        PublicNumbers::Ec { curve, x, y } => {
+            let crv = ("crv", curve.name().to_owned());
+            ("EC", vec![crv, ("x", encode(x)), ("y", encode(y))])
         }
-        SignatureAlgorithm::Es384 => {
-            Box::new(EcKeyPair::generate(EcCurve::P384).map_err(|_| CryptoFailure)?)
+        PublicNumbers::Ed25519 { x } => {
+            let crv = ("crv", "Ed25519".to_owned());
+            ("OKP", vec![crv, ("x", encode(x))])
         }
-        SignatureAlgorithm::Rs256 => {
-            Box::new(RsaKeyPair::generate(RSA_KEY_BITS).map_err(|_| CryptoFailure)?)
-        }
-        SignatureAlgorithm::Ps256 => Box::new(
-            RsassaPssJwsAlgorithm::Ps256
-                .generate_key_pair(RSA_KEY_BITS)
-                .map_err(|_| CryptoFailure)?,
-        ),
-        SignatureAlgorithm::EdDsa => {
-            Box::new(EdKeyPair::generate(EdCurve::Ed25519).map_err(|_| CryptoFailure)?)
-        }
+        #[cfg(feature = "pq-hybrid")]
+        PublicNumbers::MlDsa { .. } => return Err(CryptoFailure),
     };
-    Ok(pair)
+    let mut jwk = Jwk::new(kty);
+    for (name, value) in members {
+        jwk.set_parameter(name, Some(Value::String(value)))
+            .map_err(|_| CryptoFailure)?;
+    }
+    Ok(jwk)
 }
 
 fn make_key(
     provider: &dyn CryptoProvider,
     algorithm: SignatureAlgorithm,
 ) -> Result<GeneratedSigningKey, CryptoFailure> {
-    let pair = generate_pair(algorithm)?;
-    let mut public = pair.to_jwk_public_key();
+    let (private_key, numbers) = provider
+        .signer()
+        .generate(find_provider_algorithm(algorithm))
+        .map_err(|_| CryptoFailure)?;
+    let mut public = write_public_jwk(&numbers)?;
     // The identifier is the thumbprint of the key alone (RFC 7638): it is
     // computed before anything else is written on the key.
     let key_id = jwk_sha256_thumbprint(provider, &public).map_err(|_| CryptoFailure)?;
@@ -202,43 +204,25 @@ fn make_key(
     Ok(GeneratedSigningKey {
         algorithm,
         key_id,
-        private_key: Secret::new(pair.to_der_private_key()),
+        private_key: Secret::new(private_key.der().to_vec()),
         public_jwk: Value::Object(public.into()),
     })
 }
 
-/// The signer of a private key in `algorithm`, read from its PKCS#8 DER.
-fn read_signer(
+/// Reads a private key of a realm, to sign in `algorithm` as many times as asked.
+fn read_private_key(
+    provider: &dyn CryptoProvider,
     algorithm: SignatureAlgorithm,
-    private_der: &[u8],
-) -> Result<Box<dyn JwsSigner>, CryptoFailure> {
-    let signer: Result<Box<dyn JwsSigner>, _> = match algorithm {
-        SignatureAlgorithm::Es256 => EcdsaJwsAlgorithm::Es256
-            .signer_from_der(private_der)
-            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
-        SignatureAlgorithm::Es384 => EcdsaJwsAlgorithm::Es384
-            .signer_from_der(private_der)
-            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
-        SignatureAlgorithm::Rs256 => RsassaJwsAlgorithm::Rs256
-            .signer_from_der(private_der)
-            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
-        SignatureAlgorithm::Ps256 => RsassaPssJwsAlgorithm::Ps256
-            .signer_from_der(private_der)
-            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
-        SignatureAlgorithm::EdDsa => EddsaJwsAlgorithm::Eddsa
-            .signer_from_der(private_der)
-            .map(|signer| Box::new(signer) as Box<dyn JwsSigner>),
-    };
-    signer.map_err(|_| CryptoFailure)
-}
-
-fn sign_with(
-    algorithm: SignatureAlgorithm,
-    private_der: &[u8],
-    message: &[u8],
-) -> Result<Vec<u8>, CryptoFailure> {
-    let signer = read_signer(algorithm, private_der)?;
-    signer.sign(message).map_err(|_| CryptoFailure)
+    private_key: &Secret,
+) -> Result<Box<dyn OpenedPrivate>, CryptoFailure> {
+    if !admits(algorithm) {
+        return Err(CryptoFailure);
+    }
+    let private_key = PrivateKey::from_der(private_key.expose());
+    provider
+        .signer()
+        .open_private(find_provider_algorithm(algorithm), &private_key)
+        .map_err(|_| CryptoFailure)
 }
 
 /// The length in bits of a big-endian number, the zeros in front aside.
@@ -267,40 +251,50 @@ fn is_ordinary_rsa_key(members: &Map<String, Value>) -> bool {
     members.get("e").and_then(Value::as_str) == Some("AQAB") && modulus_fits
 }
 
-/// Reads a public key for `algorithm`. A key of another type, or another
-/// curve, does not read: the algorithm is never taken from the key.
-fn read_verifier(
+/// Whether a key says nothing against verifying a signature in `algorithm`: its
+/// `use`, its `key_ops` and its `alg` (RFC 7517, 4.2 to 4.4), each if it is there.
+fn is_meant_to_verify(algorithm: SignatureAlgorithm, key: &Jwk) -> bool {
+    key.key_use().is_none_or(|usage| usage == "sig")
+        && key.is_for_key_operation("verify")
+        && key
+            .algorithm()
+            .is_none_or(|named| named == algorithm.name())
+}
+
+/// The numbers of a public key for `algorithm`. A key of another type, or
+/// another curve, has none: the algorithm is never taken from the key.
+fn read_public_numbers(
     algorithm: SignatureAlgorithm,
     key: &Jwk,
-) -> Result<Box<dyn JwsVerifier>, CryptoFailure> {
-    let verifier: Box<dyn JwsVerifier> = match algorithm {
-        SignatureAlgorithm::Es256 => Box::new(
-            EcdsaJwsAlgorithm::Es256
-                .verifier_from_jwk(key)
-                .map_err(|_| CryptoFailure)?,
-        ),
-        SignatureAlgorithm::Es384 => Box::new(
-            EcdsaJwsAlgorithm::Es384
-                .verifier_from_jwk(key)
-                .map_err(|_| CryptoFailure)?,
-        ),
-        SignatureAlgorithm::Rs256 => Box::new(
-            RsassaJwsAlgorithm::Rs256
-                .verifier_from_jwk(key)
-                .map_err(|_| CryptoFailure)?,
-        ),
-        SignatureAlgorithm::Ps256 => Box::new(
-            RsassaPssJwsAlgorithm::Ps256
-                .verifier_from_jwk(key)
-                .map_err(|_| CryptoFailure)?,
-        ),
-        SignatureAlgorithm::EdDsa => Box::new(
-            EddsaJwsAlgorithm::Eddsa
-                .verifier_from_jwk(key)
-                .map_err(|_| CryptoFailure)?,
-        ),
+) -> Result<PublicNumbers<'static>, CryptoFailure> {
+    let read = |name: &str| -> Result<Cow<'static, [u8]>, CryptoFailure> {
+        let written = key.parameter(name).and_then(Value::as_str);
+        let decoded = written.and_then(|written| URL_SAFE_NO_PAD.decode(written).ok());
+        decoded.map(Cow::Owned).ok_or(CryptoFailure)
     };
-    Ok(verifier)
+    let read_point = |curve: EcCurve| {
+        if key.curve() != Some(curve.name()) {
+            return Err(CryptoFailure);
+        }
+        let (x, y) = (read("x")?, read("y")?);
+        // Each takes the length of the curve, zeros in front (RFC 7518, 6.2.1.2).
+        if x.len() != curve.coordinate_len() || y.len() != curve.coordinate_len() {
+            return Err(CryptoFailure);
+        }
+        Ok(PublicNumbers::Ec { curve, x, y })
+    };
+    if key.key_type() != find_provider_algorithm(algorithm).key_type() {
+        return Err(CryptoFailure);
+    }
+    match algorithm {
+        SignatureAlgorithm::Rs256 | SignatureAlgorithm::Ps256 => {
+            let (n, e) = (read("n")?, read("e")?);
+            Ok(PublicNumbers::Rsa { n, e })
+        }
+        SignatureAlgorithm::Es256 => read_point(EcCurve::P256),
+        SignatureAlgorithm::Es384 => read_point(EcCurve::P384),
+        SignatureAlgorithm::EdDsa => Ok(PublicNumbers::Ed25519 { x: read("x")? }),
+    }
 }
 
 /// The encodings of the points of Ed25519 of small order, the sign of `x`
@@ -464,12 +458,13 @@ fn check_modulus_against_cheap_factoring(written: &str) -> bool {
 }
 
 /// Reads a public key for `algorithm`, as every verification reads it. An
-/// RSA key that is not ordinary, and a key of `EdDSA` that is not, are
-/// refused before the library reads them.
+/// RSA key that is not ordinary, a key of `EdDSA` that is not, and a key meant
+/// for anything else than verifying are refused before the library reads them.
 fn read_public_key(
+    provider: &dyn CryptoProvider,
     algorithm: SignatureAlgorithm,
     public_jwk: &Value,
-) -> Result<Box<dyn JwsVerifier>, CryptoFailure> {
+) -> Result<Box<dyn OpenedPublic>, CryptoFailure> {
     if !admits(algorithm) {
         return Err(CryptoFailure);
     }
@@ -483,13 +478,24 @@ fn read_public_key(
         return Err(CryptoFailure);
     }
     let key = Jwk::from_map(members.clone()).map_err(|_| CryptoFailure)?;
-    read_verifier(algorithm, &key)
+    if !is_meant_to_verify(algorithm, &key) {
+        return Err(CryptoFailure);
+    }
+    let numbers = read_public_numbers(algorithm, &key)?;
+    provider
+        .signer()
+        .open_public(find_provider_algorithm(algorithm), &numbers)
+        .map_err(|_| CryptoFailure)
 }
 
 /// Whether a key of a client is read as a verification reads it and, for
 /// RSA, withstands cheap factoring: tried only once it is known ordinary.
-fn reads_client_key(algorithm: SignatureAlgorithm, public_jwk: &Value) -> bool {
-    if read_public_key(algorithm, public_jwk).is_err() {
+fn reads_client_key(
+    provider: &dyn CryptoProvider,
+    algorithm: SignatureAlgorithm,
+    public_jwk: &Value,
+) -> bool {
+    if read_public_key(provider, algorithm, public_jwk).is_err() {
         return false;
     }
     match algorithm {
@@ -535,10 +541,9 @@ impl Signer for JoseSigner {
         private_key: &Secret,
         message: &[u8],
     ) -> Result<Vec<u8>, CryptoFailure> {
-        if !admits(algorithm) {
-            return Err(CryptoFailure);
-        }
-        sign_with(algorithm, private_key.expose(), message)
+        read_private_key(self.provider.as_ref(), algorithm, private_key)?
+            .sign(message)
+            .map_err(|_| CryptoFailure)
     }
 
     async fn sign_all(
@@ -554,13 +559,11 @@ impl Signer for JoseSigner {
                 (set.algorithm, private_key, set.messages)
             })
             .collect();
+        let provider = Arc::clone(&self.provider);
         spawn_blocking(move || {
             let _held = places;
             let signed = owned.iter().map(|(algorithm, private_key, messages)| {
-                if !admits(*algorithm) {
-                    return Err(CryptoFailure);
-                }
-                let read = read_signer(*algorithm, private_key.expose())?;
+                let read = read_private_key(provider.as_ref(), *algorithm, private_key)?;
                 let signatures = messages.iter().map(|message| read.sign(message));
                 signatures
                     .collect::<Result<_, _>>()
@@ -584,10 +587,11 @@ impl Signer for JoseSigner {
             KeyCheckLane::Published => take_place(&self.published_checkers)?,
             KeyCheckLane::SelfRegistered => take_place(&self.self_registered_checkers)?,
         };
+        let provider = Arc::clone(&self.provider);
         spawn_blocking(move || {
             let _held = (guard, place);
             keys.iter()
-                .all(|(algorithm, key)| reads_client_key(*algorithm, key))
+                .all(|(algorithm, key)| reads_client_key(provider.as_ref(), *algorithm, key))
         })
         .await
         .map_err(|_| KeyMakingFailure::Failed)
@@ -600,10 +604,11 @@ impl Signer for JoseSigner {
         message: &[u8],
         signature: &[u8],
     ) -> Result<bool, CryptoFailure> {
-        let verifier = read_public_key(algorithm, public_jwk)?;
-        // A key that cannot be read is a failure. A signature that does not
-        // verify, whatever its shape, is an answer.
-        Ok(verifier.verify(message, signature).is_ok())
+        // A key that cannot be read is a failure, as is a library that cannot
+        // tell. A signature that does not verify, whatever its shape, is an answer.
+        read_public_key(self.provider.as_ref(), algorithm, public_jwk)?
+            .verify(message, signature)
+            .map_err(|_| CryptoFailure)
     }
 }
 
@@ -635,9 +640,10 @@ mod tests {
     };
     use crate::adapters::{SharedProvider, open_provider};
     use crate::provider::{
-        AeadProvider, CbcProvider, CryptoProvider, DigestProvider, HashAlg, HmacProvider,
-        KdfProvider, KeyStoreProvider, KeyTransportProvider, LegacyDigestProvider,
-        PasswordProvider, RandProvider, SignerProvider, XofAlg,
+        AeadProvider, CbcProvider, CryptoError, CryptoProvider, DigestProvider, HashAlg,
+        HmacProvider, KdfProvider, KeyStoreProvider, KeyTransportProvider, LegacyDigestProvider,
+        OpenedPrivate, OpenedPublic, OwnedPublicNumbers, PasswordProvider, PrivateKey,
+        PublicNumbers, RandProvider, Result as Answer, SignAlg, SignerProvider, XofAlg,
     };
 
     const ES256: SignatureAlgorithm = SignatureAlgorithm::Es256;
@@ -858,6 +864,123 @@ mod tests {
                 .sign(ES256, &Secret::new(vec![1, 2, 3]), MESSAGE)
                 .is_err()
         );
+    }
+
+    /// Whether a key of each algorithm served is read once its member `name`
+    /// says what a case says: to verify, and as a key of a client.
+    async fn assert_read_as_told(name: &str, cases: &[(Value, bool)]) {
+        let signer = open_signer();
+        for algorithm in list_served() {
+            let key = signer
+                .generate_key(algorithm, Box::new(()))
+                .await
+                .expect("a key");
+            let signature = signer
+                .sign(algorithm, &key.private_key, MESSAGE)
+                .expect("a signature");
+            for (told, reads) in cases {
+                let mut written = key.public_jwk.clone();
+                written[name] = told.clone();
+                let answered = signer.verify(algorithm, &written, MESSAGE, &signature);
+                let expected = if *reads { Ok(true) } else { Err(CryptoFailure) };
+                assert_eq!(answered, expected, "{algorithm:?}, {name}: {told}");
+                let kept = check_key(&signer, algorithm, &written).await;
+                assert_eq!(kept, *reads, "{algorithm:?} of a client, {name}: {told}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_published_for_another_use_than_signatures_is_refused() {
+        let cases = [
+            (json!("sig"), true),
+            (json!("enc"), false),
+            (json!("SIG"), false),
+            (json!(""), false),
+            (Value::Null, false),
+        ];
+        assert_read_as_told("use", &cases).await;
+    }
+
+    #[tokio::test]
+    async fn a_key_whose_operations_leave_verifying_out_is_refused() {
+        let cases = [
+            (json!(["verify"]), true),
+            (json!(["sign", "verify"]), true),
+            (json!(["sign"]), false),
+            (json!(["decrypt", "unwrapKey"]), false),
+            (json!([]), false),
+            (json!("verify"), false),
+        ];
+        assert_read_as_told("key_ops", &cases).await;
+    }
+
+    #[tokio::test]
+    async fn a_key_that_names_another_algorithm_or_another_type_is_refused() {
+        let others = [json!("HS256"), json!("none"), json!(""), Value::Null];
+        assert_read_as_told("alg", &others.clone().map(|told| (told, false))).await;
+        assert_read_as_told("kty", &others.map(|told| (told, false))).await;
+    }
+
+    #[tokio::test]
+    async fn a_point_off_its_curve_not_whole_or_misnamed_is_refused() {
+        let signer = open_signer();
+        for algorithm in [ES256, SignatureAlgorithm::Es384] {
+            let key = signer
+                .generate_key(algorithm, Box::new(()))
+                .await
+                .expect("a key");
+            let read = |name: &str| {
+                let written = key.public_jwk[name].as_str().expect("a coordinate");
+                URL_SAFE_NO_PAD.decode(written).expect("base64url")
+            };
+            let mut moved = read("y");
+            moved[7] ^= 1;
+            let zeros = vec![0; moved.len()];
+            for (name, coordinate, why) in [
+                ("y", moved, "a point off the curve"),
+                ("x", zeros, "another x"),
+                ("x", read("x")[1..].to_vec(), "a byte short"),
+                ("y", [read("y"), vec![0]].concat(), "a byte long"),
+                ("y", Vec::new(), "no y"),
+            ] {
+                let mut written = key.public_jwk.clone();
+                written[name] = json!(URL_SAFE_NO_PAD.encode(coordinate));
+                let answered = signer.verify(algorithm, &written, MESSAGE, &[1; 96]);
+                assert_eq!(answered, Err(CryptoFailure), "{algorithm:?}: {why}");
+            }
+            // The point is on the curve of the algorithm: only its name is not.
+            for crv in [json!("P-521"), json!("p-256"), Value::Null] {
+                let mut written = key.public_jwk.clone();
+                written["crv"] = crv.clone();
+                let answered = signer.verify(algorithm, &written, MESSAGE, &[1; 96]);
+                assert_eq!(answered, Err(CryptoFailure), "{algorithm:?}, crv: {crv}");
+            }
+        }
+    }
+
+    /// Judged before a provider, which reads any number here.
+    #[tokio::test]
+    async fn a_point_cut_elsewhere_than_between_its_coordinates_is_refused() {
+        let provider = CountingProvider::new(&Arc::default(), &Arc::default());
+        let signer = JoseSigner::new(Arc::new(provider));
+        for algorithm in [ES256, SignatureAlgorithm::Es384] {
+            let key = signer.generate_key(algorithm, Box::new(())).await;
+            let mut written = key.expect("a key").public_jwk;
+            let point = [&written["x"], &written["y"]].map(|coordinate| {
+                let coordinate = coordinate.as_str().expect("a coordinate");
+                URL_SAFE_NO_PAD.decode(coordinate).expect("base64url")
+            });
+            let half = point[0].len();
+            let point = point.concat();
+            for (cut, reads) in [(half, true), (half - 1, false), (half + 1, false)] {
+                let (x, y) = point.split_at(cut);
+                written["x"] = json!(URL_SAFE_NO_PAD.encode(x));
+                written["y"] = json!(URL_SAFE_NO_PAD.encode(y));
+                let kept = check_key(&signer, algorithm, &written).await;
+                assert_eq!(kept, reads, "{algorithm:?}, x of {cut} bytes");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1671,12 +1794,58 @@ mod tests {
         );
     }
 
-    /// The provider of this machine, which counts the digests it makes: the
-    /// thumbprint that names a key is the one digest made with it, once the
-    /// key is made.
+    /// The provider of this machine, which counts its digests, the thumbprint of a
+    /// key alone, and the private keys it reads, and fails on every verification.
     struct CountingProvider {
         inner: SharedProvider,
         digest: CountingDigest,
+        opened: Arc<AtomicUsize>,
+    }
+
+    impl CountingProvider {
+        fn new(digests: &Arc<AtomicUsize>, opened: &Arc<AtomicUsize>) -> Self {
+            let inner = open_provider().expect("a provider");
+            Self {
+                digest: CountingDigest {
+                    inner: Arc::clone(&inner),
+                    made: Arc::clone(digests),
+                },
+                opened: Arc::clone(opened),
+                inner,
+            }
+        }
+    }
+
+    impl SignerProvider for CountingProvider {
+        fn open_private(&self, alg: SignAlg, key: &PrivateKey) -> Answer<Box<dyn OpenedPrivate>> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            self.inner.signer().open_private(alg, key)
+        }
+
+        fn open_public(
+            &self,
+            alg: SignAlg,
+            _: &PublicNumbers<'_>,
+        ) -> Answer<Box<dyn OpenedPublic>> {
+            Ok(Box::new(FailingKey(alg)))
+        }
+
+        fn generate(&self, alg: SignAlg) -> Answer<(PrivateKey, OwnedPublicNumbers)> {
+            self.inner.signer().generate(alg)
+        }
+    }
+
+    /// A key read by a library that fails on every signature.
+    struct FailingKey(SignAlg);
+
+    impl OpenedPublic for FailingKey {
+        fn algorithm(&self) -> SignAlg {
+            self.0
+        }
+
+        fn verify(&self, _: &[u8], _: &[u8]) -> Answer<bool> {
+            Err(CryptoError::OperationFailed)
+        }
     }
 
     struct CountingDigest {
@@ -1719,7 +1888,7 @@ mod tests {
             self.inner.key_transport()
         }
         fn signer(&self) -> &dyn SignerProvider {
-            self.inner.signer()
+            self
         }
         fn kdf(&self) -> &dyn KdfProvider {
             self.inner.kdf()
@@ -1740,13 +1909,40 @@ mod tests {
             &self.digest
         }
         #[cfg(feature = "pq-hybrid")]
-        fn pq_signature(&self) -> &dyn crate::provider::PqSignatureProvider {
-            self.inner.pq_signature()
-        }
-        #[cfg(feature = "pq-hybrid")]
         fn pq_kem(&self) -> &dyn crate::provider::PqKemProvider {
             self.inner.pq_kem()
         }
+    }
+
+    #[tokio::test]
+    async fn the_key_of_a_set_is_read_once_however_many_messages_it_signs() {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let provider = CountingProvider::new(&Arc::default(), &opened);
+        let signer = JoseSigner::new(Arc::new(provider));
+        let key = signer.generate_key(ES256, Box::new(())).await;
+        let key = key.expect("a key").private_key;
+
+        let mut sets = set_of(ES256, &key, vec![MESSAGE.to_vec(); 40]);
+        sets.extend(set_of(ES256, &key, vec![MESSAGE.to_vec(); 2]));
+        let answered = signer.sign_all(sets, turn_of(1, 200)).await;
+
+        assert_eq!(answered.expect("the places").len(), 2);
+        assert_eq!(opened.load(Ordering::SeqCst), 2, "once for each set");
+    }
+
+    /// Whoever asks takes `Ok(true)` alone for a yes: a failure lets nobody in.
+    #[tokio::test]
+    async fn a_library_that_cannot_tell_is_a_failure_and_no_answer() {
+        let provider = CountingProvider::new(&Arc::default(), &Arc::default());
+        let signer = JoseSigner::new(Arc::new(provider));
+        let key = signer.generate_key(ES256, Box::new(())).await;
+        let key = key.expect("a key");
+        let signature = signer.sign(ES256, &key.private_key, MESSAGE);
+        let signature = signature.expect("a signature");
+
+        let answered = signer.verify(ES256, &key.public_jwk, MESSAGE, &signature);
+
+        assert_eq!(answered, Err(CryptoFailure));
     }
 
     /// The guard of a caller. As it is dropped, it tells how many digests
@@ -1781,14 +1977,8 @@ mod tests {
             .expect("a runtime");
         let _inside = runtime.enter();
         let digests = Arc::new(AtomicUsize::new(0));
-        let inner = open_provider().expect("a provider");
-        let signer = JoseSigner::new(Arc::new(CountingProvider {
-            inner: Arc::clone(&inner),
-            digest: CountingDigest {
-                inner,
-                made: Arc::clone(&digests),
-            },
-        }));
+        let provider = CountingProvider::new(&digests, &Arc::default());
+        let signer = JoseSigner::new(Arc::new(provider));
         let alive = Arc::new(());
         let (told, seen) = mpsc::channel();
         let guard = Watch {

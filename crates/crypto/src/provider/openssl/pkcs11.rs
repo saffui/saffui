@@ -157,6 +157,10 @@ fn sign_mechanism(alg: SignAlg) -> Result<(Mechanism<'static>, Option<HashAlg>)>
         // Edwards curves are a token capability rather than a given, and the
         // seam has no way to ask. Refused rather than attempted.
         SignAlg::EdDsa => Err(CryptoError::UnsupportedAlgorithm),
+        #[cfg(feature = "pq-hybrid")]
+        SignAlg::MlDsa44 | SignAlg::MlDsa65 | SignAlg::MlDsa87 => {
+            Err(CryptoError::UnsupportedAlgorithm)
+        }
     }
 }
 
@@ -231,6 +235,10 @@ impl KeyStoreProvider for Pkcs11KeyStore {
                 ]),
             ),
             SignAlg::EdDsa => return Err(CryptoError::UnsupportedAlgorithm),
+            #[cfg(feature = "pq-hybrid")]
+            SignAlg::MlDsa44 | SignAlg::MlDsa65 | SignAlg::MlDsa87 => {
+                return Err(CryptoError::UnsupportedAlgorithm);
+            }
         };
 
         session
@@ -284,19 +292,17 @@ impl KeyStoreProvider for Pkcs11KeyStore {
             None => std::borrow::Cow::Borrowed(data),
         };
 
+        // PKCS#11 returns ECDSA as the raw `r || s`, on the curve of the key: the
+        // mechanism names none, and the length tells whether it is that of `alg`.
         let signature = session
             .sign(&mechanism, key, &signed)
             .map_err(|_| CryptoError::OperationFailed)?;
-
-        // PKCS#11 returns ECDSA as the raw r‖s pair; the software store returns
-        // DER, because that is what OpenSSL produces. One trait promising one
-        // thing has to mean one encoding, or moving a deployment from software
-        // to a token changes the bytes every verifier downstream reads.
-        if matches!(alg, SignAlg::Es256 | SignAlg::Es384 | SignAlg::Es512) {
-            return crate::ecdsa::der_from_raw_signature(&signature);
+        match alg.curve() {
+            Some(curve) if signature.len() != 2 * curve.coordinate_len() => {
+                Err(CryptoError::OperationFailed)
+            }
+            _ => Ok(signature),
         }
-
-        Ok(signature)
     }
 
     fn supports_attestation(&self) -> bool {
@@ -318,7 +324,8 @@ mod tests {
 
     use cryptoki::object::KeyType;
 
-    use crate::provider::{CryptoConfig, CryptoProvider, PublicKey, SignerProvider};
+    use crate::provider::openssl::signer::{OpenSslSigner, write_public_numbers};
+    use crate::provider::{CryptoConfig, CryptoProvider, SignerProvider};
 
     /// Where the module and PIN come from.
     ///
@@ -442,34 +449,39 @@ mod tests {
             let signature = block_on(store.sign_with_key(&handle, alg, b"payload")).unwrap();
 
             let public = public_key_der(&store, &label);
+            let public = openssl::pkey::PKey::public_key_from_der(&public).unwrap();
+            let public = write_public_numbers(alg, &public).unwrap();
+            let read = OpenSslSigner.open_public(alg, &public).unwrap();
             assert!(
-                crate::provider::openssl::signer::OpenSslSigner
-                    .verify(
-                        alg,
-                        &PublicKey::from_der(public.clone()),
-                        b"payload",
-                        &signature
-                    )
-                    .unwrap_or(false),
+                read.verify(b"payload", &signature).unwrap_or(false),
                 "{name} did not verify outside the token"
             );
 
             // And it verifies nothing else, so the assertion above is about
             // this signature rather than about a verifier that says yes.
             assert!(
-                !crate::provider::openssl::signer::OpenSslSigner
-                    .verify(
-                        alg,
-                        &PublicKey::from_der(public),
-                        b"other payload",
-                        &signature
-                    )
-                    .unwrap_or(false),
+                !read.verify(b"other payload", &signature).unwrap_or(false),
                 "{name} verified a message it did not sign"
             );
 
             clear(&store, &label);
         }
+    }
+
+    #[test]
+    #[ignore = "needs a PKCS#11 token (SAFFUI_TEST_PKCS11_MODULE)"]
+    fn a_key_in_the_token_signs_on_the_curve_of_the_algorithm_alone() {
+        let store = store();
+        let label = label("curve");
+        clear(&store, &label);
+        let handle = block_on(store.create_key(spec(SignAlg::Es384, &label))).unwrap();
+
+        let signature = block_on(store.sign_with_key(&handle, SignAlg::Es384, b"payload"));
+        let refused = block_on(store.sign_with_key(&handle, SignAlg::Es256, b"payload"));
+
+        assert_eq!(signature.unwrap().len(), 96);
+        assert!(matches!(refused, Err(CryptoError::OperationFailed)));
+        block_on(store.delete_key(&handle)).unwrap();
     }
 
     /// The public half can be read out; the private half cannot.

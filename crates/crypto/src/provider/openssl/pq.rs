@@ -1,35 +1,21 @@
-// ML-DSA and ML-KEM are reached through EVP_PKEY contexts, which the openssl
-// crate does not wrap.
+// ML-DSA keys are made, and ML-KEM is reached, through EVP_PKEY contexts that
+// the openssl crate does not wrap.
 #![allow(unsafe_code)]
 
 use std::ffi::CString;
 use std::ptr;
 
 use foreign_types::ForeignType;
+use openssl::error::ErrorStack;
 use openssl::pkey::{PKey, Private, Public};
-use openssl::sign::{Signer, Verifier};
 
 use secrecy::SecretBox;
 
 use crate::provider::{
-    CryptoError, Encapsulation, MlDsaAlg, MlKemAlg, PqKemProvider, PqSignatureProvider, PrivateKey,
-    PublicKey, Result,
+    CryptoError, Encapsulation, MlKemAlg, PqKemProvider, PrivateKey, PublicKey, Result,
 };
 
-pub struct OpenSslMlDsa;
-
 pub struct OpenSslMlKem;
-
-impl MlDsaAlg {
-    /// The name OpenSSL fetches the algorithm by.
-    fn openssl_name(self) -> &'static str {
-        match self {
-            Self::MlDsa44 => "ML-DSA-44",
-            Self::MlDsa65 => "ML-DSA-65",
-            Self::MlDsa87 => "ML-DSA-87",
-        }
-    }
-}
 
 impl MlKemAlg {
     fn openssl_name(self) -> &'static str {
@@ -59,7 +45,9 @@ pub(crate) fn generate_named(name: &str) -> Result<PKey<Private>> {
         let ctx =
             openssl_sys::EVP_PKEY_CTX_new_from_name(ptr::null_mut(), name.as_ptr(), ptr::null());
         if ctx.is_null() {
-            // The algorithm is not in this libcrypto. Nothing to free.
+            // The algorithm is not in this libcrypto. Nothing to free, and
+            // the reason it queued is no error of the next call.
+            let _ = ErrorStack::get();
             return Err(CryptoError::UnsupportedAlgorithm);
         }
 
@@ -77,49 +65,10 @@ pub(crate) fn generate_named(name: &str) -> Result<PKey<Private>> {
         })();
 
         openssl_sys::EVP_PKEY_CTX_free(ctx);
+        if generated.is_err() {
+            let _ = ErrorStack::get();
+        }
         generated
-    }
-}
-
-impl PqSignatureProvider for OpenSslMlDsa {
-    fn generate(&self, alg: MlDsaAlg) -> Result<(PrivateKey, PublicKey)> {
-        let pkey = generate_named(alg.openssl_name())?;
-
-        let private = pkey
-            .private_key_to_pkcs8()
-            .map_err(|_| CryptoError::OperationFailed)?;
-        let public = pkey
-            .public_key_to_der()
-            .map_err(|_| CryptoError::OperationFailed)?;
-
-        Ok((PrivateKey::from_der(private), PublicKey::from_der(public)))
-    }
-
-    fn sign(&self, key: &PrivateKey, message: &[u8]) -> Result<Vec<u8>> {
-        let pkey: PKey<Private> =
-            PKey::private_key_from_pkcs8(key.der()).map_err(|_| CryptoError::InvalidKey)?;
-
-        let mut signer =
-            Signer::new_without_digest(&pkey).map_err(|_| CryptoError::UnsupportedAlgorithm)?;
-        signer
-            .sign_oneshot_to_vec(message)
-            .map_err(|_| CryptoError::OperationFailed)
-    }
-
-    fn verify(&self, key: &PublicKey, message: &[u8], signature: &[u8]) -> Result<bool> {
-        let pkey: PKey<Public> =
-            PKey::public_key_from_der(key.der()).map_err(|_| CryptoError::InvalidKey)?;
-
-        let mut verifier =
-            Verifier::new_without_digest(&pkey).map_err(|_| CryptoError::UnsupportedAlgorithm)?;
-
-        // OpenSSL already answers `false` for a signature that is malformed,
-        // truncated or simply wrong, so an error here is not "invalid" but
-        // "could not check". Those are different answers and only one of them
-        // is safe to report as a failed verification, so the error propagates.
-        verifier
-            .verify_oneshot(signature, message)
-            .map_err(|_| CryptoError::OperationFailed)
     }
 }
 
@@ -267,184 +216,61 @@ impl PqKemProvider for OpenSslMlKem {
 mod tests {
     use super::*;
 
-    use crate::provider::{CryptoConfig, CryptoProvider, SignAlg, SignerProvider};
+    use crate::provider::openssl::signer::OpenSslSigner;
+    use crate::provider::{CryptoConfig, CryptoProvider, PublicNumbers, SignAlg, SignerProvider};
 
-    const ALGORITHMS: [MlDsaAlg; 3] = [MlDsaAlg::MlDsa44, MlDsaAlg::MlDsa65, MlDsaAlg::MlDsa87];
+    /// The parameter sets of FIPS 204 and the lengths it gives a public key and
+    /// a signature: making the same set three times would pass a round trip.
+    const ML_DSA: [(SignAlg, usize, usize); 3] = [
+        (SignAlg::MlDsa44, 1312, 2420),
+        (SignAlg::MlDsa65, 1952, 3309),
+        (SignAlg::MlDsa87, 2592, 4627),
+    ];
 
-    /// Every parameter set signs its own message and refuses anything else.
-    ///
-    /// No published vector is used, and cannot be: ML-DSA is randomised, so two
-    /// signatures over one message differ and no fixed answer exists to compare
-    /// against. What is checked instead is that a signature verifies where it
-    /// should and nowhere else, including under another parameter set, which
-    /// is the substitution a round trip alone would not see.
     #[test]
-    fn every_parameter_set_signs_and_verifies() {
-        for alg in ALGORITHMS {
-            let (private, public) = OpenSslMlDsa.generate(alg).unwrap();
-            let signature = OpenSslMlDsa.sign(&private, b"the quick brown fox").unwrap();
+    fn each_ml_dsa_set_has_the_sizes_the_standard_gives_it() {
+        for (alg, public_len, signature_len) in ML_DSA {
+            let (private, numbers) = OpenSslSigner.generate(alg).unwrap();
+            let (again, _) = OpenSslSigner.generate(alg).unwrap();
+            let opened = OpenSslSigner.open_private(alg, &private).unwrap();
 
-            assert!(
-                OpenSslMlDsa
-                    .verify(&public, b"the quick brown fox", &signature)
-                    .unwrap(),
-                "{alg:?} did not verify its own signature"
+            let PublicNumbers::MlDsa { public } = numbers else {
+                panic!("{alg}: another kind of key");
+            };
+            assert_eq!(public.len(), public_len, "{alg}");
+            assert_eq!(
+                opened.sign(b"payload").unwrap().len(),
+                signature_len,
+                "{alg}"
             );
-            assert!(
-                !OpenSslMlDsa
-                    .verify(&public, b"the quick brown fix", &signature)
-                    .unwrap(),
-                "{alg:?} verified another message"
-            );
-
-            let (_, other) = OpenSslMlDsa.generate(alg).unwrap();
-            assert!(
-                !OpenSslMlDsa
-                    .verify(&other, b"the quick brown fox", &signature)
-                    .unwrap(),
-                "{alg:?} verified under another key"
-            );
+            assert_ne!(private.der(), again.der(), "{alg}: a fresh key each time");
         }
     }
 
-    /// A signature does not carry across parameter sets.
+    /// The bytes of a signature, or of a key, of one set are nothing under
+    /// another, on either half.
     #[test]
-    fn a_signature_does_not_verify_under_another_parameter_set() {
-        for alg in ALGORITHMS {
-            let (private, _) = OpenSslMlDsa.generate(alg).unwrap();
-            let signature = OpenSslMlDsa.sign(&private, b"payload").unwrap();
-
-            for other in ALGORITHMS {
-                if other == alg {
-                    continue;
-                }
-                let (_, public) = OpenSslMlDsa.generate(other).unwrap();
-                assert!(
-                    !OpenSslMlDsa
-                        .verify(&public, b"payload", &signature)
-                        .unwrap(),
-                    "a {alg:?} signature verified as {other:?}"
-                );
+    fn an_ml_dsa_key_and_its_signatures_stay_in_their_parameter_set() {
+        for (alg, _, _) in ML_DSA {
+            let (private, numbers) = OpenSslSigner.generate(alg).unwrap();
+            let opened = OpenSslSigner.open_private(alg, &private).unwrap();
+            let signature = opened.sign(b"payload").unwrap();
+            for (other, _, _) in ML_DSA.into_iter().filter(|(other, _, _)| *other != alg) {
+                let (_, public) = OpenSslSigner.generate(other).unwrap();
+                let read = OpenSslSigner.open_public(other, &public).unwrap();
+                assert!(!read.verify(b"payload", &signature).unwrap(), "{other}");
+                assert!(OpenSslSigner.open_private(other, &private).is_err());
+                assert!(OpenSslSigner.open_public(other, &numbers).is_err());
             }
         }
     }
 
-    /// The three sets differ in strength, and the signature sizes say so.
-    ///
-    /// FIPS 204 fixes them: 2420, 3309 and 4627 bytes. A generate that quietly
-    /// produced the same parameter set three times would pass every test above.
     #[test]
-    fn each_parameter_set_has_the_size_the_standard_gives_it() {
-        let expected = [
-            (MlDsaAlg::MlDsa44, 2420usize),
-            (MlDsaAlg::MlDsa65, 3309),
-            (MlDsaAlg::MlDsa87, 4627),
-        ];
+    fn a_name_this_library_does_not_know_makes_no_key_and_leaves_no_error() {
+        let refused = generate_named("ML-DSA-45").map(|_| ());
 
-        for (alg, size) in expected {
-            let (private, _) = OpenSslMlDsa.generate(alg).unwrap();
-            assert_eq!(
-                OpenSslMlDsa.sign(&private, b"payload").unwrap().len(),
-                size,
-                "{alg:?}"
-            );
-        }
-    }
-
-    /// Two keys of one parameter set are different keys.
-    #[test]
-    fn generation_draws_a_fresh_key_each_time() {
-        let (first_private, first_public) = OpenSslMlDsa.generate(MlDsaAlg::MlDsa44).unwrap();
-        let (second_private, second_public) = OpenSslMlDsa.generate(MlDsaAlg::MlDsa44).unwrap();
-
-        assert_ne!(first_private.der(), second_private.der());
-        assert_ne!(first_public.der(), second_public.der());
-    }
-
-    /// A malformed signature verifies as false rather than raising.
-    ///
-    /// OpenSSL answers these itself, so the error path below it is not reached
-    /// by any of them, which is why it reports "could not check" rather than
-    /// folding into "did not verify". The two are different answers.
-    #[test]
-    fn a_malformed_signature_is_a_no_rather_than_an_error() {
-        let (private, public) = OpenSslMlDsa.generate(MlDsaAlg::MlDsa44).unwrap();
-        let signature = OpenSslMlDsa.sign(&private, b"payload").unwrap();
-
-        for broken in [
-            Vec::new(),
-            vec![0u8; 8],
-            signature[..signature.len() - 1].to_vec(),
-            {
-                let mut moved = signature.clone();
-                moved[0] ^= 1;
-                moved
-            },
-        ] {
-            assert!(
-                !OpenSslMlDsa.verify(&public, b"payload", &broken).unwrap(),
-                "a {}-byte signature was not simply refused",
-                broken.len()
-            );
-        }
-    }
-
-    /// Key material that is not an ML-DSA key is refused.
-    #[test]
-    fn a_key_that_is_not_ml_dsa_is_refused() {
-        for junk in [&b""[..], b"not a key", &[0x30, 0x82, 0x01, 0x00]] {
-            assert!(
-                OpenSslMlDsa
-                    .sign(&PrivateKey::from_der(junk.to_vec()), b"x")
-                    .is_err()
-            );
-            assert!(
-                OpenSslMlDsa
-                    .verify(&PublicKey::from_der(junk.to_vec()), b"x", b"sig")
-                    .is_err()
-            );
-        }
-    }
-
-    /// The classical signer does not accept a post-quantum key, and this one
-    /// does not accept a classical key.
-    ///
-    /// The two live behind separate traits precisely so a caller cannot reach
-    /// for the wrong one; this is the assertion that the separation holds at
-    /// run time as well as in the type system.
-    #[test]
-    fn the_two_signature_paths_do_not_accept_each_others_keys() {
-        let (pq_private, pq_public) = OpenSslMlDsa.generate(MlDsaAlg::MlDsa44).unwrap();
-
-        assert!(
-            crate::provider::openssl::signer::OpenSslSigner
-                .sign(SignAlg::Es256, &pq_private, b"payload")
-                .is_err(),
-            "the classical signer accepted an ML-DSA key"
-        );
-        assert!(
-            crate::provider::openssl::signer::OpenSslSigner
-                .verify(SignAlg::EdDsa, &pq_public, b"payload", b"sig")
-                .is_err()
-        );
-    }
-
-    /// The provider reaches it, like every other capability.
-    #[test]
-    fn the_provider_exposes_it() {
-        let provider =
-            crate::provider::openssl::OpenSslProvider::new(&CryptoConfig::default()).unwrap();
-        let provider: &dyn CryptoProvider = &provider;
-
-        let (private, public) = provider.pq_signature().generate(MlDsaAlg::MlDsa65).unwrap();
-        let signature = provider.pq_signature().sign(&private, b"payload").unwrap();
-
-        assert!(
-            provider
-                .pq_signature()
-                .verify(&public, b"payload", &signature)
-                .unwrap()
-        );
+        assert!(matches!(refused, Err(CryptoError::UnsupportedAlgorithm)));
+        assert!(ErrorStack::get().errors().is_empty());
     }
 
     use secrecy::ExposeSecret;
@@ -591,7 +417,9 @@ mod tests {
     #[test]
     fn the_two_post_quantum_paths_do_not_share_keys() {
         let (kem_private, kem_public) = OpenSslMlKem.generate(MlKemAlg::MlKem768).unwrap();
-        let (dsa_private, dsa_public) = OpenSslMlDsa.generate(MlDsaAlg::MlDsa44).unwrap();
+        let dsa = generate_named("ML-DSA-44").unwrap();
+        let dsa_private = PrivateKey::from_der(dsa.private_key_to_pkcs8().unwrap());
+        let dsa_public = PublicKey::from_der(dsa.public_key_to_der().unwrap());
 
         assert!(OpenSslMlKem.encapsulate(&dsa_public).is_err());
         assert!(
@@ -599,12 +427,13 @@ mod tests {
                 .decapsulate(&dsa_private, b"ciphertext")
                 .is_err()
         );
-        assert!(OpenSslMlDsa.sign(&kem_private, b"payload").is_err());
-        assert!(
-            OpenSslMlDsa
-                .verify(&kem_public, b"payload", b"sig")
-                .is_err()
-        );
+        let numbers = PublicNumbers::MlDsa {
+            public: kem_public.der().into(),
+        };
+        for (alg, _, _) in ML_DSA {
+            assert!(OpenSslSigner.open_private(alg, &kem_private).is_err());
+            assert!(OpenSslSigner.open_public(alg, &numbers).is_err());
+        }
     }
 
     /// The secret does not reach a log through a formatter.

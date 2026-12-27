@@ -303,8 +303,8 @@ Code meant for the whole crate goes into a module of its own rather than into
     constant time of `constant_time`. `adapters::seal` binds its sealing port
     to `envelope`: the root key wraps one data key per realm and generation,
     and a data key seals each value for its place. `adapters::sign` makes the
-    signing keys of a realm with the JOSE layer, each named by the RFC 7638
-    thumbprint of `thumbprint`, and signs and verifies with them.
+    signing keys of a realm through the provider (entry 23), each named by the
+    RFC 7638 thumbprint of `thumbprint`, and signs and verifies with them.
     `adapters::open_provider` opens the OpenSSL provider and refuses one that
     does not answer a known digest. The crate now depends on `saffui-core`,
     for those interfaces.
@@ -334,17 +334,14 @@ Code meant for the whole crate goes into a module of its own rather than into
     serves no security key.
 
 20. `adapters::sign` (the algorithms of a realm): four more algorithms beside
-    ES256, each from the vendored `jose` layer, which is not modified. ES384
-    from `EcKeyPair` on P-384 and `EcdsaJwsAlgorithm`; RS256 from a 3072 bit
-    `RsaKeyPair` and `RsassaJwsAlgorithm`; PS256 from a 3072 bit RSA-PSS key
-    made by `RsassaPssJwsAlgorithm::generate_key_pair`, kept as such and read
-    in place to sign; EdDSA from an Ed25519 `EdKeyPair` and
-    `EddsaJwsAlgorithm`. The algorithm is the one the core names, never one
-    read from a key or a header. The adapter makes a key on a blocking
-    thread, two at most at once, and refuses at once a key asked while both
-    are at work. It refuses before any arithmetic an RSA key whose exponent
-    is not 65537 or whose modulus is longer than 4096 bits. Under
-    `fips-strict`, EdDSA is neither made, signed nor verified.
+    ES256, each through `provider::SignerProvider` (entry 23). ES384 on P-384;
+    RS256 from an RSA key of 3072 bits; PS256 from an RSA-PSS key of 3072 bits,
+    kept as such and read in place to sign; EdDSA on Ed25519. The algorithm is
+    the one the core names, never one read from a key or a header. The adapter
+    makes a key on a blocking thread, two at most at once, and refuses at once a
+    key asked while both are at work. It refuses before any arithmetic an RSA
+    key whose exponent is not 65537 or whose modulus is longer than 4096 bits.
+    Under `fips-strict`, EdDSA is neither made, signed nor verified.
 
 21. `envelope::MacPurpose::EmailProofs` (proving an address): a second purpose,
     under a label of its own, for the digest a challenge keeps of the code it
@@ -356,6 +353,17 @@ Code meant for the whole crate goes into a module of its own rather than into
     it. Both are those of OpenSSL 3.5 and later, reached by the list of groups
     of a context: no code of either is here. A library that refuses the list
     is given the curves alone.
+
+23. `provider::SignerProvider` (signatures under a key held open): the trait
+    reads a key once, private from its DER or public from the numbers of its
+    JWK, signs and verifies in the form a JWS carries, and makes keys. A key
+    serves the one algorithm it is read for; the three sets of ML-DSA are
+    among them under `pq-hybrid`. `adapters::sign` signs, verifies and makes
+    keys through it, and judges `use`, `key_ops` and `alg` of a public key and
+    the length of its coordinates. `ecdsa::raw_from_der_signature` is the way
+    back of the first entry. The vendored `jose` layer, which is not modified,
+    writes and reads the JWK; `tests/signing_against_jose.rs` holds it and the
+    provider to what each other writes.
 
 ## Before vendoring anything
 

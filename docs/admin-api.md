@@ -773,7 +773,7 @@ or an address translation does not have.
 A client that holds `audit:read` reads the audit chain of its realm: every
 event whole, and its head, signed. Neither call writes an event. An event
 says what was done in the realm, whichever capability guards it elsewhere:
-when and how a person signed in and which clients she reached, as well as the
+when and how a person signed in and which clients they reached, as well as the
 settings of the realm, the source of a schema of relations or the conditions
 of a policy.
 
@@ -1242,14 +1242,14 @@ asks for the password again, then the factor. While the setting up holds
 the person, a sign-in is told at once that the node is busy (503).
 
 The removal of a factor takes one kind away, the authenticator application of
-the person or all her security keys, and leaves the other:
-`authenticator.removed` names what she still holds in `factors_left`, `totp`
+the person or all their security keys, and leaves the other:
+`authenticator.removed` names what they still hold in `factors_left`, `totp`
 or `security_key`.
 
 A session answers only while its person holds each factor that proved it, set
 up no later than the session was opened. Once one of them is taken away, no
-answer is decided for the session from then on: she is sent to sign in, and its
-refresh tokens are refused. An answer decided before is completed, and may
+answer is decided for the session from then on: they are sent to sign in, and
+its refresh tokens are refused. An answer decided before is completed, and may
 still give a code or a token. An access token of the session is told inactive
 at introspection and refused at userinfo; a server that checks its signature
 alone takes it until it expires, five minutes at most. A set of recovery codes
@@ -1279,7 +1279,7 @@ session the password
 alone opened and, last, the head of the audit chain, one after the other,
 and waits for each at most the time a request waits for a lock: past it for any
 one, the removal is refused, busy (503), and takes nothing away. Once it holds
-the person, a sign-in of hers is told at once that the node is busy (503). A
+the person, a sign-in of theirs is told at once that the node is busy (503). A
 setting up only begun is no factor: the removal of the application of a person
 who was shown a secret and confirmed none answers 404.
 

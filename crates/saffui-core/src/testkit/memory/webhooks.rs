@@ -342,6 +342,12 @@ impl WebhookStore for MemoryUnitOfWork {
         u64::try_from(self.list_kept_webhooks().len()).map_err(|_| StorageError::Failed)
     }
 
+    async fn read_webhook_host(&mut self, webhook: Uuid) -> Result<Option<String>, StorageError> {
+        let mut webhooks = self.list_kept_webhooks().into_iter();
+        let found = webhooks.find(|kept| kept.id == webhook);
+        Ok(found.map(|kept| kept.host))
+    }
+
     async fn delete_webhook(&mut self, webhook: Uuid) -> Result<Option<String>, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;

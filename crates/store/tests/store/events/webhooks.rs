@@ -1002,16 +1002,16 @@ async fn of_two_who_close_one_webhook_at_once_one_does_and_the_chain_says_it_onc
         }
     };
 
-    // The chain held lets a row go, and no event in.
+    // A lock on the chain lets the head change, and no event in.
     let (waited, first, second) = race_two_writers(
         &database,
-        "LOCK TABLE audit_chain_heads IN SHARE MODE",
+        "LOCK TABLE audit_events IN SHARE MODE",
         close(),
         close(),
     )
     .await;
 
-    assert!(waited, "the second waits for the row");
+    assert!(waited, "the second waits for the head");
     assert_eq!(first, Ok(()));
     assert_eq!(second, Err(ErrorCode::WebhookNotFound));
     let owner = connect(&database, OWNER).await;
@@ -1022,6 +1022,23 @@ async fn of_two_who_close_one_webhook_at_once_one_does_and_the_chain_says_it_onc
     )
     .await;
     assert_eq!(written, Ok(1));
+}
+
+/// As for one past the last: what is refused goes nowhere near the chain.
+#[tokio::test]
+async fn a_webhook_that_is_not_there_is_not_found_without_a_lock_of_the_chain() {
+    let (app, database, caller) = prepare().await;
+    let operator = connect(&database, OWNER).await;
+    operator
+        .batch_execute("BEGIN; LOCK TABLE audit_chain_heads, audit_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the chain held");
+
+    let closing = delete_webhook(&app, &caller, uuid::Uuid::nil());
+    let refused = tokio::time::timeout(Duration::from_secs(2), closing).await;
+
+    assert_eq!(refused, Ok(Err(ErrorCode::WebhookNotFound.into())));
+    operator.batch_execute("ROLLBACK").await.expect("let go");
 }
 
 #[tokio::test]

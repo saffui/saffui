@@ -1462,6 +1462,39 @@ async fn no_transaction_is_open_and_no_row_is_locked_while_a_webhook_is_called()
     assert_eq!(settled, Ok(Settled::ClaimLost));
 }
 
+/// A removal that waits for the head holds no delivery: the node settles the
+/// one it called.
+#[tokio::test]
+async fn a_delivery_is_settled_while_the_removal_of_its_webhook_waits_for_the_head() {
+    let (app, database, caller) = prepare().await;
+    let key = open(&app, &caller).await;
+    write_event(&app, caller.scope).await;
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+    let claimed = claim(&app, &relay, key).await;
+    let observer = connect(&database, APP_ROLE).await;
+    let mut work = app.storage.begin(caller.scope).await.expect("a unit");
+    let told = serde_json::json!({});
+    record_event(&app, work.as_mut(), EventKind::PersonCreated, told)
+        .await
+        .expect("an event");
+    let closing = {
+        let (app, caller) = (app.clone(), caller.clone());
+        tokio::spawn(async move { delete_webhook(&app, &caller, key.webhook).await })
+    };
+    let waited = wait_for_waiter(&observer, ON_A_ROW, &closing).await;
+    assert!(waited, "the removal waits for the head");
+
+    let settled = relay.settle_webhook(&claimed, Settlement::Returned).await;
+
+    assert!(
+        matches!(settled, Ok(Settled::Written { .. })),
+        "{settled:?}"
+    );
+    assert!(!closing.is_finished(), "the removal still waits");
+    work.commit().await.expect("a commit");
+    assert_eq!(closing.await.expect("a task"), Ok(()));
+}
+
 /// What sends to webhooks is under the role of the relay, and no other.
 #[tokio::test]
 async fn a_link_under_another_role_claims_nothing() {
@@ -1587,6 +1620,47 @@ async fn a_webhook_closed_while_another_enables_it_is_not_found() {
     assert!(waited, "it waits for the head");
     assert_eq!(closed, Ok(()));
     assert_eq!(enabled, Err(ErrorCode::WebhookNotFound));
+    assert_eq!(count_requests(&database, caller.scope).await, 0);
+}
+
+/// Closed while another that enables it holds the head, it goes with the
+/// request the other writes.
+#[tokio::test]
+async fn a_webhook_closed_after_another_enables_it_leaves_no_request() {
+    let (app, database, caller) = prepare_on_the_clock().await;
+    let key = open(&app, &caller).await;
+    write_event(&app, caller.scope).await;
+    let relay = support::open_webhook_relay(&database, RELAY_ROLE);
+    let claimed = claim(&app, &relay, key).await;
+    let failed = Settlement::PutOff {
+        status: None,
+        waits: [time::Duration::ZERO; 9],
+        gone: false,
+        rank: None,
+    };
+    relay
+        .settle_webhook(&claimed, failed)
+        .await
+        .expect("a failure");
+    let enable = {
+        let (app, caller) = (app.clone(), caller.clone());
+        async move { enable_webhook(&app, &caller, key.webhook).await }
+    };
+    let close = {
+        let (app, caller) = (app.clone(), caller.clone());
+        async move { delete_webhook(&app, &caller, key.webhook).await }
+    };
+
+    let (waited, enabled, closed) = race_two_writers(
+        &database,
+        "LOCK TABLE audit_events IN SHARE MODE",
+        enable,
+        close,
+    )
+    .await;
+
+    assert!(waited, "it waits for the head");
+    assert_eq!((enabled, closed), (Ok(()), Ok(())));
     assert_eq!(count_requests(&database, caller.scope).await, 0);
 }
 

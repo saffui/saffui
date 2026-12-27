@@ -223,6 +223,11 @@ pub(crate) const LIST_WEBHOOKS: &str = "
     WHERE webhook.tenant_id = $1 AND webhook.realm_id = $2
     ORDER BY webhook.created_at, webhook.webhook_id";
 
+/// Constant SQL: read without a lock.
+const READ_WEBHOOK_HOST: &str = "
+    SELECT host FROM public.webhooks
+    WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3";
+
 /// Constant SQL: of two that remove one webhook, the second waits for the
 /// first, then finds none.
 const DELETE_WEBHOOK: &str = "
@@ -460,6 +465,15 @@ impl WebhookStore for PgUnitOfWork {
         self.read_total(&ListQuery::count(webhooks::TABLE)).await
     }
 
+    async fn read_webhook_host(&mut self, webhook: Uuid) -> Result<Option<String>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        Ok(self
+            .read_raw(READ_WEBHOOK_HOST, &[&tenant, &realm, &webhook])
+            .await?
+            .first()
+            .map(|row| row.get(0)))
+    }
+
     async fn delete_webhook(&mut self, webhook: Uuid) -> Result<Option<String>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         Ok(self
@@ -474,7 +488,7 @@ impl WebhookStore for PgUnitOfWork {
 mod tests {
     use super::{
         DELETE_WEBHOOK, INSERT_WEBHOOK, LIST_WEBHOOKS, READ_ENABLE, READ_PASS, READ_REPLAY_SPAN,
-        REQUEST_PASS, REQUEST_REPLAY, REQUEST_RESUME, START_DELIVERY,
+        READ_WEBHOOK_HOST, REQUEST_PASS, REQUEST_REPLAY, REQUEST_RESUME, START_DELIVERY,
     };
 
     fn read(statement: &str) -> String {
@@ -624,6 +638,11 @@ mod tests {
              waiting.rank FROM public.webhook_requests AS waiting WHERE waiting.tenant_id = $1 \
              AND waiting.realm_id = $2 AND waiting.webhook_id = $3 AND waiting.kind = 'pass') \
              AS waiting"
+        );
+        assert_eq!(
+            read(READ_WEBHOOK_HOST),
+            "SELECT host FROM public.webhooks \
+             WHERE tenant_id = $1 AND realm_id = $2 AND webhook_id = $3"
         );
         assert_eq!(
             read(DELETE_WEBHOOK),

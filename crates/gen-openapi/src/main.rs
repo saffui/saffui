@@ -62,6 +62,7 @@ the repository.";
     ),
     paths(
         operations::read_realm,
+        operations::list_features,
         operations::list_clients,
         operations::create_client,
         operations::read_client,

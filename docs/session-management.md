@@ -4,8 +4,9 @@ Session Management is experimental and disabled by default. Set
 `SAFFUI_FEATURES=+session-management` on every server sharing the HTTPS
 issuer, once all of them run a release that reads it: an earlier one
 leaves the marker as it was when it signs a browser in or out.
-Realm readers see the active process features in the realm settings,
-and discovery advertises `check_session_iframe`.
+Realm readers see what the node answering serves, in the realm settings and
+on [the capabilities a node serves](features.md), and discovery advertises
+`check_session_iframe`.
 
 Create a web client with `session_management_enabled: true` using the
 administration API. Give it HTTPS redirect URIs with canonical origins.

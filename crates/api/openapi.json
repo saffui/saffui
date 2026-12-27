@@ -1052,6 +1052,56 @@
         ]
       }
     },
+    "/admin/v1/realms/{realm}/features": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "list_features",
+        "responses": {
+          "200": {
+            "description": "Every capability of this release, in the order of the registry, with what the node answering does with it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Items_FeatureView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "realm:read"
+            ]
+          }
+        ]
+      }
+    },
     "/admin/v1/realms/{realm}/groups": {
       "parameters": [
         {
@@ -4991,6 +5041,38 @@
         ],
         "description": "A webhook that was just created, with the one showing of its secret."
       },
+      "FeatureView": {
+        "type": "object",
+        "description": "A capability of the node answering this request, as its registry\ndeclares it.",
+        "required": [
+          "name",
+          "stage",
+          "enabled_by_default",
+          "enabled",
+          "lost_when_off"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the node answering this request serves it. It does not say\nthat it can be used: what it rests on may be unset."
+          },
+          "enabled_by_default": {
+            "type": "boolean",
+            "description": "Whether a node told nothing serves it."
+          },
+          "lost_when_off": {
+            "type": "string",
+            "description": "What that node no longer does without it, in one sentence."
+          },
+          "name": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string",
+            "description": "How far it is from being kept as it is: `stable`, `preview`,\n`experimental` or `deprecated`."
+          }
+        }
+      },
       "GrantTerms": {
         "type": "object",
         "description": "How long a grant or a membership stands, and why. Instants are written in\nRFC 3339. Left out, it starts now and stands until it is taken away.",
@@ -5151,6 +5233,21 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "Items_FeatureView": {
+        "type": "object",
+        "description": "A list a bound on writes keeps short: every item, as many at most as the\nbound of the list, never cut and never paged.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeatureView"
+            }
           }
         }
       },

@@ -22,6 +22,7 @@ use crate::audit::append::record_event;
 use crate::authz::capability::Capability;
 use crate::error::{ErrorCode, Failure};
 use crate::events::webhooks::target::Destination;
+use crate::features::Feature;
 use crate::ids::mint_id;
 use crate::keys::rotate::list_active_algorithms;
 use crate::keys::subjects::keep_subject_secret;
@@ -558,9 +559,11 @@ impl<'a> CheckedClient<'a> {
 ///
 /// # Errors
 ///
-/// Returns the code of what is refused, [`ErrorCode::KeyMakingBusy`] while
-/// the share of `checker` makes or checks other keys or every place of its
-/// lane is at work, or [`ErrorCode::CryptoUnavailable`].
+/// Returns the code of what is refused, [`ErrorCode::FeatureOff`] for a
+/// client bound to push on a node that takes no push,
+/// [`ErrorCode::KeyMakingBusy`] while the share of `checker` makes or
+/// checks other keys or every place of its lane is at work, or
+/// [`ErrorCode::CryptoUnavailable`].
 pub async fn check_new_client<'a>(
     app: &App,
     checker: ClientChecker,
@@ -623,6 +626,12 @@ pub async fn check_new_client<'a>(
             ErrorCode::ClientMetadataInvalid,
             "require_pkce",
         ));
+    }
+    // No client is bound to push where no push is taken: the refusal says
+    // what this node does not serve, since no route lifts the requirement
+    // from a client once it is made.
+    if wanted.require_pushed_authorization_requests {
+        app.features.require(Feature::Par)?;
     }
     // Only a client that authenticates pushes (RFC 9126, section 2).
     if wanted.require_pushed_authorization_requests && method == ClientAuthMethod::None {

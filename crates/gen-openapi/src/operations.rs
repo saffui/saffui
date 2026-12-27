@@ -10,10 +10,10 @@ use std::marker::PhantomData;
 
 use api::{
     AttributesView, AuditEvents, AuditHead, ChainReport, ClientSortKey, ClientView, ConsentView,
-    CreatedClient, CreatedInitialToken, CreatedWebhook, EventParameters, GrantTerms, GrantView,
-    GroupSortKey, GroupView, HeldRoleView, InitialTokenSortKey, InitialTokenView, Items, KeyView,
-    ListParameters, MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken,
-    NewKey, NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings,
+    CreatedClient, CreatedInitialToken, CreatedWebhook, EventParameters, FeatureView, GrantTerms,
+    GrantView, GroupSortKey, GroupView, HeldRoleView, InitialTokenSortKey, InitialTokenView, Items,
+    KeyView, ListParameters, MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup,
+    NewInitialToken, NewKey, NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings,
     NewRelationSchema, NewRole, NewSignInLink, NewSignInPolicy, NewSignalStream, NewUser,
     NewWebhook, Page, PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey,
     RoleView, RotatedSecret, SessionView, SignInLinkView, SignInPolicyView, SortKey, UserSortKey,
@@ -489,6 +489,14 @@ fn create_policy() {}
     responses((status = 204, description = "The policy is deleted."), NotFound)
 )]
 fn delete_policy() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/features",
+    security(("admin_token" = ["realm:read"])),
+    responses((status = 200, description = "Every capability of this release, in the order of the registry, with what the node answering does with it.", body = Items<FeatureView>))
+)]
+fn list_features() {}
 
 #[utoipa::path(
     get,

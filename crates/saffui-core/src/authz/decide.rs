@@ -19,6 +19,7 @@ use crate::clients::authenticate::{ClientProof, PresentedSecret, authenticate_cl
 use crate::clients::subject::SubjectType;
 use crate::clients::{read_named_client, read_named_client_standing};
 use crate::error::{ErrorCode, Failure};
+use crate::features::Feature;
 use crate::login::session::read_token_subject;
 use crate::oidc::discovery::name_issuer;
 use crate::oidc::errors::OAuthFailure;
@@ -332,6 +333,13 @@ pub async fn decide(
     {
         return Err(ErrorCode::RequestInvalid.into());
     }
+    // A node told to decide nothing still answers, and denies: an
+    // application that takes an error for an answer would open on a 404.
+    // Everything that refuses stands before this, so a wrong secret keeps
+    // its 401 and a question that cannot be read its 400.
+    if !app.features.enabled(Feature::Authorization) {
+        return Ok(Decision::deny("not_served", None));
+    }
     // A question holds its connection for all it reads, a walk for up to
     // its whole budget: past the share of its tenant or of the node, it is
     // to be asked again, and the connection goes back at once.
@@ -383,9 +391,11 @@ mod tests {
     use crate::authz::roles::{NewRole, create_role};
     use crate::claims::attributes::write_attributes;
     use crate::error::ErrorCode;
+    use crate::features::{Feature, Features};
     use crate::oidc::errors::OAuthError;
     use crate::oidc::scenario::Scenario;
     use crate::secret::Secret;
+    use crate::settings::PublicOrigin;
     use crate::testkit::drive::complete;
 
     struct Started {
@@ -490,6 +500,16 @@ mod tests {
             };
             complete(create_policy(&self.scenario.app, &self.caller, wanted)).expect("a policy");
         }
+    }
+
+    /// The capabilities of a node told to decide nothing, and told nothing
+    /// else: what reads the wrong switch goes on deciding here, and so is
+    /// caught.
+    fn served_without_decisions() -> Features {
+        let origin = PublicOrigin::parse("https://id.example.test").expect("an origin");
+        let features = Features::read("-authorization", &origin).expect("a node that serves less");
+        assert!(features.enabled(Feature::Par));
+        features
     }
 
     fn told(decision: &Decision) -> (&str, &str, Option<&str>) {
@@ -919,6 +939,95 @@ mod tests {
         assert_eq!(
             told(&started.ask("read", ("document", Some("q3")), &none)),
             ("permit", "relation", None)
+        );
+    }
+
+    #[test]
+    fn a_node_without_authorization_denies_what_a_policy_and_a_relation_permit() {
+        let mut started = Started::open();
+        complete(write_relation_schema(
+            &started.scenario.app,
+            &started.caller,
+            SCHEMA,
+        ))
+        .expect("a schema");
+        started.guard("document");
+        let ada = started.scenario.find_ada().to_string();
+        started.keep(("document", "q3"), "owner", ("user", &ada));
+        started.write_policy(
+            "of-ada",
+            "billing",
+            Effect::Permit,
+            &json!([{ "attribute": { "left": { "subject": "username" }, "operator": "equals", "right": { "value": "ada" } } }]),
+        );
+        let none = json!({});
+        let asked = [
+            ("read", ("document", Some("q3"))),
+            ("approve", ("invoice", None)),
+        ];
+
+        for (action, resource) in asked {
+            assert_eq!(
+                told(&started.ask(action, resource, &none)).0,
+                "permit",
+                "a node that decides answers {action}"
+            );
+        }
+        started.scenario.app.features = served_without_decisions();
+        for (action, resource) in asked {
+            assert_eq!(
+                told(&started.ask(action, resource, &none)),
+                ("deny", "not_served", None),
+                "{action}: neither a relation nor a policy decides here"
+            );
+        }
+    }
+
+    #[test]
+    fn it_still_refuses_a_wrong_secret_a_client_that_registered_itself_and_a_question_it_cannot_read()
+     {
+        let mut started = Started::open();
+        started.scenario.app.features = served_without_decisions();
+        let none = json!({});
+
+        let wrong = started.ask_as(
+            Secret::new(b"not the secret".to_vec()),
+            &started.token,
+            "approve",
+            ("invoice", None),
+            &none,
+        );
+        assert_eq!(
+            wrong.map(|decision| decision.decision),
+            Err(OAuthError::InvalidClient),
+            "a wrong secret keeps its refusal where nothing is decided"
+        );
+        let unreadable = started.ask_as(
+            started.scenario.copy_service_secret(),
+            &started.token,
+            "two words",
+            ("invoice", None),
+            &none,
+        );
+        assert_eq!(
+            unreadable.map(|decision| decision.decision),
+            Err(OAuthError::InvalidRequest)
+        );
+        started
+            .scenario
+            .storage
+            .rewrite_client("billing", |client| client.self_registered = true);
+        let registered = started.ask_as(
+            started.scenario.copy_service_secret(),
+            &started.token,
+            "approve",
+            ("invoice", None),
+            &none,
+        );
+        assert_eq!(
+            registered.map(|decision| decision.decision),
+            Err(OAuthError::UnauthorizedClient),
+            "a client that registered itself guards nothing, served or not"
         );
     }
 

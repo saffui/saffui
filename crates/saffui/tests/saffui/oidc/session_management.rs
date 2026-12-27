@@ -25,8 +25,8 @@ use crate::support::{database, read_json, saffui_command};
 
 const ORIGIN: &str = "https://id.example.test";
 
-const REFUSED: &str =
-    "SAFFUI_FEATURES must list distinct +feature slugs, enabled on an HTTPS origin";
+/// What every refusal of the variable starts with, whatever its cause.
+const REFUSED: &str = "SAFFUI_FEATURES item ";
 
 /// The exit code of `serve`, and what it wrote, with no database to reach.
 fn serve_with(features: &str, origin: &str) -> (Option<i32>, String) {
@@ -45,20 +45,46 @@ fn serve_with(features: &str, origin: &str) -> (Option<i32>, String) {
 
 #[test]
 fn a_node_refuses_as_a_usage_error_what_it_cannot_serve() {
-    for (features, origin) in [
-        ("+unknown", ORIGIN),
-        ("session-management", ORIGIN),
-        ("+session-management,+session-management", ORIGIN),
-        ("+session-management", "http://localhost:8080"),
+    for (features, origin, told) in [
+        ("+unknown", ORIGIN, "1 names no capability of this release"),
+        (
+            "-par,-unknown",
+            ORIGIN,
+            "2 names no capability of this release",
+        ),
+        ("session-management", ORIGIN, "1 is neither +name nor -name"),
+        ("+par,", ORIGIN, "2 is neither +name nor -name"),
+        ("+ par", ORIGIN, "1 is neither +name nor -name"),
+        (
+            "+session-management,+session-management",
+            ORIGIN,
+            "2 names a capability the list already names",
+        ),
+        (
+            "+par,-par",
+            ORIGIN,
+            "2 names a capability the list already names",
+        ),
+        (
+            "+session-management",
+            "http://localhost:8080",
+            "1 turns on a capability that asks for an https public origin",
+        ),
     ] {
         let (code, journal) = serve_with(features, origin);
 
         assert_eq!(code, Some(2), "{features} on {origin}: {journal}");
         assert!(
-            journal.contains(REFUSED),
+            journal.contains(&format!("{REFUSED}{told}")),
             "{features} on {origin}: {journal}"
         );
     }
+    let (code, journal) = serve_with("-par,-authorization", "http://localhost:8080");
+    assert_eq!(code, Some(2), "no database to reach: {journal}");
+    assert!(
+        !journal.contains(REFUSED),
+        "turning one off never asks for TLS: {journal}"
+    );
 
     let (code, journal) = serve_with("+session-management", ORIGIN);
     assert_eq!(code, Some(2), "no database to reach: {journal}");

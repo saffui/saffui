@@ -7,6 +7,7 @@ mod chronicle;
 mod cli;
 mod clients;
 mod directory;
+mod features;
 mod keys;
 mod login;
 mod oidc;

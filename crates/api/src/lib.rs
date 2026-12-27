@@ -871,6 +871,24 @@ pub struct RealmSettingsView {
     pub mail_locale: Option<String>,
 }
 
+/// A capability of the node answering this request, as its registry
+/// declares it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FeatureView {
+    pub name: String,
+    /// How far it is from being kept as it is: `stable`, `preview`,
+    /// `experimental` or `deprecated`.
+    pub stage: String,
+    /// Whether a node told nothing serves it.
+    pub enabled_by_default: bool,
+    /// Whether the node answering this request serves it. It does not say
+    /// that it can be used: what it rests on may be unset.
+    pub enabled: bool,
+    /// What that node no longer does without it, in one sentence.
+    pub lost_when_off: String,
+}
+
 /// Replaces the realm's preferred language of mail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

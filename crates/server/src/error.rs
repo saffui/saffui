@@ -46,7 +46,8 @@ enum Journaled {
     /// The service failed, or the chain of a realm was changed behind it.
     AsError,
     /// A client met a bound its own setting reaches, or the node one of its
-    /// reads: the detail names it.
+    /// reads, or asked for what this node does not serve: the detail names
+    /// it.
     AsWarning,
     Not,
 }
@@ -54,7 +55,10 @@ enum Journaled {
 fn choose_journaling(code: ErrorCode) -> Journaled {
     match (code, code.kind()) {
         (
-            ErrorCode::ClaimsTooLarge | ErrorCode::HeldTooMany | ErrorCode::ClientDocumentsBusy,
+            ErrorCode::ClaimsTooLarge
+            | ErrorCode::HeldTooMany
+            | ErrorCode::ClientDocumentsBusy
+            | ErrorCode::FeatureOff,
             _,
         ) => Journaled::AsWarning,
         (ErrorCode::AuditChainBroken, _) | (_, ErrorKind::Unavailable | ErrorKind::Internal) => {
@@ -318,6 +322,7 @@ mod tests {
             ErrorCode::ClaimsTooLarge,
             ErrorCode::HeldTooMany,
             ErrorCode::ClientDocumentsBusy,
+            ErrorCode::FeatureOff,
         ] {
             assert_eq!(choose_journaling(bound), Journaled::AsWarning, "{bound:?}");
         }

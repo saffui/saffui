@@ -46,11 +46,15 @@ pub fn register_data_plane(
                                 .app_data(oidc::session_management::hash_frame_script(&product))
                                 .service(oidc::session_management::check_session);
                         }
+                        // A node that takes no pushed request answers where
+                        // it has no endpoint: nothing at this path.
+                        if product.features.enabled(Feature::Par) {
+                            routes.service(oidc::par::push_request);
+                        }
                     })
                     .service(oidc::discovery::serve_provider_metadata)
                     .service(oidc::certs::serve_key_set)
                     .service(oidc::token::grant)
-                    .service(oidc::par::push_request)
                     .service(oidc::userinfo::read)
                     .service(oidc::introspect::describe_token)
                     .service(oidc::revoke::take_back_token)
@@ -86,6 +90,7 @@ pub fn register_data_plane(
                     .service(account::email::send_code)
                     .service(account::email::confirm_code)
                     .service(admin::realm::read_realm)
+                    .service(admin::features::list_features)
                     .service(admin::client::list_clients)
                     .service(admin::client::create_client)
                     .service(admin::client::read_client)

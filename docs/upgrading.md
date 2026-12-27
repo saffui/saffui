@@ -316,6 +316,37 @@ the third validates it under a lock that blocks no read and no write.
 Before you migrate, see that the receiver of each signal stream answers 2xx to a
 `credential_type` it does not know: a draw sends it `recovery-code`.
 
+## The capabilities a node serves
+
+`SAFFUI_FEATURES` now reads `-name` beside `+name`, and the capabilities it
+names are no longer the experimental ones alone: `authorization` and `par` are
+there too, both on by default. A node that is told nothing serves what it
+served before. The whole list is on its own page,
+[the capabilities a node serves](features.md).
+
+Going forward, put this release on every node first, then write the list. A
+node of the release before refuses to start, with exit code 2, on a name it
+does not know and on any `-name` at all.
+
+Going back, take each `-name` and each name this release added out of the list
+first, otherwise the release before will not start.
+
+Before you write `-par`, read the list of clients of each realm for those with
+`require_pushed_authorization_requests`: no route lifts that requirement from a
+client once it is made, and while `par` is off a node refuses to create one,
+with 403 and `platform.feature_off`.
+
+The `features` member of `GET /admin/v1/realms/{realm}/settings` lists what
+the node answering serves, so it grows with this release: it held the
+experimental capabilities alone, and it now names `authorization` and `par`
+too. Whoever reads that member must take a name it does not know as one more
+capability of a newer node, never as a capability turned on for its realm.
+
+Nothing of this is written to an audit chain. It is a setting of a node, and
+only its journal says so: right after the line that says where it listens, a
+node writes the whole list, and one warning for each stable capability it was
+told to turn off.
+
 ## Sign-in by a link
 
 With `email-sign-in` on, the mail service named by `SAFFUI_SMTP_URL` carries, in

@@ -491,7 +491,13 @@ async fn an_administrator_sees_which_clients_are_watched_and_what_the_process_se
     .await;
     assert_eq!(
         settings.body["features"],
-        json!(["authorization", "par", "webhooks", "session-management"])
+        json!([
+            "authorization",
+            "par",
+            "webhooks",
+            "hybrid-links",
+            "session-management"
+        ])
     );
 
     let wanted = json!({
@@ -531,7 +537,7 @@ async fn an_administrator_sees_which_clients_are_watched_and_what_the_process_se
     .await;
     assert_eq!(
         settings.body["features"],
-        json!(["authorization", "par", "webhooks"])
+        json!(["authorization", "par", "webhooks", "hybrid-links"])
     );
     let wanted = wanted.replace("opted-in", "refused");
     let refused = call(&stopped, Method::POST, path, Some(&token), Some(&wanted)).await;

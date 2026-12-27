@@ -51,7 +51,7 @@ async fn keys_read_for_a_request_that_gave_up_serve_the_next_and_are_read_again_
     let (app, storage, clock) = MemoryStorage::wire_with_clock();
     let mut settings = app.settings.clone();
     settings.egress.permit = vec![AddressRange::parse("127.0.0.1/32").expect("a range")];
-    let trust = |roots: &[Vec<u8>]| Arc::new(OpensslTransport::trusting(roots).expect("TLS"));
+    let trust = |roots: &[Vec<u8>]| Arc::new(OpensslTransport::trusting(roots, true).expect("TLS"));
     let transports = EgressTransports {
         public: trust(&[]),
         opened: trust(&[authority.write_der()]),

@@ -9,6 +9,7 @@ pub mod receiver;
 
 use std::process::Command;
 
+use crypto::adapters::tls::OpensslTransport;
 use serde_json::Value;
 
 /// The root key every journey runs under: bootstrap seals with it, and the
@@ -52,6 +53,12 @@ pub fn saffui_command() -> Command {
         .env("SAFFUI_RETENTION", "off")
         .env("SAFFUI_RELAY", "off");
     command
+}
+
+/// Whether the library of this machine knows a hybrid group, as the node does.
+pub fn offers_hybrid() -> bool {
+    let transport = OpensslTransport::trusting(&[], true).expect("a transport");
+    transport.offers_hybrid()
 }
 
 pub fn read_json(text: &str) -> Value {

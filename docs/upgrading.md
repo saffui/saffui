@@ -319,9 +319,10 @@ Before you migrate, see that the receiver of each signal stream answers 2xx to a
 ## The capabilities a node serves
 
 `SAFFUI_FEATURES` now reads `-name` beside `+name`, and the capabilities it
-names are no longer the experimental ones alone: `authorization`, `par` and
-`webhooks` are there too, all three on by default. A node that is told nothing
-serves what it served before. The whole list is on its own page,
+names are no longer the experimental ones alone: `authorization`, `par`,
+`webhooks` and `hybrid-links` are there too, all on by default. A node that is
+told nothing serves what it served before, and offers more on
+[the links it opens](#the-links-a-node-opens). The whole list is on its own page,
 [the capabilities a node serves](features.md).
 
 Going forward, put this release on every node first, then write the list. A
@@ -352,15 +353,30 @@ again, since a node refuses to make one while it is off.
 
 The `features` member of `GET /admin/v1/realms/{realm}/settings` lists what
 the node answering serves, so it grows with this release: it held the
-experimental capabilities alone, and it now names `authorization`, `par` and
-`webhooks` too. Whoever reads that member must take a name it does not know as
-one more capability of a newer node, never as a capability turned on for its
+experimental capabilities alone, and it now names `authorization`, `par`,
+`webhooks` and `hybrid-links` too. Whoever reads it must take a name it does
+not know as one more capability of a newer node, never as one turned on for its
 realm.
 
 Nothing of this is written to an audit chain. It is a setting of a node, and
 only its journal says so: right after the line that says where it listens, a
 node writes the whole list, and one warning for each stable capability it was
 told to turn off.
+
+## The links a node opens
+
+A node now offers a hybrid key exchange first on the TLS links it opens to
+webhooks, signal streams, clients and the mail relay. Nothing is to be set. Its
+first message on each grows to some 1500 bytes and may take two TCP segments,
+which something on the way may drop. Before you upgrade, play the two commands
+of [the page of the capabilities](features.md#what-the-links-of-a-node-without-hybrid-links-offer),
+which says what to do where the longer message does not go through. Once
+upgraded, look in the journal for failed calls that name `hybrid-links`: a
+logout token lives two minutes, and one that did not go by then is not kept. To
+keep the links of the release before, all of them at once, start each node of
+this release with `SAFFUI_FEATURES=-hybrid-links`. A TLS library that knows no
+hybrid group, or is told to admit none, keeps them with a warning. The link to
+PostgreSQL and the proxy in front of a node are set apart, as that page says.
 
 ## Sign-in by a link
 

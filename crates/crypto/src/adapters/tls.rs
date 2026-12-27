@@ -20,12 +20,14 @@ use saffui_core::ports::transport::{
 use crate::x509::read_certificate_facts;
 
 /// What a link may be made of: forward secrecy and authenticated encryption
-/// alone. A `fips-strict` build keeps to AES-GCM and to the curves of NIST.
+/// alone. A `fips-strict` build keeps to AES-GCM and to the curves of NIST, and
+/// takes X25519 beside ML-KEM alone.
 const ADMITTED: Admitted = if cfg!(feature = "fips-strict") {
     Admitted {
         tls12_suites: "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\
                        ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256",
         tls13_suites: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256",
+        hybrid_groups: "*X25519MLKEM768:SecP256r1MLKEM768:*P-256:P-384:P-521",
         groups: "P-256:P-384:P-521",
         signatures: "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:\
                      rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:\
@@ -38,6 +40,7 @@ const ADMITTED: Admitted = if cfg!(feature = "fips-strict") {
                        ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305",
         tls13_suites: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:\
                        TLS_CHACHA20_POLY1305_SHA256",
+        hybrid_groups: "*X25519MLKEM768:*X25519:P-256:P-384:P-521",
         groups: "X25519:P-256:P-384:P-521",
         signatures: "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:\
                      ed25519:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:\
@@ -48,7 +51,10 @@ const ADMITTED: Admitted = if cfg!(feature = "fips-strict") {
 struct Admitted {
     tls12_suites: &'static str,
     tls13_suites: &'static str,
-    /// The groups the keys of a link are agreed in.
+    /// The groups the keys of a link are agreed in, a hybrid one first. A key
+    /// goes at once in each starred: whoever knows one answers in one round.
+    hybrid_groups: &'static str,
+    /// The same without a hybrid one.
     groups: &'static str,
     /// The algorithms the other end signs the handshake with.
     signatures: &'static str,
@@ -80,36 +86,53 @@ const WRONG_VERSION_NUMBER: i32 = 267;
 /// adds to them.
 pub struct OpensslTransport {
     context: SslContext,
+    offers_hybrid: bool,
 }
 
 impl OpensslTransport {
     /// Trusts `authorities`, each a certificate in DER, beside those of the
-    /// system.
+    /// system, and offers a hybrid key exchange first when it is asked for and
+    /// the library knows one.
     ///
     /// # Errors
     ///
     /// Fails when the library refuses a setting, or what is given as an
     /// authority is no certificate.
-    pub fn trusting(authorities: &[Vec<u8>]) -> Result<Self, CryptoFailure> {
-        let context = prepare_context(authorities).map_err(|_| CryptoFailure)?;
+    pub fn trusting(authorities: &[Vec<u8>], hybrid: bool) -> Result<Self, CryptoFailure> {
+        let hybrid_groups = hybrid.then_some(ADMITTED.hybrid_groups);
+        let (context, offers_hybrid) =
+            prepare_context(authorities, hybrid_groups).map_err(|_| CryptoFailure)?;
         Ok(Self {
             context: context.build(),
+            offers_hybrid,
         })
+    }
+
+    /// Whether its links offer a hybrid key exchange first.
+    #[must_use]
+    pub fn offers_hybrid(&self) -> bool {
+        self.offers_hybrid
     }
 }
 
-fn prepare_context(authorities: &[Vec<u8>]) -> Result<SslContextBuilder, ErrorStack> {
+/// Prepares every link, and tells whether `hybrid_groups` are what it offers.
+fn prepare_context(
+    authorities: &[Vec<u8>],
+    hybrid_groups: Option<&str>,
+) -> Result<(SslContextBuilder, bool), ErrorStack> {
     let mut context = SslContext::builder(SslMethod::tls_client())?;
     // The level and the version of the policy of the system stay where they
     // are stricter. What a link is made of is said here alone.
     let policy = SslContext::builder(SslMethod::tls_client())?.build();
-    context.set_security_level(policy.security_level().max(SECURITY_LEVEL));
+    let level = policy.security_level().max(SECURITY_LEVEL);
+    context.set_security_level(level);
     if context.min_proto_version() != Some(SslVersion::TLS1_3) {
         context.set_min_proto_version(Some(SslVersion::TLS1_2))?;
     }
     context.set_cipher_list(ADMITTED.tls12_suites)?;
     context.set_ciphersuites(ADMITTED.tls13_suites)?;
-    context.set_groups_list(ADMITTED.groups)?;
+    let hybrid_groups = hybrid_groups.filter(|_| admits_hybrid(&mut context, level));
+    let offers_hybrid = set_groups(&mut context, hybrid_groups)?;
     context.set_sigalgs_list(ADMITTED.signatures)?;
     context.clear_options(LEGACY);
     context.set_options(
@@ -125,7 +148,29 @@ fn prepare_context(authorities: &[Vec<u8>]) -> Result<SslContextBuilder, ErrorSt
             .cert_store_mut()
             .add_cert(X509::from_der(authority)?)?;
     }
-    Ok(context)
+    Ok((context, offers_hybrid))
+}
+
+/// Sets what the keys of a link are agreed in: `hybrid_groups`, or the curves
+/// alone where the library refuses that list, as one that knows none does.
+fn set_groups(
+    context: &mut SslContextBuilder,
+    hybrid_groups: Option<&str>,
+) -> Result<bool, ErrorStack> {
+    if hybrid_groups.is_some_and(|groups| context.set_groups_list(groups).is_ok()) {
+        return Ok(true);
+    }
+    context.set_groups_list(ADMITTED.groups)?;
+    Ok(false)
+}
+
+/// Whether the policy of the system admits the hybrid groups offered: each is
+/// of TLS 1.3, which a last version or an option may close, and under level 5.
+fn admits_hybrid(context: &mut SslContextBuilder, level: u32) -> bool {
+    let last = context.max_proto_version();
+    level < 5
+        && !context.options().contains(SslOptions::NO_TLSV1_3)
+        && last.is_none_or(|last| last == SslVersion::TLS1_3)
 }
 
 /// One session, which accepts `server` and no other.
@@ -148,9 +193,11 @@ fn prepare_session(context: &SslContext, server: &ServerName) -> Result<Ssl, Err
     Ok(session)
 }
 
-/// The connection below, and how it failed: the library does not always say.
+/// The connection below, whether the other end answered on it, and how it
+/// failed: the library does not always say.
 struct Below {
     connection: Box<dyn Connection>,
+    answered: bool,
     failed: Option<io::ErrorKind>,
 }
 
@@ -166,6 +213,7 @@ impl Below {
 impl Read for Below {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.connection.read(buffer);
+        self.answered |= matches!(read, Ok(1..));
         if matches!(read, Ok(0)) {
             self.failed = Some(io::ErrorKind::UnexpectedEof);
         }
@@ -195,6 +243,7 @@ impl SecureTransport for OpensslTransport {
             prepare_session(&self.context, server).map_err(|_| HandshakeFailure::Refused)?;
         let below = Below {
             connection,
+            answered: false,
             failed: None,
         };
         match session.connect(below) {
@@ -204,7 +253,7 @@ impl SecureTransport for OpensslTransport {
                 usable: true,
             })),
             Err(HandshakeError::Failure(failed) | HandshakeError::WouldBlock(failed)) => {
-                Err(judge_failure(&failed))
+                Err(judge_failure(&failed, self.offers_hybrid))
             }
             Err(HandshakeError::SetupFailure(_)) => Err(HandshakeFailure::Refused),
         }
@@ -225,7 +274,7 @@ fn admits_chain(session: &SslRef) -> bool {
 
 /// Why a handshake failed, by what the library concluded of it, then by how
 /// the connection did.
-fn judge_failure(failed: &MidHandshakeSslStream<Below>) -> HandshakeFailure {
+fn judge_failure(failed: &MidHandshakeSslStream<Below>, offers_hybrid: bool) -> HandshakeFailure {
     let verified = failed.ssl().verify_result();
     if verified != X509VerifyResult::OK {
         return judge_certificate(verified.as_raw());
@@ -233,6 +282,11 @@ fn judge_failure(failed: &MidHandshakeSslStream<Below>) -> HandshakeFailure {
     let reasons = failed.error().ssl_error().map(ErrorStack::errors);
     let reason = reasons.and_then(<[_]>::first).map(Error::reason_code);
     let alert = reason.and_then(SslAlert::from_reason_code);
+    let blame_link = if offers_hybrid && !failed.get_ref().answered {
+        HandshakeFailure::HybridLink
+    } else {
+        HandshakeFailure::Link
+    };
     match reason {
         Some(UNSUPPORTED_PROTOCOL | WRONG_SSL_VERSION | WRONG_VERSION_NUMBER) => {
             HandshakeFailure::Version
@@ -241,7 +295,7 @@ fn judge_failure(failed: &MidHandshakeSslStream<Below>) -> HandshakeFailure {
         _ => failed
             .get_ref()
             .failed
-            .map_or(HandshakeFailure::Refused, HandshakeFailure::Link),
+            .map_or(HandshakeFailure::Refused, blame_link),
     }
 }
 
@@ -334,6 +388,7 @@ mod tests {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
+    use openssl::error::Error;
     use openssl::ssl::{Ssl, SslContext, SslMethod, SslOptions, SslVersion};
     use openssl::x509::X509;
     use saffui_core::ports::transport::{
@@ -342,7 +397,7 @@ mod tests {
 
     use super::{
         CLOSE_PATIENCE, LEGACY, NO_RX_CERTIFICATE_COMPRESSION, OpensslTransport, admits_chain,
-        judge_certificate, prepare_context,
+        judge_certificate, prepare_context, set_groups,
     };
     use crate::adapters::soft_server::{
         Certified, Forger, Intermediate, KeyKind, Purpose, Sent, SoftAuthority, SoftServer, Speech,
@@ -459,7 +514,8 @@ mod tests {
         server: SoftServer,
         asked: &ServerName,
     ) -> (Result<Vec<u8>, HandshakeFailure>, Option<Heard>) {
-        let transport = OpensslTransport::trusting(&[trusted.write_der()]).expect("a transport");
+        let transport =
+            OpensslTransport::trusting(&[trusted.write_der()], true).expect("a transport");
         let (address, heard) = start(server);
         let met = transport
             .shake_hands(Bounded::open(address, PATIENCE), asked)
@@ -547,9 +603,20 @@ mod tests {
         }
     }
 
+    /// Whether the library of this machine knows a hybrid group. One that
+    /// should and does not would leave nothing to these tests.
+    fn knows_hybrid() -> bool {
+        let transport = OpensslTransport::trusting(&[], true).expect("a transport");
+        let is_old = openssl::version::number() < 0x3050_0000;
+        assert!(transport.offers_hybrid() || is_old, "no hybrid group");
+        transport.offers_hybrid()
+    }
+
     #[test]
-    fn a_strict_build_agrees_on_the_curves_of_nist_alone() {
+    fn a_strict_build_agrees_on_the_curves_of_nist_and_on_x25519_beside_ml_kem_alone() {
         let certified = Certified::by_names(&[NAME]);
+        let hybrids = [("X25519MLKEM768", true), ("SecP256r1MLKEM768", STRICT)];
+        let known = if knows_hybrid() { 2 } else { 0 };
         for (group, admitted) in [
             ("P-256", true),
             ("P-384", true),
@@ -557,7 +624,10 @@ mod tests {
             ("X25519", !STRICT),
             ("X448", false),
             ("ffdhe2048", false),
-        ] {
+        ]
+        .into_iter()
+        .chain(hybrids.into_iter().take(known))
+        {
             assert_eq!(
                 is_met(&certified, Speech::Group(group)),
                 admitted,
@@ -571,6 +641,101 @@ mod tests {
         for speech in [Speech::Tls12, Speech::Tls13] {
             assert_eq!(is_met(&edwards, speech), !STRICT);
         }
+    }
+
+    /// The groups a first message names, then those it sends a key in (RFC
+    /// 8446, sections 4.2.7 and 4.2.8).
+    fn read_first_message(stream: &mut TcpStream) -> [Vec<u16>; 2] {
+        let mut head = [0; 5];
+        stream.read_exact(&mut head).expect("a record");
+        let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        stream.read_exact(&mut hello).expect("a first message");
+        let read = |at: usize| u16::from_be_bytes([hello[at], hello[at + 1]]);
+        // Past what is of a fixed length, the session, the suites, the
+        // compressions and the length of the extensions.
+        let mut at = 38;
+        at += 1 + usize::from(hello[at]);
+        at += 2 + usize::from(read(at));
+        at += 1 + usize::from(hello[at]) + 2;
+        let [mut groups, mut keys] = [Vec::new(), Vec::new()];
+        while at < hello.len() {
+            let (kind, mut inside) = (read(at), at + 6);
+            at += 4 + usize::from(read(at + 2));
+            while inside < at && [10, 51].contains(&kind) {
+                let named = if kind == 10 { &mut groups } else { &mut keys };
+                named.push(read(inside));
+                inside += 2;
+                if kind == 51 {
+                    inside += 2 + usize::from(read(inside));
+                }
+            }
+        }
+        [groups, keys]
+    }
+
+    /// What a link says first to a server that answers this and hangs up, and
+    /// how it fails.
+    fn hang_up_on(
+        transport: &OpensslTransport,
+        answer: &'static [u8],
+    ) -> ([Vec<u16>; 2], HandshakeFailure) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = listener.local_addr().expect("an address");
+        let reading = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            let read = read_first_message(&mut stream);
+            stream.write_all(answer).expect("an answer");
+            read
+        });
+        let met = transport.shake_hands(Bounded::open(address, PATIENCE), &named(NAME));
+        let failure = met.map(|_| ()).expect_err("no server");
+        (reading.join().expect("a first message"), failure)
+    }
+
+    const CUT: ErrorKind = ErrorKind::UnexpectedEof;
+    /// The curves of a link that offers no hybrid exchange, by their numbers.
+    const CURVES: &[u16] = if STRICT {
+        &[0x17, 0x18, 0x19]
+    } else {
+        &[0x1d, 0x17, 0x18, 0x19]
+    };
+
+    #[test]
+    fn the_first_message_holds_a_hybrid_key_and_that_of_a_curve_and_is_named_if_none_answers() {
+        if !knows_hybrid() {
+            return;
+        }
+        let transport = OpensslTransport::trusting(&[], true).expect("a transport");
+        let hybrids: &[u16] = if STRICT { &[0x11ec, 0x11eb] } else { &[0x11ec] };
+        let first = [[hybrids, CURVES].concat(), vec![0x11ec, CURVES[0]]];
+        for (answer, failure) in [
+            (&b""[..], HandshakeFailure::HybridLink(CUT)),
+            (&[22], HandshakeFailure::Link(CUT)),
+        ] {
+            let met = hang_up_on(&transport, answer);
+            assert_eq!(met, (first.clone(), failure), "{answer:?}");
+        }
+    }
+
+    /// Refused as by a library before OpenSSL 3.5, which knows none of it.
+    #[test]
+    fn a_hybrid_list_that_is_not_asked_for_or_is_refused_leaves_the_curves_alone() {
+        for asked in [Some("*NOSUCHGROUP"), None] {
+            let mut bare = SslContext::builder(SslMethod::tls_client()).expect("a context");
+            assert_eq!(set_groups(&mut bare, asked).ok(), Some(false));
+            assert!(Error::get().is_none(), "{asked:?}: an error is left");
+            let (context, offers_hybrid) = prepare_context(&[], asked).expect("a node that starts");
+            assert!(!offers_hybrid, "{asked:?}");
+            let transport = OpensslTransport {
+                context: context.build(),
+                offers_hybrid,
+            };
+            let first = [CURVES.to_vec(), vec![CURVES[0]]];
+            let failure = HandshakeFailure::Link(CUT);
+            assert_eq!(hang_up_on(&transport, b""), (first, failure), "{asked:?}");
+        }
+        let unasked = OpensslTransport::trusting(&[], false).expect("a transport");
+        assert!(!unasked.offers_hybrid());
     }
 
     /// The name is asked for, and a wildcard stands for one whole label.
@@ -841,7 +1006,7 @@ mod tests {
     /// One that was not verified, or whose chain the library did not keep.
     #[test]
     fn a_strict_build_admits_no_session_without_a_chain() {
-        let context = prepare_context(&[]).expect("a context").build();
+        let context = prepare_context(&[], None).expect("a context").0.build();
         let session = Ssl::new(&context).expect("a session");
         assert!(session.verified_chain().is_none());
         assert_eq!(admits_chain(&session), !STRICT);
@@ -864,7 +1029,7 @@ mod tests {
     fn each_authority_that_is_added_is_trusted() {
         let authorities = ["one", "two"].map(SoftAuthority::make);
         let added: Vec<_> = authorities.iter().map(SoftAuthority::write_der).collect();
-        let transport = OpensslTransport::trusting(&added).expect("a transport");
+        let transport = OpensslTransport::trusting(&added, true).expect("a transport");
         for authority in &authorities {
             let server = authority.certify(&Certified::by_names(&[NAME]), Speech::Tls13);
             let (address, heard) = start(server);
@@ -873,7 +1038,7 @@ mod tests {
             drop(met);
             assert!(heard.join().expect("a server").is_some());
         }
-        assert!(OpensslTransport::trusting(&[b"no certificate".to_vec()]).is_err());
+        assert!(OpensslTransport::trusting(&[b"no certificate".to_vec()], true).is_err());
     }
 
     const POLICY: &str = "SAFFUI_TEST_POLICY";
@@ -906,7 +1071,7 @@ mod tests {
         if std::env::var_os(POLICY).is_none() {
             return run_again_under("", OWN);
         }
-        let mut context = prepare_context(&[]).expect("a context");
+        let (mut context, _) = prepare_context(&[], None).expect("a context");
         assert_eq!(context.min_proto_version(), Some(SslVersion::TLS1_2));
         assert_eq!(context.max_proto_version(), None);
         let off = SslOptions::NO_COMPRESSION
@@ -925,7 +1090,7 @@ mod tests {
         for speech in [Speech::Tls12, Speech::Tls13] {
             let authority = SoftAuthority::make("an authority");
             let server = authority.certify(&Certified::by_names(&[NAME]), speech);
-            let transport = OpensslTransport::trusting(&[authority.write_der()]);
+            let transport = OpensslTransport::trusting(&[authority.write_der()], true);
             let transport = transport.expect("a transport");
             for _ in 0..3 {
                 let (address, heard) = start(server.clone());
@@ -944,7 +1109,7 @@ mod tests {
         const OWN: &str =
             "the_version_and_the_level_of_the_system_are_kept_where_they_are_stricter_alone";
         const LET_IN: &str = "Options = UnsafeLegacyRenegotiation,UnsafeLegacyServerConnect\n";
-        let strict = format!("{LET_IN}MinProtocol = TLSv1.3\nCipherString = DEFAULT@SECLEVEL=3\n");
+        let strict = format!("{LET_IN}MinProtocol = TLSv1.3\nCipherString = DEFAULT@SECLEVEL=4\n");
         let loose = format!("{LET_IN}MinProtocol = TLSv1\nCipherString = DEFAULT@SECLEVEL=0\n");
         let Ok(policy) = std::env::var(POLICY) else {
             run_again_under(&strict, OWN);
@@ -953,16 +1118,38 @@ mod tests {
         let unset = SslContext::builder(SslMethod::tls_client()).expect("a context");
         assert!(unset.options().contains(LEGACY), "the policy is not read");
 
-        let mut context = prepare_context(&[]).expect("a context");
+        let (mut context, _) = prepare_context(&[], None).expect("a context");
 
         let (version, level) = if policy == strict {
-            (SslVersion::TLS1_3, 3)
+            (SslVersion::TLS1_3, 4)
         } else {
             (SslVersion::TLS1_2, 2)
         };
         assert_eq!(context.min_proto_version(), Some(version));
         assert!(!context.options().intersects(LEGACY));
         assert_eq!(context.build().security_level(), level);
+        assert!(knows_hybrid() || openssl::version::number() < 0x3050_0000);
+    }
+
+    /// None is of TLS 1.2, nor of the 256 bits of level 5.
+    #[test]
+    fn a_system_that_admits_no_hybrid_group_leaves_none_to_offer() {
+        const OWN: &str = "a_system_that_admits_no_hybrid_group_leaves_none_to_offer";
+        const LEVEL_5: &str = "CipherString = DEFAULT@SECLEVEL=5\n";
+        let Ok(policy) = std::env::var(POLICY) else {
+            run_again_under("MaxProtocol = TLSv1.2\n", OWN);
+            run_again_under("Protocol = ALL,-TLSv1.3\n", OWN);
+            return run_again_under(LEVEL_5, OWN);
+        };
+        let transport = OpensslTransport::trusting(&[], true).expect("a transport");
+        // Each policy is read: P-521 and its key alone, or no key at all.
+        let first = if policy == LEVEL_5 {
+            [vec![0x19], vec![0x19]]
+        } else {
+            [CURVES.to_vec(), Vec::new()]
+        };
+        assert_eq!(hang_up_on(&transport, b"").0, first);
+        assert!(!transport.offers_hybrid());
     }
 
     /// A listener that does with the one who connects as it is told, and
@@ -971,7 +1158,7 @@ mod tests {
         patience: Duration,
         treat: impl FnOnce(TcpStream) + Send + 'static,
     ) -> (HandshakeFailure, Duration) {
-        let transport = OpensslTransport::trusting(&[]).expect("a transport");
+        let transport = OpensslTransport::trusting(&[], true).expect("a transport");
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
         let address = listener.local_addr().expect("an address");
         let treating = thread::spawn(move || {
@@ -998,7 +1185,8 @@ mod tests {
         leave_an_error();
         let (failure, took) = meet_odd(SHORT, wait_for_the_end);
 
-        assert_eq!(failure, TIMED_OUT);
+        let hybrid = HandshakeFailure::HybridLink(ErrorKind::TimedOut);
+        assert_eq!(failure, if knows_hybrid() { hybrid } else { TIMED_OUT });
         assert!(took >= SHORT && took < Duration::from_secs(5), "{took:?}");
     }
 
@@ -1032,12 +1220,13 @@ mod tests {
 
     #[test]
     fn a_server_that_hangs_up_or_speaks_no_tls_is_told_apart() {
+        use HandshakeFailure::{HybridLink, Link};
         let (failure, _) = meet_odd(PATIENCE, drop);
-        assert!(matches!(failure, HandshakeFailure::Link(_)), "{failure:?}");
+        assert!(matches!(failure, Link(_) | HybridLink(_)), "{failure:?}");
         let (failure, _) = meet_odd(PATIENCE, |mut stream| {
             let _ = stream.read(&mut [0; 5]);
         });
-        assert!(matches!(failure, HandshakeFailure::Link(_)), "{failure:?}");
+        assert!(matches!(failure, Link(_) | HybridLink(_)), "{failure:?}");
         let (failure, _) = meet_odd(PATIENCE, |mut stream| {
             let _ = stream.write_all(b"220 relay.test says hello\r\n");
             wait_for_the_end(stream);
@@ -1070,7 +1259,7 @@ mod tests {
 
     #[test]
     fn a_connection_that_says_it_would_wait_fails_the_handshake_by_what_it_said() {
-        let transport = OpensslTransport::trusting(&[]).expect("a transport");
+        let transport = OpensslTransport::trusting(&[], false).expect("a transport");
         for kind in [ErrorKind::WouldBlock, ErrorKind::NotConnected] {
             let met = transport.shake_hands(Box::new(Unready(kind)), &named(NAME));
             let failure = met.map(|_| ()).expect_err("no server");
@@ -1082,7 +1271,8 @@ mod tests {
     fn a_link_that_failed_is_not_ended() {
         let authority = SoftAuthority::make("an authority");
         let server = authority.certify(&Certified::by_names(&[NAME]), Speech::Tls13);
-        let transport = OpensslTransport::trusting(&[authority.write_der()]).expect("a transport");
+        let transport =
+            OpensslTransport::trusting(&[authority.write_der()], true).expect("a transport");
         let (address, heard) = start(server);
         let mut stream = transport
             .shake_hands(Bounded::open(address, PATIENCE), &named(NAME))
@@ -1116,7 +1306,8 @@ mod tests {
             let _ = left.recv();
             drop(held);
         });
-        let transport = OpensslTransport::trusting(&[authority.write_der()]).expect("a transport");
+        let transport =
+            OpensslTransport::trusting(&[authority.write_der()], true).expect("a transport");
         let mut stream = transport
             .shake_hands(Bounded::open(address, PATIENCE), &named(NAME))
             .expect("a server");
@@ -1155,7 +1346,7 @@ mod tests {
                 while forge(&mut forger).is_ok() {}
             });
             let transport =
-                OpensslTransport::trusting(&[authority.write_der()]).expect("a transport");
+                OpensslTransport::trusting(&[authority.write_der()], true).expect("a transport");
             let mut stream = transport
                 .shake_hands(Bounded::open(address, PATIENCE), &named(NAME))
                 .expect("a server");
@@ -1215,7 +1406,8 @@ mod tests {
     fn a_link_nobody_reads_is_ended_in_a_moment_however_long_its_connection_waits() {
         let authority = SoftAuthority::make("an authority");
         let server = authority.certify(&Certified::by_names(&[NAME]), Speech::Tls13);
-        let transport = OpensslTransport::trusting(&[authority.write_der()]).expect("a transport");
+        let transport =
+            OpensslTransport::trusting(&[authority.write_der()], true).expect("a transport");
         let (address, heard) = start(server);
         let unread = Arc::new(AtomicBool::new(false));
         let connection = Clogged {
@@ -1259,7 +1451,7 @@ mod tests {
                 let _ = stream.read_to_end(&mut Vec::new());
             });
             let transport =
-                OpensslTransport::trusting(&[authority.write_der()]).expect("a transport");
+                OpensslTransport::trusting(&[authority.write_der()], true).expect("a transport");
             let mut stream = transport
                 .shake_hands(Bounded::open(address, PATIENCE), &named(NAME))
                 .expect("a server");

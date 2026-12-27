@@ -204,6 +204,12 @@ pub enum DeliveryFailure {
         step: DeliveryStep,
         kind: io::ErrorKind,
     },
+    /// As `Link`, where the relay answered nothing to a hybrid key exchange.
+    #[error(
+        "the link failed at {step}: {0}, after a hybrid key exchange was offered (hybrid-links)",
+        step = DeliveryStep::Upgrade
+    )]
+    HybridLink(io::ErrorKind),
     #[error("the answer to {step} cannot be read")]
     Unreadable { step: DeliveryStep },
     #[error("the relay offers no STARTTLS, and is told nothing in clear")]
@@ -246,6 +252,7 @@ impl DeliveryFailure {
                 DeliveryVerdict::Outage
             }
             Self::TlsNotOffered
+            | Self::HybridLink(_)
             | Self::Handshake(_)
             | Self::MechanismNotOffered
             | Self::CredentialsRefused => DeliveryVerdict::Outage,
@@ -306,6 +313,12 @@ pub enum CallFailure {
     NameUnknown,
     #[error("it is not reached: {0}")]
     Link(io::ErrorKind),
+    /// As `Link`, then as `TimedOut`, where nothing was answered to a hybrid
+    /// key exchange.
+    #[error("it is not reached: {0}, after a hybrid key exchange was offered (hybrid-links)")]
+    HybridLink(io::ErrorKind),
+    #[error("it did not answer in time, after a hybrid key exchange was offered (hybrid-links)")]
+    HybridTimedOut,
     #[error("it did not prove who it is: {0}")]
     Handshake(HandshakeFailure),
     #[error("what it answered is no answer this node reads")]
@@ -378,7 +391,10 @@ mod tests {
     use time::OffsetDateTime;
     use uuid::Uuid;
 
-    use super::{DeliveryFailure, DeliveryStep, DeliveryVerdict, Mail, MailAddress, MailBody};
+    use super::{
+        CallFailure, DeliveryFailure, DeliveryStep, DeliveryVerdict, Mail, MailAddress, MailBody,
+    };
+    use crate::features::Feature;
     use crate::ports::transport::HandshakeFailure;
 
     #[test]
@@ -538,6 +554,32 @@ mod tests {
             assert_eq!(failure.judge(), DeliveryVerdict::Outage, "{failure}");
             assert!(failure.to_string().contains(told), "{failure}");
         }
+    }
+
+    #[test]
+    fn a_link_cut_on_a_hybrid_offer_is_told_as_any_other_with_the_name_of_the_capability() {
+        let kind = std::io::ErrorKind::TimedOut;
+        let step = DeliveryStep::Upgrade;
+        let mail = DeliveryFailure::HybridLink(kind);
+        for (told, ordinary) in [
+            (
+                mail.to_string(),
+                DeliveryFailure::Link { step, kind }.to_string(),
+            ),
+            (
+                CallFailure::HybridLink(kind).to_string(),
+                CallFailure::Link(kind).to_string(),
+            ),
+            (
+                CallFailure::HybridTimedOut.to_string(),
+                CallFailure::TimedOut.to_string(),
+            ),
+        ] {
+            let offered = "after a hybrid key exchange was offered";
+            let name = Feature::HybridLinks.slug();
+            assert_eq!(told, format!("{ordinary}, {offered} ({name})"));
+        }
+        assert_eq!(mail.judge(), DeliveryVerdict::Outage);
     }
 
     #[test]

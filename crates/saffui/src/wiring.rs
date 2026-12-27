@@ -34,6 +34,7 @@ use saffui_core::authz::shares::DecisionShares;
 use saffui_core::events::backchannel::send::{CLAIM_MARGIN, START_GRACE};
 use saffui_core::events::backchannel::{NODE_SENDERS, NoticeLane};
 use saffui_core::events::webhooks::turns::Lane;
+use saffui_core::features::{Feature, Features};
 use saffui_core::login::fairness::HashingShares;
 use saffui_core::ports::clock::Clock;
 use saffui_core::ports::crypto::{Sealer, cut_signing_places};
@@ -89,6 +90,8 @@ pub(crate) struct Wired {
     /// Why no security key is served, and who cannot sign in for it, when
     /// none is: what the journal says once the node listens.
     pub(crate) security_keys_refused: Option<&'static str>,
+    /// Whether the links this node opens offer a hybrid key exchange.
+    pub(crate) offers_hybrid: bool,
     pool: Pool,
 }
 
@@ -145,7 +148,7 @@ pub(crate) fn wire_verification() -> Result<(ProviderDigester, JoseSigner), Wiri
 /// or not, serving `features`. No connection is opened yet.
 pub(crate) fn wire_product(
     settings: Settings,
-    features: saffui_core::features::Features,
+    features: Features,
     database: &ConnectionPlan,
     pool: PoolSettings,
     sealing: Sealing<'_>,
@@ -174,19 +177,25 @@ pub(crate) fn wire_product(
     let storage = PgStorage::new(pool.clone(), SchemaWindow::of_exactly(EMBEDDED));
     let security_keys = WebauthnSecurityKeys::for_origin(settings.public_origin.as_str());
     let security_keys_refused = describe_unserved_keys(security_keys.describe_service());
-    let readers = match reading {
+    let (readers, offers_hybrid) = match reading {
         Reading::Egress(roots) => {
-            wire_document_readers(|| wire_egress(&settings, wire_transport(&roots.0)?))?
+            let (transports, offers_hybrid) = wire_transports(roots, features)?;
+            let make_egress = || Ok::<_, WiringError>(wire_egress(&settings, transports.clone()));
+            (wire_document_readers(make_egress)?, offers_hybrid)
         }
-        Reading::Refused => DocumentReaders {
-            tokens: Arc::new(RefusingDocuments),
-            registrations: RegistrationDocuments::new(RefusingDocuments),
-            self_registered: SelfRegisteredDocuments::new(RefusingDocuments),
-        },
+        Reading::Refused => {
+            let refusing = DocumentReaders {
+                tokens: Arc::new(RefusingDocuments),
+                registrations: RegistrationDocuments::new(RefusingDocuments),
+                self_registered: SelfRegisteredDocuments::new(RefusingDocuments),
+            };
+            (refusing, false)
+        }
     };
     let admin_brake = Arc::new(AdminBrake::new(settings.admin_bounds));
     Ok(Wired {
         security_keys_refused,
+        offers_hybrid,
         app: App {
             features,
             settings,
@@ -253,7 +262,7 @@ pub(crate) fn wire_relay(
     plan: RelayPlan,
     mail: Option<MailSettings>,
     roots: &TrustRoots,
-    settings: &Settings,
+    app: &App,
 ) -> Result<Option<WiredRelay>, WiringError> {
     let link = match plan {
         RelayPlan::Relay(link) => *link,
@@ -261,8 +270,9 @@ pub(crate) fn wire_relay(
     };
     // The authorities of the deployment vouch for its mail relay, and for what
     // it opened to webhooks: for nobody of the public network.
-    let opened = wire_transport(&roots.0)?;
-    let egress = wire_egress(settings, Arc::clone(&opened))?;
+    let (transports, _) = wire_transports(roots, app.features)?;
+    let opened = Arc::clone(&transports.opened);
+    let egress = wire_egress(&app.settings, transports);
     let logout_caller = HttpsLogoutCaller::for_lanes(&egress, &list_notice_lanes());
     Ok(Some(WiredRelay {
         outbox: Arc::new(PgRelay::new(link.clone(), RELAY_LINK_PATIENCE)),
@@ -281,24 +291,30 @@ fn list_notice_lanes() -> [Lane; 4] {
     NODE_SENDERS.map(NoticeLane::places)
 }
 
-/// An egress as the deployment says where it calls, `opened` vouching for
-/// what it opened and the authorities of the system for the rest.
-fn wire_egress(
-    settings: &Settings,
-    opened: Arc<dyn SecureTransport>,
-) -> Result<Egress, WiringError> {
-    let transports = EgressTransports {
-        public: wire_transport(&[])?,
-        opened,
-    };
+/// An egress as the deployment says where it calls.
+fn wire_egress(settings: &Settings, transports: EgressTransports) -> Egress {
     let origin = settings.public_origin.clone();
-    Ok(Egress::new(settings.egress.clone(), origin, transports))
+    Egress::new(settings.egress.clone(), origin, transports)
 }
 
-/// TLS that trusts the authorities of the system, and these.
-fn wire_transport(authorities: &[Vec<u8>]) -> Result<Arc<dyn SecureTransport>, WiringError> {
-    let transport = OpensslTransport::trusting(authorities).map_err(|_| WiringError::Transport)?;
-    Ok(Arc::new(transport))
+/// The TLS of every link this node opens, `roots` vouching for what the
+/// deployment opened and the authorities of the system for the rest, and
+/// whether it offers a hybrid key exchange.
+fn wire_transports(
+    roots: &TrustRoots,
+    features: Features,
+) -> Result<(EgressTransports, bool), WiringError> {
+    let hybrid = features.enabled(Feature::HybridLinks);
+    let trust = |authorities: &[Vec<u8>]| {
+        OpensslTransport::trusting(authorities, hybrid).map_err(|_| WiringError::Transport)
+    };
+    let (public, opened) = (trust(&[])?, trust(&roots.0)?);
+    let offers_hybrid = opened.offers_hybrid();
+    let transports = EgressTransports {
+        public: Arc::new(public),
+        opened: Arc::new(opened),
+    };
+    Ok((transports, offers_hybrid))
 }
 
 fn wire_mailer(mail: MailSettings, transport: Arc<dyn SecureTransport>) -> Arc<dyn Mailer> {
@@ -368,26 +384,36 @@ impl Wired {
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
+    use std::io::{self, ErrorKind, Read, Write};
+    use std::net::{IpAddr, TcpListener};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Instant;
 
     use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
     use outbound::webhook::HttpsCaller;
     use pgcore::connect::plan_connection;
     use pgcore::pool::PoolSettings;
+    use saffui_core::clients::register::ClientChecker;
     use saffui_core::egress::{EgressRanges, Nat64Prefix, Reach, judge_address};
     use saffui_core::ids::mint_id;
     use saffui_core::ports::delivery::{CallFailure, WebhookCaller, WebhookRequest};
+    use saffui_core::ports::documents::{DocumentFailure, DocumentKind, DocumentRequest};
+    use saffui_core::ports::transport::{Connection, HandshakeFailure, ServerName};
     use saffui_core::secret::Secret;
-    use saffui_core::settings::{PublicOrigin, Settings};
+    use saffui_core::settings::{AddressRange, PublicOrigin, Settings};
     use saffui_core::tenancy::{RealmId, TenantId};
+    use saffui_core::testkit::fixtures::create_realm;
+    use saffui_core::testkit::memory::MemoryStorage;
     use uuid::Uuid;
 
     use saffui_core::events::webhooks::turns::Lane;
 
     use super::{
-        Reading, Sealing, describe_unserved_keys, list_notice_lanes, wire_egress, wire_product,
-        wire_transport,
+        Features, OpensslTransport, Reading, RelayPlan, Sealing, TrustRoots,
+        describe_unserved_keys, list_notice_lanes, wire_egress, wire_product, wire_relay,
+        wire_transports,
     };
 
     const WHO_CANNOT: &str = "a person who holds only a key cannot sign in";
@@ -402,6 +428,109 @@ mod tests {
         assert_eq!((count(Lane::Any), count(Lane::Quick)), (3, 1));
     }
 
+    fn ask(url: &str) -> WebhookRequest {
+        WebhookRequest {
+            url: Secret::new(url.as_bytes().to_vec()),
+            headers: Vec::new(),
+            body: Vec::new(),
+            tenant: TenantId::from_uuid(Uuid::from_u128(1)),
+            realm: RealmId::from_uuid(Uuid::from_u128(2)),
+        }
+    }
+
+    /// The other end hangs up once it was told a first message.
+    struct HungUp;
+
+    impl Read for HungUp {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for HungUp {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Connection for HungUp {
+        fn bound_waits(&mut self, _deadline: Instant) {}
+    }
+
+    /// Whoever cuts a link to have it tried again without the hybrid exchange
+    /// is met once.
+    #[tokio::test]
+    async fn a_document_and_a_webhook_are_asked_for_as_the_capability_says_and_once_when_cut() {
+        let known = OpensslTransport::trusting(&[], true).expect("a transport");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = listener.local_addr().expect("an address");
+        let url = format!("https://{address}/");
+        let met = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&met);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                // Read whole, so that it is hung up on and not reset.
+                let _ = stream.expect("a connection").read(&mut [0; 4096]);
+            }
+        });
+        let origin = PublicOrigin::parse("https://id.example.test").expect("an origin");
+        let mut settings = Settings::reached_directly(origin.clone());
+        settings.egress.permit = vec![AddressRange::parse("127.0.0.1/32").expect("a range")];
+        let plan = plan_connection("host=127.0.0.1 user=saffui dbname=saffui", None, None)
+            .expect("a loopback plan");
+        let (memory, _) = MemoryStorage::wire();
+        let scope = create_realm(&memory, "acme").await;
+        let roots = TrustRoots::default();
+        let cut = ErrorKind::UnexpectedEof;
+
+        for (written, offered) in [("", known.offers_hybrid()), ("-hybrid-links", false)] {
+            let features = Features::read(written, &origin).expect("a list");
+            let (shaken, ended) = if offered {
+                let ended = CallFailure::HybridLink(cut);
+                (HandshakeFailure::HybridLink(cut), ended)
+            } else {
+                (HandshakeFailure::Link(cut), CallFailure::Link(cut))
+            };
+            let wired = wire_transports(&roots, features);
+            let (transports, offers_hybrid) = wired.expect("the transports");
+            assert_eq!(offers_hybrid, offered, "{written:?}");
+            for transport in [transports.public, transports.opened] {
+                let name = ServerName::Address(address.ip());
+                let failure = transport.shake_hands(Box::new(HungUp), &name).err();
+                assert_eq!(failure, Some(shaken), "{written:?}");
+            }
+
+            let reading = Reading::Egress(&roots);
+            let pool = PoolSettings::default();
+            let sealing = Sealing::Refused;
+            let settings = settings.clone();
+            let wired = wire_product(settings, features, &plan, pool, sealing, reading, 1);
+            let wired = wired.expect("a product");
+            assert_eq!(wired.offers_hybrid, offered, "{written:?}");
+            let checker = ClientChecker::Administrator(scope.tenant());
+            let kind = DocumentKind::KeySet;
+            let document = DocumentRequest::for_new_client(checker, scope, &url, kind);
+            let read = wired.app.documents.read_document(document).await;
+            assert_eq!(
+                read.err(),
+                Some(DocumentFailure::Call(ended)),
+                "{written:?}"
+            );
+
+            let relaying = RelayPlan::Relay(Box::new(plan.clone()));
+            let relay = wire_relay(relaying, None, &roots, &wired.app).expect("a relay");
+            let caller = relay.expect("a node that relays").caller;
+            let posted = caller.post_webhook(ask(&url)).await;
+            assert_eq!(posted, Err(ended), "{written:?}");
+            assert_eq!(met.swap(0, Ordering::SeqCst), 2, "each met once");
+        }
+    }
+
     /// Refused before anything is asked for or connected to.
     #[tokio::test]
     async fn a_webhook_under_a_gateway_the_node_declares_is_refused_by_what_it_carries() {
@@ -409,22 +538,16 @@ mod tests {
         let mut settings = Settings::reached_directly(origin);
         let prefix = Nat64Prefix::parse("3ffe:1450:122::/48").expect("a prefix");
         settings.egress.nat64 = vec![prefix];
-        let opened = wire_transport(&[]).expect("a transport");
-        let caller = HttpsCaller::new(Arc::new(wire_egress(&settings, opened).expect("an egress")));
+        let wired = wire_transports(&TrustRoots::default(), Features::default());
+        let (transports, _) = wired.expect("the transports");
+        let caller = HttpsCaller::new(Arc::new(wire_egress(&settings, transports)));
         // 10.1.2.3 under the gateway, in a block no registry is given.
         let address: IpAddr = "3ffe:1450:122:a01:2:300::".parse().expect("an address");
         let undeclared = judge_address(address, &EgressRanges::default());
         assert_eq!(undeclared, Some(Reach::Public), "{address} undeclared");
         let url = format!("https://[{address}]/");
-        let request = WebhookRequest {
-            url: Secret::new(url.as_bytes().to_vec()),
-            headers: Vec::new(),
-            body: Vec::new(),
-            tenant: TenantId::from_uuid(Uuid::from_u128(1)),
-            realm: RealmId::from_uuid(Uuid::from_u128(2)),
-        };
 
-        let posted = caller.post_webhook(request).await;
+        let posted = caller.post_webhook(ask(&url)).await;
 
         assert_eq!(posted, Err(CallFailure::AddressRefused), "{url}");
     }

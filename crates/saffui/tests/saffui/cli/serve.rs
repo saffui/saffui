@@ -18,7 +18,7 @@ use pgcore::testkit::TestDatabase;
 use pgcore::{APP_ROLE, MAINTENANCE_ROLE};
 
 use crate::support::node::{Node, read_address};
-use crate::support::{self, database};
+use crate::support::{self, database, offers_hybrid};
 
 /// Longer than anything here should take, so that a hang fails instead of lasting.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -165,13 +165,19 @@ fn read_journal_lines(journal: &str) -> Vec<&str> {
 }
 
 /// What a whole run stopped by `signal` writes: these lines and no other.
-fn tell_whole_run(data: SocketAddr, ops: SocketAddr, signal: &str) -> [String; 7] {
+fn tell_whole_run(data: SocketAddr, ops: SocketAddr, signal: &str) -> [String; 8] {
+    let links = if offers_hybrid() {
+        "INFO saffui::cli::serve: the TLS links this node opens to webhooks, signal streams, clients and its mail relay offer a hybrid key exchange first, X25519MLKEM768"
+    } else {
+        "WARN saffui::cli::serve: the TLS links this node opens agree their keys on an elliptic curve alone: the TLS library knows no hybrid group, which OpenSSL has from 3.5 on, or its configuration admits none"
+    };
     [
         format!("INFO saffui::cli::serve: listening data={data} ops={ops}"),
         // Told nothing, these nodes serve what the registry has on by
         // default: no stable capability is off, so none costs a warning.
-        r#"INFO saffui::cli::serve: features on="authorization,par,webhooks" off="session-management,email-sign-in""#
+        r#"INFO saffui::cli::serve: features on="authorization,par,webhooks,hybrid-links" off="session-management,email-sign-in""#
             .to_owned(),
+        links.to_owned(),
         // These nodes are told neither to purge nor to relay, and no relay
         // of mail is named to them: they say what that costs.
         "WARN saffui::cli::serve: SAFFUI_RETENTION is off: expired rows are not purged".to_owned(),

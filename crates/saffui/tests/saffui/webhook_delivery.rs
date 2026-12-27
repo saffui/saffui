@@ -3,7 +3,8 @@
 //! node; what is not taken is tried again, what is refused for good stops, and
 //! an administrator has it sent again.
 
-use std::net::SocketAddr;
+use std::io::Read as _;
+use std::net::{SocketAddr, TcpListener};
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, mpsc};
@@ -857,6 +858,42 @@ fn a_node_given_no_authority_of_the_deployment_tells_its_receiver_nothing() {
     );
     assert!(said.is_some(), "the node says why");
     receiver.take_nothing();
+}
+
+/// As a device on the way that drops so long a first message would have it.
+#[test]
+fn a_cut_link_is_said_in_one_line_that_adds_the_hybrid_exchange_it_offered() {
+    let database = database::create_database(EMBEDDED);
+    let acme = bootstrap_realm(&database, "acme");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let url = format!("https://{}/", listener.local_addr().expect("an address"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let _ = stream.expect("a connection").read(&mut [0; 4096]);
+        }
+    });
+    let receiver = Receiver::start();
+    let node = receiver.start_node(&database);
+    let here = Operator::sign_in(&node, "acme", &acme.secret);
+    let (webhook, _) = here.open(&url, &["person.created"]);
+
+    here.make_person("ada");
+
+    here.wait_until_shown(|shown| shown["failures"] == 1);
+    let failed = "a webhook did not take an event";
+    let said = node.wait_for_journal_line(&["WARN", failed], PATIENCE);
+    let said = said.expect("the node says why");
+    let offered = if support::offers_hybrid() {
+        ", after a hybrid key exchange was offered (hybrid-links)"
+    } else {
+        ""
+    };
+    let line = format!(
+        "WARN saffui_core::events::webhooks::deliver: {failed} realm={} webhook={webhook} cause=it is not reached: unexpected end of file{offered}",
+        acme.realm
+    );
+    assert_eq!(said.split_once(' ').expect("a time").1.trim(), line);
+    assert_eq!(node.count_journal_lines(&[failed]), 1);
 }
 
 #[test]

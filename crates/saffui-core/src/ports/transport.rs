@@ -96,6 +96,10 @@ pub enum HandshakeFailure {
     Refused,
     #[error("{0}")]
     Link(io::ErrorKind),
+    /// As `Link`, where the other end answered nothing to a hybrid key
+    /// exchange: a device on the way may drop a first message that long.
+    #[error("{0}, after a hybrid key exchange was offered (hybrid-links)")]
+    HybridLink(io::ErrorKind),
 }
 
 pub trait SecureTransport: Send + Sync {

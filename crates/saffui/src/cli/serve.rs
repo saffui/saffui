@@ -299,8 +299,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         password_hashers,
     )
     .map_err(ServeError::Wiring)?;
-    let relay =
-        wire_relay(relay, mail, &trust_roots, &wired.app.settings).map_err(ServeError::Wiring)?;
+    let relay = wire_relay(relay, mail, &trust_roots, &wired.app).map_err(ServeError::Wiring)?;
 
     // Both are bound before anything is announced: an address already taken
     // fails here, not after the journal says the process listens.
@@ -334,6 +333,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
             // After the node said it listens: its first line is where it
             // serves, the next which capabilities it serves.
             say_served_features(wired.app.features);
+            say_outbound_links(wired.app.features, wired.offers_hybrid);
             say_changed_settings(&wired.app.settings, &library_roots);
             let stopping = Arc::new(AtomicBool::new(false));
             let mail = mail_described.as_deref();
@@ -411,6 +411,20 @@ fn say_served_features(features: saffui_core::features::Features) {
     info!(on = ?on, off = ?off, "features");
     for said in features.warn_of_what_was_chosen() {
         warn!("{said}");
+    }
+}
+
+/// Says what the links this node opens offer first, unless it was told to
+/// offer no hybrid key exchange: the line of the capability says that one.
+fn say_outbound_links(features: saffui_core::features::Features, offers_hybrid: bool) {
+    if offers_hybrid {
+        info!(
+            "the TLS links this node opens to webhooks, signal streams, clients and its mail relay offer a hybrid key exchange first, X25519MLKEM768"
+        );
+    } else if features.enabled(saffui_core::features::Feature::HybridLinks) {
+        warn!(
+            "the TLS links this node opens agree their keys on an elliptic curve alone: the TLS library knows no hybrid group, which OpenSSL has from 3.5 on, or its configuration admits none"
+        );
     }
 }
 

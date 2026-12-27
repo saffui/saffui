@@ -71,6 +71,13 @@ async fn a_realm_reader_is_told_each_feature_and_no_other_setting() {
                 "lost_when_off": Feature::Webhooks.describe().lost_when_off,
             },
             {
+                "name": "hybrid-links",
+                "stage": "stable",
+                "enabled_by_default": true,
+                "enabled": true,
+                "lost_when_off": Feature::HybridLinks.describe().lost_when_off,
+            },
+            {
                 "name": "session-management",
                 "stage": "experimental",
                 "enabled_by_default": false,
@@ -104,6 +111,7 @@ async fn a_realm_reader_is_told_each_feature_and_no_other_setting() {
             (json!("authorization"), json!(true)),
             (json!("par"), json!(true)),
             (json!("webhooks"), json!(true)),
+            (json!("hybrid-links"), json!(true)),
             (json!("session-management"), json!(false)),
             (json!("email-sign-in"), json!(false)),
         ],

@@ -118,10 +118,12 @@ fn judge_outcome(outcome: Result<(), DeliveryFailure>) -> Fate {
 /// Whether the time of a message ran out, `now`, on the link to an address
 /// that had accepted it: not that of a command alone.
 fn is_cut_short(outcome: Result<(), DeliveryFailure>, ends_at: Instant, now: Instant) -> bool {
-    let Err(DeliveryFailure::Link { step, .. }) = outcome else {
-        return false;
+    let on_the_link = match outcome {
+        Err(DeliveryFailure::Link { step, .. }) => step != DeliveryStep::Connection,
+        Err(DeliveryFailure::HybridLink(_)) => true,
+        _ => false,
     };
-    step != DeliveryStep::Connection && now >= ends_at
+    on_the_link && now >= ends_at
 }
 
 /// The whole of a submission to a relay that has to prove who it is.
@@ -290,6 +292,7 @@ impl Conversation<TcpLink> {
             .shake_hands(Box::new(self.link), &route.server);
         let link = secured.map_err(|failure| match failure {
             HandshakeFailure::Link(kind) => DeliveryFailure::Link { step, kind },
+            HandshakeFailure::HybridLink(kind) => DeliveryFailure::HybridLink(kind),
             unproved => DeliveryFailure::Handshake(unproved),
         })?;
         Ok(Conversation {
@@ -1190,6 +1193,10 @@ mod tests {
                         kind: ErrorKind::TimedOut,
                     },
                 ),
+                (
+                    HandshakeFailure::HybridLink(ErrorKind::TimedOut),
+                    DeliveryFailure::HybridLink(ErrorKind::TimedOut),
+                ),
             ] {
                 let script = Script {
                     veiled: start == TlsStart::Implicit,
@@ -1825,14 +1832,18 @@ mod tests {
                 }
             }
         }
+        let hybrid = DeliveryFailure::HybridLink(kind);
         for failure in [
             DeliveryFailure::TlsNotOffered,
             DeliveryFailure::Handshake(HandshakeFailure::Untrusted),
             DeliveryFailure::MechanismNotOffered,
             DeliveryFailure::CredentialsRefused,
+            hybrid,
         ] {
             assert_eq!(judge_outcome(Err(failure)), Fate::Failed, "{failure}");
-            assert!(!is_cut_short(Err(failure), ends_at, after), "{failure}");
+            let cut_short = is_cut_short(Err(failure), ends_at, after);
+            assert_eq!(cut_short, failure == hybrid, "{failure}");
+            assert!(!is_cut_short(Err(failure), ends_at, before), "{failure}");
         }
     }
 

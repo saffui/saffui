@@ -81,7 +81,7 @@ async fn an_open_realm_registers_a_client_and_manages_it_with_a_token_that_serve
             "registrable_response_types": ["code"],
             "registered_clients_pkce": "always",
             "mail_locale": null,
-            "features": ["authorization", "par", "webhooks"],
+            "features": ["authorization", "par", "webhooks", "hybrid-links"],
             "password_reset": { "open": false },
         })
     );

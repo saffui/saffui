@@ -23,7 +23,7 @@ fn assert_it_said_what_it_serves(node: &node::Node) {
         said.contains(r#"off="authorization,par"#),
         "the whole registry, in one line: {said}"
     );
-    for name in ["authorization", "par"] {
+    for name in ["authorization", "par", "hybrid-links"] {
         let warned = node.wait_for_journal_line(&[&format!("{name} is off:")], PATIENCE);
         assert!(
             warned.is_some_and(|line| line.contains("This node ")),
@@ -37,7 +37,7 @@ fn a_node_told_to_serve_less_says_so_and_refuses_what_it_no_longer_serves() {
     let database = database::create_database(EMBEDDED);
     let bootstrapped = bootstrap_realm(&database, "acme");
     let mut command = support::saffui_command();
-    command.env("SAFFUI_FEATURES", "-authorization,-par");
+    command.env("SAFFUI_FEATURES", "-authorization,-par,-hybrid-links");
     let node = node::Node::start(command, &database);
 
     assert_it_said_what_it_serves(&node);
@@ -107,10 +107,14 @@ fn a_node_told_to_serve_less_says_so_and_refuses_what_it_no_longer_serves() {
             (json!("authorization"), json!(false)),
             (json!("par"), json!(false)),
             (json!("webhooks"), json!(true)),
+            (json!("hybrid-links"), json!(false)),
             (json!("session-management"), json!(false)),
             (json!("email-sign-in"), json!(false)),
         ]
     );
+
+    // The line of the capability is the whole of what is said of its links.
+    assert_eq!(node.count_journal_lines(&["hybrid"]), 2);
 
     let wanted = json!({
         "client_id": "bound",

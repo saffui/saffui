@@ -31,6 +31,7 @@ const MOST_ADDRESSES: usize = 4;
 const ADDRESSES_PATIENCE: Duration = Duration::from_secs(10);
 
 /// Who vouches for what a call reaches.
+#[derive(Clone)]
 pub struct EgressTransports {
     /// The authorities of the system alone: for the public network, where
     /// those a deployment adds have nobody to vouch for.
@@ -262,6 +263,8 @@ pub(crate) fn judge_link(error: &io::Error) -> CallFailure {
 fn judge_handshake(failure: HandshakeFailure) -> CallFailure {
     match failure {
         HandshakeFailure::Link(kind) => judge_link(&kind.into()),
+        HandshakeFailure::HybridLink(io::ErrorKind::TimedOut) => CallFailure::HybridTimedOut,
+        HandshakeFailure::HybridLink(kind) => CallFailure::HybridLink(kind),
         _ => CallFailure::Handshake(failure),
     }
 }
@@ -280,7 +283,7 @@ mod tests {
     use saffui_core::settings::PublicOrigin;
     use tokio::net::TcpSocket;
 
-    use super::{Egress, EgressTransports, Judge, open_ranges, share_patience};
+    use super::{Egress, EgressTransports, Judge, judge_handshake, open_ranges, share_patience};
     use crate::link::Waits;
     use crate::testing::{Veil, start_receiver};
 
@@ -774,6 +777,10 @@ mod tests {
         let url = format!("https://127.0.0.1:{}/", address.port());
         let failure = CallFailure::Handshake(HandshakeFailure::Untrusted);
         assert_eq!(open(&egress, &url), Err(failure));
+        let judge = |kind| judge_handshake(HandshakeFailure::HybridLink(kind));
+        let cut = ErrorKind::UnexpectedEof;
+        assert_eq!(judge(cut), CallFailure::HybridLink(cut));
+        assert_eq!(judge(ErrorKind::TimedOut), CallFailure::HybridTimedOut);
 
         // In clear: whoever answers says nothing this transport takes.
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");

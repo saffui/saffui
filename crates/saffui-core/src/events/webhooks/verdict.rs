@@ -68,6 +68,8 @@ pub fn judge_call(answered: Result<WebhookAnswer, CallFailure>, now: OffsetDateT
             | CallFailure::AddressRefused
             | CallFailure::NameUnknown
             | CallFailure::Link(_)
+            | CallFailure::HybridLink(_)
+            | CallFailure::HybridTimedOut
             | CallFailure::Handshake(_)
             | CallFailure::Protocol
             | CallFailure::TimedOut => Verdict::Unreachable(failure),
@@ -171,6 +173,8 @@ mod tests {
             CallFailure::AddressRefused,
             CallFailure::NameUnknown,
             CallFailure::Link(ErrorKind::ConnectionRefused),
+            CallFailure::HybridLink(ErrorKind::UnexpectedEof),
+            CallFailure::HybridTimedOut,
             CallFailure::Handshake(HandshakeFailure::Untrusted),
             CallFailure::Protocol,
             CallFailure::TimedOut,

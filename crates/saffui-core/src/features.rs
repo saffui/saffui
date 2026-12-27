@@ -119,14 +119,21 @@ list_features! {
         needs_https: false,
         lost_when_off: "This node opens no webhook and sends nothing to them, signal streams apart: what happens waits for a node that sends.",
     },
-    3 => SessionManagement {
+    3 => HybridLinks {
+        name: "hybrid-links",
+        stage: Stable,
+        on_by_default: true,
+        needs_https: false,
+        lost_when_off: "This node offers no hybrid key exchange on its links to webhooks, signal streams, clients and the mail relay: an elliptic curve alone agrees their keys.",
+    },
+    4 => SessionManagement {
         name: "session-management",
         stage: Experimental,
         on_by_default: false,
         needs_https: true,
         lost_when_off: "This node does not tell the page of a client that the session of its browser changed.",
     },
-    4 => EmailSignIn {
+    5 => EmailSignIn {
         name: "email-sign-in",
         stage: Experimental,
         on_by_default: false,
@@ -176,6 +183,7 @@ impl Feature {
             Self::Authorization
             | Self::Par
             | Self::Webhooks
+            | Self::HybridLinks
             | Self::SessionManagement
             | Self::EmailSignIn => Scope::Process,
         }
@@ -421,12 +429,12 @@ mod tests {
         assert!(more.enabled(Feature::Par), "par keeps its default");
         assert_eq!(
             more.list_active().collect::<Vec<_>>(),
-            ["par", "webhooks", "session-management"]
+            ["par", "webhooks", "hybrid-links", "session-management"]
         );
         assert_eq!(
             more.name_both_lists(),
             (
-                "par,webhooks,session-management".to_owned(),
+                "par,webhooks,hybrid-links,session-management".to_owned(),
                 "authorization,email-sign-in".to_owned()
             )
         );

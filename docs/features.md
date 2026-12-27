@@ -25,6 +25,7 @@ Turning it back on gives everything back.
 | `authorization` | stable | on | This node denies every question asked of `/authz/decide`, whatever the rules of a realm allow. |
 | `par` | stable | on | This node takes no pushed request: a client bound to push signs in only with one another node took. |
 | `webhooks` | stable | on | This node opens no webhook and sends nothing to them, signal streams apart: what happens waits for a node that sends. |
+| `hybrid-links` | stable | on | This node offers no hybrid key exchange on its links to webhooks, signal streams, clients and the mail relay: an elliptic curve alone agrees their keys. |
 | `session-management` | experimental | off | This node does not tell the page of a client that the session of its browser changed. |
 | `email-sign-in` | experimental | off | This node signs nobody in by a mailed link, and a session a link alone opened does not answer on it. |
 
@@ -79,6 +80,10 @@ Beside it, a node warns once per start for each stable capability it was
 told to turn off, with what that costs, and for each deprecated capability
 it still serves. A capability whose shape may still change says nothing when
 it is off: that is what it is for.
+
+With `hybrid-links` on, it then says that the links it opens offer a hybrid
+key exchange first, or warns that they do not: its TLS library knows no hybrid
+group, which OpenSSL has from 3.5 on, or its configuration admits none.
 
 Nothing of this is written to the audit chain of a realm. It is a setting of
 a node, and only its journal says so.
@@ -169,3 +174,48 @@ them, the signal streams of every realm among them. A new event of a
 webhook goes after its backlog, while a signal stream shares the pace rather
 than waiting behind it. How far the sending to each webhook went is in
 `progress`, as `GET .../webhooks` shows it to a caller that reads the chain.
+
+## What the links of a node without `hybrid-links` offer
+
+A node offers `X25519MLKEM768` first on each TLS link it opens to a webhook, to
+a signal stream, to a client, for its documents and its logout tokens, and to
+the mail relay. A hybrid link agrees its keys on ML-KEM and on an elliptic curve
+at once: who records it has both to break. A link is hybrid only when the other
+end speaks TLS 1.3 and picks that group. A key for one curve alone goes too: an
+end that knows it answers in one round, and one with another in two, as before.
+
+Without the capability, or where the node warns that it offers none, the curves
+go alone: an end that takes nothing but a hybrid exchange is not reached.
+
+A first message with a hybrid key is some 1500 bytes, where one without is some
+300, and may take two TCP segments: a faulty device on the way may cut such a
+link or stay silent. The call fails, and where nothing was answered its line in
+the journal names `hybrid-links`. An event, a mail or a logout token is tried
+again as after any failure; a request that needed a document of a client is
+refused. A node never falls back to a curve alone, or whoever drops these
+messages would choose what they record. Another node may take the next try: give
+them all the same setting and the same library.
+
+An end that hangs up for reasons of its own leaves the same line. Before you
+turn the capability off, play both messages from the node, to an address you
+trust, with `openssl` 3.5 or later, and `-starttls smtp` for an `smtp://` relay:
+
+```sh
+openssl s_client -brief -connect HOST:443 -groups '*X25519MLKEM768:*X25519:P-256:P-384:P-521' </dev/null
+openssl s_client -brief -connect HOST:443 -groups X25519:P-256:P-384:P-521 </dev/null
+```
+
+One that goes through says `CONNECTION ESTABLISHED` at once. Where the second
+alone does, something on the way drops the longer message: find it first. For a
+faulty device, turn the capability off, on every node, until it is repaired. If
+someone drops it to record a link on a curve alone, leave it on.
+
+Two links are not of this switch:
+
+- The link to PostgreSQL is hybrid when both ends use libssl 3.5 or later and
+  `X25519MLKEM768` stands first in `ssl_groups`, a setting of PostgreSQL 18 and
+  later: by default the server chooses in its own order, and a link that stays
+  on `X25519` says nothing. `openssl s_client -starttls postgres` names the
+  hybrid group as `Negotiated TLS1.3 group`, and has no such line otherwise.
+- The TLS of the links that browsers and clients open ends at the proxy in
+  front of the node: a hybrid exchange is set there.

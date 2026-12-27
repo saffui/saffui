@@ -351,6 +351,12 @@ Code meant for the whole crate goes into a module of its own rather than into
     was sent with and of the address it was sent to. `adapters::seal` serves it
     to the core, beside the names people type and under another key.
 
+22. `adapters::tls` (the links a node opens): a hybrid key exchange is offered
+    first, `X25519MLKEM768`, and under `fips-strict` `SecP256r1MLKEM768` after
+    it. Both are those of OpenSSL 3.5 and later, reached by the list of groups
+    of a context: no code of either is here. A library that refuses the list
+    is given the curves alone.
+
 ## Before vendoring anything
 
 Record the entry **in the same commit that introduces the code**, never

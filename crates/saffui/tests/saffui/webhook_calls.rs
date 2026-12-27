@@ -28,7 +28,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// A caller of a deployment that opened the loopback, and added `authority`
 /// to those of its system, when it did.
 fn wire_caller(permit: &[&str], authority: Option<&SoftAuthority>) -> HttpsCaller {
-    let trust = |added: &[Vec<u8>]| OpensslTransport::trusting(added).expect("a transport");
+    let trust = |added: &[Vec<u8>]| OpensslTransport::trusting(added, true).expect("a transport");
     let added: Vec<Vec<u8>> = authority.iter().map(|added| added.write_der()).collect();
     let transports = EgressTransports {
         public: Arc::new(trust(&[])),

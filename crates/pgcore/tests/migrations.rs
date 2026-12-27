@@ -718,6 +718,7 @@ async fn no_migration_from_the_consent_on_blocks_writes_to_two_tables_served_bef
         "0096_registration_parity",
         "0111_sign_in_policies",
         "0115_session_endings",
+        "0126_sign_in_links",
     ];
     let first = EMBEDDED
         .iter()
@@ -924,6 +925,7 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
             ],
         ),
         ("0124_session_method_recovery", &["sessions_methods_known"]),
+        ("0127_session_method_email", &["sessions_methods_known"]),
     ] {
         let set_at = EMBEDDED
             .iter()
@@ -1291,6 +1293,50 @@ async fn a_client_made_before_its_codes_could_be_let_off_binds_them_to_a_verifie
         [("portal".to_owned(), true), ("spa".to_owned(), true)],
         "a client made before is held to its verifier, whatever its method"
     );
+}
+
+/// The sessions and the sign-in policy written before mailed links stay as
+/// they were, their realm closed to links; a session a link opened is then
+/// kept, and one proven by anything unknown is not.
+#[tokio::test]
+async fn a_realm_with_sessions_and_a_policy_is_closed_to_links_until_it_is_opened() {
+    let before = EMBEDDED.partition_point(|migration| migration.version < 126);
+    let database = TestDatabase::create(&EMBEDDED[..before]).await;
+    let owner = database.plan(OWNER);
+    let client = owner.connect_directly().await.expect("a connection");
+    let tenant = "00000000-0000-0000-0000-000000000001";
+    let realm = "00000000-0000-0000-0000-000000000101";
+    let scoped = format!(
+        "SELECT set_config('saffui.tenant', '{tenant}', false),
+                set_config('saffui.realm', '{realm}', false);
+         CREATE FUNCTION pg_temp.open_session_by(methods text[]) RETURNS void LANGUAGE sql AS $$
+             INSERT INTO sessions (tenant_id, realm_id, session_id, person_id, secret_digest,
+                                   state, methods, kind, authenticated_at, expires_at)
+             SELECT tenant_id, realm_id, gen_random_uuid(), person_id, '\\x01', 'active',
+                    methods, 'browser', now(), now() + interval '1 hour' FROM persons $$;
+         INSERT INTO tenants VALUES ('{tenant}', 'Tenant', now());
+         INSERT INTO realms VALUES ('{tenant}', '{realm}', 'realm', true, now());
+         INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified, enabled,
+                              created_at)
+             VALUES ('{tenant}', '{realm}', gen_random_uuid(), 'ada', true, true, now());
+         INSERT INTO sign_in_policies VALUES ('{tenant}', '{realm}', true, 3600);
+         SELECT pg_temp.open_session_by(ARRAY['pwd', 'otp', 'pop', 'recovery_code'])"
+    );
+    client.batch_execute(&scoped).await.expect("a realm in use");
+
+    let applied = apply_pending(&owner, EMBEDDED).await;
+    applied.expect("the migrations that follow");
+
+    let policy = "SELECT second_factor_required, max_authentication_age,
+                         sign_in_links_since IS NULL FROM sign_in_policies";
+    let policy = client.query_one(policy, &[]).await.expect("the policy");
+    let read = (policy.get(0), policy.get(1), policy.get(2));
+    assert_eq!(read, (true, 3600, true));
+    for (method, kept) in [("email", true), ("recovery_code", true), ("foo", false)] {
+        let open = format!("SELECT pg_temp.open_session_by(ARRAY['{method}'])");
+        let opened = client.batch_execute(&open).await;
+        assert_eq!(opened.is_ok(), kept, "{method}");
+    }
 }
 
 #[tokio::test]

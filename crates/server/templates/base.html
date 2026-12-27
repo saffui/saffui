@@ -17,6 +17,10 @@
 </head><body>
 {%- block body %}{% endblock -%}
 {%- if let Some(nonce) = frame.script_nonce() -%}
-    <script nonce="{{ nonce }}">{% include "key_script.js" %}</script>
+    {%- if frame.reads_mailed_link() -%}
+        <script nonce="{{ nonce }}">{% include "link_script.js" %}</script>
+    {%- else -%}
+        <script nonce="{{ nonce }}">{% include "key_script.js" %}</script>
+    {%- endif -%}
 {%- endif -%}
 </body></html>

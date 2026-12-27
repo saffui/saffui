@@ -1,9 +1,11 @@
 use async_trait::async_trait;
+use saffui_core::claims::store::MailLocales;
 use saffui_core::clients::store::ListWindow;
 use saffui_core::directory::Person;
 use saffui_core::directory::email::{EmailChallenge, EmailProof};
-use saffui_core::directory::store::{PersonOrder, PersonStore};
+use saffui_core::directory::store::{LinkRecipient, PersonOrder, PersonStore};
 use saffui_core::login::session::SessionState;
+use saffui_core::ports::crypto::WrappedDataKey;
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
@@ -84,7 +86,26 @@ const SPEND_EMAIL_CHALLENGE: &str = "
                     AND session.session_id = $3 AND session.person_id = $4
                     AND session.state = $7 AND session.expires_at > $6)";
 
-fn read_person_row(row: &Row) -> Person {
+/// Constant SQL: the person whose address is `$3`, if any, the language of a
+/// mail to them, then the one the realm prefers, and the latest data key of
+/// the realm. It answers one row whoever has the address.
+const READ_LINK_RECIPIENT: &str = "
+    SELECT person.person_id, person.username, person.email, person.email_verified,
+           person.display_name, person.enabled, person.created_at,
+           person.attributes -> 'locale',
+           (SELECT settings -> 'mail_locale' FROM realm_settings
+            WHERE tenant_id = $1 AND realm_id = $2),
+           data_key.generation, data_key.wrapped
+    FROM (SELECT 1) AS one
+    LEFT JOIN persons AS person
+      ON person.tenant_id = $1 AND person.realm_id = $2 AND person.email = $3
+    LEFT JOIN LATERAL (
+        SELECT generation, wrapped FROM realm_data_keys
+        WHERE tenant_id = $1 AND realm_id = $2
+        ORDER BY generation DESC LIMIT 1) AS data_key ON true";
+
+/// A person read in the order of [`PERSON`].
+pub(in crate::stores) fn read_person_row(row: &Row) -> Person {
     Person {
         id: row.get(0),
         username: row.get(1),
@@ -120,6 +141,30 @@ impl PersonStore for PgUnitOfWork {
             .filter(Criteria::new().where_equal(persons::PERSON_ID, &id))
             .build();
         Ok(self.read_one(&select).await?.as_ref().map(read_person_row))
+    }
+
+    async fn read_link_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError> {
+        let failed = |_| StorageError::Failed;
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(READ_LINK_RECIPIENT, &[&tenant, &realm, &address])
+            .await?;
+        let row = rows.first().ok_or(StorageError::Failed)?;
+        let data_key = match row.get::<_, Option<i32>>(9) {
+            Some(generation) => Some(WrappedDataKey {
+                generation: u32::try_from(generation).map_err(|_| StorageError::Failed)?,
+                wrapped: row.get(10),
+            }),
+            None => None,
+        };
+        Ok(LinkRecipient {
+            person: row.get::<_, Option<Uuid>>(0).map(|_| read_person_row(row)),
+            locales: MailLocales {
+                locale: row.try_get(7).map_err(failed)?,
+                mail_locale: row.try_get(8).map_err(failed)?,
+            },
+            data_key,
+        })
     }
 
     async fn read_person_by_username(

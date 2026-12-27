@@ -23,6 +23,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::key_form::{KEY_SILENT, KeyCeremonyKind, KeyPrompt};
+use super::link::mail_link;
 use crate::api::rest::endpoints::oidc::session_management::{
     send_browser_answer, write_marker_change,
 };
@@ -36,10 +37,14 @@ use crate::middleware::caller_address::read_caller_address;
 #[derive(Deserialize)]
 pub struct PageQuery {
     request: Option<String>,
+    /// Whether the page offers a link by mail: it shows a field, and lets
+    /// nobody in.
+    link: Option<String>,
 }
 
-/// One page, two steps: a name and a password first, then a code, the answer
-/// of a security key or a recovery code when the person owes one.
+/// One page, two steps: a name and a password first, or an address to mail a
+/// link to, then a code, the answer of a security key or a recovery code when
+/// the person owes one.
 // No `Debug`: the form carries a password.
 #[derive(Deserialize)]
 pub struct SignInForm {
@@ -50,6 +55,10 @@ pub struct SignInForm {
     /// What the browser handed back from a security key, as JSON.
     key: Option<String>,
     recovery_code: Option<String>,
+    /// The address to mail a link to.
+    email: Option<String>,
+    /// As in [`PageQuery`], for the page shown again.
+    link: Option<String>,
 }
 
 /// The frame every hosted page is drawn in, `templates/base.html`: the value
@@ -70,18 +79,25 @@ impl Frame {
     /// The value the script of the page is named by, when it runs one.
     pub(crate) fn script_nonce(&self) -> Option<&str> {
         match self.script {
-            PageScript::SecurityKey => self.nonce.as_deref(),
+            PageScript::SecurityKey | PageScript::MailedLink => self.nonce.as_deref(),
             PageScript::Nothing => None,
         }
+    }
+
+    /// Whether the script of the page is the one that reads a mailed link.
+    pub(crate) fn reads_mailed_link(&self) -> bool {
+        matches!(self.script, PageScript::MailedLink)
     }
 }
 
 /// The script a page runs.
 #[derive(Clone, Copy)]
-enum PageScript {
+pub(super) enum PageScript {
     Nothing,
     /// The one that hands the ceremony of a security key to the browser.
     SecurityKey,
+    /// The one that takes a mailed link out of the address of the page.
+    MailedLink,
 }
 
 /// The sign-in page: why the last answer was refused, if one was, and what
@@ -99,8 +115,12 @@ struct SignInPage<'a> {
 enum Asked<'a> {
     /// Nothing: the page says why it refuses, and no more.
     Nothing,
-    /// A name and a password.
-    Password { realm: &'a str, request: Uuid },
+    /// A name and a password, or an address to mail a link to.
+    Password {
+        realm: &'a str,
+        request: Uuid,
+        links_offered: bool,
+    },
     /// What the person owes after their password: a code, the answer of a
     /// security key or a recovery code, any of those they hold.
     SecondFactor {
@@ -144,7 +164,7 @@ pub(crate) fn render_framing_page<P: Template>(
     write_page(product, status, PageScript::Nothing, sources, page)
 }
 
-fn write_page<P: Template>(
+pub(super) fn write_page<P: Template>(
     product: &Product,
     status: StatusCode,
     script: PageScript,
@@ -230,14 +250,20 @@ pub(crate) fn render_refusal(product: &Product, failure: &Failure) -> HttpRespon
     })
 }
 
-fn render_form(
+/// Shows the first form, with the field of an address when a link is offered.
+pub(super) fn render_form(
     product: &Product,
     realm: &str,
     request: Uuid,
+    links_offered: bool,
     status: StatusCode,
     message: &str,
 ) -> HttpResponse {
-    let asked = Asked::Password { realm, request };
+    let asked = Asked::Password {
+        realm,
+        request,
+        links_offered,
+    };
     render_page(product, status, |frame| SignInPage {
         frame,
         message,
@@ -305,6 +331,7 @@ struct WaitingRequest<'a> {
     realm: &'a str,
     request: Uuid,
     browser_secret: &'a Secret,
+    links_offered: bool,
 }
 
 /// The step of the page an answer was given at.
@@ -316,6 +343,14 @@ enum AnsweredStep {
     SecondFactor,
 }
 
+/// The status of a page that shows a refused answer and asks for another.
+pub(super) fn choose_refused_status(code: ErrorCode) -> StatusCode {
+    match code.kind() {
+        ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::UNAUTHORIZED,
+    }
+}
+
 /// Shows a refused answer on the step it was given at: the first form
 /// again, or what the request still asks after the password.
 async fn show_refused_answer(
@@ -324,11 +359,7 @@ async fn show_refused_answer(
     failure: &Failure,
     step: AnsweredStep,
 ) -> HttpResponse {
-    let status = if failure.code == ErrorCode::HashingBusy {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::UNAUTHORIZED
-    };
+    let status = choose_refused_status(failure.code);
     let message = failure.code.message();
     match step {
         AnsweredStep::SecondFactor => {
@@ -342,10 +373,33 @@ async fn show_refused_answer(
             )
             .await
         }
-        AnsweredStep::Password => {
-            render_form(product, waiting.realm, waiting.request, status, message)
-        }
+        AnsweredStep::Password => render_form(
+            product,
+            waiting.realm,
+            waiting.request,
+            waiting.links_offered,
+            status,
+            message,
+        ),
     }
+}
+
+/// The cookie of the marks a browser keeps, the one of this sign-in ahead:
+/// none when the sign-in proved no password, and issued no mark.
+fn write_mark_cookie(
+    product: &Product,
+    realm: &str,
+    issued: Option<DeviceMark>,
+    known_browsers: &[DeviceMark],
+) -> Option<String> {
+    let secure = is_served_over_tls(product);
+    let marks = keep_device_marks(issued?, known_browsers, product.now());
+    Some(write_cookie(
+        &name_device_cookie(realm, secure),
+        &write_device_marks(&marks),
+        Some(DEVICE_MARK_LIFETIME.whole_seconds()),
+        secure,
+    ))
 }
 
 /// Where a browser goes once its person signed in: back to the client, with
@@ -361,36 +415,25 @@ fn send_back_to_client(
     known_browsers: &[DeviceMark],
 ) -> HttpResponse {
     let mut response = HttpResponse::SeeOther();
-    response
-        .append_header((
-            SET_COOKIE,
-            write_cookie(
-                &name_session_cookie(realm, secure),
-                &signed_in.ticket.write(),
-                // The session ends with the browser; the server ends it
-                // at its lifetime whatever the cookie says.
-                None,
-                secure,
-            ),
-        ))
-        // Kept past the session: it only lets this browser be counted
-        // apart at its next sign-in, beside the marks of the others who
-        // sign in on it.
-        .append_header((
-            SET_COOKIE,
-            write_cookie(
-                &name_device_cookie(realm, secure),
-                &write_device_marks(&keep_device_marks(
-                    signed_in.device_mark,
-                    known_browsers,
-                    product.now(),
-                )),
-                Some(DEVICE_MARK_LIFETIME.whole_seconds()),
-                secure,
-            ),
-        ))
-        // The flow is over: its cookie goes with it.
-        .append_header((SET_COOKIE, write_cookie(flow_cookie, "", Some(0), secure)));
+    response.append_header((
+        SET_COOKIE,
+        write_cookie(
+            &name_session_cookie(realm, secure),
+            &signed_in.ticket.write(),
+            // The session ends with the browser; the server ends it
+            // at its lifetime whatever the cookie says.
+            None,
+            secure,
+        ),
+    ));
+    // Kept past the session: it only lets this browser be counted
+    // apart at its next sign-in, beside the marks of the others who
+    // sign in on it.
+    if let Some(marks) = write_mark_cookie(product, realm, signed_in.device_mark, known_browsers) {
+        response.append_header((SET_COOKIE, marks));
+    }
+    // The flow is over: its cookie goes with it.
+    response.append_header((SET_COOKIE, write_cookie(flow_cookie, "", Some(0), secure)));
     send_browser_answer(
         product,
         http,
@@ -414,21 +457,10 @@ fn send_back_without_session(
 ) -> HttpResponse {
     let secure = is_served_over_tls(product);
     let mut response = HttpResponse::SeeOther();
-    response
-        .append_header((
-            SET_COOKIE,
-            write_cookie(
-                &name_device_cookie(realm, secure),
-                &write_device_marks(&keep_device_marks(
-                    sent_back.device_mark,
-                    known_browsers,
-                    product.now(),
-                )),
-                Some(DEVICE_MARK_LIFETIME.whole_seconds()),
-                secure,
-            ),
-        ))
-        .append_header((SET_COOKIE, write_cookie(flow_cookie, "", Some(0), secure)));
+    if let Some(marks) = write_mark_cookie(product, realm, sent_back.device_mark, known_browsers) {
+        response.append_header((SET_COOKIE, marks));
+    }
+    response.append_header((SET_COOKIE, write_cookie(flow_cookie, "", Some(0), secure)));
     send_browser_answer(
         product,
         http,
@@ -470,21 +502,11 @@ fn send_on_to_consent(
                 None,
                 secure,
             ),
-        ))
-        .append_header((
-            SET_COOKIE,
-            write_cookie(
-                &name_device_cookie(realm, secure),
-                &write_device_marks(&keep_device_marks(
-                    signed_in.device_mark,
-                    known_browsers,
-                    product.now(),
-                )),
-                Some(DEVICE_MARK_LIFETIME.whole_seconds()),
-                secure,
-            ),
-        ))
-        .finish()
+        ));
+    if let Some(marks) = write_mark_cookie(product, realm, signed_in.device_mark, known_browsers) {
+        response.append_header((SET_COOKIE, marks));
+    }
+    response.finish()
 }
 
 /// Sends a browser to set up a second factor, with its session and the mark
@@ -510,27 +532,74 @@ fn send_to_set_up(
         message: "",
         asked,
     });
-    let marks = keep_device_marks(owed.device_mark, known_browsers, product.now());
-    let cookies = [
-        write_cookie(
-            &name_session_cookie(realm, secure),
-            &owed.ticket.write(),
-            None,
-            secure,
-        ),
-        write_cookie(
-            &name_device_cookie(realm, secure),
-            &write_device_marks(&marks),
-            Some(DEVICE_MARK_LIFETIME.whole_seconds()),
-            secure,
-        ),
-    ];
-    for cookie in cookies.into_iter().chain(marker) {
+    let session = write_cookie(
+        &name_session_cookie(realm, secure),
+        &owed.ticket.write(),
+        None,
+        secure,
+    );
+    let marks = write_mark_cookie(product, realm, owed.device_mark, known_browsers);
+    for cookie in [Some(session), marks, marker].into_iter().flatten() {
         if let Ok(cookie) = cookie.parse() {
             page.headers_mut().append(SET_COOKIE, cookie);
         }
     }
     page
+}
+
+/// Where a browser goes from the step its answer reached.
+pub(super) fn answer_step(
+    product: &Product,
+    http: &HttpRequest,
+    realm: &str,
+    request: Uuid,
+    step: SignInStep,
+    known_browsers: &[DeviceMark],
+) -> HttpResponse {
+    let secure = is_served_over_tls(product);
+    let flow = name_flow_cookie(request, secure);
+    match step {
+        SignInStep::Finished(signed_in) => send_back_to_client(
+            product,
+            http,
+            realm,
+            secure,
+            &flow,
+            signed_in,
+            known_browsers,
+        ),
+        SignInStep::SentBack(sent_back) => {
+            send_back_without_session(product, http, realm, &flow, sent_back, known_browsers)
+        }
+        SignInStep::SecondFactorRequired(owed) if is_realm_label(realm) => {
+            render_second_factor(product, realm, request, &owed, StatusCode::OK, "")
+        }
+        SignInStep::ConsentRequired(signed_in) if is_realm_label(realm) => {
+            send_on_to_consent(product, http, realm, secure, signed_in, known_browsers)
+        }
+        SignInStep::SecondFactorSetUpRequired(owed) if is_realm_label(realm) => {
+            send_to_set_up(product, http, realm, secure, owed, known_browsers)
+        }
+        SignInStep::SecondFactorRequired(_)
+        | SignInStep::ConsentRequired(_)
+        | SignInStep::SecondFactorSetUpRequired(_) => render_refusal(
+            product,
+            &Failure::new(ErrorCode::AuthorizationRequestExpired),
+        ),
+    }
+}
+
+/// The secret of the browser that started a request: without its cookie, the
+/// page was not started by this one.
+pub(super) fn read_browser_secret(
+    product: &Product,
+    http: &HttpRequest,
+    request: Uuid,
+) -> Option<Secret> {
+    let flow_cookie = name_flow_cookie(request, is_served_over_tls(product));
+    read_cookie(http, &flow_cookie)
+        .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
+        .map(Secret::new)
 }
 
 /// Tells whether a browser says the form was posted from another origin.
@@ -561,7 +630,8 @@ pub async fn show_sign_in(
         .and_then(|text| Uuid::parse_str(text).ok());
     match request {
         Some(request) if is_realm_label(&realm) => {
-            render_form(&product, &realm, request, StatusCode::OK, "")
+            let links_offered = query.link.is_some();
+            render_form(&product, &realm, request, links_offered, StatusCode::OK, "")
         }
         _ => render_refusal(
             &product,
@@ -571,7 +641,6 @@ pub async fn show_sign_in(
 }
 
 #[post("/realms/{realm}/login")]
-#[expect(clippy::too_many_lines, reason = "one arm per step a sign-in reaches")]
 pub async fn submit_sign_in(
     product: web::Data<Product>,
     realm: web::Path<String>,
@@ -593,17 +662,11 @@ pub async fn submit_sign_in(
     let Ok(request) = Uuid::parse_str(&form.request) else {
         return expired();
     };
-    let secure = is_served_over_tls(&product);
-    let flow_cookie = name_flow_cookie(request, secure);
-    // Without the cookie the page was not started by this browser.
-    let Some(browser_secret) = read_cookie(&http, &flow_cookie)
-        .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
-        .map(Secret::new)
-    else {
+    let Some(browser_secret) = read_browser_secret(&product, &http, request) else {
         return expired();
     };
 
-    let device_cookie = name_device_cookie(&realm, secure);
+    let device_cookie = name_device_cookie(&realm, is_served_over_tls(&product));
     let known_browsers = read_cookie(&http, &device_cookie)
         .map(|value| read_device_marks(&value))
         .unwrap_or_default();
@@ -612,6 +675,12 @@ pub async fn submit_sign_in(
     let (key_answer, recovery_code);
     let (code, recovery) = (&form.code, form.recovery_code);
     let (answer, answered) = match (&form.key, code, recovery, &form.username, form.password) {
+        (None, None, None, None, None) => match &form.email {
+            Some(typed) => {
+                return mail_link(&product, &http, &realm, request, &browser_secret, typed).await;
+            }
+            None => return expired(),
+        },
         (Some(written), ..) => {
             // A key that did not answer is no guess: nothing is counted.
             let Ok(read) = serde_json::from_str::<serde_json::Value>(written) else {
@@ -651,32 +720,7 @@ pub async fn submit_sign_in(
     };
     let step = finish_sign_in(&product, &realm, request, &browser_secret, typed).await;
     match step {
-        Ok(SignInStep::Finished(signed_in)) => send_back_to_client(
-            &product,
-            &http,
-            &realm,
-            secure,
-            &flow_cookie,
-            signed_in,
-            &known_browsers,
-        ),
-        Ok(SignInStep::SentBack(sent_back)) => send_back_without_session(
-            &product,
-            &http,
-            &realm,
-            &flow_cookie,
-            sent_back,
-            &known_browsers,
-        ),
-        Ok(SignInStep::SecondFactorRequired(owed)) if is_realm_label(&realm) => {
-            render_second_factor(&product, &realm, request, &owed, StatusCode::OK, "")
-        }
-        Ok(SignInStep::ConsentRequired(signed_in)) if is_realm_label(&realm) => {
-            send_on_to_consent(&product, &http, &realm, secure, signed_in, &known_browsers)
-        }
-        Ok(SignInStep::SecondFactorSetUpRequired(owed)) if is_realm_label(&realm) => {
-            send_to_set_up(&product, &http, &realm, secure, owed, &known_browsers)
-        }
+        Ok(step) => answer_step(&product, &http, &realm, request, step, &known_browsers),
         // The request still waits: the person tries again on the same step.
         // A factor set up since the password was read is asked for after
         // the password, given again.
@@ -694,14 +738,10 @@ pub async fn submit_sign_in(
                 realm: &realm,
                 request,
                 browser_secret: &browser_secret,
+                links_offered: form.link.is_some(),
             };
             show_refused_answer(&product, &waiting, &failure, answered).await
         }
-        Ok(
-            SignInStep::SecondFactorRequired(_)
-            | SignInStep::ConsentRequired(_)
-            | SignInStep::SecondFactorSetUpRequired(_),
-        ) => expired(),
         Err(failure) => render_refusal(&product, &failure),
     }
 }
@@ -856,8 +896,9 @@ pub(crate) mod tests {
                 Asked::Password {
                     realm: HOSTILE,
                     request: Uuid::nil(),
+                    links_offered: true,
                 },
-                2,
+                3,
             ),
             (
                 Asked::SecondFactor {

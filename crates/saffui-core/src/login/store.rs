@@ -136,7 +136,9 @@ pub struct EndedOrHeld {
 /// 2. the setup of a factor a session began;
 /// 3. the rows of the factors, that of the recovery codes among them;
 /// 4. the counters of her codes;
-/// 5. the counters of the brake, the day of the name first;
+/// 5. the counters of the brake, the day of the name first; those of the
+///    links to sign in in the order of `admit_sign_in_link`, then the pending
+///    request, the counter of the realm, and the link of the request;
 /// 6. her known browsers;
 /// 7. the mark of a session asked to end, then her sessions, then their
 ///    refresh tokens;
@@ -208,6 +210,22 @@ pub trait SessionStore {
     /// Writes the sign-in policy of the realm whole.
     async fn write_sign_in_policy(&mut self, policy: &SignInPolicy) -> Result<(), StorageError>;
 
+    /// Since when a mailed link signs in to the realm. None: it does not.
+    async fn read_sign_in_links_since(&mut self) -> Result<Option<OffsetDateTime>, StorageError>;
+
+    /// Takes the row of the sign-in policy of the realm until the commit,
+    /// written with the defaults when there is none.
+    async fn lock_sign_in_policy(&mut self) -> Result<(), StorageError>;
+
+    /// Writes since when a mailed link signs in to the realm, once its row is
+    /// taken: never, or since `opened_at`, put after every session opened and
+    /// every link sent in the realm so far. A realm already open keeps the
+    /// instant it has.
+    async fn write_sign_in_links_since(
+        &mut self,
+        opened_at: Option<OffsetDateTime>,
+    ) -> Result<(), StorageError>;
+
     /// Ends a session that is still active, and tells whether it did: of two
     /// endings at once, one ends it, the other refused as busy rather than
     /// waiting for it, as is one while an answer to the session is written.
@@ -217,7 +235,7 @@ pub trait SessionStore {
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError>;
 
     /// Ends, in one go, every active session of a person unexpired at `now`
-    /// proven by exactly `methods`, but `kept`, waiting for none: one another
+    /// proven by none but `methods`, but `kept`, waiting for none: one another
     /// request holds at that instant is passed over, and said held, as is one
     /// another request ended meanwhile, and asked to end as
     /// [`Self::end_sessions_proven_with`] asks it. A token of a session
@@ -250,7 +268,7 @@ pub trait SessionStore {
     ) -> Result<EndedOrHeld, StorageError>;
 
     /// Ends every active session of a person unexpired at `now` proven by
-    /// exactly `methods`, in the order [`SessionStore::end_sessions`] takes
+    /// none but `methods`, in the order [`SessionStore::end_sessions`] takes
     /// them in, waiting for a request that holds one, and returns each with
     /// its kind: none is passed over, and one another request ended meanwhile
     /// is not returned. The bound the unit of work sets on a wait for a lock

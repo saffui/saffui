@@ -548,7 +548,8 @@ async fn a_sign_in_forgets_and_keeps_its_browser_before_it_takes_the_person() {
     let typed = |password: &str| Secret::new(password.as_bytes().to_vec());
     let first = sign_in_with_password(&app, scope, "ada", typed(PASSWORD), None, &[]).await;
     let signed_in = first.expect("a sign-in").into_signed_in();
-    let marks = [signed_in.expect("no factor owed").device_mark];
+    let mark = signed_in.expect("no factor owed").device_mark;
+    let marks = [mark.expect("a mark")];
     let guessed = sign_in_with_password(&app, scope, "ada", typed("a guess"), None, &marks).await;
     assert_eq!(
         guessed.err().map(|failure| failure.code),

@@ -27,5 +27,6 @@ mod second_factor;
 mod session_management;
 mod sessions;
 mod sign_in;
+mod sign_in_link;
 mod token;
 mod webhooks;

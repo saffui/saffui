@@ -11,6 +11,8 @@ use uuid::Uuid;
 use super::response::{ResponseMode, ResponseType};
 use crate::claims::request::ClaimsRequest;
 use crate::clients::AssertionAlgorithm;
+use crate::directory::Person;
+use crate::events::OutboxMessage;
 use crate::ports::storage::StorageError;
 
 /// An authorization request that waits for its person to sign in, or to
@@ -172,8 +174,112 @@ pub struct PushedRequest {
     pub expires_at: OffsetDateTime,
 }
 
+/// The counters a link to sign in is weighed against, and the start of the
+/// day both cover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkCounters {
+    /// Of the links asked for one typed address.
+    pub address: Vec<u8>,
+    /// Of the links mailed to anybody of the realm.
+    pub realm: Vec<u8>,
+    pub window_start: OffsetDateTime,
+}
+
+/// Where a pending request stands with its link to sign in, in one read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkStanding {
+    pub pending: PendingAuthorization,
+    /// The last link kept for it, spent or not.
+    pub link: Option<LastLink>,
+    /// Since when a mailed link signs in to the realm. None: it does not.
+    pub open_since: Option<OffsetDateTime>,
+    /// What each counter holds in its day, nothing when none was named.
+    pub asked_for_address: u32,
+    pub mailed_in_realm: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastLink {
+    pub spent: bool,
+    pub sends: u32,
+    pub sent_at: OffsetDateTime,
+}
+
+/// A link to keep with its request, and what it may be kept under.
+#[derive(Clone, Debug)]
+pub struct NewLink {
+    pub request: Uuid,
+    /// None for an address that is nobody's: its link is kept all the same,
+    /// and nothing is mailed.
+    pub person: Option<Uuid>,
+    pub link_digest: Vec<u8>,
+    pub address_digest: Vec<u8>,
+    pub sent_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+    /// The link before it, if any, was sent by then, one of fewer than that.
+    pub last_sent_by: OffsetDateTime,
+    pub most_sends: u32,
+    pub mail: OutboxMessage,
+    /// The counter of the realm, the bucket the link counts in, the start of
+    /// its day, and how many links that day may hold.
+    pub counter: Vec<u8>,
+    pub bucket_start: OffsetDateTime,
+    pub window_start: OffsetDateTime,
+    pub most_mailed: u32,
+}
+
+/// What became of a link that was to be kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptLink {
+    /// Kept, and mailed when it is for somebody. The day of the realm has
+    /// room for that many more.
+    Kept { budget_left: u32 },
+    /// Its request was taken, went further or expired.
+    Gone,
+    /// The realm was mailed as many links in its day as it may be.
+    BudgetSpent,
+    /// The link before it was spent, was sent too shortly before, or was the
+    /// last its request may be sent.
+    TooSoon,
+}
+
+/// What a link that was just spent had been kept with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpentLink {
+    pub address_digest: Vec<u8>,
+    /// Its person as they stand now. None for nobody, or somebody gone.
+    pub person: Option<Person>,
+}
+
 #[async_trait]
 pub trait CodeStore {
+    /// Reads, without a lock, a request unexpired at `now` with its link and
+    /// what `counters` hold.
+    async fn read_link_standing(
+        &mut self,
+        id: Uuid,
+        now: OffsetDateTime,
+        counters: Option<&LinkCounters>,
+    ) -> Result<Option<LinkStanding>, StorageError>;
+
+    /// Keeps a link with its request, in place of the one before, counts it
+    /// for the realm and writes its mail in the outbox, in one statement
+    /// judged on the rows as it locks them: the request, the counter, then
+    /// the link. For an address that is nobody's, no mail is written and the
+    /// count grows by nothing. Any answer but [`KeptLink::Kept`] is to be
+    /// dropped with its unit of work.
+    async fn keep_sign_in_link(&mut self, link: &NewLink) -> Result<KeptLink, StorageError>;
+
+    /// Spends the link of a request that has `digest` and is unexpired at
+    /// `now`, in one statement: of two at once, one gets it. The row stays,
+    /// so that its request is sent no other.
+    async fn spend_sign_in_link(
+        &mut self,
+        request: Uuid,
+        digest: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<Option<SpentLink>, StorageError>;
+
     async fn insert_pending_authorization(
         &mut self,
         pending: &PendingAuthorization,

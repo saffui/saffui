@@ -8,6 +8,7 @@ pub mod notices;
 pub mod outbox;
 pub mod recovery_codes;
 mod session_clients;
+pub mod sign_in_links;
 pub mod subjects;
 pub mod webhooks;
 
@@ -1539,6 +1540,7 @@ pub async fn check_sign_in_contract(app: &App) {
                 session: kept.clone(),
                 held: HeldFactors::default(),
                 policy: SignInPolicy::default(),
+                links_since: None,
             }))
         );
     }
@@ -3922,6 +3924,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
     let bob = create_person(app, scope, "bob", "correct horse battery").await;
     let now = app.now();
     let password = [AuthenticationMethod::Password];
+    let no_possession = [password[0], AuthenticationMethod::Email];
     let open = |person: Uuid, methods: &[AuthenticationMethod]| Session {
         id: mint_id(app).expect("an identifier"),
         person,
@@ -3936,6 +3939,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
     let mut opened: Vec<Session> = (0..120).map(|_| open(ada.id, &password)).collect();
     opened[5].kind = SessionKind::Offline;
     opened[5].secret_digest = Vec::new();
+    opened[6].methods = vec![AuthenticationMethod::Email];
     let kept = open(ada.id, &password);
     let proven = open(
         ada.id,
@@ -3996,7 +4000,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
 
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let found = work
-        .end_sessions_proven_only_by(ada.id, &password, Some(kept.id), now)
+        .end_sessions_proven_only_by(ada.id, &no_possession, Some(kept.id), now)
         .await
         .expect("an end");
     assert!(found.held.is_empty(), "nothing else holds them");
@@ -4044,7 +4048,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
 
     // Every one, the one kept before included and one offline, in the order
     // of their identifiers; none of bob, nor one proven otherwise.
-    let mut later = [open(ada.id, &password), open(ada.id, &password)];
+    let mut later = [open(ada.id, &no_possession[1..]), open(ada.id, &password)];
     later[1].kind = SessionKind::Offline;
     later[1].secret_digest = Vec::new();
     let proven = open(ada.id, &proven.methods);
@@ -4058,7 +4062,7 @@ pub async fn check_ended_sessions_contract(app: &App) {
         .collect();
     every.sort_unstable_by_key(|(session, _)| *session);
     assert_eq!(
-        work.end_every_session_proven_only_by(ada.id, &password, now)
+        work.end_every_session_proven_only_by(ada.id, &no_possession, now)
             .await,
         Ok(every)
     );

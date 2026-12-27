@@ -1,4 +1,6 @@
-# Verification mail
+# Mail templates
+
+## Verification mail
 
 Address verification sends plain text and HTML alternatives with the same
 code. The mail language is chosen when the message is queued. The `locale`
@@ -12,6 +14,13 @@ Omission or null removes the preference. The settings read requires
 `realm:read`. A stored language the server does not know reads as no
 preference. The catalog is compiled and there are no remote resources in
 the mail.
+
+## Mail of a sign-in link
+
+The [link to sign in](sign-in-link.md) is mailed the same way, in the same
+languages. It is written as text in both alternatives, never as an HTML link:
+what the person reads is the address they open. The message says when and where
+the link was asked for, and what to do when the person did not ask.
 
 ## Upgrading
 

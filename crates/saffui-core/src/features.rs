@@ -9,6 +9,9 @@ pub enum Feature {
     /// OpenID Connect Session Management 1.0: the frame that tells a page
     /// whether the session of its browser changed.
     SessionManagement,
+    /// Sign-in by a link mailed to a verified address, for people without a
+    /// second factor: whoever reads that mail and asks for a link signs in.
+    EmailSignIn,
 }
 
 /// How far a capability is from being kept as it is.
@@ -27,20 +30,21 @@ pub enum Scope {
 
 impl Feature {
     /// Every capability, in the order the settings view lists them.
-    pub const ALL: [Self; 1] = [Self::SessionManagement];
+    pub const ALL: [Self; 2] = [Self::SessionManagement, Self::EmailSignIn];
 
     /// The name `SAFFUI_FEATURES` writes it under.
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
             Self::SessionManagement => "session-management",
+            Self::EmailSignIn => "email-sign-in",
         }
     }
 
     #[must_use]
     pub const fn stage(self) -> Stage {
         match self {
-            Self::SessionManagement => Stage::Experimental,
+            Self::SessionManagement | Self::EmailSignIn => Stage::Experimental,
         }
     }
 
@@ -48,14 +52,14 @@ impl Feature {
     #[must_use]
     pub const fn default_on(self) -> bool {
         match self {
-            Self::SessionManagement => false,
+            Self::SessionManagement | Self::EmailSignIn => false,
         }
     }
 
     #[must_use]
     pub const fn scope(self) -> Scope {
         match self {
-            Self::SessionManagement => Scope::Process,
+            Self::SessionManagement | Self::EmailSignIn => Scope::Process,
         }
     }
 }
@@ -64,12 +68,14 @@ impl Feature {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Features {
     session_management: bool,
+    email_sign_in: bool,
 }
 
 impl Default for Features {
     fn default() -> Self {
         Self {
             session_management: Feature::SessionManagement.default_on(),
+            email_sign_in: Feature::EmailSignIn.default_on(),
         }
     }
 }
@@ -109,6 +115,7 @@ impl Features {
             named.push(feature);
             match feature {
                 Feature::SessionManagement => features.session_management = true,
+                Feature::EmailSignIn => features.email_sign_in = true,
             }
         }
         Ok(features)
@@ -118,6 +125,7 @@ impl Features {
     pub const fn enabled(self, feature: Feature) -> bool {
         match feature {
             Feature::SessionManagement => self.session_management,
+            Feature::EmailSignIn => self.email_sign_in,
         }
     }
 
@@ -162,6 +170,9 @@ mod tests {
             enabled.list_active().collect::<Vec<_>>(),
             ["session-management"]
         );
+        let links = Features::read("+email-sign-in", &secure).expect("enabled");
+        assert!(links.enabled(Feature::EmailSignIn));
+        assert!(!links.enabled(Feature::SessionManagement));
         for written in [
             "+session-management,",
             " +session-management",
@@ -174,9 +185,11 @@ mod tests {
         ] {
             assert!(Features::read(written, &secure).is_err(), "{written:?}");
         }
-        assert!(
-            Features::read("+session-management", &local).is_err(),
-            "an origin over http turns nothing on"
-        );
+        for written in ["+session-management", "+email-sign-in"] {
+            assert!(
+                Features::read(written, &local).is_err(),
+                "an origin over http turns nothing on: {written}"
+            );
+        }
     }
 }

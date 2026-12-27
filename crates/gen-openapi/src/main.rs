@@ -111,6 +111,8 @@ the repository.";
         operations::write_mail_settings,
         operations::read_sign_in_settings,
         operations::write_sign_in_settings,
+        operations::read_sign_in_link_settings,
+        operations::write_sign_in_link_settings,
         operations::list_initial_tokens,
         operations::create_initial_token,
         operations::delete_initial_token,

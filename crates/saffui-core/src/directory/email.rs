@@ -5,6 +5,7 @@
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::Person;
 use super::mail::{choose_mail_language, render_verification};
@@ -67,23 +68,26 @@ pub enum EmailState {
     Unsupported,
 }
 
-/// What a digest is of. Both are made under one key: each starts with a byte
-/// of its own, so that the two never agree, whatever they are made from.
+/// What a digest is of. All are made under one key: each starts with a byte
+/// of its own, so that no two agree, whatever they are made from.
 #[derive(Clone, Copy)]
-enum Digested {
+pub(crate) enum Digested {
     Address = 1,
     Code = 2,
+    SignInLink = 3,
 }
 
 /// Digests `written`, bound to each of `owners` in turn.
-fn digest_proof(
+pub(crate) fn digest_proof(
     app: &App,
     scope: RealmScope,
     digested: Digested,
     owners: &[Uuid],
     written: &str,
 ) -> Result<Vec<u8>, Failure> {
-    let mut message = vec![digested as u8];
+    let length = 1 + 16 * owners.len() + written.len();
+    let mut message = Zeroizing::new(Vec::with_capacity(length));
+    message.push(digested as u8);
     for owner in owners {
         message.extend_from_slice(owner.as_bytes());
     }
@@ -94,7 +98,7 @@ fn digest_proof(
 }
 
 /// The digest of the address of `person`.
-fn digest_address(
+pub(crate) fn digest_address(
     app: &App,
     scope: RealmScope,
     person: Uuid,
@@ -189,7 +193,7 @@ async fn require_signed_in_person(
 }
 
 /// Reads where a message for `address` would be sent, when one can be.
-fn find_mailbox(app: &App, address: &str) -> Result<MailAddress, Failure> {
+pub(crate) fn find_mailbox(app: &App, address: &str) -> Result<MailAddress, Failure> {
     if app.settings.mail == MailService::Off {
         return Err(Failure::new(ErrorCode::MailUnavailable));
     }

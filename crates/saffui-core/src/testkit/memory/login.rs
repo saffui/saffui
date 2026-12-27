@@ -7,13 +7,16 @@ use uuid::Uuid;
 
 use super::outbox::read_clock;
 use super::{
-    KeptCode, KeptPair, KeptRecoveryCodes, MemoryUnitOfWork, ServedLine, lock, orient_ordering,
+    KeptCode, KeptPair, KeptRecoveryCodes, KeptSignInLink, MemoryUnitOfWork, ServedLine, lock,
+    orient_ordering,
 };
+use crate::claims::store::ClaimStore;
 use crate::clients::store::ListWindow;
 use crate::clients::subject::SubjectType;
 use crate::directory::Person;
 use crate::directory::email::{EmailChallenge, EmailProof};
-use crate::directory::store::{PersonOrder, PersonStore};
+use crate::directory::store::{LinkRecipient, PersonOrder, PersonStore};
+use crate::events::store::OutboxStore;
 use crate::login::policy::{SignInPolicy, check_sign_in_policy};
 use crate::login::session::{
     AuthenticationMethod, HeldFactors, ReadSession, Session, SessionKind, SessionState,
@@ -26,8 +29,8 @@ use crate::login::store::{
     ThrottleStore, TotpAuthenticator, TotpConfirmation, TotpStanding,
 };
 use crate::oidc::code::{
-    AuthorizationCode, CodeStore, PendingAuthorization, PendingKeyProof, PushedRequest,
-    ReplayedCode,
+    AuthorizationCode, CodeStore, KeptLink, LastLink, LinkCounters, LinkStanding, NewLink,
+    PendingAuthorization, PendingKeyProof, PushedRequest, ReplayedCode, SpentLink,
 };
 use crate::ports::storage::StorageError;
 
@@ -125,6 +128,11 @@ impl MemoryUnitOfWork {
         policy.copied().unwrap_or_default()
     }
 
+    fn read_opening_of_the_realm(&self) -> Option<OffsetDateTime> {
+        let realm = self.scope.realm().as_uuid();
+        self.working.sign_in_links_since.get(&realm).copied()
+    }
+
     fn read_factors_held(&self, person: Uuid) -> HeldFactors {
         let realm = self.scope.realm().as_uuid();
         let application = self.working.totp.get(&(realm, person));
@@ -216,6 +224,23 @@ impl PersonStore for MemoryUnitOfWork {
             .iter()
             .find(|person| person.id == id)
             .cloned())
+    }
+
+    async fn read_link_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError> {
+        lock(&self.reads.link_steps).push("recipient");
+        let mut persons = self.persons_of_the_realm().iter();
+        let person = persons
+            .find(|person| person.email.as_deref() == Some(address))
+            .cloned();
+        let locales = self
+            .read_mail_locales(person.as_ref().map_or(Uuid::nil(), |person| person.id))
+            .await?;
+        let realm = self.scope.realm().as_uuid();
+        Ok(LinkRecipient {
+            person,
+            locales,
+            data_key: self.working.find_latest_data_key(realm),
+        })
     }
 
     async fn read_person_by_username(
@@ -405,6 +430,7 @@ impl SessionStore for MemoryUnitOfWork {
             held: self.read_factors_held(session.person),
             session,
             policy,
+            links_since: self.read_opening_of_the_realm(),
         }))
     }
 
@@ -469,6 +495,47 @@ impl SessionStore for MemoryUnitOfWork {
         Ok(())
     }
 
+    async fn read_sign_in_links_since(&mut self) -> Result<Option<OffsetDateTime>, StorageError> {
+        Ok(self.read_opening_of_the_realm())
+    }
+
+    async fn lock_sign_in_policy(&mut self) -> Result<(), StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        self.working.sign_in_policies.entry(realm).or_default();
+        Ok(())
+    }
+
+    async fn write_sign_in_links_since(
+        &mut self,
+        opened_at: Option<OffsetDateTime>,
+    ) -> Result<(), StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        let Some(opened_at) = opened_at else {
+            self.working.sign_in_links_since.remove(&realm);
+            return Ok(());
+        };
+        let sessions = self.working.sessions.get(&realm).into_iter().flatten();
+        let links = self.working.sign_in_links.iter();
+        let last = sessions
+            .map(|session| session.authenticated_at)
+            .chain(
+                links
+                    .filter(|((of, _), _)| *of == realm)
+                    .map(|(_, link)| link.sent_at),
+            )
+            .max();
+        let opened_at = last.map_or(opened_at, |last| {
+            opened_at.max(last + Duration::microseconds(1))
+        });
+        let since = self.working.sign_in_links_since.entry(realm);
+        since.or_insert(opened_at);
+        Ok(())
+    }
+
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
@@ -499,7 +566,7 @@ impl SessionStore for MemoryUnitOfWork {
         self.record_refusal(outcome)?;
         Ok(self.end_or_ask_to_end(|session| {
             session.person == person
-                && session.methods == methods
+                && session.methods.iter().all(|by| methods.contains(by))
                 && Some(session.id) != kept
                 && session.expires_at > now
         }))
@@ -549,7 +616,7 @@ impl SessionStore for MemoryUnitOfWork {
             for session in sessions.iter_mut().filter(|session| {
                 session.person == person
                     && session.state == SessionState::Active
-                    && session.methods == methods
+                    && session.methods.iter().all(|by| methods.contains(by))
                     && session.expires_at > now
             }) {
                 session.state = SessionState::Ended;
@@ -1130,6 +1197,7 @@ impl ThrottleStore for MemoryUnitOfWork {
         most: u32,
     ) -> Result<bool, StorageError> {
         self.reads.attempts.fetch_add(1, Ordering::Relaxed);
+        lock(&self.reads.link_steps).push("count");
         // One unit of work at a time: the count and the bucket it adds to
         // are one operation here.
         if self.count_login_failures(identifier_digest, since).await? >= most {
@@ -1156,6 +1224,114 @@ impl ThrottleStore for MemoryUnitOfWork {
 
 #[async_trait]
 impl CodeStore for MemoryUnitOfWork {
+    async fn read_link_standing(
+        &mut self,
+        id: Uuid,
+        now: OffsetDateTime,
+        counters: Option<&LinkCounters>,
+    ) -> Result<Option<LinkStanding>, StorageError> {
+        lock(&self.reads.link_steps).push("standing");
+        let Some(pending) = self.read_pending_authorization(id, now).await? else {
+            return Ok(None);
+        };
+        let (mut asked_for_address, mut mailed_in_realm) = (0, 0);
+        if let Some(counters) = counters {
+            let since = counters.window_start;
+            asked_for_address = self.count_login_failures(&counters.address, since).await?;
+            mailed_in_realm = self.count_login_failures(&counters.realm, since).await?;
+        }
+        let key = (self.scope.realm().as_uuid(), id);
+        let link = self.working.sign_in_links.get(&key).map(|kept| LastLink {
+            spent: kept.link_digest.is_none(),
+            sends: kept.sends,
+            sent_at: kept.sent_at,
+        });
+        Ok(Some(LinkStanding {
+            pending,
+            link,
+            open_since: self.read_opening_of_the_realm(),
+            asked_for_address,
+            mailed_in_realm,
+        }))
+    }
+
+    async fn keep_sign_in_link(&mut self, link: &NewLink) -> Result<KeptLink, StorageError> {
+        lock(&self.reads.link_steps).push("keep");
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let realm = self.scope.realm().as_uuid();
+        let mut waiting = self.working.pending_authorizations.get(&realm).into_iter();
+        if !waiting.any(|pending| {
+            pending.iter().any(|request| {
+                request.id == link.request
+                    && request.expires_at > link.sent_at
+                    && request.first_factor.is_none()
+                    && request.consent_session.is_none()
+            })
+        }) {
+            return Ok(KeptLink::Gone);
+        }
+        let mailed = self
+            .count_login_failures(&link.counter, link.window_start)
+            .await?;
+        if mailed >= link.most_mailed {
+            return Ok(KeptLink::BudgetSpent);
+        }
+        let counted = u32::from(link.person.is_some());
+        let bucket = (realm, link.counter.clone(), link.bucket_start);
+        *self.working.login_failures.entry(bucket).or_default() += counted;
+        let key = (realm, link.request);
+        let last = self.working.sign_in_links.get(&key);
+        if last.is_some_and(|last| {
+            last.link_digest.is_none()
+                || last.sent_at > link.last_sent_by
+                || last.sends >= link.most_sends
+        }) {
+            return Ok(KeptLink::TooSoon);
+        }
+        let kept = KeptSignInLink {
+            person: link.person,
+            link_digest: Some(link.link_digest.clone()),
+            address_digest: link.address_digest.clone(),
+            sends: last.map_or(1, |last| last.sends + 1),
+            sent_at: link.sent_at,
+            expires_at: link.expires_at,
+        };
+        self.working.sign_in_links.insert(key, kept);
+        if link.person.is_some() {
+            self.insert_outbox_message(&link.mail).await?;
+        }
+        Ok(KeptLink::Kept {
+            budget_left: link.most_mailed - mailed - counted,
+        })
+    }
+
+    async fn spend_sign_in_link(
+        &mut self,
+        request: Uuid,
+        digest: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<Option<SpentLink>, StorageError> {
+        lock(&self.reads.link_steps).push("spend");
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let key = (self.scope.realm().as_uuid(), request);
+        let live =
+            self.working.sign_in_links.get_mut(&key).filter(|kept| {
+                kept.link_digest.as_deref() == Some(digest) && kept.expires_at > now
+            });
+        let Some(kept) = live else {
+            return Ok(None);
+        };
+        kept.link_digest = None;
+        let (person, address_digest) = (kept.person, kept.address_digest.clone());
+        let mut persons = self.persons_of_the_realm().iter();
+        Ok(Some(SpentLink {
+            address_digest,
+            person: persons.find(|known| Some(known.id) == person).cloned(),
+        }))
+    }
+
     async fn insert_pending_authorization(
         &mut self,
         pending: &PendingAuthorization,
@@ -1261,7 +1437,11 @@ impl CodeStore for MemoryUnitOfWork {
         else {
             return Ok(None);
         };
-        Ok(Some(pending.remove(position)))
+        let taken = pending.remove(position);
+        // As the key of the table does: the link goes with its request.
+        let key = (self.scope.realm().as_uuid(), id);
+        self.working.sign_in_links.remove(&key);
+        Ok(Some(taken))
     }
 
     async fn insert_authorization_code(

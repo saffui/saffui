@@ -795,7 +795,8 @@ mod tests {
         complete(create_person(&app, scope, "ada", PASSWORD));
         let home = attempt_with_mark(&app, scope, "198.51.100.9", "ada", PASSWORD, None)
             .expect("a first sign-in")
-            .device_mark;
+            .device_mark
+            .expect("a mark");
 
         guess_a_hundred_times(&app, scope, &clock);
 
@@ -806,7 +807,11 @@ mod tests {
         );
         let again = attempt_with_mark(&app, scope, "198.51.100.10", "ada", PASSWORD, Some(&home))
             .expect("the browser of the person passes");
-        assert_ne!(again.device_mark, home, "each sign-in gives a new mark");
+        assert_ne!(
+            again.device_mark,
+            Some(home),
+            "each sign-in gives a new mark"
+        );
         assert_eq!(
             attempt_from(&app, scope, "198.51.100.11", "ada", PASSWORD),
             Err(ErrorCode::SignInFailed),
@@ -827,7 +832,8 @@ mod tests {
         complete(create_person(&app, scope, "bob", PASSWORD));
         let mark = attempt_with_mark(&app, scope, "198.51.100.9", "ada", PASSWORD, None)
             .expect("a first sign-in")
-            .device_mark;
+            .device_mark
+            .expect("a mark");
 
         for _ in 0..5 {
             assert_eq!(
@@ -870,10 +876,12 @@ mod tests {
         complete(create_person(&app, scope, "bob", PASSWORD));
         let ours = attempt_with_mark(&app, scope, "198.51.100.9", "ada", PASSWORD, None)
             .expect("a sign-in of ada")
-            .device_mark;
+            .device_mark
+            .expect("a mark");
         let bobs = attempt_with_mark(&app, scope, "198.51.100.10", "bob", PASSWORD, None)
             .expect("a sign-in of bob")
-            .device_mark;
+            .device_mark
+            .expect("a mark");
         // Its MAC holds for the name typed, but the realm keeps its browser for bob.
         let borrowed = issue_device_mark(&app, scope, "ada", Some(bobs.device)).expect("a mark");
         let there = "192.0.2.9";
@@ -931,7 +939,8 @@ mod tests {
         complete(create_person(&app, scope, "ada", PASSWORD));
         let mark = attempt_with_mark(&app, scope, "198.51.100.9", "ada", PASSWORD, None)
             .expect("a first sign-in")
-            .device_mark;
+            .device_mark
+            .expect("a mark");
 
         // Four a window, under the lock of the window: twenty in the day.
         for _ in 0..5 {
@@ -958,7 +967,8 @@ mod tests {
         let shared = "203.0.113.7";
         let mark = attempt_with_mark(&app, scope, shared, "ada", PASSWORD, None)
             .expect("a first sign-in")
-            .device_mark;
+            .device_mark
+            .expect("a mark");
         // Others behind the same address spend what it may attempt.
         for round in 0..30 {
             let name = format!("nobody-{round}");
@@ -989,7 +999,8 @@ mod tests {
             marks.push(
                 attempt_with_mark(&app, scope, &address, "ada", PASSWORD, None)
                     .expect("a sign-in")
-                    .device_mark,
+                    .device_mark
+                    .expect("a mark"),
             );
             clock.advance(Duration::from_secs(1));
         }

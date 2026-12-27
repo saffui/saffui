@@ -141,6 +141,11 @@ pub enum ErrorCode {
     SessionNotFound = 417,
     SessionIsCurrent = 418,
     RecoveryCodesNeedFactor = 419,
+    SignInLinkInvalid = 420,
+    SignInLinkTooSoon = 421,
+    SignInLinkNotEnough = 422,
+    SignInLinkClosed = 423,
+    SignInLinksSpent = 424,
     TokenInvalid = 500,
     GrantInvalid = 501,
     TokenScopeInsufficient = 502,
@@ -171,7 +176,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 133] = [
+    pub const ALL: [Self; 138] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -305,6 +310,11 @@ impl ErrorCode {
         Self::AuditChainBroken,
         Self::RecoveryCodesNotFound,
         Self::RecoveryCodesNeedFactor,
+        Self::SignInLinkInvalid,
+        Self::SignInLinkTooSoon,
+        Self::SignInLinkNotEnough,
+        Self::SignInLinkClosed,
+        Self::SignInLinksSpent,
     ];
 
     #[must_use]
@@ -328,7 +338,7 @@ impl ErrorCode {
             | Self::ClientDocumentsBusy
             | Self::PushesTooFrequent
             | Self::AdminBusy => ErrorKind::Unavailable,
-            Self::AdminRequestsTooFrequent => ErrorKind::TooFrequent,
+            Self::AdminRequestsTooFrequent | Self::SignInLinkTooSoon => ErrorKind::TooFrequent,
             Self::Conflict
             | Self::RealmNameTaken
             | Self::RealmSettingsUnreadable
@@ -363,6 +373,7 @@ impl ErrorCode {
             | Self::ConsentPageOutdated
             | Self::SessionIsCurrent
             | Self::RecoveryCodesNeedFactor
+            | Self::SignInLinksSpent
             | Self::ClientHasNoSecret => ErrorKind::Conflict,
             Self::RealmNotFound
             | Self::RouteUnknown
@@ -404,6 +415,8 @@ impl ErrorCode {
             | Self::RealmQuotaReached
             | Self::RegistrationBudgetSpent
             | Self::RegistrationChangesSpent
+            | Self::SignInLinkNotEnough
+            | Self::SignInLinkClosed
             | Self::SecurityKeysNotServed => ErrorKind::Forbidden,
             Self::RealmNameInvalid
             | Self::TenantNameInvalid
@@ -446,6 +459,7 @@ impl ErrorCode {
             | Self::ResponseTypesInvalid
             | Self::AnswerPostedToDeployment
             | Self::RequestObjectInvalid
+            | Self::SignInLinkInvalid
             | Self::AuthMethodInvalid => ErrorKind::Invalid,
             Self::RequestTooLarge => ErrorKind::TooLarge,
             Self::MediaTypeUnsupported => ErrorKind::MediaTypeUnsupported,
@@ -558,6 +572,11 @@ impl ErrorCode {
             Self::SessionNotFound => "auth.session_not_found",
             Self::SessionIsCurrent => "auth.session_is_current",
             Self::RecoveryCodesNeedFactor => "auth.recovery_codes_need_factor",
+            Self::SignInLinkInvalid => "auth.sign_in_link_invalid",
+            Self::SignInLinkTooSoon => "auth.sign_in_link_too_soon",
+            Self::SignInLinkNotEnough => "auth.sign_in_link_not_enough",
+            Self::SignInLinkClosed => "auth.sign_in_link_closed",
+            Self::SignInLinksSpent => "auth.sign_in_links_spent",
             Self::SecurityKeyNotFound => "user.security_key_not_found",
             Self::AttributesInvalid => "user.attributes_invalid",
             Self::EmailMissing => "user.email_missing",
@@ -665,6 +684,19 @@ impl ErrorCode {
             Self::RecoveryCodesNeedFactor => {
                 "Set up an authenticator application or a security key first: \
                  recovery codes stand beside one."
+            }
+            Self::SignInLinkInvalid => {
+                "This link is not valid: it was used, it expired, or a newer one was sent. Ask for another."
+            }
+            Self::SignInLinkTooSoon => {
+                "A link was sent less than a minute ago, or as many as may be for this sign-in. Wait, or sign in with your password."
+            }
+            Self::SignInLinkNotEnough => {
+                "This account signs in with its password and its second factor."
+            }
+            Self::SignInLinkClosed => "Sign-in by link is not offered here.",
+            Self::SignInLinksSpent => {
+                "As many sign-in links as may be in a day were sent here. Sign in with your password, or try again later."
             }
             Self::ConsentPageOutdated => {
                 "The application changed since this page was shown. Read it again before you answer."
@@ -1089,6 +1121,11 @@ mod tests {
         AuditChainBroken => 130,
         RecoveryCodesNotFound => 131,
         RecoveryCodesNeedFactor => 132,
+        SignInLinkInvalid => 133,
+        SignInLinkTooSoon => 134,
+        SignInLinkNotEnough => 135,
+        SignInLinkClosed => 136,
+        SignInLinksSpent => 137,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

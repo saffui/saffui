@@ -42,7 +42,7 @@ use crate::config::subjects::{PairwiseSettingError, resolve_pairwise_subjects};
 use crate::config::throttle::{
     ADMIN_UNAUTHENTICATED, AdminBoundsError, BoundError, list_changed_bounds,
     resolve_address_bounds, resolve_admin_bounds, resolve_email_codes_per_realm,
-    resolve_push_bounds,
+    resolve_push_bounds, resolve_sign_in_links_per_realm,
 };
 use crate::config::trust::{TrustRootsError, resolve_trust_roots};
 use crate::jobs::{self, Relaying};
@@ -236,6 +236,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     let address_bounds = resolve_address_bounds(read_variable).map_err(ServeError::Bounds)?;
     let email_codes_per_realm =
         resolve_email_codes_per_realm(read_variable).map_err(ServeError::Bounds)?;
+    let sign_in_links_per_realm =
+        resolve_sign_in_links_per_realm(read_variable).map_err(ServeError::Bounds)?;
     let admin_bounds =
         resolve_admin_bounds(read_variable, pool.max_size).map_err(ServeError::AdminBounds)?;
     let (pushes_per_client, push_pace) =
@@ -269,6 +271,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         address_bounds,
         mail: mail_service,
         email_codes_per_realm,
+        sign_in_links_per_realm,
         egress,
         pairwise_subjects: pairwise,
         registration_parity: parity,
@@ -393,8 +396,9 @@ fn resolve_database_trust(
 /// variable of the cryptographic library names.
 fn say_changed_settings(settings: &Settings, library_roots: &[String]) {
     let (bounds, codes) = (settings.address_bounds, settings.email_codes_per_realm);
+    let links = settings.sign_in_links_per_realm;
     let (pushes, pace) = (settings.pushes_per_client, settings.push_pace);
-    for (variable, bound, default) in list_changed_bounds(bounds, codes, pushes, pace) {
+    for (variable, bound, default) in list_changed_bounds(bounds, codes, links, pushes, pace) {
         warn!("{variable} is {bound} in every realm of this node, where the default is {default}");
     }
     for said in describe_egress(&settings.egress) {

@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{%- block body -%}
+{%- match shown -%}
+    {%- when Shown::Asked with { realm, request, typed, until } -%}
+        <h1>Check your mail</h1>{# -#}
+        <p>If {{ typed }} is the verified address of an account here, a link to sign in is on its way. {# -#}
+            It works until {{ until }} UTC, only in this browser.</p>{# -#}
+        <form method="post" action="/realms/{{ realm }}/login">{# -#}
+            <input type="hidden" name="request" value="{{ request }}">{# -#}
+            <input type="hidden" name="email" value="{{ typed }}">{# -#}
+            <button type="submit">Send another link</button>{# -#}
+        </form>{# -#}
+        <p><a href="/realms/{{ realm }}/login?request={{ request }}&amp;link=1">Sign in with my password</a></p>
+    {%- when Shown::Opened with { realm, request } -%}
+        <h1>Sign in</h1>{# -#}
+        <form id="link-form" method="post" action="/realms/{{ realm }}/login/link" autocomplete="off">{# -#}
+            <input type="hidden" name="request" value="{{ request }}">{# -#}
+            <input type="hidden" name="token">{# -#}
+            <button type="submit" disabled>Sign in</button>{# -#}
+        </form>{# -#}
+        <p id="link-note" class="error" hidden>The link is incomplete: open it again from your mail.</p>{# -#}
+        <noscript><p>This page needs JavaScript to read the link. Without it, go back and sign in with your password.</p></noscript>
+    {%- when Shown::Unusable -%}
+        <h1>Sign in</h1>{# -#}
+        <p>This link does not sign you in here. It works once, for ten minutes at most, only in the {# -#}
+            browser that asked for it, and a newer link replaces it.</p>{# -#}
+        <p>If you asked for it, open the latest one in that browser, or start again from the {# -#}
+            application. If you did not ask for it, close this page: opening it here changed nothing.</p>
+{%- endmatch -%}
+{%- endblock %}

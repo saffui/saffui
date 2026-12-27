@@ -371,6 +371,8 @@ async fn check_that_the_locales_of_a_mail_are_read_as_written(
         Ok(&written),
         "as written, whatever the catalog holds"
     );
+    let recipient = work.read_link_recipient("ada@example.org").await;
+    assert_eq!(recipient.expect("a read").locales, written);
     drop(work);
     let mut work = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(

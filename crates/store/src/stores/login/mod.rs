@@ -42,6 +42,7 @@ macro_rules! factor_date {
 
 mod authenticators;
 mod browsers;
+pub(super) mod links;
 mod recovery_codes;
 mod security_keys;
 mod sessions;

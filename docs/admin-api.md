@@ -235,7 +235,7 @@ query, which are sealed, never in the host. `webhook.created` says the audience
 of a [signal stream](#signal-streams) as well.
 
 - `realm.created`: the realm was made, before any webhook of it.
-- `realm.settings_changed`: a part of the settings of the realm was replaced, which `part` names: `registration`, `quotas`, `mail` or `sign_in`. Those recorded before this version name no part: those that carry `max_persons` and `max_clients` replaced the quotas, those that carry `mail_locale` the language of mail, the others the registration settings.
+- `realm.settings_changed`: a part of the settings of the realm was replaced, which `part` names: `registration`, `quotas`, `mail`, `sign_in` or `sign_in_link`. Those recorded before this version name no part: those that carry `max_persons` and `max_clients` replaced the quotas, those that carry `mail_locale` the language of mail, the others the registration settings.
 - `key.created`: a signing key was made.
 - `key.retired`: a signing key no longer signs, and still verifies.
 - `key.deleted`: a signing key was removed, and no longer verifies.
@@ -262,7 +262,7 @@ of a [signal stream](#signal-streams) as well.
   `recovery_codes_voided` counts them.
 - `authenticator.removed`: a person lost a second factor or their recovery
   codes, and with either every session it proved, and with their last factor
-  their recovery codes and every session the password alone opened.
+  their recovery codes and every session the password or a link alone opened.
   `factors_left` names the kinds they still hold, recovery codes left out.
 - `authenticator.codes_suspended`: the codes of a person are no longer read.
 - `authenticator.codes_resumed`: the codes of a person are read again.
@@ -1183,11 +1183,11 @@ realm, its client and its row, never its address nor its token.
 ### Which endings tell
 
 A sign-out, a sign-out confirmed on the page of the realm, the setting up of
-a second factor, which ends the sessions the password alone opened, the
-removal of a second factor by an administrator, which ends every session it
-proved and, with the last one, every session a recovery code or the password
-alone opened, the voiding of recovery codes by an administrator, which ends
-every session one of them opened, and
+a second factor, which ends the sessions the password alone, or a link alone,
+opened, the removal of a second factor by an administrator, which ends every
+session it proved and, with the last one, every session a recovery code, the
+password alone or a link alone opened, the voiding of recovery codes by an
+administrator, which ends every session one of them opened, and
 a sign-in past the most browser sessions a
 realm keeps open for a person, fifty, and those another request holds at that
 instant, which ends the oldest of the others. The event `session.ended` says
@@ -1235,8 +1235,8 @@ latest with the last factor of the person, or expires. A session
 another request ended meanwhile is told by that request alone.
 
 A sign-in and the setting up of a factor of the same person are ordered by a
-lock of the person: a sign-in the password alone proves either reads the
-factor, and opens no session, or opens one the setting up then ends. The
+lock of the person: a sign-in the password or a link alone proves either reads
+the factor, and opens no session, or opens one the setting up then ends. The
 first is told `auth.second_factor_now_required`, and the page of the realm
 asks for the password again, then the factor. While the setting up holds
 the person, a sign-in is told at once that the node is busy (503).
@@ -1267,15 +1267,15 @@ node says so unless the node stops first, and the clients of a browser session
 are told when a later sign-in of the person ends it; should the person not sign
 in again before it expires, the clients are not told.
 
-The removal of the last factor of a person ends every session the password
-alone opened that is still active, among them the session that set the factor
+The removal of the last factor of a person ends every session the password or
+a link alone opened, still active: among them the session that set the factor
 up, which the setting up kept, one the setting up found held and failed to end,
 and an offline one a code opened as the factor was set up. It waits for each
 another request holds, an ending in flight included, the browser ones first,
 then in the order of their identifiers, so that none answers once they hold no
 factor. It takes the person first, then each lock it needs on the rows of the
 factor, the recovery codes and the counters of the codes of the person, each
-session the password
+session the password or a link
 alone opened and, last, the head of the audit chain, one after the other,
 and waits for each at most the time a request waits for a lock: past it for any
 one, the removal is refused, busy (503), and takes nothing away. Once it holds
@@ -1307,19 +1307,20 @@ has no address a node can reach.
 
 ### The sessions of a person
 
-A person who is signed in sees her browser sessions on the page
+A person who is signed in sees their browser sessions on the page
 `/realms/{realm}/account/sessions`: when each was opened and until when it
 lasts, how it was proven, up to three of the clients it served, the first by
 their identifier, how many it served, "100 or more" past a hundred, and
 which one is in use. One that ended, expired or was asked to end is not
-shown. One that answers no client is, for her to end it: one the password
-alone opened while she holds a second factor, the one she set it up in among
-them, one a factor she no longer holds proved, or one the realm holds to
-setting a second factor up (see [Sign-in policy](#sign-in-policy)). None of
-these reaches the page.
+shown. One that answers no client is, for them to end it: one the password or a
+link alone opened while they hold a second factor, the one they set it up in
+among them, one a factor they no longer hold proved, one the realm holds to
+setting a second factor up (see [Sign-in policy](#sign-in-policy)), or one a
+link opened before the realm closed (see
+[Sign-in by a link](#sign-in-by-a-link)). None of these reaches the page.
 
 Ending another session asks for the password again. A wrong password is
-refused as at a sign-in, and counted with the attempts on her name; a form
+refused as at a sign-in, and counted with the attempts on their name; a form
 sent without one is shown again and counts nothing. The session in use is
 not ended there: signing out ends it.
 
@@ -1335,7 +1336,7 @@ then ends, and its clients with a back-channel address are told; one without,
 even with a front-channel address, is not: its own session goes on. Should
 that end fail, the session still answers nothing, the journal of the node
 says so unless the node stops first, and its clients are told when a later
-sign-in of the person ends it; should she not sign in again before it
+sign-in of the person ends it; should they not sign in again before it
 expires, they are not told.
 
 An end does not change the password: whoever can sign in as the person opens
@@ -1536,14 +1537,13 @@ response is the policy written, with `accepts_requirements`.
 Where a realm requires a second factor, a session answers a client only
 when its sign-in proved something the person holds, a code of their
 authenticator application, a security key or a recovery code, beside their
-password. A
-session opened by the password alone gives no code and no token, and the
-tokens it gave are no longer served: refresh and userinfo refuse them, and
-introspection says they are not active. A person who holds no factor and
-gives the right password is sent to set one up: that session serves the
-pages that set up a factor and the sign-out, nothing else, and the request
-waits until it expires. Once a factor is set up, the person signs in again
-with it.
+password. A session opened by the password alone, or a link alone, gives no
+code and no token, and the tokens it gave are no longer served: refresh and
+userinfo refuse them, and introspection says they are not active. A person who
+holds no factor and gives the right password is sent to set one up: that
+session serves the pages that set up a factor and the sign-out, nothing else,
+and the request waits until it expires. Once a factor is set up, the person
+signs in again with it.
 
 The age bound is judged when a session is reused for a new request, with
 the `max_age` the client asks for, whichever is shorter, and again when a
@@ -1560,11 +1560,40 @@ Limits:
 
 - A self-contained access token already issued stays valid until it expires at a resource server that does not introspect it.
 - A request that read its session before a change of the policy may still answer after it, once: with a code, or with the tokens of an exchange, a refresh, or the implicit and hybrid flows.
-- While a person holds no factor, their password alone lets them set one up. Removing the last factor of a person opens the setup again to whoever still knows their password.
+- While a person holds no factor, their password alone lets them set one up. Removing the last factor of a person opens the setup again to whoever still knows their password, and sign-in by link again to whoever reads their mail.
 - Lifting the requirement lets the sessions it had stopped answer again, with the tokens they were given.
 - The age bound does not apply to refresh.
 - Clients are not told when a session stops answering under the policy.
 - `accepts_requirements` says whether this node writes a requirement. A policy already written is served either way. A node where `SAFFUI_SIGN_IN_POLICY` is not `open` refuses any policy but the defaults, with 400 `realm.settings_invalid`.
+
+## Sign-in by a link
+
+Read whether a realm lets people sign in with a
+[link mailed to them](sign-in-link.md) with
+`GET /admin/v1/realms/{realm}/settings/sign-in-link` and `realm:read`. Open or
+close it with `PUT` on the same path, `realm:write` and `{"open":true}` or
+`{"open":false}`. The response is `open`, and `served`: whether this node has
+the `email-sign-in` feature on and sends mail. The audit chain records a change
+as `realm.settings_changed`, with `part` set to `sign_in_link`.
+
+Opening it lets whoever reads a person's mail sign in as that person while they
+hold no second factor, through the mail service of the servers as well as their
+own mailbox. Keep it closed for a realm whose people use shared mailboxes or
+have their mail read by others.
+
+Closing it stops links already sent from signing anyone in, and silences every
+session a link alone opened, offline ones included. From its commit on, none of
+them gets a code or a token, their refresh tokens are refused, and introspection
+says their tokens are not active. Opening it again brings none of them back, nor
+any link sent before: only the sessions opened from links sent since then
+answer. A person signs in with their password as before.
+
+Limits:
+
+- A session silenced this way is not ended, and the clients it served are not told. A browser session stays listed until it expires, twelve hours at most, for its person or an administrator to end it. An offline one lasts ninety days at most, and ends when the consent of its client is withdrawn.
+- A self-contained access token already issued stays valid until it expires, five minutes at most, at a resource server that does not introspect it. A request that read its session before the closing may still answer after it, once.
+- A server without the `email-sign-in` feature silences these sessions as well, for what it serves. Turn the feature on again, and those of a realm left open answer again: close the realm to silence them for good.
+- What a person allowed a client from such a session stays allowed, until they withdraw it.
 
 ## What breaks a client
 

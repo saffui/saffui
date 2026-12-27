@@ -10,8 +10,8 @@ use uuid::Uuid;
 use super::assurance::Assurance;
 use super::device::{DeviceMark, MOST_BROWSERS_PER_PERSON, issue_device_mark};
 use super::session::{
-    EndedPast, MOST_NAMED_ENDED_SESSIONS, ServedFactor, SessionTicket, open_session,
-    revoke_tokens_of_ended_sessions,
+    EndedPast, MOST_NAMED_ENDED_SESSIONS, ServedFactor, Session, SessionTicket, open_session,
+    open_session_from_mail, revoke_tokens_of_ended_sessions,
 };
 use super::steps::password::{ProvenPassword, verify_password};
 use super::steps::recovery::{SpentCode, verify_recovery_code};
@@ -30,7 +30,7 @@ use crate::secret::Secret;
 use crate::tenancy::RealmScope;
 
 /// A person who just signed in, the ticket of their new session, and the
-/// mark their browser keeps from now on.
+/// mark their browser keeps from now on when their password proved it.
 #[derive(Debug)]
 pub struct SignedIn {
     pub person: Person,
@@ -38,7 +38,8 @@ pub struct SignedIn {
     /// What the sign-in reached, as the session it opened says.
     pub reached: Assurance,
     pub ticket: SessionTicket,
-    pub device_mark: DeviceMark,
+    /// None for a mailed link: its browser proved no password.
+    pub device_mark: Option<DeviceMark>,
 }
 
 /// What a person owes after their password. One of them is enough.
@@ -116,7 +117,41 @@ async fn open_session_in(
     };
     work.remember_browser(&browser, MOST_BROWSERS_PER_PERSON)
         .await?;
-    let (session, ticket, past) = open_session(app, work, person.id, served).await?;
+    let opened = open_session(app, work, person.id, served).await?;
+    record_opened_session(app, work, person, opened, Some(device_mark)).await
+}
+
+/// Signs in, in a unit of its own, a person a mailed link proved in a realm
+/// that takes links since `since`. No password was typed: no mark is given to
+/// the browser, and no failed password is forgotten.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::SecondFactorNowRequired`] when the person holds a
+/// factor, and otherwise as [`open_session`].
+pub(crate) async fn sign_in_by_link(
+    app: &App,
+    scope: RealmScope,
+    person: Person,
+    since: OffsetDateTime,
+) -> Result<SignedIn, Failure> {
+    let mut work = app.storage.begin(scope).await?;
+    let opened = open_session_from_mail(app, work.as_mut(), person.id, since).await?;
+    let (signed_in, past) = record_opened_session(app, work.as_mut(), person, opened, None).await?;
+    work.commit().await?;
+    revoke_tokens_of_ended_sessions(app, scope, &past.sessions).await;
+    Ok(signed_in)
+}
+
+/// Writes in the chain the session just opened for `person`, with what it
+/// ended past the most sessions of a person.
+async fn record_opened_session(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    person: Person,
+    (session, ticket, past): (Session, SessionTicket, EndedPast),
+    device_mark: Option<DeviceMark>,
+) -> Result<(SignedIn, EndedPast), Failure> {
     let names: Vec<&str> = session.methods.iter().map(|method| method.name()).collect();
     let mut opened = json!({
         "methods": names,
@@ -569,7 +604,7 @@ mod tests {
             assert_eq!(refused(), Err(ErrorCode::CodeRejected), "another one");
         }
         let opened = open_by(&scenario, name_application(&scenario)).expect("the one held");
-        assert!(answers_for_its_person(&opened));
+        assert!(answers_for_its_person(&opened, scenario.app.features));
 
         complete(remove_totp(app, &caller, ada)).expect("removed");
         let refused = || open_by(&scenario, name_key("k1")).map(|_| ());
@@ -601,7 +636,7 @@ mod tests {
         let read = complete(work.read_session(second.session)).expect("a read");
         let read = read.expect("the session");
         assert_eq!(read.session.authenticated_at, scenario.app.now());
-        assert!(answers_for_its_person(&read));
+        assert!(answers_for_its_person(&read, scenario.app.features));
     }
 
     /// Of two keys held, what opens the session is the one that answered.
@@ -656,7 +691,7 @@ mod tests {
             assert_eq!(opened.session.authenticated_at, since);
             let expiry = scenario.app.now() + SESSION_LIFETIME;
             assert_eq!(opened.session.expires_at, expiry, "no longer for that");
-            assert!(answers_for_its_person(&opened));
+            assert!(answers_for_its_person(&opened, scenario.app.features));
         }
     }
 
@@ -960,7 +995,8 @@ mod tests {
         let person = owe_a_code(&scenario, &[]);
         let mark = give_code(&scenario, person, &scenario.read_code_now(&secret), &[])
             .expect("a right code")
-            .device_mark;
+            .device_mark
+            .expect("a mark");
         scenario.clock.advance(Duration::from_secs(30));
         for _ in 0..5 {
             assert_eq!(

@@ -2,6 +2,7 @@ mod announced;
 mod code_attempts;
 mod endings;
 mod enrollments;
+mod links;
 mod name_locks;
 mod policies;
 mod recovery_codes;

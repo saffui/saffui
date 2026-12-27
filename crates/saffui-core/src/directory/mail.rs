@@ -1,5 +1,6 @@
-//! The mail that carries a code, in each language of the catalog, of values
-//! the verification flow supplies alone, and the language it is written in.
+//! The mails that carry a code or a link to sign in, in each language of the
+//! catalog, of values their flow supplies alone, and the language they are
+//! written in.
 
 use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset};
@@ -10,13 +11,8 @@ use crate::events::mail::{RenderedMail, render_mail};
 use crate::ports::delivery::MailLanguage;
 use crate::settings::PublicOrigin;
 
-pub(super) fn render_verification(
-    language: MailLanguage,
-    origin: &PublicOrigin,
-    code: &VerificationCode,
-    asked_at: OffsetDateTime,
-) -> RenderedMail {
-    let code = code.as_str();
+/// The day and the hour a mail was asked for, as its text says them.
+fn write_ask(asked_at: OffsetDateTime) -> (String, String) {
     let asked_at = asked_at.to_offset(UtcOffset::UTC);
     let day = asked_at.date();
     let time = asked_at.time();
@@ -32,6 +28,17 @@ pub(super) fn render_verification(
         time.minute(),
         time.second()
     );
+    (date, hour)
+}
+
+pub(super) fn render_verification(
+    language: MailLanguage,
+    origin: &PublicOrigin,
+    code: &VerificationCode,
+    asked_at: OffsetDateTime,
+) -> RenderedMail {
+    let code = code.as_str();
+    let (date, hour) = write_ask(asked_at);
     let (subject, paragraphs) = match language {
         MailLanguage::En => (
             "Your verification code",
@@ -56,6 +63,41 @@ pub(super) fn render_verification(
                 ),
                 "Si vous n'avez pas demand\u{e9} de code, vous pouvez ignorer ce message."
                     .to_owned(),
+            ],
+        ),
+    };
+    render_mail(language, subject, paragraphs)
+}
+
+/// Renders the mail that carries the link `url`, in the language `locales`
+/// choose. The link is written as text in both parts, never as an anchor.
+pub(crate) fn render_sign_in_link(
+    locales: &MailLocales,
+    origin: &PublicOrigin,
+    url: &str,
+    asked_at: OffsetDateTime,
+) -> RenderedMail {
+    let language = choose_mail_language(locales);
+    let (date, hour) = write_ask(asked_at);
+    let (subject, paragraphs) = match language {
+        MailLanguage::En => (
+            "Your link to sign in",
+            [
+                format!(
+                    "Someone asked on {date} at {hour} to sign in to {origin} with this address. Open this link in the browser where you asked: {url}"
+                ),
+                "It works once, for ten minutes at most, and only in that browser. Never paste it into another page or give it to anyone.".to_owned(),
+                "If you did not ask to sign in, someone else typed your address. The link works only in their browser, and only if they can read this message too: do not forward it. If someone else may read your mail, tell your administrator.".to_owned(),
+            ],
+        ),
+        MailLanguage::Fr => (
+            "Votre lien de connexion",
+            [
+                format!(
+                    "Quelqu'un a demand\u{e9} le {date} \u{e0} {hour} \u{e0} se connecter \u{e0} {origin} avec cette adresse. Ouvrez ce lien dans le navigateur o\u{f9} vous l'avez demand\u{e9} : {url}"
+                ),
+                "Il ne marche qu'une fois, dix minutes au plus, et seulement dans ce navigateur. Ne le collez jamais dans une autre page et ne le donnez \u{e0} personne.".to_owned(),
+                "Si vous n'avez pas demand\u{e9} \u{e0} vous connecter, quelqu'un d'autre a saisi votre adresse. Le lien ne marche que dans son navigateur, et seulement s'il peut lire ce message aussi : ne le transf\u{e9}rez pas. Si quelqu'un d'autre peut lire votre courrier, pr\u{e9}venez votre administrateur.".to_owned(),
             ],
         ),
     };

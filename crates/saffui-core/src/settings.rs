@@ -6,9 +6,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::authz::admin_brake::{AdminBounds, Pace};
 use crate::egress::EgressRanges;
 use crate::login::throttle::{
-    MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_PENDING_SIGN_INS_PER_ADDRESS,
-    MAX_RECENT_ATTEMPTS_PER_ADDRESS, MAX_RECENT_PUSHES_PER_CLIENT,
-    MAX_RECENT_REGISTRATIONS_PER_ADDRESS,
+    MAX_DAILY_EMAIL_CODES_PER_REALM, MAX_DAILY_SIGN_IN_LINKS_PER_REALM,
+    MAX_PENDING_SIGN_INS_PER_ADDRESS, MAX_RECENT_ATTEMPTS_PER_ADDRESS,
+    MAX_RECENT_PUSHES_PER_CLIENT, MAX_RECENT_REGISTRATIONS_PER_ADDRESS,
 };
 use crate::oidc::push_pace::REALM_PUSH_PACE;
 
@@ -247,6 +247,8 @@ pub struct Settings {
     pub mail: MailService,
     /// How many codes one realm may be sent in a day to prove addresses.
     pub email_codes_per_realm: u32,
+    /// How many links to sign in one realm may be mailed in a day.
+    pub sign_in_links_per_realm: u32,
     /// What the operator opens and closes to the calls the administrators of
     /// every realm ask for.
     pub egress: EgressRanges,
@@ -279,6 +281,7 @@ impl Settings {
             address_bounds: AddressBounds::default(),
             mail: MailService::Off,
             email_codes_per_realm: MAX_DAILY_EMAIL_CODES_PER_REALM,
+            sign_in_links_per_realm: MAX_DAILY_SIGN_IN_LINKS_PER_REALM,
             egress: EgressRanges::default(),
             pairwise_subjects: PairwiseSubjects::Closed,
             registration_parity: RegistrationParity::Closed,

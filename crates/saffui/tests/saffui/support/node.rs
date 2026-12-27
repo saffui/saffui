@@ -49,14 +49,17 @@ impl Node {
             ])
             .args(["--drain-delay", &seconds.to_string()])
             .env("SAFFUI_DATABASE_URL", database.connection_string(APP_ROLE))
-            .env("SAFFUI_PUBLIC_ORIGIN", PUBLIC_ORIGIN)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // A journey calls the plane faster than an operator would, unless it
         // sets the pace: the brake has tests of its own.
-        for variable in ["SAFFUI_ADMIN_ADDRESS_RATE", "SAFFUI_ADMIN_REALM_RATE"] {
+        for (variable, default) in [
+            ("SAFFUI_PUBLIC_ORIGIN", PUBLIC_ORIGIN),
+            ("SAFFUI_ADMIN_ADDRESS_RATE", "1000"),
+            ("SAFFUI_ADMIN_REALM_RATE", "1000"),
+        ] {
             if !command.get_envs().any(|(set, _)| set == variable) {
-                command.env(variable, "1000");
+                command.env(variable, default);
             }
         }
         let mut process = command.spawn().expect("the saffui binary starts");

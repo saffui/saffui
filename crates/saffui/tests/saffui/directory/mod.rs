@@ -62,6 +62,16 @@ fn read_code(mail: &TakenMail) -> String {
     code.to_owned()
 }
 
+/// Has `ada` prove their address by a code, from a session of their password.
+pub(crate) fn verify_address(node: &node::Node, mails: &mpsc::Receiver<TakenMail>) {
+    let session = sign_in(node, PASSWORD).1.expect("a session cookie");
+    post(node, SEND, &session, "");
+    let mail = mails.recv_timeout(Duration::from_secs(10));
+    let code = read_code(&mail.expect("the message, in time"));
+    let confirmed = post(node, CONFIRM, &session, &format!("code={code}"));
+    assert_eq!(confirmed.status, 200, "{}", confirmed.body);
+}
+
 fn mistype(code: &str) -> &'static str {
     if code == "00000000" {
         "00000001"

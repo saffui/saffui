@@ -4,7 +4,9 @@ use uuid::Uuid;
 
 use super::Person;
 use super::email::{EmailChallenge, EmailProof};
+use crate::claims::store::MailLocales;
 use crate::clients::store::{ListDirection, ListWindow};
+use crate::ports::crypto::WrappedDataKey;
 use crate::ports::storage::StorageError;
 
 /// How a list of people runs: unasked, by username, ascending.
@@ -19,12 +21,27 @@ impl Default for PersonOrder {
     }
 }
 
+/// Whom a link to sign in would be mailed to, and what its mail is written
+/// and sealed with, read in one go.
+#[derive(Debug, PartialEq)]
+pub struct LinkRecipient {
+    /// Whoever has the address, disabled or unverified too.
+    pub person: Option<Person>,
+    pub locales: MailLocales,
+    /// The latest data key of the realm.
+    pub data_key: Option<WrappedDataKey>,
+}
+
 #[async_trait]
 pub trait PersonStore {
     /// Fails with `Taken("username")` or `Taken("email")`.
     async fn insert_person(&mut self, person: &Person) -> Result<(), StorageError>;
 
     async fn read_person(&mut self, id: Uuid) -> Result<Option<Person>, StorageError>;
+
+    /// The person whose address is `address`, normalized, with the language
+    /// of a mail to them and the key it is sealed under.
+    async fn read_link_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError>;
 
     async fn read_person_by_username(
         &mut self,

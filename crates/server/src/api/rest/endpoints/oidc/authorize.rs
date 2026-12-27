@@ -9,7 +9,7 @@ use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::login::device::read_device_marks;
 use saffui_core::login::session::SessionTicket;
 use saffui_core::oidc::authorize::{
-    Authorization, AuthorizationParameters, AuthorizationRefusal, begin_authorization,
+    Authorization, AuthorizationParameters, AuthorizationRefusal, begin_authorization_with_offer,
     write_authorization_query,
 };
 use saffui_core::oidc::session_management::TicketChange;
@@ -77,14 +77,17 @@ impl AuthorizeQuery {
 }
 
 /// Sends the browser to a hosted page of the realm, `login` or `consent`,
-/// with the cookie that binds the request to it.
+/// with the cookie that binds the request to it, and with whether a link by
+/// mail is offered there.
 fn send_to_page(
     realm: &str,
     page: &str,
     request: Uuid,
     browser_secret: &Secret,
+    links_offered: bool,
     secure: bool,
 ) -> HttpResponse {
+    let offer = if links_offered { "&link=1" } else { "" };
     let cookie = write_cookie(
         &name_flow_cookie(request, secure),
         &URL_SAFE_NO_PAD.encode(browser_secret.expose()),
@@ -94,7 +97,7 @@ fn send_to_page(
     HttpResponse::SeeOther()
         .insert_header((
             LOCATION,
-            format!("/realms/{realm}/{page}?request={request}"),
+            format!("/realms/{realm}/{page}?request={request}{offer}"),
         ))
         .insert_header((CACHE_CONTROL, "no-store"))
         .insert_header((SET_COOKIE, cookie))
@@ -119,10 +122,11 @@ pub async fn begin(
         known_browsers: &known_browsers,
         ..query.read_parameters()
     };
-    match begin_authorization(&product, &realm, parameters, ticket.as_ref()).await {
+    let begun = begin_authorization_with_offer(&product, &realm, parameters, ticket.as_ref()).await;
+    match begun {
         // With what it asked for or with an error, the browser goes back to
         // a trusted address, as the request asked.
-        Ok(Authorization::Granted { response })
+        Ok((Authorization::Granted { response }, _))
         | Err(AuthorizationRefusal::Returned { response }) => send_browser_answer(
             &product,
             &http,
@@ -131,14 +135,27 @@ pub async fn begin(
             &response,
             TicketChange::Kept,
         ),
-        Ok(Authorization::SignInRequired {
+        Ok((
+            Authorization::SignInRequired {
+                request,
+                browser_secret,
+            },
+            links_offered,
+        )) => send_to_page(
+            &realm,
+            "login",
             request,
-            browser_secret,
-        }) => send_to_page(&realm, "login", request, &browser_secret, secure),
-        Ok(Authorization::ConsentRequired {
-            request,
-            browser_secret,
-        }) => send_to_page(&realm, "consent", request, &browser_secret, secure),
+            &browser_secret,
+            links_offered,
+            secure,
+        ),
+        Ok((
+            Authorization::ConsentRequired {
+                request,
+                browser_secret,
+            },
+            _,
+        )) => send_to_page(&realm, "consent", request, &browser_secret, false, secure),
         // Shown here and sent nowhere: the client or its address is not trusted.
         Err(AuthorizationRefusal::Shown(failure)) => render_refusal(&product, &failure),
     }

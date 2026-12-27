@@ -54,6 +54,7 @@ use crate::login::flow::{
     FirstStep, SignedIn, finish_sign_in_with_code, finish_sign_in_with_key,
     finish_sign_in_with_recovery_code, sign_in_with_password,
 };
+use crate::login::link::serves_sign_in_links;
 use crate::login::policy::is_recent_enough;
 use crate::login::session::{
     Session, SessionState, SessionTicket, SignedInStanding, close_session, judge_signed_in_session,
@@ -1370,7 +1371,8 @@ async fn keep_pending_authorization(
 /// Leaves a request waiting, as [`keep_pending_authorization`] keeps it, and
 /// commits. Each keeps a row for ten minutes: it is counted against the
 /// caller first, whether it waits for a sign-in or for a consent, unless it
-/// was before its object was read.
+/// was before its object was read. Tells whether its page may offer a link
+/// to sign in: read in the same unit, where links are served alone.
 async fn leave_request_waiting(
     app: &App,
     work_slot: &mut Option<Box<dyn UnitOfWork>>,
@@ -1378,7 +1380,7 @@ async fn leave_request_waiting(
     trusted: TrustedRequest,
     expected_subject: Option<Uuid>,
     consent_session: Option<Uuid>,
-) -> Result<(Uuid, Secret), Failure> {
+) -> Result<(Uuid, Secret, bool), Failure> {
     let mut work = work_slot.take().ok_or(Failure::new(ErrorCode::Internal))?;
     if !trusted.caller_counted {
         admit_pending_sign_in(
@@ -1397,8 +1399,11 @@ async fn leave_request_waiting(
         consent_session,
     )
     .await?;
+    let offers_link = consent_session.is_none()
+        && serves_sign_in_links(app)
+        && work.read_sign_in_links_since().await?.is_some();
     work.commit().await?;
-    Ok((request, Secret::new(browser_secret)))
+    Ok((request, Secret::new(browser_secret), offers_link))
 }
 
 /// Sends the client back the error of a request it got right, as its
@@ -1497,6 +1502,23 @@ pub async fn begin_authorization(
     parameters: AuthorizationParameters<'_>,
     ticket: Option<&SessionTicket>,
 ) -> Result<Authorization, AuthorizationRefusal> {
+    begin_authorization_with_offer(app, realm, parameters, ticket)
+        .await
+        .map(|(authorization, _)| authorization)
+}
+
+/// As [`begin_authorization`], and tells whether the sign-in page it leads
+/// to may offer a link by mail: this node serves them and the realm is open.
+///
+/// # Errors
+///
+/// As [`begin_authorization`].
+pub async fn begin_authorization_with_offer(
+    app: &App,
+    realm: &str,
+    parameters: AuthorizationParameters<'_>,
+    ticket: Option<&SessionTicket>,
+) -> Result<(Authorization, bool), AuthorizationRefusal> {
     let mut work_slot = None;
     let trusted = trust_request(app, realm, &parameters, &mut work_slot).await?;
     let work = work_slot
@@ -1571,27 +1593,27 @@ pub async fn begin_authorization(
         // A session alone gives no code to a client the person must allow:
         // they answer on a page.
         let ConsentStanding::Given(allowed) = standing else {
-            let waiting_in = Some(session.id);
-            let (request, browser_secret) = leave_request_waiting(
+            let (request, browser_secret, _) = leave_request_waiting(
                 app,
                 &mut work_slot,
                 &parameters,
                 trusted,
                 expected_subject,
-                waiting_in,
+                Some(session.id),
             )
             .await?;
-            return Ok(Authorization::ConsentRequired {
+            let authorization = Authorization::ConsentRequired {
                 request,
                 browser_secret,
-            });
+            };
+            return Ok((authorization, false));
         };
         let answered =
             answer_with_session(app, &mut work_slot, &trusted, &session, allowed.as_ref()).await?;
-        return Ok(answered);
+        return Ok((answered, false));
     }
 
-    let (request, browser_secret) = leave_request_waiting(
+    let (request, browser_secret, offers_link) = leave_request_waiting(
         app,
         &mut work_slot,
         &parameters,
@@ -1600,10 +1622,11 @@ pub async fn begin_authorization(
         None,
     )
     .await?;
-    Ok(Authorization::SignInRequired {
+    let authorization = Authorization::SignInRequired {
         request,
         browser_secret,
-    })
+    };
+    Ok((authorization, offers_link))
 }
 
 /// A person signed in on the login page of a pending request.
@@ -1611,8 +1634,9 @@ pub struct SignedInForRequest {
     /// Where the browser goes next: back to the client, with what it asked.
     pub response: AuthorizationResponse,
     pub ticket: SessionTicket,
-    /// What the browser keeps, to be counted apart at its next sign-in.
-    pub device_mark: DeviceMark,
+    /// What the browser keeps, to be counted apart at its next sign-in. None
+    /// for a mailed link.
+    pub device_mark: Option<DeviceMark>,
 }
 
 /// What a person typed on one form of the sign-in page.
@@ -1658,7 +1682,7 @@ pub struct SignedInForConsent {
     pub request: Uuid,
     /// The session the request now waits in. Only it can answer.
     pub ticket: SessionTicket,
-    pub device_mark: DeviceMark,
+    pub device_mark: Option<DeviceMark>,
 }
 
 /// A person who signed in for a request that named someone else: the
@@ -1667,7 +1691,7 @@ pub struct SignedInForConsent {
 #[derive(Debug)]
 pub struct SentBackWithoutSession {
     pub response: AuthorizationResponse,
-    pub device_mark: DeviceMark,
+    pub device_mark: Option<DeviceMark>,
 }
 
 /// Where an answer leaves a pending request.
@@ -1682,12 +1706,13 @@ pub enum SignInStep {
     SecondFactorSetUpRequired(SetUpOwed),
 }
 
-/// A person signed in by their password alone where the realm asks a second
-/// factor they do not hold: the session serves to set one up or to sign out.
+/// A person signed in by their password, or a mailed link, alone where the
+/// realm asks a second factor they do not hold: the session serves to set
+/// one up or to sign out.
 #[derive(Debug)]
 pub struct SetUpOwed {
     pub ticket: SessionTicket,
-    pub device_mark: DeviceMark,
+    pub device_mark: Option<DeviceMark>,
     /// Whether a security key can be set up here, beside an application.
     pub keys_served: bool,
 }
@@ -1819,13 +1844,25 @@ pub async fn finish_sign_in(
         Ok(signed_in) => signed_in,
         Err(owed) => return Ok(SignInStep::SecondFactorRequired(owed)),
     };
+    answer_or_end_session(app, &realm, scope, &pending, signed_in).await
+}
+
+/// Answers a pending request for the person who just signed in for it, or
+/// ends the session opened for it when it is answered nothing.
+pub(crate) async fn answer_or_end_session(
+    app: &App,
+    realm: &RealmName,
+    scope: RealmScope,
+    pending: &PendingAuthorization,
+    signed_in: SignedIn,
+) -> Result<SignInStep, Failure> {
     let session = signed_in.session;
-    match answer_signed_in(app, &realm, scope, &pending, signed_in).await {
+    match answer_signed_in(app, realm, scope, pending, signed_in).await {
         Ok(step) => Ok(step),
         // Whatever failed, its unit is gone with the call: the session opened
         // for nothing ends in a unit of its own, and the refusal is told.
         Err(refused) => {
-            end_orphan_session(app, &realm, scope, session).await;
+            end_orphan_session(app, realm, scope, session).await;
             Err(refused)
         }
     }
@@ -3157,7 +3194,8 @@ mod tests {
         .expect("a signed-in person")
         .into_finished()
         .expect("a person who owes no code")
-        .device_mark;
+        .device_mark
+        .expect("a mark");
         let written = known.write();
         let device = written.split('.').nth(1).expect("a device");
         let unknown = DeviceMark::parse(&written.replace(device, &Uuid::nil().to_string()))
@@ -3231,7 +3269,8 @@ mod tests {
         .expect("a signed-in person")
         .into_finished()
         .expect("a person who owes no code")
-        .device_mark;
+        .device_mark
+        .expect("a mark");
         // The realm still holds the row: nothing purged it yet.
         clock.advance(Duration::from_secs(
             DEVICE_MARK_LIFETIME.whole_seconds().unsigned_abs() + 60,

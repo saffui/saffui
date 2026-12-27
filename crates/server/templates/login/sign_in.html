@@ -6,14 +6,24 @@
 {%- endif -%}
 {%- match asked -%}
     {%- when Asked::Nothing -%}
-    {%- when Asked::Password with { realm, request } -%}
+    {%- when Asked::Password with { realm, request, links_offered } -%}
         <form method="post" action="/realms/{{ realm }}/login">{# -#}
-            <input type="hidden" name="request" value="{{ request }}">{# -#}
+            <input type="hidden" name="request" value="{{ request }}">
+            {%- if *links_offered -%}
+                <input type="hidden" name="link" value="1">
+            {%- endif -%}
             <label>Username<input name="username" autocomplete="username" required autofocus></label>{# -#}
             <label>Password<input name="password" type="password" {# -#}
                 autocomplete="current-password" required></label>{# -#}
             <button type="submit">Sign in</button>{# -#}
         </form>
+        {%- if *links_offered -%}
+            <form method="post" action="/realms/{{ realm }}/login">{# -#}
+                <input type="hidden" name="request" value="{{ request }}">{# -#}
+                <label>Email<input name="email" type="email" autocomplete="email" required></label>{# -#}
+                <button type="submit">Send me a link</button>{# -#}
+            </form>
+        {%- endif -%}
     {%- when Asked::SecondFactor with { realm, request, code, key, recovery } -%}
         {%- if code -%}
             <p>Enter the code your authenticator application shows.</p>{# -#}

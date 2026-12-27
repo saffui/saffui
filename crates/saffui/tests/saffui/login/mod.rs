@@ -26,6 +26,7 @@ use crate::support::jws::decode_part;
 use crate::support::{self, database, http, node, read_json};
 
 mod backchannel;
+mod link;
 mod pairwise;
 mod policy;
 mod recovery;
@@ -685,11 +686,14 @@ fn give_code_from(
 fn set_up_authenticator(node: &node::Node) -> (String, u64, String) {
     let (_, session) = sign_in(node, PASSWORD);
     let session = session.expect("a session cookie");
-    let browser = [
-        FORM,
-        ("Cookie", session.as_str()),
-        ("Origin", node::PUBLIC_ORIGIN),
-    ];
+    let (secret, enrolled_at) = set_up_authenticator_from(node, node::PUBLIC_ORIGIN, &session);
+    (secret, enrolled_at, session)
+}
+
+/// As [`set_up_authenticator`], from the pages of `origin` and the session of
+/// the cookie.
+fn set_up_authenticator_from(node: &node::Node, origin: &str, session: &str) -> (String, u64) {
+    let browser = [FORM, ("Cookie", session), ("Origin", origin)];
     let authenticator = "/realms/acme/account/authenticator";
     let offered =
         http::send_request(node.data, "POST", authenticator, &browser, "").expect("an answer");
@@ -711,7 +715,7 @@ fn set_up_authenticator(node: &node::Node) -> (String, u64, String) {
     )
     .expect("an answer");
     assert_eq!(confirmed.status, 200, "{}", confirmed.body);
-    (secret, enrolled_at, session)
+    (secret, enrolled_at)
 }
 
 #[test]

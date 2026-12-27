@@ -4,6 +4,7 @@ use actix_web::{App, test, web};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use saffui_core::clients::subject::WantedSubject;
+use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::fixtures::{
     Application, create_person, create_realm, register_application,
 };
@@ -138,6 +139,11 @@ async fn start() -> saffui_core::app::App {
     let (product, _storage) = MemoryStorage::wire();
     let scope = create_realm(&product, "acme").await;
     create_person(&product, scope, "ada", PASSWORD).await;
+    register_portal(&product, scope).await;
+    product
+}
+
+pub(super) async fn register_portal(product: &saffui_core::app::App, scope: RealmScope) {
     let portal = Application {
         client_id: "portal",
         redirect_uri: REDIRECT,
@@ -145,11 +151,10 @@ async fn start() -> saffui_core::app::App {
         public: true,
         requires_consent: false,
     };
-    register_application(&product, scope, portal).await;
-    product
+    register_application(product, scope, portal).await;
 }
 
-fn write_authorize_path(product: &saffui_core::app::App, more: &str) -> String {
+pub(super) fn write_authorize_path(product: &saffui_core::app::App, more: &str) -> String {
     let challenge = URL_SAFE_NO_PAD.encode(product.digester.sha256(VERIFIER.as_bytes()));
     format!(
         "/realms/acme/oauth2/authorize?response_type=code&client_id=portal\

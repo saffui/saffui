@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use saffui_core::clients::AssertionAlgorithm;
 use saffui_core::oidc::code::{
-    AuthorizationCode, CodeStore, KeptRequest, PendingAuthorization, PendingKeyProof,
-    PushedRequest, ReplayedCode,
+    AuthorizationCode, CodeStore, KeptLink, KeptRequest, LinkCounters, LinkStanding, NewLink,
+    PendingAuthorization, PendingKeyProof, PushedRequest, ReplayedCode, SpentLink,
 };
 use saffui_core::oidc::response::{ResponseMode, ResponseType};
 use saffui_core::ports::storage::StorageError;
@@ -18,6 +18,7 @@ use crate::query::select::Select;
 use crate::query::update::Update;
 use crate::schema::{authorization_codes, authorization_requests};
 use crate::stores::claims::{read_kept_claims, write_kept_claims};
+use crate::stores::login::links;
 use crate::work::PgUnitOfWork;
 
 /// Constant SQL: a push keeps its request, and first removes at most two of
@@ -106,7 +107,10 @@ fn read_key_proof(
 
 /// A request read in the order of [`PENDING`]. The schema holds the same
 /// names: one unknown here was not written by this binary.
-fn read_pending_row(id: Uuid, row: &Row) -> Result<PendingAuthorization, StorageError> {
+pub(in crate::stores) fn read_pending_row(
+    id: Uuid,
+    row: &Row,
+) -> Result<PendingAuthorization, StorageError> {
     let response_type: String = row.get(14);
     let response_mode: String = row.get(15);
     Ok(PendingAuthorization {
@@ -132,6 +136,28 @@ fn read_pending_row(id: Uuid, row: &Row) -> Result<PendingAuthorization, Storage
 
 #[async_trait]
 impl CodeStore for PgUnitOfWork {
+    async fn read_link_standing(
+        &mut self,
+        id: Uuid,
+        now: OffsetDateTime,
+        counters: Option<&LinkCounters>,
+    ) -> Result<Option<LinkStanding>, StorageError> {
+        links::read_link_standing(self, id, now, counters).await
+    }
+
+    async fn keep_sign_in_link(&mut self, link: &NewLink) -> Result<KeptLink, StorageError> {
+        links::keep_sign_in_link(self, link).await
+    }
+
+    async fn spend_sign_in_link(
+        &mut self,
+        request: Uuid,
+        digest: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<Option<SpentLink>, StorageError> {
+        links::spend_sign_in_link(self, request, digest, now).await
+    }
+
     async fn insert_pending_authorization(
         &mut self,
         pending: &PendingAuthorization,

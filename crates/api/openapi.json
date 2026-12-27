@@ -3040,6 +3040,112 @@
         ]
       }
     },
+    "/admin/v1/realms/{realm}/settings/sign-in-link": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "read_sign_in_link_settings",
+        "responses": {
+          "200": {
+            "description": "Whether a mailed link signs in to the realm, and whether this node serves it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInLinkView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "realm:read"
+            ]
+          }
+        ]
+      },
+      "put": {
+        "operationId": "write_sign_in_link_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSignInLink"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Sign-in by link as it now is: closed, no link and no session a link alone opened answers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInLinkView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/ContentTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "realm:write"
+            ]
+          }
+        ]
+      }
+    },
     "/admin/v1/realms/{realm}/signal-streams": {
       "parameters": [
         {
@@ -5681,6 +5787,19 @@
         },
         "additionalProperties": false
       },
+      "NewSignInLink": {
+        "type": "object",
+        "description": "Opens or closes sign-in by link: a body without the field is refused.",
+        "required": [
+          "open"
+        ],
+        "properties": {
+          "open": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "NewSignInPolicy": {
         "type": "object",
         "description": "What a realm asks of every sign-in, both fields sent: a field left out\nis refused, never read as its default.",
@@ -6348,7 +6467,24 @@
             "items": {
               "type": "string"
             },
-            "description": "What the person proved themselves with, in the order they did: the\nnames the methods are stored under."
+            "description": "What the person proved themselves with, in the order they did: `pwd`,\n`otp`, `pop`, `recovery_code`, or `email` for a mailed link."
+          }
+        }
+      },
+      "SignInLinkView": {
+        "type": "object",
+        "description": "Whether a link mailed to a verified address signs in to a realm.",
+        "required": [
+          "open",
+          "served"
+        ],
+        "properties": {
+          "open": {
+            "type": "boolean"
+          },
+          "served": {
+            "type": "boolean",
+            "description": "Whether this node mails such links and takes them. The setting has no\neffect on a node that does not."
           }
         }
       },

@@ -11,8 +11,8 @@ use super::device::DeviceMark;
 use super::manage::Unended;
 use super::session::{
     AuthenticationMethod, Ending, FactorKind, HeldFactors, Session, SessionKind, SessionState,
-    SessionTicket, Signing, announce_ended_browser_sessions, proves_second_factor,
-    read_proven_session, revoke_tokens_of_ended_sessions,
+    SessionTicket, Signing, announce_ended_browser_sessions, list_methods_without_possession,
+    proves_second_factor, read_proven_session, revoke_tokens_of_ended_sessions,
 };
 use super::steps::password::verify_password;
 use super::steps::totp::{judge_first_code, read_secret_place};
@@ -23,6 +23,7 @@ use crate::audit::append::record_event;
 use crate::authz::admin::AdminCaller;
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
+use crate::features::Features;
 use crate::oidc::discovery::name_issuer;
 use crate::ports::crypto::{KeyRefusal, TotpEnrollmentText};
 use crate::ports::storage::UnitOfWork;
@@ -62,7 +63,7 @@ async fn require_signed_in_person(
     let ticket = ticket.ok_or_else(required)?;
     let read = read_proven_session(app, work.as_mut(), ticket)
         .await?
-        .filter(|read| !read.has_lapsed())
+        .filter(|read| !read.has_lapsed(app.features))
         .ok_or_else(required)?;
     let person = work
         .read_person(read.session.person)
@@ -194,7 +195,8 @@ pub async fn confirm_totp_enrollment(
     let mut work = begin_factor_change(app, scope, person.id).await?;
     let now = app.now();
     let ended = ErrorCode::CodeRejected;
-    let held_before = require_factor_proof(work.as_mut(), session.id, now, ended).await?;
+    let held_before =
+        require_factor_proof(work.as_mut(), app.features, session.id, now, ended).await?;
     let pending = work
         .read_pending_totp(session.id)
         .await?
@@ -336,6 +338,7 @@ pub async fn begin_key_enrollment(
     let mut work = app.storage.begin(scope).await?;
     require_factor_proof(
         work.as_mut(),
+        app.features,
         session.id,
         app.now(),
         ErrorCode::SessionRequired,
@@ -416,7 +419,8 @@ pub async fn finish_key_enrollment(
     // Asked again: the session may have ended, or a factor been set up, since
     // the enrollment began.
     let ended = ErrorCode::KeyRejected;
-    let held_before = require_factor_proof(work.as_mut(), session.id, app.now(), ended).await?;
+    let held_before =
+        require_factor_proof(work.as_mut(), app.features, session.id, app.now(), ended).await?;
     let key = SecurityKey {
         credential_id: enrolled.credential_id,
         person: person.id,
@@ -513,6 +517,7 @@ pub(super) async fn begin_factor_change(
 /// `ended`.
 async fn require_factor_proof(
     work: &mut dyn UnitOfWork,
+    features: Features,
     session: Uuid,
     now: OffsetDateTime,
     ended: ErrorCode,
@@ -521,7 +526,7 @@ async fn require_factor_proof(
         .read_session(session)
         .await?
         .filter(|read| read.session.state == SessionState::Active)
-        .filter(|read| read.session.expires_at > now && !read.has_lapsed())
+        .filter(|read| read.session.expires_at > now && !read.has_lapsed(features))
         .ok_or_else(|| Failure::new(ended))?;
     refuse_unproven_session(&read.session, read.held.holds_any())?;
     Ok(read.held)
@@ -574,15 +579,15 @@ impl ClosedSessions {
 /// Which sessions of its person a change of factor ends.
 #[derive(Clone, Copy)]
 pub(crate) enum Reach<'a> {
-    /// Each the password alone opened, but the one that sets the factor up:
-    /// one another request holds is passed over, and ended once the factor
-    /// is committed.
+    /// Each the password alone, or a link alone, opened, but the one that
+    /// sets the factor up: one another request holds is passed over, and
+    /// ended once the factor is committed.
     FreeBut(Uuid),
     /// Each one of these methods proved, those held passed over as above.
     ProvenWith(&'a [AuthenticationMethod]),
-    /// As [`Self::ProvenWith`], and every one the password alone opened, each
-    /// another request holds waited for: once the person holds no factor,
-    /// none is left that would answer again.
+    /// As [`Self::ProvenWith`], and every one a password alone, or a link
+    /// alone, opened, each another request holds waited for: once the person
+    /// holds no factor, none is left that would answer again.
     ProvenWithOrPassword(&'a [AuthenticationMethod]),
 }
 
@@ -597,10 +602,10 @@ pub(crate) async fn close_sessions_of_factor_change(
     person: Uuid,
     reach: Reach<'_>,
 ) -> Result<ClosedSessions, Failure> {
-    let password = [AuthenticationMethod::Password];
+    let free = list_methods_without_possession();
     let mut found = match reach {
         Reach::FreeBut(kept) => {
-            work.end_sessions_proven_only_by(person, &password, Some(kept), app.now())
+            work.end_sessions_proven_only_by(person, &free, Some(kept), app.now())
                 .await?
         }
         Reach::ProvenWith(methods) => {
@@ -610,7 +615,7 @@ pub(crate) async fn close_sessions_of_factor_change(
         // The sessions waited for are taken first, before any other.
         Reach::ProvenWithOrPassword(methods) => {
             let alone = work
-                .end_every_session_proven_only_by(person, &password, app.now())
+                .end_every_session_proven_only_by(person, &free, app.now())
                 .await?;
             let mut found = work
                 .end_sessions_proven_with(person, methods, app.now())
@@ -796,8 +801,8 @@ pub(crate) mod tests {
     use crate::error::{ErrorCode, Failure};
     use crate::login::manage::tests::Journal;
     use crate::login::session::{
-        FactorKind, MOST_BROWSER_SESSIONS, SessionState, SessionTicket, find_answering_session,
-        open_offline_session, read_live_subject,
+        AuthenticationMethod, FactorKind, MOST_BROWSER_SESSIONS, SessionState, SessionTicket,
+        find_answering_session, open_offline_session, read_live_subject,
     };
     use crate::oidc::scenario::{PASSWORD, Scenario};
     use crate::ports::storage::StorageUnavailable::{PoolExhausted, TimedOut, Unreachable};
@@ -929,7 +934,7 @@ pub(crate) mod tests {
             Secret::new(PASSWORD.as_bytes().to_vec()),
             &code,
             None,
-            std::slice::from_ref(&signed_in.device_mark),
+            signed_in.device_mark.as_slice(),
         ));
         assert_eq!(through_the_mark.map_err(|failure| failure.code), Ok(()));
     }
@@ -939,6 +944,7 @@ pub(crate) mod tests {
         let scenario = Scenario::start();
         let other = scenario.sign_in("openid");
         let owner = scenario.sign_in("openid").ticket;
+        let by_link = open_muted_session(&scenario, AuthenticationMethod::Email);
 
         let secret = scenario.enroll_authenticator(&owner);
 
@@ -969,11 +975,13 @@ pub(crate) mod tests {
             .into_iter()
             .rfind(|event| event["kind"] == "authenticator.enrolled")
             .expect("the enrollment");
-        assert_eq!(enrolled["payload"]["sessions_ended"], 1);
+        let mut ended = [other.ticket.session, by_link];
+        ended.sort_unstable();
+        assert_eq!(enrolled["payload"]["sessions_ended"], 2);
         assert_eq!(
             enrolled["payload"]["ended_session_ids"],
-            serde_json::json!([other.ticket.session.to_string()]),
-            "the chain names the session it ended"
+            serde_json::json!(ended),
+            "the chain names the sessions it ended"
         );
         assert_eq!(enrolled["payload"].get("refresh_tokens_revoked"), None);
         let proved = scenario.sign_in_with_code(&secret);
@@ -1264,9 +1272,11 @@ pub(crate) mod tests {
         let session = read.expect("the session").session;
         let ended = ErrorCode::CodeRejected;
 
-        let live = require_factor_proof(work.as_mut(), session.id, session.authenticated_at, ended);
+        let (features, id) = (scenario.app.features, session.id);
+        let started = session.authenticated_at;
+        let live = require_factor_proof(work.as_mut(), features, id, started, ended);
         assert!(complete(live).is_ok(), "a live one");
-        let past = require_factor_proof(work.as_mut(), session.id, session.expires_at, ended);
+        let past = require_factor_proof(work.as_mut(), features, id, session.expires_at, ended);
         assert_eq!(
             complete(past).map_err(|failure| failure.code),
             Err(ended),
@@ -1282,7 +1292,8 @@ pub(crate) mod tests {
         let proved = scenario.sign_in_with_code(&secret).session;
         let judge = |ended| {
             let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
-            let judged = require_factor_proof(work.as_mut(), proved, scenario.app.now(), ended);
+            let (features, now) = (scenario.app.features, scenario.app.now());
+            let judged = require_factor_proof(work.as_mut(), features, proved, now, ended);
             complete(judged).map(|_| ()).map_err(|failure| failure.code)
         };
         let refusals = [ErrorCode::CodeRejected, ErrorCode::KeyRejected];
@@ -1878,10 +1889,11 @@ pub(crate) mod tests {
         read.expect("a read").map(|read| read.session.state)
     }
 
-    /// A session of `ada` the password alone opened and that answers for
-    /// nothing, as one born beside the setting up of her factor is left.
-    fn open_muted_session(scenario: &Scenario) -> uuid::Uuid {
-        use crate::login::session::{AuthenticationMethod, Session, SessionKind};
+    /// A session of `ada` that `method` alone opened, the password or a link,
+    /// and that answers for nothing, as one born beside the setting up of
+    /// their factor is left.
+    fn open_muted_session(scenario: &Scenario, method: AuthenticationMethod) -> uuid::Uuid {
+        use crate::login::session::{Session, SessionKind};
 
         let now = scenario.app.now();
         let session = Session {
@@ -1890,7 +1902,7 @@ pub(crate) mod tests {
             secret_digest: vec![7; 32],
             state: SessionState::Active,
             kind: SessionKind::Browser,
-            methods: vec![AuthenticationMethod::Password],
+            methods: vec![method],
             authenticated_at: now,
             expires_at: now + time::Duration::hours(1),
         };
@@ -1975,8 +1987,8 @@ pub(crate) mod tests {
     }
 
     /// The sessions a factor proved end as it is taken away, the offline one
-    /// too, and no other; with the last factor, those the password alone
-    /// opened end as well. The event names them, their clients are told, and
+    /// too, and no other; with the last factor, those the password or a link
+    /// alone opened end as well. The event names them, their clients are told, and
     /// their refresh tokens are revoked once the removal answers.
     #[test]
     fn the_sessions_a_factor_proved_end_as_it_is_taken_away() {
@@ -1990,8 +2002,9 @@ pub(crate) mod tests {
             for proven in [&by_code, &by_key] {
                 scenario.grant_in_session("posted", "openid", None, &proven.ticket);
             }
-            let muted = open_muted_session(&scenario);
-            let alone = open_offline(&scenario, muted);
+            let muted = open_muted_session(&scenario, AuthenticationMethod::Password);
+            let by_link = open_muted_session(&scenario, AuthenticationMethod::Email);
+            let alone = [muted, by_link].map(|session| open_offline(&scenario, session));
             let mut taken = [(by_code, "totp"), (by_key, "security_key")];
             if !application_first {
                 taken.reverse();
@@ -2007,12 +2020,12 @@ pub(crate) mod tests {
                     first_kind,
                     json!([last_kind]),
                     vec![of_first, first.offline],
-                    4,
+                    6,
                 ),
                 (
                     last_kind,
                     json!([]),
-                    vec![of_last, last.offline, muted, alone],
+                    [vec![of_last, last.offline, muted, by_link], alone.to_vec()].concat(),
                     0,
                 ),
             ] {

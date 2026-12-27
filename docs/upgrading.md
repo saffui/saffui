@@ -259,8 +259,9 @@ gives, whichever capability guards it elsewhere:
   methods, sessions, clients reached, tokens issued and revoked, consents,
   second factors;
 - who holds which role or is in which group, and the reasons written with it;
-- the settings of the realm, in the parts `registration`, `quotas`, `mail` and
-  `sign_in`, the host of each webhook and the audience of each signal stream;
+- the settings of the realm, in the parts `registration`, `quotas`, `mail`,
+  `sign_in` and `sign_in_link`, the host of each webhook and the audience of
+  each signal stream;
 - the source of every schema of relations written, and the relations;
 - the conditions of every policy created;
 - the definition of every mapper created;
@@ -314,3 +315,47 @@ the third validates it under a lock that blocks no read and no write.
 
 Before you migrate, see that the receiver of each signal stream answers 2xx to a
 `credential_type` it does not know: a draw sends it `recovery-code`.
+
+## Sign-in by a link
+
+With `email-sign-in` on, the mail service named by `SAFFUI_SMTP_URL` carries, in
+clear, a link that signs in each person without a second factor, in every realm
+that opens [sign-in by link](sign-in-link.md), in every tenant. Send through a
+service you trust with those accounts, keep no copy of message content there or
+restrict who may read it, and treat `SAFFUI_SMTP_PASSWORD`, and any credential
+that reads what that service keeps, as secrets that sign people in.
+
+Four migrations: the first creates a table, and writes of the sign-ins that wait
+hold until it commits; the second changes a check on `sessions` and the fourth
+adds a column to `sign_in_policies`, each under a brief exclusive lock; the third
+validates the check under a lock that blocks no read and no write.
+
+### Turning it on and off
+
+Turn it on only once every server runs this version: an earlier one does not
+know these sessions. No settings document changes.
+
+If that mail service, or what it keeps, is no longer to be trusted, turn
+`email-sign-in` off on every server: links stop working, and the sessions links
+alone opened get nothing more, in every realm. They are not ended: turned on
+again, the feature lets them answer again, for as long as they last, twelve hours
+for a browser and ninety days offline. Closing sign-in by link in a realm
+silences those of that realm for good. Only its administrators can close it: no
+`saffui operator` command does.
+
+To silence them for good in every realm at once, and leave the open realms open,
+run this as a superuser while no server has the feature on:
+
+```sql
+UPDATE public.sign_in_policies
+SET sign_in_links_since = now() + interval '1 minute'
+WHERE sign_in_links_since IS NOT NULL;
+```
+
+Every session a link alone opened until then, and every link already sent, is
+refused from then on; other sessions are not touched. The minute covers clocks
+that differ. The answer counts the realms open to sign-in by link: `UPDATE 0`
+with one open means the wrong role, since row security hides the rows, without
+an error, from the role that migrates and from those saffui connects as. Nothing
+is written to the audit chain: keep your own record. No session is ended, no
+client told, no consent withdrawn.

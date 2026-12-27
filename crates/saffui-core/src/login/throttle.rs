@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
 use crate::login::device::{DeviceMark, MOST_MARKS};
+use crate::oidc::code::LinkCounters;
 use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
 
@@ -45,6 +46,10 @@ pub const MAX_RECENT_FAILURES_PER_NAME: u32 = 50;
 /// The long horizon is counted in buckets of an hour, over a day.
 const LONG_BUCKET_SECONDS: i64 = 3_600;
 const LONG_WINDOW_BUCKETS: i64 = 24;
+
+/// The links to sign in are counted for their caller over an hour, in
+/// buckets of [`BUCKET_SECONDS`].
+const HOUR_WINDOW_BUCKETS: i64 = 12;
 
 /// How many failures a name may gather in a day, whatever the windows: the
 /// short window alone would let guesses resume every ten minutes. Nothing
@@ -95,6 +100,22 @@ pub const MAX_DAILY_EMAIL_CODES_PER_REALM: u32 = 5_000;
 /// whatever the judgment says of them, unless the node sets another bound:
 /// about two a second.
 pub const MAX_RECENT_PUSHES_PER_CLIENT: u32 = 1_200;
+
+/// How many links to sign in may be asked for one typed address in a day,
+/// from wherever they are asked and whether or not it is anybody's.
+pub const MAX_DAILY_SIGN_IN_LINKS_PER_ADDRESS: u32 = 10;
+
+/// How many links to sign in one caller may ask for in an hour, whatever
+/// addresses it types, and how many from the /48 of an IPv6 caller.
+pub const MAX_HOURLY_SIGN_IN_LINKS_PER_CALLER: u32 = 20;
+pub const MAX_HOURLY_SIGN_IN_LINKS_PER_NETWORK: u32 = 60;
+
+/// How many links to sign in the people of one realm may be mailed in a day
+/// together, unless the node sets another bound.
+pub const MAX_DAILY_SIGN_IN_LINKS_PER_REALM: u32 = 1_000;
+
+/// How many links to sign in one caller may try to spend in an hour.
+pub const MAX_HOURLY_LINK_SPENDS_PER_CALLER: u32 = 30;
 
 /// The start of the bucket an instant falls in.
 #[must_use]
@@ -182,6 +203,11 @@ pub(crate) enum DigestKind {
     SectorReads = 19,
     ClientPushes = 20,
     RecoveryCode = 21,
+    SignInLinkAddress = 22,
+    SignInLinkCaller = 23,
+    SignInLinkNetwork = 24,
+    RealmSignInLinks = 25,
+    SignInLinkSpend = 31,
 }
 
 /// Digests what the brake counts under. Each kind starts with a byte of its
@@ -230,6 +256,20 @@ async fn count_one_more_in_day(
             start_long_window(now),
             most,
         )
+        .await?)
+}
+
+/// As [`count_one_more`], over an hour.
+async fn count_one_more_in_hour(
+    work: &mut dyn UnitOfWork,
+    counter: &[u8],
+    now: OffsetDateTime,
+    most: u32,
+) -> Result<bool, Failure> {
+    let bucket = start_bucket(now);
+    let window = bucket - Duration::seconds(BUCKET_SECONDS * (HOUR_WINDOW_BUCKETS - 1));
+    Ok(work
+        .record_attempt_within(counter, bucket, window, most)
         .await?)
 }
 
@@ -775,6 +815,120 @@ pub(crate) async fn admit_realm_email_code(
     })
 }
 
+/// The counters of the links to sign in that cover a day: those asked for
+/// `typed`, and those mailed to anybody of the realm.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest.
+pub(crate) fn list_link_counters(
+    app: &App,
+    scope: RealmScope,
+    typed: &str,
+    now: OffsetDateTime,
+) -> Result<LinkCounters, Failure> {
+    let kind = DigestKind::SignInLinkAddress;
+    Ok(LinkCounters {
+        address: digest_counter(app, scope, kind, &[typed.as_bytes()])?,
+        realm: digest_counter(app, scope, DigestKind::RealmSignInLinks, &[])?,
+        window_start: start_long_window(now),
+    })
+}
+
+/// The counters of the links `caller` asks for: the /48 of an IPv6 caller,
+/// then its address, each of a kind of its own.
+fn digest_link_caller_counters(
+    app: &App,
+    scope: RealmScope,
+    caller: IpAddr,
+) -> Result<Vec<(Vec<u8>, u32)>, Failure> {
+    let mut counters = Vec::with_capacity(2);
+    if let Some(network) = write_network_bucket(caller) {
+        let kind = DigestKind::SignInLinkNetwork;
+        counters.push((
+            digest_counter(app, scope, kind, &[network.as_bytes()])?,
+            MAX_HOURLY_SIGN_IN_LINKS_PER_NETWORK,
+        ));
+    }
+    let address = write_address_bucket(caller);
+    let kind = DigestKind::SignInLinkCaller;
+    counters.push((
+        digest_counter(app, scope, kind, &[address.as_bytes()])?,
+        MAX_HOURLY_SIGN_IN_LINKS_PER_CALLER,
+    ));
+    Ok(counters)
+}
+
+/// Counts one more link to sign in asked for by `caller`, for the address
+/// `counters` were made from, whether or not it is anybody's. Refused, the
+/// unit of work is to be dropped with what it counted. A caller unknown is
+/// not counted, as the brake does not count it.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::SignInRequestsTooFrequent`],
+/// [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest, or the
+/// storage failure.
+pub(crate) async fn admit_sign_in_link(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    caller: Option<IpAddr>,
+    counters: &LinkCounters,
+) -> Result<(), Failure> {
+    let refused = || Failure::new(ErrorCode::SignInRequestsTooFrequent);
+    let now = app.now();
+    if let Some(caller) = caller {
+        for (counter, most) in digest_link_caller_counters(app, work.scope(), caller)? {
+            if !count_one_more_in_hour(work, &counter, now, most).await? {
+                return Err(refused());
+            }
+        }
+    }
+    let most = MAX_DAILY_SIGN_IN_LINKS_PER_ADDRESS;
+    if count_one_more_in_day(work, &counters.address, now, most).await? {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
+
+/// The counter of the links `caller` tries to spend, of a kind of its own.
+fn digest_link_spend_counter(
+    app: &App,
+    scope: RealmScope,
+    caller: IpAddr,
+) -> Result<Vec<u8>, Failure> {
+    let address = write_address_bucket(caller);
+    let kind = DigestKind::SignInLinkSpend;
+    digest_counter(app, scope, kind, &[address.as_bytes()])
+}
+
+/// Counts one more try of `caller` at spending a link, right or wrong, or
+/// refuses it once it tried too often in the hour. A caller unknown is not
+/// counted.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::SignInRequestsTooFrequent`],
+/// [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest, or the
+/// storage failure.
+pub(crate) async fn admit_link_spend(
+    app: &App,
+    work: &mut dyn UnitOfWork,
+    caller: Option<IpAddr>,
+) -> Result<(), Failure> {
+    let Some(caller) = caller else {
+        return Ok(());
+    };
+    let counter = digest_link_spend_counter(app, work.scope(), caller)?;
+    let most = MAX_HOURLY_LINK_SPENDS_PER_CALLER;
+    if count_one_more_in_hour(work, &counter, app.now(), most).await? {
+        Ok(())
+    } else {
+        Err(Failure::new(ErrorCode::SignInRequestsTooFrequent))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use time::OffsetDateTime;
@@ -785,10 +939,11 @@ mod tests {
 
     use super::{
         Brake, DigestKind, digest_client_change_counter, digest_client_push_counter,
-        digest_email_code_counter, digest_pending_sign_in_counter, digest_realm_email_code_counter,
+        digest_email_code_counter, digest_link_caller_counters, digest_link_spend_counter,
+        digest_pending_sign_in_counter, digest_realm_email_code_counter,
         digest_registration_changes_counter, digest_registration_counters,
-        digest_sector_read_counter, digest_session_email_code_counter, is_locked, start_bucket,
-        start_window, write_address_bucket,
+        digest_sector_read_counter, digest_session_email_code_counter, is_locked,
+        list_link_counters, start_bucket, start_window, write_address_bucket,
     };
     use crate::login::steps::recovery::digest_recovery_code;
     use crate::oidc::scenario::Scenario;
@@ -841,6 +996,13 @@ mod tests {
         let recovery =
             digest_recovery_code(app, scope, person, &Zeroizing::new(*b"code---15-bytes"));
         let recovery = recovery.expect("a digest");
+        let links = list_link_counters(app, scope, "ada@example.org", app.now());
+        let links = links.expect("the counters");
+        let asked = digest_link_caller_counters(app, scope, caller).expect("the counters");
+        let [(asked_from, 60), (asked_by, 20)] = &asked[..] else {
+            panic!("the /48, then the address");
+        };
+        let spends = digest_link_spend_counter(app, scope, caller).expect("a counter");
 
         let digest = |byte: u8, rest: &[u8]| {
             let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
@@ -868,6 +1030,11 @@ mod tests {
             SectorReads: 19, b"", Some(&reads);
             ClientPushes: 20, b"webapp\0", Some(&pushes);
             RecoveryCode: 21, b"person--16-bytescode---15-bytes", Some(&recovery);
+            SignInLinkAddress: 22, b"ada@example.org\0", Some(&links.address);
+            SignInLinkCaller: 23, b"2001:db8:1:2::/64\0", Some(asked_by);
+            SignInLinkNetwork: 24, b"2001:db8:1::/48\0", Some(asked_from);
+            RealmSignInLinks: 25, b"", Some(&links.realm);
+            SignInLinkSpend: 31, b"2001:db8:1:2::/64\0", Some(&spends);
         };
         for (kind, byte, rest, counter) in forms {
             assert_eq!(counter, Some(&digest(byte, rest)[..]), "{kind:?}");

@@ -1,10 +1,12 @@
-//! What a realm asks of every sign-in.
+//! What a realm asks of every sign-in, and whether a mailed link signs in.
 
 use actix_web::{HttpResponse, get, put, web};
-use api::NewSignInPolicy;
+use api::{NewSignInLink, NewSignInPolicy, SignInLinkView};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::error::{ErrorCode, Failure};
+use saffui_core::login::link::opening::{change_sign_in_link, read_sign_in_link};
+use saffui_core::login::link::serves_sign_in_links;
 use saffui_core::login::policy::{
     SecondFactorRule, SignInPolicy, change_sign_in_policy, read_sign_in_policy,
 };
@@ -45,6 +47,37 @@ pub async fn write_sign_in_settings(
     let node = product.settings.sign_in_policy;
     match written.await {
         Ok(policy) => HttpResponse::Ok().json(show_sign_in_policy(&policy, node)),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+#[get(
+    "/admin/v1/realms/{realm}/settings/sign-in-link",
+    wrap = "RequireCapability(Capability::RealmRead)"
+)]
+pub async fn read_sign_in_link_settings(
+    caller: Caller,
+    product: web::Data<Product>,
+) -> HttpResponse {
+    let served = serves_sign_in_links(&product);
+    match read_sign_in_link(&product, &caller).await {
+        Ok(open) => HttpResponse::Ok().json(SignInLinkView { open, served }),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+#[put(
+    "/admin/v1/realms/{realm}/settings/sign-in-link",
+    wrap = "RequireCapability(Capability::RealmWrite)"
+)]
+pub async fn write_sign_in_link_settings(
+    caller: Caller,
+    product: web::Data<Product>,
+    wanted: web::Json<NewSignInLink>,
+) -> HttpResponse {
+    let (open, served) = (wanted.open, serves_sign_in_links(&product));
+    match change_sign_in_link(&product, &caller, open).await {
+        Ok(()) => HttpResponse::Ok().json(SignInLinkView { open, served }),
         Err(failure) => render_failure(&failure),
     }
 }

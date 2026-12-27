@@ -7,9 +7,11 @@ use super::{Channel, OutboxMessage, locate_content};
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
+use crate::ports::crypto::WrappedDataKey;
 use crate::ports::delivery::MailAddress;
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
+use crate::tenancy::RealmScope;
 
 /// What the outbox keeps of a message, sealed: as its table holds it.
 const SEALED_MAIL_BYTES: usize = 16 * 1024;
@@ -50,10 +52,32 @@ pub(crate) async fn enqueue_rendered_mail(
     mail: &RenderedMail,
     lifetime: Duration,
 ) -> Result<(), Failure> {
-    let written = write_rendered_mail(to, mail).ok_or_else(|| {
-        Failure::with_detail(ErrorCode::Internal, "the rendered mail is out of bounds")
-    })?;
-    enqueue_sealed_document(app, work, &Secret::new(written), lifetime).await
+    enqueue_sealed_document(app, work, &write_mail_document(to, mail)?, lifetime).await
+}
+
+/// Seals a rendered mail as [`enqueue_rendered_mail`] does, under a data key
+/// read already, for the statement that writes it with what decided it.
+///
+/// # Errors
+///
+/// As [`enqueue_rendered_mail`], short of the storage failure.
+pub(crate) fn seal_rendered_mail(
+    app: &App,
+    scope: RealmScope,
+    data_key: Option<&WrappedDataKey>,
+    (to, mail): (&MailAddress, &RenderedMail),
+    lifetime: Duration,
+) -> Result<OutboxMessage, Failure> {
+    let written = write_mail_document(to, mail)?;
+    seal_outbox_document(app, scope, data_key, &written, lifetime)
+}
+
+fn write_mail_document(to: &MailAddress, mail: &RenderedMail) -> Result<Secret, Failure> {
+    write_rendered_mail(to, mail)
+        .map(Secret::new)
+        .ok_or_else(|| {
+            Failure::with_detail(ErrorCode::Internal, "the rendered mail is out of bounds")
+        })
 }
 
 async fn enqueue_sealed_document(
@@ -62,31 +86,38 @@ async fn enqueue_sealed_document(
     written: &Secret,
     lifetime: Duration,
 ) -> Result<(), Failure> {
+    let data_key = work.read_data_key().await?;
+    let message = seal_outbox_document(app, work.scope(), data_key.as_ref(), written, lifetime)?;
+    work.insert_outbox_message(&message).await?;
+    Ok(())
+}
+
+fn seal_outbox_document(
+    app: &App,
+    scope: RealmScope,
+    data_key: Option<&WrappedDataKey>,
+    written: &Secret,
+    lifetime: Duration,
+) -> Result<OutboxMessage, Failure> {
     let unavailable = |detail: &str| Failure::with_detail(ErrorCode::CryptoUnavailable, detail);
-    let scope = work.scope();
-    let data_key = work
-        .read_data_key()
-        .await?
-        .ok_or_else(|| unavailable("the realm has no data key"))?;
+    let data_key = data_key.ok_or_else(|| unavailable("the realm has no data key"))?;
     let id = mint_id(app)?;
     let place = locate_content(scope.tenant().as_uuid(), scope.realm().as_uuid(), id);
     let sealed_content = app
         .sealer
-        .seal(&data_key, &place, written)
+        .seal(data_key, &place, written)
         .map_err(|_| unavailable("a message cannot be sealed"))?;
     if sealed_content.len() > SEALED_MAIL_BYTES {
         let detail = "the sealed mail is too large";
         return Err(Failure::with_detail(ErrorCode::Internal, detail));
     }
-    work.insert_outbox_message(&OutboxMessage {
+    Ok(OutboxMessage {
         id,
         channel: Channel::Email,
         recipient: None,
         sealed_content,
         lifetime,
     })
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]

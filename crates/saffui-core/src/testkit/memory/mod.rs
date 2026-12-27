@@ -106,6 +106,8 @@ pub(crate) struct State {
     pub(crate) login_failures: HashMap<(Uuid, Vec<u8>, OffsetDateTime), u32>,
     /// The requests that wait for their person, by realm.
     pub(crate) pending_authorizations: HashMap<Uuid, Vec<PendingAuthorization>>,
+    /// The link last kept for a pending request, by realm and request.
+    pub(crate) sign_in_links: HashMap<(Uuid, Uuid), KeptSignInLink>,
     /// The codes of each realm, with what became of them.
     pub(crate) authorization_codes: HashMap<Uuid, Vec<KeptCode>>,
     /// The requests clients pushed, by realm, in the order they came.
@@ -168,6 +170,8 @@ pub(crate) struct State {
     pub(crate) realm_settings: HashMap<Uuid, serde_json::Value>,
     /// What each realm asks of every sign-in, by realm.
     pub(crate) sign_in_policies: HashMap<Uuid, crate::login::policy::SignInPolicy>,
+    /// Since when each realm that takes links to sign in does, by realm.
+    pub(crate) sign_in_links_since: HashMap<Uuid, OffsetDateTime>,
     /// The initial access tokens of each realm, with their digests, by realm.
     pub(crate) initial_tokens: HashMap<Uuid, Vec<(InitialAccessToken, Vec<u8>)>>,
     /// The registration of each client that registered itself, by realm
@@ -209,6 +213,17 @@ pub(crate) struct KeptCode {
     pub(crate) spent_at: Option<OffsetDateTime>,
     pub(crate) family: Option<Uuid>,
     pub(crate) replayed_at: Option<OffsetDateTime>,
+}
+
+/// A link to sign in as the double keeps it: without its digest once spent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeptSignInLink {
+    pub(crate) person: Option<Uuid>,
+    pub(crate) link_digest: Option<Vec<u8>>,
+    pub(crate) address_digest: Vec<u8>,
+    pub(crate) sends: u32,
+    pub(crate) sent_at: OffsetDateTime,
+    pub(crate) expires_at: OffsetDateTime,
 }
 
 /// The recovery codes of a person as the double keeps them.
@@ -253,6 +268,8 @@ pub(crate) struct CountedReads {
     pub(crate) attempts: AtomicUsize,
     /// The events each read of a chain asked for.
     pub(crate) events: Mutex<Vec<u32>>,
+    /// The statements of a sign-in by link, counters included, in turn.
+    pub(crate) link_steps: Mutex<Vec<&'static str>>,
 }
 
 #[derive(Default)]
@@ -502,6 +519,19 @@ impl MemoryStorage {
     ) {
         let state = Arc::clone(&self.state);
         self.run_after_commit_recording(kind, Box::new(move || change(&mut lock(&state))));
+    }
+
+    /// Reads or changes what is committed, as someone with a hand in the
+    /// database would.
+    #[cfg(test)]
+    pub(crate) fn touch_state<T>(&self, touch: impl FnOnce(&mut State) -> T) -> T {
+        touch(&mut lock(&self.state))
+    }
+
+    /// The statements of sign-ins by link since the last time this was asked.
+    #[cfg(test)]
+    pub(crate) fn take_link_steps(&self) -> Vec<&'static str> {
+        std::mem::take(&mut lock(&self.reads.link_steps))
     }
 
     /// Makes the next `count` writes of a webhook find the place they aim at
@@ -1043,6 +1073,7 @@ mod tests {
     use crate::testkit::contract::email::check_email_contract;
     use crate::testkit::contract::outbox::check_outbox_contract;
     use crate::testkit::contract::recovery_codes::check_recovery_codes_contract;
+    use crate::testkit::contract::sign_in_links::check_sign_in_links_contract;
     use crate::testkit::contract::webhooks::check_webhooks_contract;
     use crate::testkit::contract::{
         check_audit_contract, check_authenticators_contract, check_claims_contract,
@@ -1224,6 +1255,12 @@ mod tests {
     fn the_double_passes_the_email_contract() {
         let (app, _storage) = MemoryStorage::wire();
         complete(check_email_contract(&app));
+    }
+
+    #[test]
+    fn the_double_passes_the_sign_in_links_contract() {
+        let (app, _storage) = MemoryStorage::wire();
+        complete(check_sign_in_links_contract(&app));
     }
 
     #[test]

@@ -639,36 +639,39 @@ fn a_node_that_accepts_mail_and_does_not_relay_says_that_another_must() {
 }
 
 #[test]
-fn the_codes_of_a_realm_are_bounded_by_a_whole_number_a_node_says_when_it_is_not_its_default() {
+fn what_a_realm_is_mailed_is_bounded_by_a_whole_number_a_node_says_when_it_is_not_its_default() {
     let database = database::create_database(EMBEDDED);
-    for refused in ["0", "100001", "many"] {
-        let (code, said) = refuse_to_serve(
-            &database,
-            &[
-                ("SAFFUI_RELAY", "off"),
-                ("SAFFUI_EMAIL_CODES_PER_REALM", refused),
-            ],
-        );
-        assert_eq!(code, Some(2), "{refused}: {said}");
-        assert!(
-            said.contains("is not a whole number from 1 to 100000"),
-            "{refused}: {said}"
-        );
-    }
     let mut command = support::saffui_command();
-    command.env("SAFFUI_EMAIL_CODES_PER_REALM", "7");
+    let bounds = [
+        ("SAFFUI_EMAIL_CODES_PER_REALM", "100000", "100001", "5000"),
+        (
+            "SAFFUI_SIGN_IN_LINKS_PER_REALM",
+            "1000000",
+            "1000001",
+            "1000",
+        ),
+    ];
+    for (variable, most, too_many, _) in bounds {
+        for refused in ["0", too_many, "many"] {
+            let (code, said) =
+                refuse_to_serve(&database, &[("SAFFUI_RELAY", "off"), (variable, refused)]);
+            assert_eq!(code, Some(2), "{refused}: {said}");
+            let told =
+                format!("{variable}: \"{refused}\" is not a whole number from 1 to {most}\n");
+            assert!(said.contains(&told), "{refused}: {said}");
+        }
+        command.env(variable, "7");
+    }
 
     let node = node::Node::start(command, &database);
 
-    let said = node.wait_for_journal_line(
-        &[
-            "WARN",
-            "SAFFUI_EMAIL_CODES_PER_REALM is 7 in every realm of this node",
-        ],
-        PATIENCE,
-    );
-    let said = said.expect("a bound that is not its default is said");
-    assert!(said.contains("where the default is 5000"), "{said}");
+    for (variable, _, _, default) in bounds {
+        let told = format!("{variable} is 7 in every realm of this node");
+        let said = node.wait_for_journal_line(&["WARN", &told], PATIENCE);
+        let said = said.expect("a bound that is not its default is said");
+        let default = format!("where the default is {default}");
+        assert!(said.contains(&default), "{said}");
+    }
 }
 
 #[test]

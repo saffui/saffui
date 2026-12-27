@@ -89,6 +89,7 @@ fn name_method(method: AuthenticationMethod) -> &'static str {
         AuthenticationMethod::OneTimeCode => "authenticator code",
         AuthenticationMethod::SecurityKey => "security key",
         AuthenticationMethod::RecoveryCode => "recovery code",
+        AuthenticationMethod::Email => "email link",
     }
 }
 

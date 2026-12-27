@@ -1,6 +1,6 @@
-//! The form by which a page asks a security key. The one script of the
-//! hosted pages, `templates/key_script.js`, hands the ceremony to the
-//! browser and posts what the key answered. Nothing else on these pages runs.
+//! The form by which a page asks a security key. The one script of these
+//! pages, `templates/key_script.js`, hands the ceremony to the browser and
+//! posts what the key answered. Nothing else on them runs.
 
 use uuid::Uuid;
 

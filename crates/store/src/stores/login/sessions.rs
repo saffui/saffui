@@ -117,7 +117,7 @@ macro_rules! session_read {
         concat!(
             "
     WITH policy AS (
-        SELECT p.second_factor_required, p.max_authentication_age
+        SELECT p.second_factor_required, p.max_authentication_age, p.sign_in_links_since
         FROM sign_in_policies AS p
         WHERE p.tenant_id = $1 AND p.realm_id = $2)
     SELECT s.person_id, s.secret_digest,
@@ -133,14 +133,15 @@ macro_rules! session_read {
             ",
            s.session_id,
            coalesce((SELECT second_factor_required FROM policy), false),
-           (SELECT max_authentication_age FROM policy)",
+           (SELECT max_authentication_age FROM policy),
+           (SELECT sign_in_links_since FROM policy)",
             $rest
         )
     };
 }
 
 /// The columns `session_read!` reads, ahead of those of its `$rest`.
-const SESSION_READ_COLUMNS: usize = 13;
+const SESSION_READ_COLUMNS: usize = 14;
 
 /// Constant SQL: the session `$3`.
 const READ_SESSION: &str = session_read!(
@@ -368,7 +369,7 @@ const END_SESSION: &str = "
     RETURNING session_id";
 
 /// Constant SQL: ends the sessions of the person `$3` that are `$4`,
-/// unexpired at `$8` and proven by the methods `$6` alone, but `$7`, and
+/// unexpired at `$8` and proven by none but the methods `$6`, but `$7`, and
 /// returns each of them with its kind and whether it ended. Their rows are
 /// locked as [`END_SESSION`] locks one, but one another request holds is
 /// passed over: it did not end, and, of the kind `$9`, is asked to, as
@@ -377,7 +378,8 @@ const END_SESSIONS_PROVEN_ONLY_BY: &str = "
     WITH wanted AS (
         SELECT session_id, kind FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-          AND state = $4 AND methods = $6 AND session_id IS DISTINCT FROM $7
+          AND state = $4 AND session_id IS DISTINCT FROM $7
+          AND methods OPERATOR(pg_catalog.<@) $6::pg_catalog.text[]
           AND expires_at > $8),
     taken AS (
         SELECT session_id FROM sessions
@@ -445,7 +447,7 @@ const END_SESSIONS_PROVEN_WITH: &str = "
     FROM wanted";
 
 /// Constant SQL: ends the sessions of the person `$3` that are `$4`,
-/// unexpired at `$7` and proven by the methods `$6` alone, and returns each
+/// unexpired at `$7` and proven by none but the methods `$6`, and returns each
 /// with its kind. Their rows are locked as those of `END_SESSIONS`, each
 /// another request holds waited for: one it ended meanwhile is read again,
 /// and left out.
@@ -453,7 +455,8 @@ const END_EVERY_SESSION_PROVEN_ONLY_BY: &str = "
     WITH taken AS (
         SELECT session_id, kind FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-          AND state = $4 AND methods = $6 AND expires_at > $7
+          AND state = $4 AND methods OPERATOR(pg_catalog.<@) $6::pg_catalog.text[]
+          AND expires_at > $7
         ORDER BY kind, session_id
         FOR NO KEY UPDATE)
     UPDATE sessions AS session SET state = $5
@@ -595,6 +598,35 @@ const WRITE_SIGN_IN_POLICY: &str = "
     SET second_factor_required = EXCLUDED.second_factor_required,
         max_authentication_age = EXCLUDED.max_authentication_age";
 
+/// Constant SQL: since when a mailed link signs in to the realm.
+const READ_SIGN_IN_LINKS_SINCE: &str = "
+    SELECT sign_in_links_since FROM sign_in_policies
+    WHERE tenant_id = $1 AND realm_id = $2";
+
+/// Constant SQL: takes the row of the policy of the realm until the commit,
+/// written with the defaults when there is none.
+const LOCK_SIGN_IN_POLICY: &str = "
+    INSERT INTO sign_in_policies AS policy (tenant_id, realm_id, second_factor_required)
+    VALUES ($1::uuid, $2::uuid, false)
+    ON CONFLICT (tenant_id, realm_id) DO UPDATE
+    SET second_factor_required = policy.second_factor_required";
+
+/// Constant SQL: on a row [`LOCK_SIGN_IN_POLICY`] holds, forgets since when a
+/// mailed link signs in when `$3` is null, keeps it when there is one, and
+/// writes it otherwise: `$3`, or past every session opened and every link
+/// sent in the realm, whatever their state. A statement of its own, it sees
+/// what committed while the row was waited for.
+const WRITE_SIGN_IN_LINKS_SINCE: &str = "
+    UPDATE sign_in_policies AS policy
+    SET sign_in_links_since = CASE WHEN $3::timestamptz IS NOT NULL THEN COALESCE(
+        policy.sign_in_links_since,
+        greatest($3,
+            (SELECT max(s.authenticated_at) + interval '1 microsecond' FROM sessions AS s
+             WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.authenticated_at >= $3),
+            (SELECT max(link.sent_at) + interval '1 microsecond' FROM sign_in_links AS link
+             WHERE link.tenant_id = $1 AND link.realm_id = $2 AND link.sent_at >= $3))) END
+    WHERE policy.tenant_id = $1::uuid AND policy.realm_id = $2::uuid";
+
 /// A sign-in policy from two columns of a row, from `at`. The schema holds
 /// its bounds: a value outside them was not written by this binary.
 fn read_policy_columns(row: &Row, at: usize) -> Result<SignInPolicy, StorageError> {
@@ -662,6 +694,7 @@ fn read_session_row(row: &Row) -> Result<ReadSession, StorageError> {
             recovery_since: row.get(9),
         },
         policy: read_policy_columns(row, 11)?,
+        links_since: row.get(13),
     })
 }
 
@@ -747,6 +780,31 @@ impl SessionStore for PgUnitOfWork {
         )
         .await
         .map(|_| ())
+    }
+
+    async fn read_sign_in_links_since(&mut self) -> Result<Option<OffsetDateTime>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(READ_SIGN_IN_LINKS_SINCE, &[&tenant, &realm])
+            .await?;
+        Ok(rows.first().and_then(|row| row.get(0)))
+    }
+
+    async fn lock_sign_in_policy(&mut self) -> Result<(), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        self.execute_raw(LOCK_SIGN_IN_POLICY, &[&tenant, &realm])
+            .await
+            .map(|_| ())
+    }
+
+    async fn write_sign_in_links_since(
+        &mut self,
+        opened_at: Option<OffsetDateTime>,
+    ) -> Result<(), StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        self.execute_raw(WRITE_SIGN_IN_LINKS_SINCE, &[&tenant, &realm, &opened_at])
+            .await
+            .map(|_| ())
     }
 
     async fn end_session(&mut self, id: Uuid) -> Result<bool, StorageError> {
@@ -1204,6 +1262,7 @@ mod tests {
         READ_SESSION_SEEN_BY, RECORD_SERVED_CLIENT, RECORD_SERVED_CLIENT_AND_SID,
         SESSION_READ_COLUMNS, SessionKind, compute_oldest_live_opening,
     };
+    use crate::stores::login::links::SPEND_SIGN_IN_LINK;
 
     const SESSION_READS: [&str; 3] = [
         READ_SESSION,
@@ -1325,6 +1384,11 @@ mod tests {
                 "stores/login/sessions.rs",
                 "READ_SESSION_SEEN_BY",
                 DecidesAnswer,
+            ),
+            (
+                "stores/login/sessions.rs",
+                "WRITE_SIGN_IN_LINKS_SINCE",
+                EndsOrChooses,
             ),
             ("stores/login/sessions.rs", "insert_session", EndsOrChooses),
             ("stores/login/sessions.rs", "served_record", DecidesAnswer),
@@ -1570,6 +1634,18 @@ mod tests {
             statement.contains("ORDER BY kind, session_id FOR NO KEY UPDATE)"),
             "{statement}"
         );
+    }
+
+    #[test]
+    fn the_ends_of_what_no_possession_proved_name_the_operator_of_the_system() {
+        for statement in [
+            super::END_SESSIONS_PROVEN_ONLY_BY,
+            super::END_EVERY_SESSION_PROVEN_ONLY_BY,
+        ] {
+            let told = "methods OPERATOR(pg_catalog.<@) $6::pg_catalog.text[]";
+            assert!(statement.contains(told), "{statement}");
+            assert_eq!(statement.matches("<@").count(), 1, "{statement}");
+        }
     }
 
     /// The end of the sessions a factor proved waits for none, takes them in
@@ -1818,6 +1894,20 @@ mod tests {
             .await
             .expect("a rollback");
         assert_open_sessions_read_alone(&scans);
+    }
+
+    /// No statistics were ever taken of the people here.
+    #[tokio::test]
+    async fn the_person_of_a_link_is_found_by_their_key_among_people_never_analyzed() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let (now, digest) = (OffsetDateTime::now_utc(), &[0_u8; 32][..]);
+        let app = fill_person(&database, now).await;
+        let (tenant, realm, request) = PLANNED;
+        let values: [&(dyn tokio_postgres::types::ToSql + Sync); 5] =
+            [&tenant, &realm, &request, &digest, &now];
+        let scans = plan_scans(&app, SPEND_SIGN_IN_LINK, &values).await;
+        let by_key = scans.iter().any(|(.., index, _)| index == "persons_pkey");
+        assert!(by_key, "{scans:?}");
     }
 
     /// The list reads the open sessions opened since the oldest a live one

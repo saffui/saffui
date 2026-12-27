@@ -10,10 +10,12 @@ use crate::clients::register::{
 };
 use crate::clients::subject::WantedSubject;
 use crate::error::Failure;
+use crate::features::Features;
 use crate::oidc::response::ResponseType;
 use crate::ports::crypto::WrappedDataKey;
 use crate::ports::storage::UnitOfWork;
 use crate::secret::Secret;
+use crate::settings::PublicOrigin;
 use crate::tenancy::RealmScope;
 use crate::tenancy::realm::{NewRealm, provision_first_realm};
 use crate::tenancy::resolve::resolve_realm;
@@ -622,4 +624,15 @@ pub async fn run_consented_code_flow(app: &App, flow: CodeFlow<'_>) -> SignedInA
         ticket,
         code,
     }
+}
+
+/// The features of a node that serves sign-in by link.
+///
+/// # Panics
+///
+/// Panics when the feature cannot be turned on.
+#[must_use]
+pub fn serve_sign_in_links() -> Features {
+    let origin = PublicOrigin::parse("https://id.example.test").expect("an origin");
+    Features::read("+email-sign-in", &origin).expect("the feature turned on")
 }

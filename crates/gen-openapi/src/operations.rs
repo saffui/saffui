@@ -14,10 +14,10 @@ use api::{
     GroupSortKey, GroupView, HeldRoleView, InitialTokenSortKey, InitialTokenView, Items, KeyView,
     ListParameters, MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken,
     NewKey, NewMapper, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings,
-    NewRelationSchema, NewRole, NewSignInPolicy, NewSignalStream, NewUser, NewWebhook, Page,
-    PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView,
-    RotatedSecret, SessionView, SignInPolicyView, SortKey, UserSortKey, UserView, WebhookPass,
-    WebhookReplay, WebhookView, WrittenRelationSchema,
+    NewRelationSchema, NewRole, NewSignInLink, NewSignInPolicy, NewSignalStream, NewUser,
+    NewWebhook, Page, PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey,
+    RoleView, RotatedSecret, SessionView, SignInLinkView, SignInPolicyView, SortKey, UserSortKey,
+    UserView, WebhookPass, WebhookReplay, WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -541,6 +541,23 @@ fn read_sign_in_settings() {}
     responses((status = 200, description = "The policy as it is now written.", body = SignInPolicyView))
 )]
 fn write_sign_in_settings() {}
+
+#[utoipa::path(
+    get,
+    path = "/admin/v1/realms/{realm}/settings/sign-in-link",
+    security(("admin_token" = ["realm:read"])),
+    responses((status = 200, description = "Whether a mailed link signs in to the realm, and whether this node serves it.", body = SignInLinkView))
+)]
+fn read_sign_in_link_settings() {}
+
+#[utoipa::path(
+    put,
+    path = "/admin/v1/realms/{realm}/settings/sign-in-link",
+    request_body = NewSignInLink,
+    security(("admin_token" = ["realm:write"])),
+    responses((status = 200, description = "Sign-in by link as it now is: closed, no link and no session a link alone opened answers.", body = SignInLinkView))
+)]
+fn write_sign_in_link_settings() {}
 
 #[utoipa::path(
     get,

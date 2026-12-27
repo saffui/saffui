@@ -817,8 +817,8 @@ pub struct ConsentView {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SessionView {
     pub id: String,
-    /// What the person proved themselves with, in the order they did: the
-    /// names the methods are stored under.
+    /// What the person proved themselves with, in the order they did: `pwd`,
+    /// `otp`, `pop`, `recovery_code`, or `email` for a mailed link.
     pub methods: Vec<String>,
     #[cfg_attr(feature = "openapi", schema(format = DateTime))]
     pub authenticated_at: String,
@@ -944,6 +944,24 @@ pub struct NewSignInPolicy {
     #[serde(deserialize_with = "Option::deserialize")]
     #[cfg_attr(feature = "openapi", schema(required))]
     pub max_authentication_age: Option<u32>,
+}
+
+/// Whether a link mailed to a verified address signs in to a realm.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SignInLinkView {
+    pub open: bool,
+    /// Whether this node mails such links and takes them. The setting has no
+    /// effect on a node that does not.
+    pub served: bool,
+}
+
+/// Opens or closes sign-in by link: a body without the field is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewSignInLink {
+    pub open: bool,
 }
 
 /// An initial access token as an administrator sees it: never the token.

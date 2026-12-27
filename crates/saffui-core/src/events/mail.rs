@@ -4,6 +4,7 @@
 //! code of the crate makes any.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::ports::delivery::{MailAddress, MailBody, MailLanguage};
 
@@ -13,9 +14,10 @@ const MAIL_HTML_BYTES: usize = 4096;
 /// A document with markup, as it is written in the outbox and read back.
 const MAIL_DOCUMENT_BYTES: usize = 12 * 1024;
 
-/// The markup of a mail, as the compiled layout wrote it.
+/// The markup of a mail, as the compiled layout wrote it. Wiped when it goes:
+/// it may carry a link that signs somebody in.
 #[derive(Clone)]
-pub struct MailHtml(String);
+pub struct MailHtml(Zeroizing<String>);
 
 impl MailHtml {
     #[must_use]
@@ -27,16 +29,16 @@ impl MailHtml {
 /// A mail rendered in one language: its text, and the same as markup.
 pub(crate) struct RenderedMail {
     subject: &'static str,
-    text: String,
+    text: Zeroizing<String>,
     html: MailHtml,
     language: MailLanguage,
 }
 
-struct Escaped(String);
+struct Escaped(Zeroizing<String>);
 
 impl Escaped {
     fn text(value: &str) -> Self {
-        let mut written = String::with_capacity(value.len());
+        let mut written = Zeroizing::new(String::with_capacity(value.len()));
         for character in value.chars() {
             match character {
                 '&' => written.push_str("&amp;"),
@@ -58,7 +60,7 @@ fn render_mail_layout(
     paragraphs: &[Escaped; 3],
 ) -> MailHtml {
     let mut pieces = include_str!("mail-layout.html").split("{{");
-    let mut html = pieces.next().unwrap_or_default().to_owned();
+    let mut html = Zeroizing::new(pieces.next().unwrap_or_default().to_owned());
     for piece in pieces {
         let Some((slot, rest)) = piece.split_once("}}") else {
             unreachable!("every slot of the compiled layout ends");
@@ -83,12 +85,12 @@ pub(crate) fn render_mail(
     subject: &'static str,
     paragraphs: [String; 3],
 ) -> RenderedMail {
-    let mut text = paragraphs.join("\n\n");
+    let mut text = Zeroizing::new(paragraphs.join("\n\n"));
     text.push('\n');
     let html = render_mail_layout(
         language,
         &Escaped::text(subject),
-        &paragraphs.map(|paragraph| Escaped::text(&paragraph)),
+        &paragraphs.map(|paragraph| Escaped::text(&Zeroizing::new(paragraph))),
     );
     RenderedMail {
         subject,
@@ -103,7 +105,7 @@ impl RenderedMail {
     /// Its subject, and the body a relay reads of it.
     pub(crate) fn into_parts(self) -> (&'static str, MailBody) {
         let body = MailBody::Alternative {
-            text: self.text,
+            text: self.text.to_string(),
             html: self.html,
             language: self.language,
         };
@@ -184,7 +186,7 @@ pub(super) fn read_mail(opened: &[u8]) -> Option<(String, String, MailBody)> {
         {
             MailBody::Alternative {
                 text: read.text,
-                html: MailHtml(html),
+                html: MailHtml(html.into()),
                 language,
             }
         }
@@ -209,8 +211,8 @@ mod tests {
     fn shape(subject: &'static str, text: &str, html: &str) -> RenderedMail {
         RenderedMail {
             subject,
-            text: text.to_owned(),
-            html: MailHtml(html.to_owned()),
+            text: text.to_owned().into(),
+            html: MailHtml(html.to_owned().into()),
             language: MailLanguage::Fr,
         }
     }
@@ -261,7 +263,7 @@ mod tests {
         let paragraphs = ["One <a>".to_owned(), "Two".to_owned(), "Three".to_owned()];
         let mail = render_mail(MailLanguage::En, "A <b>subject</b>", paragraphs);
 
-        assert_eq!(mail.text, "One <a>\n\nTwo\n\nThree\n");
+        assert_eq!(*mail.text, "One <a>\n\nTwo\n\nThree\n");
         assert!(mail.html.as_str().contains("<p>One &lt;a&gt;</p>"));
         let title = "<title>A &lt;b&gt;subject&lt;/b&gt;</title>";
         assert!(mail.html.as_str().contains(title), "the subject, escaped");

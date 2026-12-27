@@ -148,6 +148,10 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(123, "0123_recovery_codes"),
     embed!(124, "0124_session_method_recovery"),
     embed!(125, "0125_session_method_recovery_valid"),
+    embed!(126, "0126_sign_in_links"),
+    embed!(127, "0127_session_method_email"),
+    embed!(128, "0128_session_method_email_valid"),
+    embed!(129, "0129_sign_in_links_since"),
 ];
 
 /// One numbered step of the schema, as SQL text.

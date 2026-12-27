@@ -1231,6 +1231,40 @@ pub(crate) mod sessions {
     ];
 }
 
+pub(crate) mod sign_in_links {
+    use super::{Column, ScopeKeys, Table};
+
+    pub(crate) const TABLE: Table = Table {
+        name: "sign_in_links",
+        keys: ScopeKeys::TenantAndRealm,
+    };
+    /// uuid
+    pub(crate) const REQUEST_ID: Column = Column("request_id");
+    /// uuid, nullable
+    pub(crate) const PERSON_ID: Column = Column("person_id");
+    /// bytea, nullable
+    pub(crate) const LINK_DIGEST: Column = Column("link_digest");
+    /// bytea
+    pub(crate) const ADDRESS_DIGEST: Column = Column("address_digest");
+    /// smallint
+    pub(crate) const SENDS: Column = Column("sends");
+    /// timestamp with time zone
+    pub(crate) const SENT_AT: Column = Column("sent_at");
+    /// timestamp with time zone
+    pub(crate) const EXPIRES_AT: Column = Column("expires_at");
+
+    /// In the order the table declares them.
+    pub(crate) const ALL: &[Column] = &[
+        REQUEST_ID,
+        PERSON_ID,
+        LINK_DIGEST,
+        ADDRESS_DIGEST,
+        SENDS,
+        SENT_AT,
+        EXPIRES_AT,
+    ];
+}
+
 pub(crate) mod sign_in_policies {
     use super::{Column, ScopeKeys, Table};
 
@@ -1242,9 +1276,15 @@ pub(crate) mod sign_in_policies {
     pub(crate) const SECOND_FACTOR_REQUIRED: Column = Column("second_factor_required");
     /// integer, nullable
     pub(crate) const MAX_AUTHENTICATION_AGE: Column = Column("max_authentication_age");
+    /// timestamp with time zone, nullable
+    pub(crate) const SIGN_IN_LINKS_SINCE: Column = Column("sign_in_links_since");
 
     /// In the order the table declares them.
-    pub(crate) const ALL: &[Column] = &[SECOND_FACTOR_REQUIRED, MAX_AUTHENTICATION_AGE];
+    pub(crate) const ALL: &[Column] = &[
+        SECOND_FACTOR_REQUIRED,
+        MAX_AUTHENTICATION_AGE,
+        SIGN_IN_LINKS_SINCE,
+    ];
 }
 
 pub(crate) mod signing_keys {
@@ -1523,6 +1563,7 @@ pub(crate) const TABLES: &[(Table, &[Column])] = &[
     ),
     (session_endings::TABLE, session_endings::ALL),
     (sessions::TABLE, sessions::ALL),
+    (sign_in_links::TABLE, sign_in_links::ALL),
     (sign_in_policies::TABLE, sign_in_policies::ALL),
     (signing_keys::TABLE, signing_keys::ALL),
     (subject_secrets::TABLE, subject_secrets::ALL),

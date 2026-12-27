@@ -112,14 +112,21 @@ list_features! {
         needs_https: false,
         lost_when_off: "This node takes no pushed request: a client bound to push signs in only with one another node took.",
     },
-    2 => SessionManagement {
+    2 => Webhooks {
+        name: "webhooks",
+        stage: Stable,
+        on_by_default: true,
+        needs_https: false,
+        lost_when_off: "This node opens no webhook and sends nothing to them, signal streams apart: what happens waits for a node that sends.",
+    },
+    3 => SessionManagement {
         name: "session-management",
         stage: Experimental,
         on_by_default: false,
         needs_https: true,
         lost_when_off: "This node does not tell the page of a client that the session of its browser changed.",
     },
-    3 => EmailSignIn {
+    4 => EmailSignIn {
         name: "email-sign-in",
         stage: Experimental,
         on_by_default: false,
@@ -166,9 +173,11 @@ impl Feature {
     #[must_use]
     pub const fn scope(self) -> Scope {
         match self {
-            Self::Authorization | Self::Par | Self::SessionManagement | Self::EmailSignIn => {
-                Scope::Process
-            }
+            Self::Authorization
+            | Self::Par
+            | Self::Webhooks
+            | Self::SessionManagement
+            | Self::EmailSignIn => Scope::Process,
         }
     }
 }
@@ -412,12 +421,12 @@ mod tests {
         assert!(more.enabled(Feature::Par), "par keeps its default");
         assert_eq!(
             more.list_active().collect::<Vec<_>>(),
-            ["par", "session-management"]
+            ["par", "webhooks", "session-management"]
         );
         assert_eq!(
             more.name_both_lists(),
             (
-                "par,session-management".to_owned(),
+                "par,webhooks,session-management".to_owned(),
                 "authorization,email-sign-in".to_owned()
             )
         );

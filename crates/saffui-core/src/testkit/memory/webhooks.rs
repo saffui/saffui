@@ -196,13 +196,17 @@ impl WebhookStore for MemoryUnitOfWork {
         let realm = self.scope.realm().as_uuid();
         let waits = starts_again(&self.working.list_asked(realm, webhook));
         let delivery = self.working.webhook_deliveries.get(&(realm, webhook));
+        let signal_stream = kept.audience.is_some();
         Ok(Some(match delivery {
             Some(held)
                 if !waits && (held.failures > 0 || held.stopped.is_some() || held.due_at > now) =>
             {
-                Enabled::Asked(kept.host)
+                Enabled::Asked {
+                    host: kept.host,
+                    signal_stream,
+                }
             }
-            _ => Enabled::Unchanged,
+            _ => Enabled::Unchanged { signal_stream },
         }))
     }
 
@@ -246,6 +250,7 @@ impl WebhookStore for MemoryUnitOfWork {
         let (replays, covered) = self.count_replays(webhook, after);
         Ok(Some(ReplaySpan {
             ranks: delivery.start_rank..=head,
+            signal_stream: host.audience.is_some(),
             host: host.host,
             full: replays >= usize::from(MOST_REPLAYS_IN_WAIT) && !covered,
         }))
@@ -297,6 +302,7 @@ impl WebhookStore for MemoryUnitOfWork {
         Ok(of_it.zip(delivery).map(|(of_it, kept)| PassState {
             host: of_it.host,
             admitted: kept.admits_pass(rank),
+            signal_stream: of_it.audience.is_some(),
             signal: of_it.audience.map(|_| kept.signals_taken),
             waiting: find_pass(&self.working.list_asked(realm, webhook)),
         }))

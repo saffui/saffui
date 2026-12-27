@@ -200,14 +200,24 @@ impl ProgressReach {
     }
 }
 
-/// What an enable of a webhook asks.
+/// What an enable of a webhook asks, and whether the row is a signal stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Enabled {
     /// It failed, waits or was stopped: the next claim of a node applies it;
     /// an attempt under way is counted as it ends. Where it leads.
-    Asked(String),
+    Asked { host: String, signal_stream: bool },
     /// Nothing kept it back, or a request waits for it already.
-    Unchanged,
+    Unchanged { signal_stream: bool },
+}
+
+impl Enabled {
+    /// Whether the row has an audience, whatever the enable asks of it.
+    #[must_use]
+    pub const fn streams_signals(&self) -> bool {
+        match self {
+            Self::Asked { signal_stream, .. } | Self::Unchanged { signal_stream } => *signal_stream,
+        }
+    }
 }
 
 /// What the writing of a request found, read in the statement that writes it.
@@ -232,6 +242,8 @@ pub struct ReplaySpan {
     /// Whether as many replays wait as the webhook holds, none of them
     /// covering this one.
     pub full: bool,
+    /// Whether the row has an audience.
+    pub signal_stream: bool,
 }
 
 /// Whether a rank of a webhook may be passed, as one read found it.
@@ -245,6 +257,8 @@ pub struct PassState {
     pub signal: Option<u32>,
     /// The rank of the pass that waits, whatever its webhook became since.
     pub waiting: Option<i64>,
+    /// Whether the row has an audience.
+    pub signal_stream: bool,
 }
 
 /// What the writing of a pass found, read in the statement that writes it.

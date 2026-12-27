@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use pgcore::connect::ConnectionPlan;
 use saffui_core::events::webhooks::StopReason;
 use saffui_core::events::webhooks::deliver::{
-    ChainEvent, Claimed, ClaimedWebhook, Examined, Heads, RealmHead, RealmKey, Settled, Settlement,
-    WINDOW_RANKS, WebhookClaim, WebhookRelay,
+    ChainEvent, Claimed, ClaimedWebhook, Examined, Heads, RealmHead, RealmKey, Sent, Settled,
+    Settlement, WINDOW_RANKS, WebhookClaim, WebhookRelay,
 };
 use saffui_core::events::webhooks::turns::{DueWebhook, WebhookKey};
 use saffui_core::ports::crypto::WrappedDataKey;
@@ -68,6 +68,9 @@ pub(crate) const FIND_HEADS: Statement = Statement {
 /// is to be judged, and whether it applies. Each row is told as it is after,
 /// with the requests that wait for it; none of a realm that is not enabled. A
 /// row moved says when, and keeps the rank that fails while it is short of it.
+/// With `$4`, every row without an audience is left out: it takes no share of
+/// `$3`, asks for nothing, is locked and moved by nothing, and is told all the
+/// same, so that a realm holding none but those is read as it stands.
 pub(crate) const EXAMINE: Statement = Statement {
     text: "
     WITH realm AS (
@@ -90,9 +93,10 @@ pub(crate) const EXAMINE: Statement = Statement {
             END AS passing,
             count(*) FILTER (WHERE delivery.claim_token IS NULL
                 AND (delivery.disabled_because IS NULL OR coalesce(told.starting, false))
-                AND delivery.cursor < realm.head) OVER ()
+                AND delivery.cursor < realm.head
+                AND NOT ($4 AND webhook.audience IS NULL)) OVER ()
                 AS behind,
-            webhook.kinds, realm.head
+            webhook.kinds, realm.head, $4 AND webhook.audience IS NULL AS left_out
         FROM realm, public.webhook_deliveries AS delivery, public.webhooks AS webhook
         LEFT JOIN LATERAL (
             SELECT true AS waiting FROM public.webhook_requests AS request
@@ -128,7 +132,8 @@ pub(crate) const EXAMINE: Statement = Statement {
         FROM delivery
     ), judged AS (
         SELECT windowed.*,
-            CASE WHEN NOT windowed.stopped AND NOT windowed.claimed AND windowed.cursor < windowed.head
+            CASE WHEN NOT windowed.stopped AND NOT windowed.claimed AND NOT windowed.left_out
+                      AND windowed.cursor < windowed.head
                 THEN EXISTS (
                     SELECT FROM public.audit_events AS event
                     WHERE event.tenant_id = $1 AND event.realm_id = $2
@@ -140,7 +145,7 @@ pub(crate) const EXAMINE: Statement = Statement {
     ), locked AS MATERIALIZED (
         SELECT free.webhook_id FROM public.webhook_deliveries AS free, judged
         WHERE free.tenant_id = $1 AND free.realm_id = $2 AND free.webhook_id = judged.webhook_id
-          AND NOT judged.asks AND judged.cursor < judged.window_end
+          AND NOT judged.asks AND NOT judged.left_out AND judged.cursor < judged.window_end
           AND free.claim_token IS NULL AND free.disabled_because IS NULL
           AND free.cursor = judged.cursor
         ORDER BY free.webhook_id
@@ -160,9 +165,9 @@ pub(crate) const EXAMINE: Statement = Statement {
         CASE WHEN judged.waiting OR judged.passing IS NOT NULL THEN now() ELSE judged.due_at END,
         judged.due OR judged.passing IS NOT NULL,
         judged.claimed, judged.held, judged.stopped, judged.asks, judged.replay_after,
-        judged.waiting, judged.passing
+        judged.waiting, judged.passing, judged.left_out
     FROM judged LEFT JOIN moved ON moved.webhook_id = judged.webhook_id",
-    types: &[Type::UUID, Type::UUID, Type::INT8],
+    types: &[Type::UUID, Type::UUID, Type::INT8, Type::BOOL],
 };
 
 /// Takes a webhook that is due, by its key, or that a request waits for,
@@ -560,9 +565,12 @@ fn decode_heads(rows: &[Row], most: u32) -> Result<Heads, tokio_postgres::Error>
     })
 }
 
-/// Who holds a delivery, as a look found it.
+/// Who holds a delivery, as a look found it, or that the look left it out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hold {
+    /// Left out, having no audience: nothing is sent to it and nothing of it
+    /// is waited for.
+    LeftOut,
     Stopped,
     Free,
     Held,
@@ -599,12 +607,18 @@ struct Looked {
 }
 
 fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
-    let found: (bool, bool, bool) = (row.try_get(9)?, row.try_get(7)?, row.try_get(8)?);
+    let found: (bool, bool, bool, bool) = (
+        row.try_get(14)?,
+        row.try_get(9)?,
+        row.try_get(7)?,
+        row.try_get(8)?,
+    );
     let hold = match found {
-        (true, _, _) => Hold::Stopped,
-        (false, false, _) => Hold::Free,
-        (false, true, true) => Hold::Held,
-        (false, true, false) => Hold::RanOut,
+        (true, ..) => Hold::LeftOut,
+        (false, true, _, _) => Hold::Stopped,
+        (false, false, false, _) => Hold::Free,
+        (false, false, true, true) => Hold::Held,
+        (false, false, true, false) => Hold::RanOut,
     };
     let requests: (Option<i64>, bool, Option<bool>) =
         (row.try_get(11)?, row.try_get(12)?, row.try_get(13)?);
@@ -635,7 +649,10 @@ fn decode_looked(row: &Row) -> Result<Looked, tokio_postgres::Error> {
 /// not stopped is at the head, held by nobody and has no request waiting. One
 /// a resume was asked of goes as the claim leaves it: failing no more, and
 /// due now. So does one a pass applies to, even stopped, while a pass that
-/// applies no more is due now to be removed alone.
+/// applies no more is due now to be removed alone. A row the look left out is
+/// neither due nor counted against the realm being clean: a request that
+/// waits for it, or a claim of it that ran out, would otherwise put it among
+/// those a sender takes, and a sender would call it.
 fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
     let Some(head) = rows.first().map(|row| row.head) else {
         return Examined::default();
@@ -643,8 +660,9 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
     let judges_a_pass = |row: &Looked| matches!(row.asked, Asked::Pass | Asked::StalePass);
     let due = rows.iter().filter(|row| {
         let to_send = match row.hold {
+            // One left out is sent to no more than one another node holds.
+            Hold::LeftOut | Hold::Held => false,
             Hold::Stopped => judges_a_pass(row),
-            Hold::Held => false,
             // Moved and still behind: its claim goes on, window after window.
             Hold::Free => row.asks || row.moved || row.asked != Asked::Nothing,
             // A claim takes it again, and moves past what is not asked for.
@@ -668,7 +686,7 @@ fn judge_realm(realm: RealmKey, rows: &[Looked]) -> Examined {
     let clean = rows.iter().all(|row| {
         let free = row.hold == Hold::Free && row.asked == Asked::Nothing;
         let stopped = row.hold == Hold::Stopped && !judges_a_pass(row);
-        stopped || (free && row.cursor == head)
+        row.hold == Hold::LeftOut || stopped || (free && row.cursor == head)
     });
     let moved = rows.iter().filter(|row| row.moved).count();
     Examined {
@@ -720,10 +738,14 @@ impl WebhookRelay for PgWebhookRelay {
         Ok(Heads { spent, ..heads })
     }
 
-    async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError> {
+    async fn examine_realm(&self, realm: RealmKey, wanted: Sent) -> Result<Examined, StorageError> {
+        let streams_alone = wanted == Sent::StreamsAlone;
         let (rows, spent) = self
             .link
-            .read_rows_timed(&EXAMINE, &[&realm.tenant, &realm.realm, &WINDOW_RANKS])
+            .read_rows_timed(
+                &EXAMINE,
+                &[&realm.tenant, &realm.realm, &WINDOW_RANKS, &streams_alone],
+            )
             .await?;
         let looked: Vec<Looked> = rows
             .iter()
@@ -1168,8 +1190,14 @@ mod tests {
         database
     }
 
-    /// How many events a look at the realm `fill_realm` writes reads.
-    async fn count_events_a_look_reads(head: i64, cursors: &[i64], change: &str) -> f64 {
+    /// How many events a look at the realm `fill_realm` writes reads, for
+    /// every row of it or for the signal streams alone.
+    async fn count_events_a_look_reads(
+        head: i64,
+        cursors: &[i64],
+        change: &str,
+        streams_alone: bool,
+    ) -> f64 {
         let database = fill_realm(head, cursors, change).await;
         let relay = database
             .plan("saffui_relay")
@@ -1180,7 +1208,8 @@ mod tests {
             .text
             .replace("$1", &format!("'{TENANT}'::uuid"))
             .replace("$2", &format!("'{REALM}'::uuid"))
-            .replace("$3", &format!("{WINDOW_RANKS}::int8"));
+            .replace("$3", &format!("{WINDOW_RANKS}::int8"))
+            .replace("$4", &format!("{streams_alone}"));
         let said = relay
             .simple_query(&format!(
                 "BEGIN; EXPLAIN (ANALYZE, FORMAT JSON) {examine}; ROLLBACK"
@@ -1217,7 +1246,7 @@ mod tests {
             "UPDATE webhook_deliveries SET failures = 1, due_at = now() + interval '1 hour'
              {AT_PLACE} = 1"
         );
-        let read = count_events_a_look_reads(200_010, &[1, 190_010], &failing).await;
+        let read = count_events_a_look_reads(200_010, &[1, 190_010], &failing, false).await;
         // The first event of one, the window of ten thousand of the other.
         assert!(read <= 20_000.0, "{read}");
         assert!(read >= 1.0, "{read}");
@@ -1230,7 +1259,7 @@ mod tests {
     #[tokio::test]
     async fn a_look_reads_as_many_ranks_whatever_its_webhooks() {
         let cursors: Vec<i64> = (1..=20).map(|place| 10_000 * place).collect();
-        let read = count_events_a_look_reads(210_000, &cursors, "SELECT 1").await;
+        let read = count_events_a_look_reads(210_000, &cursors, "SELECT 1", false).await;
         let most = i32::try_from(WINDOW_RANKS + 20).map(f64::from);
         assert!(read <= most.expect("a few"), "{read}");
         assert!(read >= 1.0, "{read}");
@@ -1304,7 +1333,7 @@ mod tests {
             let tenant: Uuid = TENANT.parse().expect("a tenant");
             let realm: Uuid = REALM.parse().expect("a realm");
             let rows = looker
-                .query(&paused_look, &[&tenant, &realm, &WINDOW_RANKS])
+                .query(&paused_look, &[&tenant, &realm, &WINDOW_RANKS, &false])
                 .await;
             let rows = rows.expect("a look");
             rows.iter()
@@ -1359,7 +1388,7 @@ mod tests {
         let realm: Uuid = REALM.parse().expect("a realm");
         looker.batch_execute("BEGIN").await.expect("a transaction");
         let rows = looker
-            .query(EXAMINE.text, &[&tenant, &realm, &WINDOW_RANKS])
+            .query(EXAMINE.text, &[&tenant, &realm, &WINDOW_RANKS, &false])
             .await;
         let moved = rows
             .expect("a look")
@@ -1395,7 +1424,7 @@ mod tests {
                  claimed_until = now() - interval '1 minute' {AT_PLACE} = 3"
         );
         let cursors = [1, 1, 1, 30_003, 3];
-        let read = count_events_a_look_reads(30_003, &cursors, &change).await;
+        let read = count_events_a_look_reads(30_003, &cursors, &change, false).await;
         let window = i32::try_from(WINDOW_RANKS).map(f64::from);
         assert!((read - window.expect("a few")).abs() < 1.0, "{read}");
     }
@@ -1405,7 +1434,7 @@ mod tests {
     #[tokio::test]
     async fn a_look_shares_its_window_with_one_stopped_and_asked_to_go_on() {
         let asked = format!("{STOPPED_FIRST}; {RESUME_FIRST}");
-        let read = count_events_a_look_reads(20_003, &[3, 3], &asked).await;
+        let read = count_events_a_look_reads(20_003, &[3, 3], &asked, false).await;
         let window = i32::try_from(WINDOW_RANKS).map(f64::from);
         assert!((read - window.expect("a few")).abs() < 1.0, "{read}");
     }
@@ -1421,8 +1450,59 @@ mod tests {
              UPDATE webhook_deliveries SET claim_token = gen_random_uuid(),
                  claimed_until = now() - interval '1 minute' {AT_PLACE} = 3"
         );
-        let read = count_events_a_look_reads(10_001, &[1, 1, 1, 10_001], &change).await;
+        let read = count_events_a_look_reads(10_001, &[1, 1, 1, 10_001], &change, false).await;
         assert!(read < 1.0, "{read}");
+    }
+
+    /// The second webhook is a signal stream: it alone is looked at for the
+    /// streams.
+    const AUDIENCE_SECOND: &str = "UPDATE webhooks SET audience = 'a-receiver' WHERE place = 2";
+
+    /// A look for the signal streams alone reads no window of a webhook it
+    /// leaves out, moves it nowhere, and shares none of its ranks with it: the
+    /// stream beside it takes the whole window.
+    #[tokio::test]
+    async fn a_look_reads_no_window_of_a_webhook_left_out_and_shares_none_with_it() {
+        let read = count_events_a_look_reads(10_001, &[1, 1], "SELECT 1", true).await;
+        assert!(read < 1.0, "{read}");
+
+        let database = fill_realm(30_003, &[3, 3], AUDIENCE_SECOND).await;
+        let relay = PgWebhookRelay::new(database.plan("saffui_relay"), Duration::from_secs(15));
+        let realm = RealmKey {
+            tenant: TENANT.parse().expect("a tenant"),
+            realm: REALM.parse().expect("a realm"),
+        };
+
+        let examined = relay.examine_realm(realm, super::Sent::StreamsAlone).await;
+
+        let examined = examined.expect("a look");
+        assert_eq!((examined.head, examined.moved), (Some(30_003), 1));
+        let observer = database
+            .plan("postgres")
+            .connect_directly()
+            .await
+            .expect("a connection");
+        let rows = observer
+            .query(
+                "SELECT webhook.webhook_id, delivery.cursor
+                 FROM public.webhook_deliveries AS delivery, public.webhooks AS webhook
+                 WHERE webhook.tenant_id = delivery.tenant_id
+                   AND webhook.realm_id = delivery.realm_id
+                   AND webhook.webhook_id = delivery.webhook_id
+                 ORDER BY webhook.place",
+                &[],
+            )
+            .await
+            .expect("the deliveries");
+        let found: Vec<(Uuid, i64)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        assert_eq!(found[0].1, 3, "the webhook left out keeps its place");
+        assert_eq!(
+            found[1].1,
+            3 + WINDOW_RANKS,
+            "the whole window went to the stream"
+        );
+        let due: Vec<Uuid> = examined.due.iter().map(|due| due.key.webhook).collect();
+        assert_eq!(due, [found[1].0], "the stream alone goes on");
     }
 
     /// The rules of the table let a hand write a cursor at the last rank a
@@ -1443,7 +1523,7 @@ mod tests {
                 realm: REALM.parse().expect("a realm"),
             };
 
-            let examined = relay.examine_realm(realm).await;
+            let examined = relay.examine_realm(realm, super::Sent::Everything).await;
 
             let examined = examined.expect("a look");
             let told = (examined.head, examined.due.len(), examined.moved);
@@ -1475,15 +1555,22 @@ mod tests {
             let realm: Uuid = "00000000-0000-0000-0001-000000000017"
                 .parse()
                 .expect("a realm");
-            let plan = explain(&database, &EXAMINE, &[&tenant, &realm, &WINDOW_RANKS]).await;
-            assert!(!plan.contains("Seq Scan"), "{analyzed}: {plan}");
-            for key in [
-                "webhook_deliveries_pkey",
-                "audit_chain_heads_pkey",
-                "audit_events_pkey",
-                "webhooks_pkey",
-            ] {
-                assert!(plan.contains(key), "{analyzed}: {plan}");
+            for alone in [&false, &true] {
+                let plan = explain(
+                    &database,
+                    &EXAMINE,
+                    &[&tenant, &realm, &WINDOW_RANKS, alone],
+                )
+                .await;
+                assert!(!plan.contains("Seq Scan"), "{analyzed} {alone}: {plan}");
+                for key in [
+                    "webhook_deliveries_pkey",
+                    "audit_chain_heads_pkey",
+                    "audit_events_pkey",
+                    "webhooks_pkey",
+                ] {
+                    assert!(plan.contains(key), "{analyzed} {alone}: {plan}");
+                }
             }
         }
     }
@@ -1581,7 +1668,8 @@ mod tests {
 
         let heads = relay.find_heads(None, 1_000).await.expect("the heads");
         let realm = heads.heads.first().expect("a realm").key;
-        let examined = relay.examine_realm(realm).await.expect("a look");
+        let examined = relay.examine_realm(realm, super::Sent::Everything).await;
+        let examined = examined.expect("a look");
         let claim = WebhookClaim {
             key: examined.due.first().expect("a webhook due").key,
             token: Uuid::from_u128(7),
@@ -1749,7 +1837,11 @@ mod tests {
         let keys = [format!("'{TENANT}'::uuid"), format!("'{REALM}'::uuid")];
         let examine = bind(
             EXAMINE.text,
-            &[&keys[..], &[format!("{WINDOW_RANKS}::int8")]].concat(),
+            &[
+                &keys[..],
+                &[format!("{WINDOW_RANKS}::int8"), "false".to_owned()],
+            ]
+            .concat(),
         );
         let list = bind(LIST_WEBHOOKS, &keys);
         // A look asks which requests wait only of the two that have one, and

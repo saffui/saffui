@@ -233,7 +233,7 @@ mod tests {
     use saffui_core::authz::admin::authorize_admin_call;
     use saffui_core::authz::capability::Capability;
     use saffui_core::events::webhooks::deliver::{
-        ChainEvent, Claimed, ClaimedWebhook, Courier, Examined, Heads, RealmHead, RealmKey,
+        ChainEvent, Claimed, ClaimedWebhook, Courier, Examined, Heads, RealmHead, RealmKey, Sent,
         Settled, Settlement, Tally, WebhookClaim, WebhookRelay,
     };
     use saffui_core::events::webhooks::manage::create_webhook;
@@ -416,7 +416,11 @@ mod tests {
             }
         }
 
-        async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError> {
+        async fn examine_realm(
+            &self,
+            realm: RealmKey,
+            sent: Sent,
+        ) -> Result<Examined, StorageError> {
             actix_rt::task::yield_now().await;
             self.examined.lock().expect("the realms").push(realm);
             if self.behaves == Storage::ExamineBreaks {
@@ -432,7 +436,7 @@ mod tests {
                 });
             }
             if self.behaves != Storage::Endless {
-                return self.kept.examine_realm(realm).await;
+                return self.kept.examine_realm(realm, sent).await;
             }
             let due = (0..20).map(|number| DueWebhook {
                 key: WebhookKey {

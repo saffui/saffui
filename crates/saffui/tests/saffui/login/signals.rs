@@ -3,7 +3,7 @@
 //! realm publishes. One it refuses comes again, and one that is passed does
 //! not. An event that says several things is pushed as so many tokens.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pgcore::migrate::EMBEDDED;
 use saffui_core::ports::crypto::SignatureAlgorithm;
@@ -21,6 +21,9 @@ use crate::webhook_delivery::{Operator, Receiver};
 use crate::webhooks::{list_written_forms, read_every_row};
 
 pub(super) const AUDIENCE: &str = "https://signals.example.test";
+
+/// Longer than a node rests between two looks.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Checks a push in the order `docs/admin-api.md` tells its receiver to, and
 /// returns its claims with the one event they say.
@@ -186,4 +189,103 @@ fn a_factor_set_up_is_pushed_as_its_change_then_the_end_of_each_other_session() 
     receiver.take_nothing();
     let progress = &admin.show()["progress"];
     assert_eq!(progress["reached_rank"], progress["head_rank"]);
+}
+
+/// An administrator of `acme` over `node`, by the secret of `operator`.
+fn administer<'a>(node: &'a node::Node, operator: &str) -> Operator<'a> {
+    let bearer = ask_operator_token(node, operator);
+    Operator {
+        node,
+        realm: "acme",
+        token: bearer.trim_start_matches("Bearer ").to_owned(),
+    }
+}
+
+/// How far the sending to the webhook `id` of `acme` went, as its realm shows
+/// it.
+fn show_webhook(admin: &Operator<'_>, id: &str) -> Value {
+    let listed = admin.ask("GET", "webhooks", "");
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let items = read_json(&listed.body)["items"].clone();
+    let items = items.as_array().expect("the channels of the realm");
+    let shown = items
+        .iter()
+        .find(|item| item["id"] == json!(id))
+        .expect("the webhook is still shown");
+    shown["progress"].clone()
+}
+
+/// A journey through the real binary: a node told to serve no webhook goes on
+/// opening and feeding the signal streams of a realm, sends nothing to its
+/// webhooks, and leaves each of them where it was; a node that serves them
+/// sends what waited.
+#[test]
+fn a_node_without_webhooks_still_sends_signals_and_sends_what_waited_once_it_serves_them() {
+    let database = database::create_database(EMBEDDED);
+    let receiver = Receiver::start();
+    let (first, operator) =
+        prepare_realm_with_operator(&database, receiver.write_command(&database));
+    let webhook =
+        administer(&first, &operator).open(&receiver.write_url("/events"), &["person.created"]);
+    assert_eq!(first.stop().0, Some(0), "the node that opened it stopped");
+
+    let mut command = receiver.write_command(&database);
+    command.env("SAFFUI_FEATURES", "-webhooks");
+    let node = node::Node::start(command, &database);
+    let said = node.wait_for_journal_line(&["webhooks is off:"], PATIENCE);
+    assert!(
+        said.is_some_and(|line| line.contains("This node ")),
+        "the node says what it no longer does"
+    );
+    let admin = administer(&node, &operator);
+    let wanted = json!({ "url": receiver.write_url("/events"), "kinds": ["person.created"] });
+    let refused = admin.ask("POST", "webhooks", &wanted.to_string());
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert_eq!(
+        read_json(&refused.body)["code"],
+        json!("platform.feature_off")
+    );
+
+    // A stream of the same realm is opened and fed, and the event the webhook
+    // asks for waits.
+    let url = receiver.write_url("/signals");
+    let wanted = json!({ "url": url, "kinds": ["session.ended"], "audience": AUDIENCE });
+    let opened = admin.ask("POST", "signal-streams", &wanted.to_string());
+    assert_eq!(opened.status, 201, "{}", opened.body);
+    let (_, name, _) = read_signal(&node, &receiver.take());
+    assert_eq!(name, "verification");
+    let mut backlog = Vec::new();
+    for name in ["grace", "hugo"] {
+        let made = admin.ask("POST", "users", &json!({ "username": name }).to_string());
+        assert_eq!(made.status, 201, "{}", made.body);
+        backlog.push(read_json(&made.body)["id"].clone());
+    }
+    end_a_session(&node);
+    let (_, name, _) = read_signal(&node, &receiver.take());
+    assert_eq!(name, "session-revoked");
+    receiver.take_nothing();
+
+    let shown = show_webhook(&admin, &webhook.0);
+    assert!(
+        shown["reached_rank"].as_i64() < shown["head_rank"].as_i64(),
+        "{shown}"
+    );
+    let bound = shown["head_rank"].clone();
+    assert_eq!(node.stop().0, Some(0), "the node that sent to none stopped");
+
+    // A node that serves them sends what waited, to the webhook alone.
+    let last = node::Node::start(receiver.write_command(&database), &database);
+    for person in backlog {
+        let sent = receiver.take();
+        assert!(sent.line.starts_with("POST /events "), "{}", sent.line);
+        let event = read_json(&sent.body);
+        assert_eq!(event["type"], "person.created", "{}", sent.body);
+        assert_eq!(event["data"]["person_id"], person, "in order");
+    }
+    receiver.take_nothing();
+    let shown = show_webhook(&administer(&last, &operator), &webhook.0);
+    assert!(
+        shown["reached_rank"].as_i64() >= bound.as_i64(),
+        "{shown}: past everything that waited"
+    );
 }

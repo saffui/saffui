@@ -319,9 +319,9 @@ Before you migrate, see that the receiver of each signal stream answers 2xx to a
 ## The capabilities a node serves
 
 `SAFFUI_FEATURES` now reads `-name` beside `+name`, and the capabilities it
-names are no longer the experimental ones alone: `authorization` and `par` are
-there too, both on by default. A node that is told nothing serves what it
-served before. The whole list is on its own page,
+names are no longer the experimental ones alone: `authorization`, `par` and
+`webhooks` are there too, all three on by default. A node that is told nothing
+serves what it served before. The whole list is on its own page,
 [the capabilities a node serves](features.md).
 
 Going forward, put this release on every node first, then write the list. A
@@ -336,11 +336,26 @@ Before you write `-par`, read the list of clients of each realm for those with
 client once it is made, and while `par` is off a node refuses to create one,
 with 403 and `platform.feature_off`.
 
+Before you write `-webhooks`, read the host of each webhook of each realm, as
+`GET .../webhooks` lists them: a node without the capability sends nothing to
+them, and once no node that relays has it, their events wait in the audit
+chain. Nothing is lost, and nothing of a signal stream stops.
+
+Before you take `-webhooks` out again, read those hosts once more. Turning
+the capability back on sends what waited, in the order of the chain, and a name
+that expired meanwhile, taken by somebody else since, would be sent the whole
+backlog. A webhook that a 410 or too many failures stopped is sent nothing
+until it is asked to start again, which a node without the capability refuses.
+To have one webhook start from the head of the chain instead, in this order:
+delete it while the capability is off, take `-webhooks` out, then make it
+again, since a node refuses to make one while it is off.
+
 The `features` member of `GET /admin/v1/realms/{realm}/settings` lists what
 the node answering serves, so it grows with this release: it held the
-experimental capabilities alone, and it now names `authorization` and `par`
-too. Whoever reads that member must take a name it does not know as one more
-capability of a newer node, never as a capability turned on for its realm.
+experimental capabilities alone, and it now names `authorization`, `par` and
+`webhooks` too. Whoever reads that member must take a name it does not know as
+one more capability of a newer node, never as a capability turned on for its
+realm.
 
 Nothing of this is written to an audit chain. It is a setting of a node, and
 only its journal says so: right after the line that says where it listens, a

@@ -23,6 +23,7 @@ use crate::egress::admits_host;
 use crate::error::{ErrorCode, Failure};
 use crate::events::signals::sign::SIGNAL_ALGORITHM;
 use crate::events::signals::{SignalTarget, is_audience, read_stream_kinds};
+use crate::features::Feature;
 use crate::ids::mint_id;
 use crate::keys::rotate::list_active_algorithms;
 use crate::oidc::discovery::name_issuer;
@@ -88,6 +89,16 @@ async fn insert_at_a_place(
     Err(Failure::new(ErrorCode::Conflict))
 }
 
+/// Refuses what a node that does not serve webhooks is asked to send to one.
+/// A signal stream, the row that has an audience, is not of it: such a node
+/// goes on feeding streams.
+fn require_sending(app: &App, signal_stream: bool) -> Result<(), Failure> {
+    if signal_stream {
+        return Ok(());
+    }
+    app.features.require(Feature::Webhooks)
+}
+
 /// Refuses a URL that leads where this deployment does not call, or to itself.
 fn refuse_address(app: &App, destination: &Destination) -> Result<(), Failure> {
     let settings = &app.settings;
@@ -108,9 +119,10 @@ fn refuse_address(app: &App, destination: &Destination) -> Result<(), Failure> {
 /// # Errors
 ///
 /// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read
-/// the chain the webhook would send, [`ErrorCode::WebhookInvalid`] for a URL
-/// or kinds that cannot be read, [`ErrorCode::WebhookAddressRefused`] for a
-/// URL that leads where this deployment does not call, or to itself,
+/// the chain the webhook would send, [`ErrorCode::FeatureOff`] on a node that
+/// serves no webhook, [`ErrorCode::WebhookInvalid`] for a URL or kinds that
+/// cannot be read, [`ErrorCode::WebhookAddressRefused`] for a URL that leads
+/// where this deployment does not call, or to itself,
 /// [`ErrorCode::WebhookLimitReached`], [`ErrorCode::Conflict`] when others
 /// take each place it aims at, or the failure of the storage, of the sealer
 /// or of the random source.
@@ -121,6 +133,7 @@ pub async fn create_webhook(
     kinds: &[String],
 ) -> Result<(Webhook, Secret), Failure> {
     check_capabilities_held(&caller.client.capabilities, &[Capability::AuditRead])?;
+    app.features.require(Feature::Webhooks)?;
     let (Some(destination), Some(kinds)) = (Destination::parse(url), read_kinds(kinds)) else {
         return Err(Failure::new(ErrorCode::WebhookInvalid));
     };
@@ -149,7 +162,9 @@ pub async fn create_webhook(
 /// As [`create_webhook`]: [`ErrorCode::WebhookInvalid`] for a kind that says
 /// nothing to a stream or an audience that cannot be one too, and
 /// [`ErrorCode::KeyAlgorithmUnavailable`] for a realm that signs nothing in
-/// RS256.
+/// RS256. A stream is no part of the `webhooks` capability, so
+/// [`ErrorCode::FeatureOff`] is never its answer: a node that serves no
+/// webhook opens a stream all the same.
 pub async fn create_signal_stream(
     app: &App,
     caller: &AdminCaller,
@@ -282,15 +297,20 @@ pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
 /// # Errors
 ///
 /// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read the
-/// chain the webhook sends, [`ErrorCode::WebhookNotFound`] or the storage
-/// failure.
+/// chain the webhook sends, [`ErrorCode::FeatureOff`] for a webhook on a node
+/// that sends to none, [`ErrorCode::WebhookNotFound`] or the storage failure.
 pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> Result<(), Failure> {
     check_capabilities_held(&caller.client.capabilities, &[Capability::AuditRead])?;
     let mut work = app.storage.begin(caller.scope).await?;
     let host = match work.read_enable(webhook).await? {
         None => return Err(Failure::new(ErrorCode::WebhookNotFound)),
-        Some(Enabled::Unchanged) => return Ok(()),
-        Some(Enabled::Asked(host)) => host,
+        Some(enabled) => {
+            require_sending(app, enabled.streams_signals())?;
+            match enabled {
+                Enabled::Unchanged { .. } => return Ok(()),
+                Enabled::Asked { host, .. } => host,
+            }
+        }
     };
     let told = json!({
         "actor": describe_actor(caller),
@@ -332,7 +352,8 @@ pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
 /// # Errors
 ///
 /// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read the
-/// chain the webhook sends, [`ErrorCode::WebhookNotFound`],
+/// chain the webhook sends, [`ErrorCode::FeatureOff`] for a webhook on a node
+/// that sends to none, [`ErrorCode::WebhookNotFound`],
 /// [`ErrorCode::WebhookReplayInvalid`] for a rank before where its sending
 /// started or past the last of the chain,
 /// [`ErrorCode::WebhookReplaysWaiting`] while every place in wait is taken,
@@ -349,6 +370,7 @@ pub async fn replay_webhook(
         .read_replay_span(webhook, after)
         .await?
         .ok_or_else(|| Failure::new(ErrorCode::WebhookNotFound))?;
+    require_sending(app, span.signal_stream)?;
     if !span.ranks.contains(&after) {
         return Err(Failure::new(ErrorCode::WebhookReplayInvalid));
     }
@@ -404,7 +426,8 @@ pub async fn replay_webhook(
 /// # Errors
 ///
 /// Returns [`ErrorCode::CapabilityMissing`] for a caller who does not read the
-/// chain the webhook sends, [`ErrorCode::WebhookNotFound`],
+/// chain the webhook sends, [`ErrorCode::FeatureOff`] for a webhook on a node
+/// that sends to none, [`ErrorCode::WebhookNotFound`],
 /// [`ErrorCode::WebhookPassInvalid`] for a rank the webhook does not fail at,
 /// while another waits or once a 410 stopped it, or the storage failure.
 pub async fn pass_webhook(
@@ -419,6 +442,7 @@ pub async fn pass_webhook(
         .read_pass(webhook, rank)
         .await?
         .ok_or_else(|| Failure::new(ErrorCode::WebhookNotFound))?;
+    require_sending(app, state.signal_stream)?;
     // Answered before the event, which would take the head of the realm.
     match state.waiting {
         Some(waiting) if waiting == rank => return Ok(()),

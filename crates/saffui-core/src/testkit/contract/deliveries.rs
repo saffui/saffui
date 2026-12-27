@@ -10,8 +10,8 @@ use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::events::webhooks::deliver::{
-    Claimed, ClaimedWebhook, Examined, RealmHead, RealmKey, Settled, Settlement, WINDOW_RANKS,
-    WebhookClaim, WebhookRelay,
+    Claimed, ClaimedWebhook, Examined, RealmHead, RealmKey, Sent, Settled, Settlement,
+    WINDOW_RANKS, WebhookClaim, WebhookRelay,
 };
 use crate::events::webhooks::turns::WebhookKey;
 use crate::events::webhooks::{
@@ -195,7 +195,7 @@ impl Deliveries<'_> {
     async fn enable(&self, scope: RealmScope, webhook: Uuid) -> Option<Enabled> {
         let mut work = self.app.storage.begin(scope).await.expect("a unit of work");
         let enabled = work.read_enable(webhook).await.expect("an answer");
-        if let Some(Enabled::Asked(_)) = enabled {
+        if let Some(Enabled::Asked { .. }) = enabled {
             self.record_ask(work.as_mut(), webhook, None).await;
             let found = work.request_resume(webhook).await.expect("an answer");
             assert!(found.written.is_some(), "{found:?}");
@@ -412,7 +412,12 @@ impl Deliveries<'_> {
     }
 
     async fn examine(&self, scope: RealmScope) -> Examined {
-        let examined = self.relay.examine_realm(locate_realm(scope)).await;
+        self.examine_sent(scope, Sent::Everything).await
+    }
+
+    /// What a look at a realm finds of the rows `sent` names.
+    async fn examine_sent(&self, scope: RealmScope, sent: Sent) -> Examined {
+        let examined = self.relay.examine_realm(locate_realm(scope), sent).await;
         examined.expect("an answer")
     }
 }
@@ -468,6 +473,7 @@ pub async fn check_deliveries_contract(storage: &Deliveries<'_>) {
     check_that_a_disabled_realm_counts_in_its_window_of_heads(storage).await;
     check_that_a_look_moves_past_what_none_asks_for(storage).await;
     check_that_a_look_tells_what_is_due_and_moves_no_claim(storage).await;
+    check_that_a_look_leaves_the_webhooks_out_and_judges_the_streams_alone(storage).await;
     check_that_a_realm_is_sent_to_with_the_key_of_a_generation(storage).await;
 }
 
@@ -870,8 +876,15 @@ async fn check_that_a_webhook_is_enabled_from_where_it_was(storage: &Deliveries<
     let other = create_realm(storage.app, "contract-enabled-other").await;
     let webhook = storage.open(scope).await;
     let key = locate(scope, webhook);
-    let asked = || Some(Enabled::Asked("hooks.saffui.github.io".to_owned()));
-    let unchanged = Some(Enabled::Unchanged);
+    let asked = || {
+        Some(Enabled::Asked {
+            host: "hooks.saffui.github.io".to_owned(),
+            signal_stream: false,
+        })
+    };
+    let unchanged = Some(Enabled::Unchanged {
+        signal_stream: false,
+    });
     assert_eq!(storage.enable(scope, webhook).await, unchanged);
     assert_eq!(storage.enable(scope, Uuid::nil()).await, None);
     assert_eq!(storage.enable(other, webhook).await, None, "in its realm");
@@ -945,7 +958,12 @@ async fn check_that_a_resume_asked_during_a_claim_is_applied_by_the_next_claim(
     let scope = create_realm(storage.app, "contract-enabled-called").await;
     let webhook = storage.open(scope).await;
     let key = locate(scope, webhook);
-    let asked = || Some(Enabled::Asked("hooks.saffui.github.io".to_owned()));
+    let asked = || {
+        Some(Enabled::Asked {
+            host: "hooks.saffui.github.io".to_owned(),
+            signal_stream: false,
+        })
+    };
     let head = storage.write_person(scope).await;
     let claimed = storage.claim(key).await;
     storage.settle(&claimed, put_off(None)).await;
@@ -997,7 +1015,10 @@ async fn check_that_a_webhook_put_off_says_when_and_is_enabled_at_once(storage: 
     let examined = storage.examine(scope).await;
     assert_eq!((examined.clean, list_due(&examined)), (true, Vec::new()));
 
-    let asked = Some(Enabled::Asked("hooks.saffui.github.io".to_owned()));
+    let asked = Some(Enabled::Asked {
+        host: "hooks.saffui.github.io".to_owned(),
+        signal_stream: false,
+    });
     assert_eq!(storage.enable(scope, webhook).await, asked);
 
     assert_eq!(storage.show(scope, webhook).await, state, "until a claim");
@@ -1162,7 +1183,9 @@ async fn check_that_a_replay_waits_through_a_stop(storage: &Deliveries<'_>) {
     // Enabled after a replay, it goes back to the rank of the replay.
     storage.write_taken(&next, taken(head, false)).await;
     assert_eq!(storage.replay(scope, webhook, start).await, host);
-    let unchanged = Some(Enabled::Unchanged);
+    let unchanged = Some(Enabled::Unchanged {
+        signal_stream: false,
+    });
     assert_eq!(storage.enable(scope, webhook).await, unchanged, "asked");
     let last = storage.claim(key).await;
     assert_eq!(last.cursor, start, "the rank of the replay");
@@ -1258,7 +1281,9 @@ async fn check_that_requests_wait_once_and_within_their_bound(storage: &Deliveri
     let host = Ok(Some("hooks.saffui.github.io".to_owned()));
     assert_eq!(storage.replay(scope, webhook, start + most).await, host);
     let head = storage.read_head(scope).await;
-    let unchanged = Some(Enabled::Unchanged);
+    let unchanged = Some(Enabled::Unchanged {
+        signal_stream: false,
+    });
     assert_eq!(
         storage.enable(scope, webhook).await,
         unchanged,
@@ -1321,7 +1346,7 @@ async fn check_that_the_rank_refused_is_kept_until_it_is_settled(storage: &Deliv
         storage.settle(&claimed, refuse(rank)).await;
         assert_eq!(read().await, Some(rank));
         let asked = storage.enable(scope, key.webhook).await;
-        assert!(matches!(asked, Some(Enabled::Asked(_))), "{asked:?}");
+        assert!(matches!(asked, Some(Enabled::Asked { .. })), "{asked:?}");
         let claimed = storage.claim(key).await;
         assert_eq!(read().await, Some(rank), "a resume");
         storage.settle(&claimed, settlement).await;
@@ -1485,7 +1510,10 @@ async fn check_that_a_pass_is_judged_on_what_the_attempt_at_hand_came_to(storage
         assert_eq!(asked, Some((false, Some(start + 7))), "the one that waits");
     }
     let enabled = storage.enable(scope, webhook).await;
-    assert!(matches!(enabled, Some(Enabled::Asked(_))), "{enabled:?}");
+    assert!(
+        matches!(enabled, Some(Enabled::Asked { .. })),
+        "{enabled:?}"
+    );
     let started = storage.claim(key).await;
     assert_eq!(started.cursor, start + 5, "started, and passed nothing");
     assert!(!storage.row(webhook).await.pass_asked);
@@ -1663,7 +1691,7 @@ async fn check_that_a_resume_goes_on_from_the_signal_that_fails(storage: &Delive
         .await;
     let resume = async || {
         let asked = storage.enable(scope, key.webhook).await;
-        assert!(matches!(asked, Some(Enabled::Asked(_))), "{asked:?}");
+        assert!(matches!(asked, Some(Enabled::Asked { .. })), "{asked:?}");
     };
     resume().await;
     let claimed = storage.claim(key).await;
@@ -1789,7 +1817,7 @@ async fn check_that_progress_steps_with_the_cursor(storage: &Deliveries<'_>) {
     storage.ledger.put_off_row(webhook, Duration::ZERO).await;
     assert!(matches!(
         storage.enable(scope, webhook).await,
-        Some(Enabled::Asked(_))
+        Some(Enabled::Asked { .. })
     ));
     let claimed = storage.claim(key).await;
     storage.settle(&claimed, Settlement::Returned).await;
@@ -2252,11 +2280,118 @@ async fn check_that_a_look_tells_what_is_due_and_moves_no_claim(storage: &Delive
             ..locate_realm(scope)
         },
     ] {
-        let examined = storage.relay.examine_realm(stranger).await;
+        let examined = storage
+            .relay
+            .examine_realm(stranger, Sent::Everything)
+            .await;
         let examined = examined.expect("an answer");
         assert_eq!((examined.moved, examined.due.len()), (0, 0), "{stranger:?}");
         assert_eq!(storage.row(free).await, before, "{stranger:?}");
     }
+}
+
+/// A look for the signal streams alone leaves every row without an audience
+/// where it stands: its window is not read, its cursor does not move, it is
+/// never due, and a realm that holds none but those is read as clean. The
+/// streams beside it are judged as they would be alone.
+async fn check_that_a_look_leaves_the_webhooks_out_and_judges_the_streams_alone(
+    storage: &Deliveries<'_>,
+) {
+    let scope = create_realm(storage.app, "contract-streams-alone").await;
+    let webhook = storage.open(scope).await;
+    let stream = storage.open_for(scope, Some("a-receiver")).await;
+    let kept = storage.row(webhook).await.cursor;
+
+    // An event neither asks for: the stream moves past it, the webhook does
+    // not, and the realm is clean without it.
+    storage.write(scope, EventKind::TokenIssued).await;
+    let examined = storage.examine_sent(scope, Sent::StreamsAlone).await;
+    let head = storage.read_head(scope).await;
+    assert_eq!((examined.head, examined.moved), (Some(head), 1));
+    assert_eq!((examined.clean, list_due(&examined)), (true, Vec::new()));
+    assert_eq!(storage.row(webhook).await.cursor, kept, "left where it was");
+    assert_eq!(storage.row(stream).await.cursor, head, "moved past it");
+
+    // One both ask for, the stream put off: it is behind, so the realm is not
+    // clean, and nothing is due until its wait is over.
+    storage.write_person(scope).await;
+    storage.ledger.put_off_row(stream, Duration::hours(1)).await;
+    let examined = storage.examine_sent(scope, Sent::StreamsAlone).await;
+    assert_eq!((examined.clean, list_due(&examined)), (false, Vec::new()));
+    storage.pass(Duration::hours(1) + MARGIN).await;
+    let examined = storage.examine_sent(scope, Sent::StreamsAlone).await;
+    assert_eq!(list_due(&examined), vec![stream], "the stream alone");
+    assert!(!examined.clean, "the stream has an event to send");
+    assert_eq!(storage.row(webhook).await.cursor, kept, "left where it was");
+
+    // The same look for everything finds them both.
+    let examined = storage.examine(scope).await;
+    let mut both = vec![webhook, stream];
+    both.sort_unstable();
+    let mut told = list_due(&examined);
+    told.sort_unstable();
+    assert_eq!(told, both);
+
+    // What a route reads of a stream says that it streams signals.
+    let mut work = storage.app.storage.begin(scope).await.expect("a unit");
+    let enabled = work.read_enable(stream).await.expect("an answer");
+    assert_eq!(enabled.map(|read| read.streams_signals()), Some(true));
+    let span = work.read_replay_span(stream, 0).await.expect("an answer");
+    assert!(span.expect("a span").signal_stream);
+    let state = work.read_pass(stream, 1).await.expect("an answer");
+    assert!(state.expect("what a pass is judged on").signal_stream);
+    drop(work);
+
+    // A realm whose rows are all left out is read as it stands, and clean:
+    // without that it would never be found clean again.
+    storage.close(scope, stream).await;
+    let examined = storage.examine_sent(scope, Sent::StreamsAlone).await;
+    assert_eq!(examined.head, Some(storage.read_head(scope).await));
+    assert_eq!((examined.clean, list_due(&examined)), (true, Vec::new()));
+    assert_eq!(storage.row(webhook).await.cursor, kept, "left where it was");
+
+    check_that_a_look_leaves_out_a_webhook_whatever_waits_for_it(storage, scope, webhook).await;
+}
+
+/// Whatever a webhook the look leaves out waits for, it is never due and
+/// nothing of it moves: not a resume, not a replay, not a pass, not a 410 that
+/// stopped it with a resume waiting, and not a claim that ran out. Each one
+/// would put it among those a sender takes, were it read as any other row.
+async fn check_that_a_look_leaves_out_a_webhook_whatever_waits_for_it(
+    storage: &Deliveries<'_>,
+    scope: RealmScope,
+    webhook: Uuid,
+) {
+    let key = locate(scope, webhook);
+    let left_alone = async |told: &str, before: DeliveryRow| {
+        let examined = storage.examine_sent(scope, Sent::StreamsAlone).await;
+        assert_eq!((examined.clean, examined.moved), (true, 0), "{told}");
+        assert_eq!(list_due(&examined), Vec::<Uuid>::new(), "{told}");
+        assert_eq!(storage.row(webhook).await, before, "{told}");
+    };
+    let start = storage.row(webhook).await.cursor;
+    storage.ledger.put_off_row(webhook, LEASE).await;
+    storage.enable(scope, webhook).await;
+    left_alone("a resume waits", storage.row(webhook).await).await;
+    storage.replay(scope, webhook, start).await.expect("a span");
+    left_alone("a replay waits", storage.row(webhook).await).await;
+
+    let claimed = storage.claim_now(key).await;
+    storage.settle(&claimed, refuse(start + 1)).await;
+    assert_eq!(storage.ask_pass(scope, webhook, start + 1).await, WRITTEN);
+    left_alone("a pass waits", storage.row(webhook).await).await;
+    let claimed = storage.claim_now(key).await;
+    storage.settle(&claimed, answer_gone()).await;
+    storage.enable(scope, webhook).await;
+    left_alone("stopped, a resume waiting", storage.row(webhook).await).await;
+    let ran_out = storage.claim_now(key).await;
+    storage.pass(LEASE).await;
+    left_alone("its claim ran out", storage.row(webhook).await).await;
+
+    // A look for everything has it due again, from where it never moved.
+    let examined = storage.examine(scope).await;
+    assert_eq!(list_due(&examined), vec![webhook]);
+    assert_eq!(storage.row(webhook).await.cursor, ran_out.cursor);
 }
 
 async fn check_that_a_realm_is_sent_to_with_the_key_of_a_generation(storage: &Deliveries<'_>) {
@@ -2473,7 +2608,7 @@ impl World {
         let after = storage.row(self.webhook).await;
         let held_up = before.failures > 0 || before.stopped.is_some();
         match enabled {
-            Some(Enabled::Asked(_)) => {
+            Some(Enabled::Asked { .. }) => {
                 assert!(held_up && !before.resume_asked, "{told}: {before:?}");
                 self.head += 1;
                 let asked = DeliveryRow {
@@ -2482,7 +2617,7 @@ impl World {
                 };
                 assert_eq!(after, asked, "{told}");
             }
-            Some(Enabled::Unchanged) => {
+            Some(Enabled::Unchanged { .. }) => {
                 assert!(!held_up || before.resume_asked, "{told}: {before:?}");
                 assert_eq!(after, before, "{told}");
             }

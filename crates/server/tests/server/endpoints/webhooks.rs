@@ -12,9 +12,10 @@ use saffui_core::app::App;
 use saffui_core::authz::capability::Capability;
 use saffui_core::events::webhooks::deliver::{Courier, Turn};
 use saffui_core::events::webhooks::turns::Lane;
+use saffui_core::features::Features;
 use saffui_core::ports::delivery::CallFailure;
 use saffui_core::ports::transport::HandshakeFailure;
-use saffui_core::settings::AddressRange;
+use saffui_core::settings::{AddressRange, PublicOrigin};
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::clock::FixedClock;
 use saffui_core::testkit::delivery::RecordingCaller;
@@ -27,6 +28,7 @@ use super::admin::{Answer, call, start};
 const WEBHOOKS: &str = "/admin/v1/realms/acme/webhooks";
 const STREAMS: &str = "/admin/v1/realms/acme/signal-streams";
 const OPENS: &[Capability] = &[Capability::EgressWrite, Capability::AuditRead];
+const OPENS_ALONE: &[Capability] = &[Capability::EgressWrite];
 const URL: &str = "https://Hooks.saffui.github.io:8443/in/T0KEN-of-the-path?key=T0KEN-of-the-query";
 
 fn ask(url: &str, kinds: &[&str]) -> Value {
@@ -61,6 +63,16 @@ async fn count_listed(product: &App, token: &str) -> usize {
     let listed = read(product, token, "").await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
     listed.body["items"].as_array().expect("items").len()
+}
+
+/// The last rank of the chain of the realm, as the sending to the first
+/// channel of its list has it.
+async fn read_head(product: &App, token: &str) -> i64 {
+    let listed = read(product, token, "").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    listed.body["items"][0]["progress"]["head_rank"]
+        .as_i64()
+        .expect("a head")
 }
 
 fn name_members(value: &Value) -> Vec<&str> {
@@ -750,4 +762,86 @@ async fn the_list_tells_the_attempts_that_failed_and_nothing_of_why_one_was_not_
     assert_eq!(shown["last_status"], 204);
     assert!(shown.get("disabled_because").is_none(), "{shown}");
     assert!(shown.get("next_attempt_at").is_none(), "{shown}");
+}
+
+/// What a node told to serve no webhook answers of them, and of the signal
+/// streams beside them: it opens no webhook and writes nothing of one, and
+/// still shows where each leads and closes it.
+#[actix_web::test]
+async fn a_node_without_webhooks_opens_none_writes_nothing_and_still_lists_and_deletes_them() {
+    let (mut product, _storage) = MemoryStorage::wire();
+    let scope = create_realm(&product, "acme").await;
+    let token = create_administrator(&product, "acme", scope, "operator", OPENS).await;
+    let narrow = create_administrator(&product, "acme", scope, "narrow", OPENS_ALONE).await;
+    let opened = open(&product, &token, &ask(URL, &["person.created"])).await;
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+    let webhook = opened.body["id"]
+        .as_str()
+        .expect("an identifier")
+        .to_owned();
+    let origin = PublicOrigin::parse("https://id.example.test").expect("an origin");
+    product.features = Features::read("-webhooks", &origin).expect("a node that serves less");
+    let head = read_head(&product, &token).await;
+
+    let refused = open(&product, &token, &ask(URL, &["person.created"])).await;
+    assert_refused(&refused, StatusCode::FORBIDDEN, "platform.feature_off");
+    for (asked, wanted) in [
+        ("enable", None),
+        ("replay", Some(json!({ "after": 1 }))),
+        ("pass", Some(json!({ "rank": 1 }))),
+    ] {
+        let path = format!("{WEBHOOKS}/{webhook}/{asked}");
+        let answer = send(&product, &token, Method::POST, &path, wanted.as_ref()).await;
+        assert_refused(&answer, StatusCode::FORBIDDEN, "platform.feature_off");
+    }
+    assert_eq!(read_head(&product, &token).await, head, "nothing written");
+
+    // The caller is judged first. A creation is refused before what it asks is
+    // read, and the three others once their row is found.
+    let refused = open(&product, &narrow, &ask(URL, &["person.created"])).await;
+    assert_refused(&refused, StatusCode::FORBIDDEN, "auth.capability_missing");
+    let refused = open(&product, &token, &ask("ftp://evil.example/", &[])).await;
+    assert_refused(&refused, StatusCode::FORBIDDEN, "platform.feature_off");
+    let unknown = format!("{WEBHOOKS}/0198c2f4-7a3e-7c11-9b6e-2f1d3c4b5a69/enable");
+    let answer = send(&product, &token, Method::POST, &unknown, None).await;
+    assert_refused(&answer, StatusCode::NOT_FOUND, "realm.webhook_not_found");
+
+    // A signal stream is opened, started again, sent again and passed: this
+    // switch is not of it.
+    let stream = ask_stream(&["session.ended"], "https://signals.example.test");
+    let stream = send(&product, &token, Method::POST, STREAMS, Some(&stream)).await;
+    assert_eq!(stream.status, StatusCode::CREATED, "{}", stream.body);
+    let id = stream.body["id"]
+        .as_str()
+        .expect("an identifier")
+        .to_owned();
+    let enable = format!("{WEBHOOKS}/{id}/enable");
+    let enabled = send(&product, &token, Method::POST, &enable, None).await;
+    assert_eq!(enabled.status, StatusCode::NO_CONTENT, "{}", enabled.body);
+    let replay = format!("{WEBHOOKS}/{id}/replay");
+    let after = json!({ "after": stream.body["progress"]["start_rank"] });
+    let played = send(&product, &token, Method::POST, &replay, Some(&after)).await;
+    assert_eq!(played.status, StatusCode::NO_CONTENT, "{}", played.body);
+    let pass = format!("{WEBHOOKS}/{id}/pass");
+    let wanted = json!({ "rank": 1 });
+    let passed = send(&product, &token, Method::POST, &pass, Some(&wanted)).await;
+    assert_refused(&passed, StatusCode::CONFLICT, "realm.webhook_pass_invalid");
+
+    // Both are still shown, and both are still closed.
+    let listed = read(&product, &token, "").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let shown: Vec<&str> = listed.body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("an identifier"))
+        .collect();
+    assert_eq!(shown.len(), 2, "{}", listed.body);
+    assert!(shown.contains(&webhook.as_str()), "{}", listed.body);
+    for closed in [&webhook, &id] {
+        let path = format!("{WEBHOOKS}/{closed}");
+        let answer = send(&product, &token, Method::DELETE, &path, None).await;
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+    }
+    assert_eq!(count_listed(&product, &token).await, 0);
 }

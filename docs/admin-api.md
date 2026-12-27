@@ -227,6 +227,14 @@ happens after it was created, never for what happened before.
 receiver checks. A webhook made before saffui sent anything is sent what
 happens from the upgrade on.
 
+A node that is told to serve no webhook, as
+[the capabilities a node serves](features.md) says, refuses with `403` and
+`platform.feature_off` to create one, to enable it, to replay it and to pass a
+rank of it. Reading the list and deleting one are served as ever, and so is
+everything of a signal stream. Such a node sends to no webhook, and a webhook
+no node sends to is still shown `enabled: true`: that member says that nothing
+stopped it, and `progress` says how far the sending went.
+
 The host of its URL is no secret: it is shown in clear in the list, written
 in the audit chain, and sent to every webhook of the realm that asks for
 `webhook.created`, `webhook.deleted`, `webhook.enabled`, `webhook.replayed`

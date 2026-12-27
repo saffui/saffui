@@ -45,6 +45,7 @@ use crate::events::backchannel::deferred::DEFERRED_PATIENCE;
 use crate::events::signals::sign::{Unsigned, sign_signals};
 use crate::events::signals::translate::{SignalClaims, StreamSeen, Untranslated, translate_event};
 use crate::events::signals::{SignalTarget, write_push};
+use crate::features::{Feature, Features};
 use crate::ids::mint_id;
 use crate::keys::generations::read_sealed_generation;
 use crate::oidc::discovery::name_issuer;
@@ -159,6 +160,28 @@ pub struct Examined {
     pub spent: std::time::Duration,
 }
 
+/// Which rows of a realm a look is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// Every webhook of it, the signal streams among them.
+    Everything,
+    /// The signal streams alone, those that have an audience: every other row
+    /// is left where it stands, its window unread and its cursor untouched.
+    StreamsAlone,
+}
+
+impl Sent {
+    /// What a node that serves these capabilities is sent by a look.
+    #[must_use]
+    pub const fn read_by(features: Features) -> Self {
+        if features.enabled(Feature::Webhooks) {
+            Self::Everything
+        } else {
+            Self::StreamsAlone
+        }
+    }
+}
+
 /// An event of a chain that a webhook asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainEvent {
@@ -235,8 +258,11 @@ pub trait WebhookRelay: Send + Sync {
     /// rank a webhook fails at is kept until it is moved there or past it. A
     /// pass that waits is due at once, to be applied or removed: only one
     /// that applies has it told as failing no more, and one of a webhook a 410
-    /// stopped waits for the resume or the replay that starts it again.
-    async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError>;
+    /// stopped waits for the resume or the replay that starts it again. A row
+    /// `sent` leaves out is told and no more: it takes no share of the ranks,
+    /// its window is not read, its cursor is not moved, and it is neither due
+    /// nor counted against a realm being clean.
+    async fn examine_realm(&self, realm: RealmKey, sent: Sent) -> Result<Examined, StorageError>;
 
     /// Claims a webhook that is due, or that a request waits for even
     /// stopped, behind the head or with a replay or a resume waiting, and
@@ -498,13 +524,14 @@ impl Courier {
             looking.kept = std::mem::take(&mut looking.found);
         }
         self.lock_looking().spent += heads.spent;
+        let sent = Sent::read_by(self.app.features);
         for head in heads.heads {
             let clean_at = self.lock_looking().kept.get(&head.key).copied();
             if clean_at == Some(head.head) {
                 self.lock_looking().found.insert(head.key, head.head);
                 continue;
             }
-            let examined = match self.relay.examine_realm(head.key).await {
+            let examined = match self.relay.examine_realm(head.key, sent).await {
                 Ok(examined) => examined,
                 Err(error) => {
                     tracing::error!(
@@ -1164,7 +1191,7 @@ mod tests {
 
     use super::{
         ChainEvent, Claimed, ClaimedWebhook, Courier, Examined, Heads, Looked, RealmHead, RealmKey,
-        Settled, Settlement, Tally, Turn, WebhookClaim, WebhookRelay, draw,
+        Sent, Settled, Settlement, Tally, Turn, WebhookClaim, WebhookRelay, draw,
     };
     use crate::app::App;
     use crate::audit::EventKind;
@@ -1175,6 +1202,7 @@ mod tests {
     use crate::events::webhooks::{
         DeliveryState, NewWebhook, StopReason, WebhookTarget, locate_target,
     };
+    use crate::features::Features;
     use crate::ids::mint_id;
     use crate::ports::crypto::{CryptoFailure, Digester, WrappedDataKey};
     use crate::ports::delivery::{
@@ -1970,7 +1998,11 @@ mod tests {
             })
         }
 
-        async fn examine_realm(&self, realm: RealmKey) -> Result<Examined, StorageError> {
+        async fn examine_realm(
+            &self,
+            realm: RealmKey,
+            sent: Sent,
+        ) -> Result<Examined, StorageError> {
             self.examined.lock().expect("the looks").push(realm);
             if self.examine_fails_for == Some(realm.realm) {
                 return Err(StorageError::Failed);
@@ -1994,7 +2026,7 @@ mod tests {
                 });
             }
             if !self.floods {
-                return self.storage.examine_realm(realm).await;
+                return self.storage.examine_realm(realm, sent).await;
             }
             // Twenty webhooks, each with an event to send.
             let due = (0..20)
@@ -2192,7 +2224,8 @@ mod tests {
             realm: scene.scope.realm().as_uuid(),
         };
 
-        let examined = complete(scene.storage.examine_realm(realm)).expect("an answer");
+        let examined = complete(scene.storage.examine_realm(realm, Sent::Everything));
+        let examined = examined.expect("an answer");
 
         assert_eq!(examined.moved, 3);
         for webhook in [one, two, waits] {
@@ -2203,6 +2236,35 @@ mod tests {
         let mut expected = vec![one, two];
         expected.sort_unstable();
         assert_eq!(told, expected);
+    }
+
+    /// A node told to serve no webhook sends to none and moves none: a look of
+    /// it leaves every one where it stands, and what waited goes whole once a
+    /// node serves them again.
+    #[test]
+    fn a_webhook_left_out_keeps_its_place_and_is_sent_what_waited_once_it_is_served() {
+        let scene = Scene::start();
+        let webhook = scene.open();
+        let kept = scene.read_cursor(webhook);
+        let mut app = scene.app.clone();
+        app.features = Features::read("-webhooks", &app.settings.public_origin)
+            .expect("a node that serves less");
+        let node = Courier::new(app, scene.storage.clone(), scene.caller.clone());
+        scene.write("ada");
+
+        assert_eq!(scene.go_round_with(&node), []);
+
+        assert!(scene.read_told().is_empty(), "nothing was posted");
+        assert_eq!(scene.read_cursor(webhook), kept, "its place is kept");
+        assert!(
+            scene.read_cursor(webhook) < scene.read_head(),
+            "behind still"
+        );
+
+        // The same realm, over a node that serves them: what waited goes.
+        assert_eq!(scene.go_round(), [Turn::Taken]);
+        assert_eq!(scene.read_told(), ["ada"]);
+        assert_eq!(scene.read_cursor(webhook), scene.read_head());
     }
 
     /// Heads that cannot be read at the start of a round leave what the node

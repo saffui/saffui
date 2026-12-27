@@ -49,14 +49,15 @@ const START_DELIVERY: &str = "
     SELECT $1, $2, $3, start.rank, start.rank FROM start
     RETURNING cursor, (SELECT start.head FROM start)";
 
-/// Constant SQL: its host, whether it failed, waits or was stopped, and
-/// whether a request waits for it, in one read.
+/// Constant SQL: its host, whether it failed, waits or was stopped, whether a
+/// request waits for it and whether it has an audience, in one read.
 pub(crate) const READ_ENABLE: &str = "
     SELECT webhook.host,
         delivery.failures > 0 OR delivery.disabled_because IS NOT NULL OR delivery.due_at > now(),
         EXISTS (SELECT FROM public.webhook_requests AS waiting
                 WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3
-                  AND waiting.kind IN ('resume', 'replay'))
+                  AND waiting.kind IN ('resume', 'replay')),
+        webhook.audience IS NOT NULL
     FROM public.webhook_deliveries AS delivery, public.webhooks AS webhook
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
       AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3";
@@ -84,11 +85,11 @@ pub(crate) const REQUEST_RESUME: &str = "
                 WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2
                   AND delivery.webhook_id = $3) AS present";
 
-/// Constant SQL: from where the sending started to the head, with the host,
-/// in one read; and whether every place in wait is taken by replays that do
-/// not cover this one, read without a lock.
+/// Constant SQL: from where the sending started to the head, with the host
+/// and whether it has an audience, in one read; and whether every place in
+/// wait is taken by replays that do not cover this one, read without a lock.
 pub(crate) const READ_REPLAY_SPAN: &str = "
-    SELECT delivery.start_rank, head.seq, webhook.host,
+    SELECT delivery.start_rank, head.seq, webhook.host, webhook.audience IS NOT NULL,
         (SELECT pg_catalog.count(*) FROM (
              SELECT FROM public.webhook_requests AS waiting
              WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3
@@ -142,8 +143,8 @@ pub(crate) const REQUEST_REPLAY: &str = "
             LIMIT 64) AS kept) >= 64 AS capped";
 
 /// Constant SQL: its host, whether it fails at the rank and may pass it, the
-/// place of the signal that fails, for a signal stream, and the pass that
-/// waits, in one read.
+/// place of the signal that fails, for a signal stream, the pass that waits
+/// and whether it has an audience, in one read.
 pub(crate) const READ_PASS: &str = "
     SELECT webhook.host,
         coalesce(delivery.failing_rank = $4, false) AND delivery.cursor < $4
@@ -151,7 +152,8 @@ pub(crate) const READ_PASS: &str = "
         CASE WHEN webhook.audience IS NOT NULL THEN delivery.signals_taken END,
         (SELECT waiting.rank FROM public.webhook_requests AS waiting
          WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3
-           AND waiting.kind = 'pass')
+           AND waiting.kind = 'pass'),
+        webhook.audience IS NOT NULL
     FROM public.webhook_deliveries AS delivery, public.webhooks AS webhook
     WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3
       AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3";
@@ -322,8 +324,13 @@ impl WebhookStore for PgUnitOfWork {
 
     async fn read_enable(&mut self, webhook: Uuid) -> Result<Option<Enabled>, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        let read = |row: &Row| -> Result<(String, bool, bool), tokio_postgres::Error> {
-            Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+        let read = |row: &Row| -> Result<(String, bool, bool, bool), tokio_postgres::Error> {
+            Ok((
+                row.try_get(0)?,
+                row.try_get(1)?,
+                row.try_get(2)?,
+                row.try_get(3)?,
+            ))
         };
         let found = self
             .read_raw(READ_ENABLE, &[&tenant, &realm, &webhook])
@@ -332,8 +339,13 @@ impl WebhookStore for PgUnitOfWork {
             return Ok(None);
         };
         Ok(Some(match read(row).map_err(|_| StorageError::Failed)? {
-            (host, true, false) => Enabled::Asked(host),
-            (_, false, _) | (_, true, true) => Enabled::Unchanged,
+            (host, true, false, signal_stream) => Enabled::Asked {
+                host,
+                signal_stream,
+            },
+            (_, false, _, signal_stream) | (_, true, true, signal_stream) => {
+                Enabled::Unchanged { signal_stream }
+            }
         }))
     }
 
@@ -364,7 +376,8 @@ impl WebhookStore for PgUnitOfWork {
             Ok(ReplaySpan {
                 ranks: row.try_get(0)?..=row.try_get(1)?,
                 host: row.try_get(2)?,
-                full: row.try_get(3)?,
+                signal_stream: row.try_get(3)?,
+                full: row.try_get(4)?,
             })
         };
         self.read_raw(READ_REPLAY_SPAN, &[&tenant, &realm, &webhook, &after])
@@ -408,6 +421,7 @@ impl WebhookStore for PgUnitOfWork {
                 admitted: row.try_get(1)?,
                 signal: signal.and_then(|signal| u32::try_from(signal).ok()),
                 waiting: row.try_get(3)?,
+                signal_stream: row.try_get(4)?,
             })
         };
         self.read_raw(READ_PASS, &[&tenant, &realm, &webhook, &rank])
@@ -535,17 +549,17 @@ mod tests {
         );
         assert_eq!(
             read(READ_REPLAY_SPAN),
-            "SELECT delivery.start_rank, head.seq, webhook.host, (SELECT \
-             pg_catalog.count(*) FROM ( SELECT FROM public.webhook_requests AS waiting \
-             WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id \
-             = $3 AND waiting.kind = 'replay' LIMIT 64) AS kept) >= 64 AND NOT EXISTS \
-             (SELECT FROM public.webhook_requests AS covering WHERE covering.tenant_id = $1 \
-             AND covering.realm_id = $2 AND covering.webhook_id = $3 AND covering.kind = \
-             'replay' AND covering.rank <= $4) AS full FROM public.webhook_deliveries AS \
-             delivery, public.audit_chain_heads AS head, public.webhooks AS webhook WHERE \
-             delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = \
-             $3 AND head.tenant_id = $1 AND head.realm_id = $2 AND webhook.tenant_id = $1 \
-             AND webhook.realm_id = $2 AND webhook.webhook_id = $3"
+            "SELECT delivery.start_rank, head.seq, webhook.host, webhook.audience IS NOT NULL, \
+             (SELECT pg_catalog.count(*) FROM ( SELECT FROM public.webhook_requests AS waiting \
+             WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3 \
+             AND waiting.kind = 'replay' LIMIT 64) AS kept) >= 64 AND NOT EXISTS (SELECT FROM \
+             public.webhook_requests AS covering WHERE covering.tenant_id = $1 AND \
+             covering.realm_id = $2 AND covering.webhook_id = $3 AND covering.kind = 'replay' AND \
+             covering.rank <= $4) AS full FROM public.webhook_deliveries AS delivery, \
+             public.audit_chain_heads AS head, public.webhooks AS webhook WHERE delivery.tenant_id \
+             = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 AND head.tenant_id = $1 \
+             AND head.realm_id = $2 AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND \
+             webhook.webhook_id = $3"
         );
         assert_eq!(
             read(REQUEST_REPLAY),
@@ -572,25 +586,24 @@ mod tests {
         );
         assert_eq!(
             read(READ_ENABLE),
-            "SELECT webhook.host, delivery.failures > 0 OR delivery.disabled_because IS NOT \
-             NULL OR delivery.due_at > now(), EXISTS (SELECT FROM public.webhook_requests \
-             AS waiting WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND \
-             waiting.webhook_id = $3 AND waiting.kind IN ('resume', 'replay')) FROM \
+            "SELECT webhook.host, delivery.failures > 0 OR delivery.disabled_because IS NOT NULL \
+             OR delivery.due_at > now(), EXISTS (SELECT FROM public.webhook_requests AS waiting \
+             WHERE waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3 \
+             AND waiting.kind IN ('resume', 'replay')), webhook.audience IS NOT NULL FROM \
              public.webhook_deliveries AS delivery, public.webhooks AS webhook WHERE \
-             delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = \
-             $3 AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id \
-             = $3"
+             delivery.tenant_id = $1 AND delivery.realm_id = $2 AND delivery.webhook_id = $3 AND \
+             webhook.tenant_id = $1 AND webhook.realm_id = $2 AND webhook.webhook_id = $3"
         );
         assert_eq!(
             read(READ_PASS),
-            "SELECT webhook.host, coalesce(delivery.failing_rank = $4, false) AND \
-             delivery.cursor < $4 AND delivery.disabled_because IS DISTINCT FROM 'gone', \
-             CASE WHEN webhook.audience IS NOT NULL THEN delivery.signals_taken END, \
-             (SELECT waiting.rank FROM public.webhook_requests AS waiting WHERE \
-             waiting.tenant_id = $1 AND waiting.realm_id = $2 AND waiting.webhook_id = $3 AND \
-             waiting.kind = 'pass') FROM public.webhook_deliveries AS delivery, public.webhooks \
-             AS webhook WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 AND \
-             delivery.webhook_id = $3 AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND \
+            "SELECT webhook.host, coalesce(delivery.failing_rank = $4, false) AND delivery.cursor \
+             < $4 AND delivery.disabled_because IS DISTINCT FROM 'gone', CASE WHEN \
+             webhook.audience IS NOT NULL THEN delivery.signals_taken END, (SELECT waiting.rank \
+             FROM public.webhook_requests AS waiting WHERE waiting.tenant_id = $1 AND \
+             waiting.realm_id = $2 AND waiting.webhook_id = $3 AND waiting.kind = 'pass'), \
+             webhook.audience IS NOT NULL FROM public.webhook_deliveries AS delivery, \
+             public.webhooks AS webhook WHERE delivery.tenant_id = $1 AND delivery.realm_id = $2 \
+             AND delivery.webhook_id = $3 AND webhook.tenant_id = $1 AND webhook.realm_id = $2 AND \
              webhook.webhook_id = $3"
         );
         assert_eq!(

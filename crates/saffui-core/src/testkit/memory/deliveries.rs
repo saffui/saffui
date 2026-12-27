@@ -8,8 +8,8 @@ use super::outbox::read_clock;
 use super::{MemoryStorage, State, lock};
 use crate::events::relay::Relay;
 use crate::events::webhooks::deliver::{
-    ChainEvent, Claimed, ClaimedWebhook, Examined, Heads, RealmHead, RealmKey, Settled, Settlement,
-    WINDOW_RANKS, WebhookClaim, WebhookRelay,
+    ChainEvent, Claimed, ClaimedWebhook, Examined, Heads, RealmHead, RealmKey, Sent, Settled,
+    Settlement, WINDOW_RANKS, WebhookClaim, WebhookRelay,
 };
 use crate::events::webhooks::turns::{DueWebhook, WebhookKey};
 use crate::events::webhooks::{DeliveryProgress, DeliveryState, MOST_FAILURES, StopReason};
@@ -250,6 +250,37 @@ impl State {
         judged.collect()
     }
 
+    /// The webhooks of a realm a look for `sent` leaves out: those without an
+    /// audience, when nothing is sent to the webhooks.
+    fn list_left_out(&self, realm: Uuid, sent: Sent) -> Vec<Uuid> {
+        if sent == Sent::Everything {
+            return Vec::new();
+        }
+        self.webhooks
+            .get(&realm)
+            .into_iter()
+            .flat_map(std::collections::BTreeMap::values)
+            .filter(|(webhook, _)| webhook.audience.is_none())
+            .map(|(webhook, _)| webhook.id)
+            .collect()
+    }
+
+    /// Whether every delivery of a realm that is not stopped or left out is
+    /// at `head`, held by nobody, with nothing waiting for it.
+    fn judge_realm_clean(&self, key: RealmKey, head: i64, left_out: &[Uuid]) -> bool {
+        let (requested, passes) = (self.list_requested(), self.list_passes());
+        self.webhook_deliveries
+            .iter()
+            .filter(|((realm, _), kept)| *realm == key.realm && kept.tenant == key.tenant)
+            .all(|(id, kept)| {
+                let waits = requested.contains(id) || passes.contains_key(id);
+                let free = kept.claim.is_none() && kept.replay_after.is_none() && !waits;
+                left_out.contains(&id.1)
+                    || (kept.stopped.is_some() && !waits)
+                    || (kept.cursor == head && free)
+            })
+    }
+
     /// The kind of each event of the chain of a realm, by its rank.
     fn list_kinds(&self, realm: Uuid) -> Vec<(i64, String)> {
         let chain = self.audit.get(&realm).into_iter().flatten();
@@ -450,7 +481,7 @@ impl WebhookRelay for MemoryStorage {
         })
     }
 
-    async fn examine_realm(&self, key: RealmKey) -> Result<Examined, StorageError> {
+    async fn examine_realm(&self, key: RealmKey, sent: Sent) -> Result<Examined, StorageError> {
         self.check_reachable()?;
         let now = read_clock(&self.clock);
         let mut state = lock(&self.state);
@@ -468,10 +499,12 @@ impl WebhookRelay for MemoryStorage {
         let stopped = |id: &(Uuid, Uuid), kept: &KeptDelivery| {
             kept.stopped.is_some() && !requested.contains(id)
         };
+        let out = state.list_left_out(key.realm, sent);
+        let left_out = |webhook: Uuid| out.contains(&webhook);
         let behind = state
             .webhook_deliveries
             .iter()
-            .filter(|(id, kept)| of_realm(id, kept))
+            .filter(|(id, kept)| of_realm(id, kept) && !left_out(id.1))
             .filter(|(id, kept)| kept.claim.is_none() && !stopped(id, kept) && kept.cursor < head)
             .count();
         if !state
@@ -496,7 +529,7 @@ impl WebhookRelay for MemoryStorage {
             ..Examined::default()
         };
         for ((realm, webhook), kept) in &mut state.webhook_deliveries {
-            if *realm != key.realm || kept.tenant != key.tenant {
+            if *realm != key.realm || kept.tenant != key.tenant || left_out(*webhook) {
                 continue;
             }
             let starts = requested.contains(&(*realm, *webhook));
@@ -545,15 +578,7 @@ impl WebhookRelay for MemoryStorage {
                 _ => {}
             }
         }
-        examined.clean = state
-            .webhook_deliveries
-            .iter()
-            .filter(|((realm, _), kept)| *realm == key.realm && kept.tenant == key.tenant)
-            .all(|(id, kept)| {
-                let waits = requested.contains(id) || passes.contains_key(id);
-                let free = kept.claim.is_none() && kept.replay_after.is_none() && !waits;
-                (kept.stopped.is_some() && !waits) || (kept.cursor == head && free)
-            });
+        examined.clean = state.judge_realm_clean(key, head, &out);
         examined.due.sort_by_key(|due| due.key);
         Ok(examined)
     }

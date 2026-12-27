@@ -24,6 +24,7 @@ Turning it back on gives everything back.
 |---|---|---|---|
 | `authorization` | stable | on | This node denies every question asked of `/authz/decide`, whatever the rules of a realm allow. |
 | `par` | stable | on | This node takes no pushed request: a client bound to push signs in only with one another node took. |
+| `webhooks` | stable | on | This node opens no webhook and sends nothing to them, signal streams apart: what happens waits for a node that sends. |
 | `session-management` | experimental | off | This node does not tell the page of a client that the session of its browser changed. |
 | `email-sign-in` | experimental | off | This node signs nobody in by a mailed link, and a session a link alone opened does not answer on it. |
 
@@ -137,3 +138,32 @@ without a reference is refused, as it is on any node.
 Creating a client bound to push is refused with `403` and
 `platform.feature_off`. The refusal names the node, not what was asked: on a
 node that takes no push, no client is bound to push.
+
+## What a node without `webhooks` answers
+
+`POST /admin/v1/realms/{realm}/webhooks` is refused with `403` and
+`platform.feature_off`: a node that sends to no webhook opens none.
+`GET .../webhooks` and `DELETE .../webhooks/{webhook}` are unchanged, so that
+where a channel leads is still read and the channel still closed.
+
+`POST .../webhooks/{webhook}/enable`, `.../replay` and `.../pass` answer the
+same `403` for a webhook, and are served for a signal stream: each is judged
+on the row it reads already.
+
+A signal stream has an audience, and this switch is not of it: a node without
+`webhooks` goes on opening streams and sending to them, and
+`POST .../signal-streams` is served. Mail and the logout tokens of a sign-out
+have no part in this either.
+
+Nothing of what waits is lost. The events stay in the audit chain, which no
+sending purges, and the cursor of each webhook stays where it was. Turning the
+capability back on sends what waited, in the order of the chain, to every
+webhook that is not stopped. One that a 410 or too many failures stopped is
+sent nothing until it is asked to start again, and a node without the
+capability refuses that: ask a node that serves webhooks. How long the
+catching up takes is not promised here: every realm comes back at once, a
+node sends a realm one call at a time, and its senders are shared by all of
+them, the signal streams of every realm among them. A new event of a
+webhook goes after its backlog, while a signal stream shares the pace rather
+than waiting behind it. How far the sending to each webhook went is in
+`progress`, as `GET .../webhooks` shows it to a caller that reads the chain.

@@ -106,6 +106,7 @@ fn a_node_told_to_serve_less_says_so_and_refuses_what_it_no_longer_serves() {
         [
             (json!("authorization"), json!(false)),
             (json!("par"), json!(false)),
+            (json!("webhooks"), json!(true)),
             (json!("session-management"), json!(false)),
             (json!("email-sign-in"), json!(false)),
         ]

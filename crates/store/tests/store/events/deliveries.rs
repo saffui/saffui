@@ -19,7 +19,7 @@ use saffui_core::authz::capability::Capability;
 use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::events::webhooks::StopReason;
 use saffui_core::events::webhooks::deliver::{
-    Claimed, ClaimedWebhook, RealmKey, Settled, Settlement, WebhookClaim, WebhookRelay,
+    Claimed, ClaimedWebhook, RealmKey, Sent, Settled, Settlement, WebhookClaim, WebhookRelay,
 };
 use saffui_core::events::webhooks::manage::{
     create_webhook, delete_webhook, enable_webhook, pass_webhook, replay_webhook,
@@ -521,7 +521,10 @@ async fn a_claim_reads_the_head_and_the_name_of_its_own_realm_and_no_other_of_it
         tenant: key.tenant,
         realm: key.realm,
     };
-    let examined = relay.examine_realm(realm).await.expect("an answer");
+    let examined = relay
+        .examine_realm(realm, Sent::Everything)
+        .await
+        .expect("an answer");
     assert!(examined.clean, "its own deliveries alone: {examined:?}");
 
     assert_eq!(
@@ -1287,7 +1290,7 @@ async fn a_realm_that_is_disabled_is_neither_found_nor_claimed() {
         realm: key.realm,
     };
     assert_eq!(found, [realm_of(theirs)]);
-    let examined = relay.examine_realm(realm_of(ours)).await;
+    let examined = relay.examine_realm(realm_of(ours), Sent::Everything).await;
     let examined = examined.expect("an answer");
     assert_eq!((examined.head, examined.due.len()), (None, 0));
     assert_eq!(try_claim(&app, &relay, ours).await, Claimed::Nothing);
@@ -1836,7 +1839,7 @@ async fn a_row_another_transaction_holds_keeps_no_other_webhook_of_its_realm_wai
     };
 
     let started = Instant::now();
-    let examined = relay.examine_realm(realm).await;
+    let examined = relay.examine_realm(realm, Sent::Everything).await;
     let waited = started.elapsed();
 
     let moved = examined.map(|examined| examined.moved);
@@ -1845,7 +1848,10 @@ async fn a_row_another_transaction_holds_keeps_no_other_webhook_of_its_realm_wai
     assert_eq!(read_cursor(&database, other.webhook).await, head);
     assert_eq!(read_cursor(&database, kept.webhook).await, start);
     holding.rollback().await.expect("the row let go");
-    let examined = relay.examine_realm(realm).await.expect("a look");
+    let examined = relay
+        .examine_realm(realm, Sent::Everything)
+        .await
+        .expect("a look");
     assert_eq!(examined.moved, 1, "the one held before");
     assert_eq!(read_cursor(&database, kept.webhook).await, head);
 }
@@ -1885,7 +1891,7 @@ async fn a_claim_while_a_replay_commits_waits_for_nothing() {
 
     let started = Instant::now();
     let (claimed, (examined, waited)) = tokio::join!(relay.claim_webhook(&taking), async {
-        let examined = relay.examine_realm(realm).await;
+        let examined = relay.examine_realm(realm, Sent::Everything).await;
         (examined, started.elapsed())
     });
 
@@ -1956,7 +1962,10 @@ async fn a_look_moves_ten_thousand_ranks_at_most_and_tells_one_still_behind() {
         realm: key.realm,
     };
 
-    let examined = relay.examine_realm(realm).await.expect("an answer");
+    let examined = relay
+        .examine_realm(realm, Sent::Everything)
+        .await
+        .expect("an answer");
 
     assert_eq!((examined.moved, examined.clean), (1, false));
     let told: Vec<WebhookKey> = examined.due.iter().map(|due| due.key).collect();
@@ -1981,7 +1990,10 @@ async fn a_look_moves_past_a_window_of_nothing_asked_for_whatever_follows_it() {
         realm: key.realm,
     };
 
-    let examined = relay.examine_realm(realm).await.expect("an answer");
+    let examined = relay
+        .examine_realm(realm, Sent::Everything)
+        .await
+        .expect("an answer");
     assert_eq!(
         (examined.moved, examined.due.len()),
         (1, 1),
@@ -1989,7 +2001,10 @@ async fn a_look_moves_past_a_window_of_nothing_asked_for_whatever_follows_it() {
     );
     assert_eq!(read_cursor(&database, key.webhook).await, start + 10_000);
 
-    let examined = relay.examine_realm(realm).await.expect("an answer");
+    let examined = relay
+        .examine_realm(realm, Sent::Everything)
+        .await
+        .expect("an answer");
     assert_eq!((examined.moved, examined.due.len()), (0, 1));
     assert_eq!(read_cursor(&database, key.webhook).await, start + 10_000);
     assert_eq!(asked, start + 10_006);
@@ -2009,7 +2024,10 @@ async fn a_look_tells_how_long_its_statements_took() {
 
     let started = Instant::now();
     let heads = relay.find_heads(None, 1_000).await.expect("the heads");
-    let examined = relay.examine_realm(realm).await.expect("an answer");
+    let examined = relay
+        .examine_realm(realm, Sent::Everything)
+        .await
+        .expect("an answer");
     let took = started.elapsed();
 
     assert!(heads.spent > Duration::ZERO, "{:?}", heads.spent);
@@ -2567,7 +2585,10 @@ async fn a_pass_starts_no_webhook_a_410_stopped_and_passes_nothing_once_it_is_en
         tenant: key.tenant,
         realm: key.realm,
     };
-    let examined = relay.examine_realm(realm).await.expect("a look");
+    let examined = relay
+        .examine_realm(realm, Sent::Everything)
+        .await
+        .expect("a look");
     assert_eq!((examined.due, examined.clean), (vec![], true));
     assert_eq!(try_claim(&app, &relay, key).await, Claimed::Nothing);
     assert_eq!(read_row(&database, key).await, stopped);

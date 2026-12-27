@@ -13,9 +13,9 @@ use crate::ports::crypto::{
 use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
 
-/// The keys a realm is born with. ES256, the first, signs its access tokens
-/// and its audit heads, and RS256 is the one algorithm every relying party
-/// reads (OpenID Connect Core, section 15.1).
+/// The keys a realm is born with, each retired by a rotation alone. ES256,
+/// the first, signs its access tokens and its audit heads, and RS256 is the
+/// one algorithm every relying party reads (OpenID Connect Core, section 15.1).
 pub const FIRST_ALGORITHMS: [SignatureAlgorithm; 2] =
     [SignatureAlgorithm::Es256, SignatureAlgorithm::Rs256];
 
@@ -140,6 +140,8 @@ mod tests {
     use super::FIRST_ALGORITHMS;
     use crate::authz::admin::authorize_admin_call;
     use crate::authz::capability::Capability;
+    use crate::chronicle::head::HEAD_ALGORITHM;
+    use crate::events::signals::sign::SIGNAL_ALGORITHM;
     use crate::keys::rotate::rotate_signing_key;
     use crate::ports::crypto::{
         CryptoFailure, GeneratedSigningKey, KeyCheckLane, KeyMakingFailure, KeyMakingGuard,
@@ -152,6 +154,7 @@ mod tests {
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::create_administrator;
     use crate::testkit::memory::MemoryStorage;
+    use crate::tokens::DEFAULT_ALGORITHM;
 
     /// A signer that notes, for each key it is asked for, how many units of
     /// work were open while it was made.
@@ -204,6 +207,13 @@ mod tests {
         ) -> Result<bool, CryptoFailure> {
             self.signer
                 .verify(algorithm, public_jwk, message, signature)
+        }
+    }
+
+    #[test]
+    fn a_realm_is_born_with_a_key_of_each_algorithm_no_client_chooses() {
+        for algorithm in [DEFAULT_ALGORITHM, SIGNAL_ALGORITHM, HEAD_ALGORITHM] {
+            assert!(FIRST_ALGORITHMS.contains(&algorithm), "{algorithm:?}");
         }
     }
 

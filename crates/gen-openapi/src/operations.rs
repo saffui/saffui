@@ -620,10 +620,19 @@ fn list_keys() {}
 fn rotate_key() {}
 
 #[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/keys/{kid}/retire",
+    description = "Retires a key and makes none in its place: it signs nothing more, and what it signed still verifies. The active `ES256` and `RS256` keys are refused with 409 and `realm.key_needs_successor`: only a rotation replaces them. A client whose identity tokens are signed in the retired algorithm is granted nothing with `openid`, its access token included, until a key of it is rotated in or the client is registered anew with another.",
+    security(("admin_token" = ["key:write"])),
+    responses((status = 204, description = "The key is retired, or was already: nothing more is written then."), NotFound, Conflict)
+)]
+fn retire_key() {}
+
+#[utoipa::path(
     delete,
     path = "/admin/v1/realms/{realm}/keys/{kid}",
     security(("admin_token" = ["key:write"])),
-    responses((status = 204, description = "The retired key is removed."), NotFound, Conflict)
+    responses((status = 204, description = "The retired key is removed: what it signed no longer verifies."), NotFound, Conflict)
 )]
 fn remove_key() {}
 

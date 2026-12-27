@@ -110,6 +110,41 @@ async fn an_administrator_turns_a_key_over_then_removes_the_one_it_replaced() {
 }
 
 #[actix_web::test]
+async fn an_administrator_retires_a_key_then_removes_it() {
+    let operator = Operator::open(&[Capability::KeyRead, Capability::KeyWrite]).await;
+    let made = operator
+        .send(Method::POST, KEYS, Some(&json!({ "alg": "ES384" })))
+        .await;
+    let kid = made.body["kid"].as_str().expect("a kid").to_owned();
+    let retire = async |kid: &str| {
+        let path = format!("{KEYS}/{kid}/retire");
+        operator.send(Method::POST, &path, None).await
+    };
+
+    let born = operator.list_statuses().await;
+    for (kid, alg, _) in &born[..2] {
+        let refused = retire(kid).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{alg}");
+        assert_eq!(refused.body["code"], "realm.key_needs_successor", "{alg}");
+    }
+    assert_eq!(operator.list_statuses().await, born, "none was retired");
+    for turn in ["active", "retired already"] {
+        let retired = retire(&kid).await;
+        assert_eq!(retired.status, StatusCode::NO_CONTENT, "{turn}");
+        let retired = (kid.clone(), "ES384".to_owned(), "retired".to_owned());
+        assert_eq!(operator.list_statuses().await[2], retired, "{turn}");
+    }
+    let unknown = retire("nothing").await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    assert_eq!(unknown.body["code"], "realm.key_not_found");
+    let removed = operator
+        .send(Method::DELETE, &format!("{KEYS}/{kid}"), None)
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert_eq!(operator.list_statuses().await, born[..2]);
+}
+
+#[actix_web::test]
 async fn an_algorithm_that_is_not_served_is_refused_by_name() {
     let operator = Operator::open(&[Capability::KeyWrite, Capability::ClientWrite]).await;
 
@@ -157,9 +192,12 @@ async fn reading_and_turning_keys_over_are_two_capabilities() {
     let removed = reader
         .send(Method::DELETE, &format!("{KEYS}/anything"), None)
         .await;
+    let retired = reader
+        .send(Method::POST, &format!("{KEYS}/anything/retire"), None)
+        .await;
     let listed = writer.send(Method::GET, KEYS, None).await;
 
-    for refused in [turned, removed, listed] {
+    for refused in [turned, removed, retired, listed] {
         assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
         assert_eq!(refused.body["code"], "auth.capability_missing");
     }

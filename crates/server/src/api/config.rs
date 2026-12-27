@@ -152,6 +152,7 @@ pub fn register_data_plane(
                     .service(admin::settings::delete_initial_token)
                     .service(admin::key::list_keys)
                     .service(admin::key::rotate_key)
+                    .service(admin::key::retire_key)
                     .service(admin::key::remove_key)
                     .service(admin::mapper::list_mappers)
                     .service(admin::mapper::add_mapper)

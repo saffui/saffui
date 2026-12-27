@@ -19,6 +19,9 @@ use crate::tokens::jws::sign_compact;
 /// The `typ` of a signed head: read as no other token, and no other as it.
 pub const AUDIT_HEAD_TYPE: &str = "audit-head+jwt";
 
+/// The algorithm of every head, whatever that of the tokens.
+pub(crate) const HEAD_ALGORITHM: SignatureAlgorithm = SignatureAlgorithm::Es256;
+
 /// A head under the signature of its realm.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedHead {
@@ -63,8 +66,7 @@ pub async fn sign_audit_head(app: &App, scope: RealmScope) -> Result<SignedHead,
         let found = format!("the last event is not the one of the head, at {}", head.seq);
         return Err(refuse_broken_chain(scope, &found));
     }
-    let (key, private_key) =
-        open_signing_key(app, work.as_mut(), SignatureAlgorithm::Es256).await?;
+    let (key, private_key) = open_signing_key(app, work.as_mut(), HEAD_ALGORITHM).await?;
     // No connection waits for a signature.
     work.abandon().await;
 

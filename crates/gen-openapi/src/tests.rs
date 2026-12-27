@@ -682,7 +682,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
              list_user_roles list_user_sessions pass_webhook read_client read_user_attributes \
              remove_authenticator remove_group_member \
              remove_key remove_mapper remove_user_security_keys replace_user_attributes \
-             replay_webhook resume_person_codes revoke_group_role revoke_user_role \
+             replay_webhook resume_person_codes retire_key revoke_group_role revoke_user_role \
              rotate_client_secret unlock_user void_user_recovery_codes withdraw_user_consent \
              write_guard"
         )
@@ -693,7 +693,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
             "add_mapper create_client create_group create_initial_token create_policy \
              create_role create_signal_stream create_user create_webhook delete_group \
              delete_role list_audit_events list_user_roles pass_webhook read_audit_head \
-             read_settings remove_key replay_webhook rotate_client_secret rotate_key \
+             read_settings remove_key replay_webhook retire_key rotate_client_secret rotate_key \
              write_mail_settings write_password_reset_settings write_quotas \
              write_registration_settings write_schema"
         )
@@ -710,7 +710,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
              list_features list_user_sessions read_audit_head read_client read_realm read_schema \
              read_settings read_sign_in_link_settings read_sign_in_settings read_user_attributes \
              remove_authenticator remove_group_member remove_key remove_mapper \
-             remove_user_security_keys resume_person_codes revoke_group_role revoke_user_role \
+             remove_user_security_keys resume_person_codes retire_key revoke_group_role revoke_user_role \
              rotate_client_secret unlock_user verify_audit_chain void_user_recovery_codes withdraw_user_consent"
         )
     );

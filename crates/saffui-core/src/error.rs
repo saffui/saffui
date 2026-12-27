@@ -65,6 +65,7 @@ pub enum ErrorCode {
     WebhookReplaysWaiting = 141,
     WebhookPassInvalid = 142,
     AuditChainBroken = 144,
+    KeyNeedsSuccessor = 145,
     UsernameInvalid = 200,
     UsernameTaken = 201,
     EmailInvalid = 202,
@@ -182,7 +183,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 144] = [
+    pub const ALL: [Self; 145] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -327,6 +328,7 @@ impl ErrorCode {
         Self::PasswordMismatch,
         Self::PasswordReplaced,
         Self::FeatureOff,
+        Self::KeyNeedsSuccessor,
     ];
 
     #[must_use]
@@ -377,6 +379,7 @@ impl ErrorCode {
             | Self::MapperOverlaps
             | Self::ClaimsTooLarge
             | Self::KeyStillActive
+            | Self::KeyNeedsSuccessor
             | Self::SigningKeyLimitReached
             | Self::InitialTokenLimitReached
             | Self::WebhookLimitReached
@@ -507,6 +510,7 @@ impl ErrorCode {
             Self::RealmNameTaken => "realm.name_taken",
             Self::KeyNotFound => "realm.key_not_found",
             Self::KeyStillActive => "realm.key_still_active",
+            Self::KeyNeedsSuccessor => "realm.key_needs_successor",
             Self::KeyAlgorithmUnavailable => "realm.key_algorithm_unavailable",
             Self::AlgorithmUnknown => "realm.algorithm_unknown",
             Self::SigningKeyLimitReached => "realm.signing_key_limit_reached",
@@ -652,7 +656,12 @@ impl ErrorCode {
             }
             Self::RealmNameTaken => "This realm name is already taken.",
             Self::KeyNotFound => "No such key.",
-            Self::KeyStillActive => "A key that signs is not removed: rotate it first.",
+            Self::KeyStillActive => {
+                "An active key is not removed: rotate it first, or retire it if its algorithm allows."
+            }
+            Self::KeyNeedsSuccessor => {
+                "The active key of this algorithm is only replaced: rotate it instead."
+            }
             Self::KeyAlgorithmUnavailable => "The realm has no active key of this algorithm.",
             Self::AlgorithmUnknown => "This signature algorithm is not served.",
             Self::SigningKeyLimitReached => {
@@ -1167,6 +1176,7 @@ mod tests {
         PasswordMismatch => 141,
         PasswordReplaced => 142,
         FeatureOff => 143,
+        KeyNeedsSuccessor => 144,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

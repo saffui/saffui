@@ -5,7 +5,9 @@ use api::{NewKey, NoParameters};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::error::{ErrorCode, Failure};
-use saffui_core::keys::rotate::{list_realm_keys, remove_retired_key, rotate_signing_key};
+use saffui_core::keys::rotate::{
+    list_realm_keys, remove_retired_key, retire_active_key, rotate_signing_key,
+};
 use saffui_core::ports::crypto::SignatureAlgorithm;
 
 use super::listing::answer_items;
@@ -44,6 +46,23 @@ pub async fn rotate_key(
     };
     match rotate_signing_key(&product, &caller, algorithm).await {
         Ok(key) => HttpResponse::Created().json(show_key(&key)),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+/// Retires a key that no other replaces.
+#[post(
+    "/admin/v1/realms/{realm}/keys/{kid}/retire",
+    wrap = "RequireCapability(Capability::KeyWrite)"
+)]
+pub async fn retire_key(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let (_realm, key_id) = path.into_inner();
+    match retire_active_key(&product, &caller, &key_id).await {
+        Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }
 }

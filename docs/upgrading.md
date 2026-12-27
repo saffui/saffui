@@ -255,7 +255,7 @@ from the first. Before, it gave the verdict on the chain and, beside
 `egress:write`, webhooks to create and how far each was sent. It now also
 gives, whichever capability guards it elsewhere:
 
-- what each person did and when, under her identifier: sign-ins and their
+- what each person did and when, under their identifier: sign-ins and their
   methods, sessions, clients reached, tokens issued and revoked, consents,
   second factors;
 - who holds which role or is in which group, and the reasons written with it;

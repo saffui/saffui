@@ -165,9 +165,13 @@ fn read_journal_lines(journal: &str) -> Vec<&str> {
 }
 
 /// What a whole run stopped by `signal` writes: these lines and no other.
-fn tell_whole_run(data: SocketAddr, ops: SocketAddr, signal: &str) -> [String; 6] {
+fn tell_whole_run(data: SocketAddr, ops: SocketAddr, signal: &str) -> [String; 7] {
     [
         format!("INFO saffui::cli::serve: listening data={data} ops={ops}"),
+        // Told nothing, these nodes serve what the registry has on by
+        // default: no stable capability is off, so none costs a warning.
+        r#"INFO saffui::cli::serve: features on="authorization,par" off="session-management,email-sign-in""#
+            .to_owned(),
         // These nodes are told neither to purge nor to relay, and no relay
         // of mail is named to them: they say what that costs.
         "WARN saffui::cli::serve: SAFFUI_RETENTION is off: expired rows are not purged".to_owned(),

@@ -1453,6 +1453,86 @@ mod tests {
         );
     }
 
+    /// The capabilities of a node that takes no pushed request.
+    fn taking_no_push(app: &App) -> Features {
+        Features::read("-par", &app.settings.public_origin).expect("a node that serves less")
+    }
+
+    #[test]
+    fn a_client_bound_to_push_is_refused_whatever_the_node_serves_and_nothing_is_read_for_it() {
+        use crate::testkit::documents::PublishingClients;
+
+        let mut pushing = start();
+        let storage = Arc::clone(&pushing.scenario.storage);
+        let published = Arc::new(PublishingClients::watching(Arc::clone(&storage)));
+        pushing.scenario.app.documents = published.clone();
+        pushing.scenario.app.features = taking_no_push(pushing.app());
+        storage.rewrite_client("portal", |client| {
+            client.require_pushed_authorization_requests = true;
+            client.jwks_uri = Some("https://keys.saffui.github.io/jwks".to_owned());
+            client.request_object_signing_alg = AssertionAlgorithm::parse("ES256");
+            client.request_uris = vec!["https://app.example.org/r".to_owned()];
+        });
+        // Read as far as costs nothing: its key would be looked for next.
+        let exp = pushing.app().now().unix_timestamp() + 60;
+        let [header, claims] = [
+            json!({ "alg": "ES256", "kid": "k-1" }),
+            json!({
+                "iss": "portal", "aud": ISSUER, "exp": exp,
+                "response_type": "code", "scope": "openid",
+            }),
+        ]
+        .map(|part| URL_SAFE_NO_PAD.encode(part.to_string()));
+        let object = format!("{header}.{claims}.c2ln");
+        let base = AuthorizationParameters {
+            caller: Some("203.0.113.7".parse().expect("an address")),
+            ..pushing.form()
+        };
+        let attempts = storage.count_recorded_attempts();
+
+        for query in [
+            base,
+            AuthorizationParameters {
+                request: Some(&object),
+                ..base
+            },
+            AuthorizationParameters {
+                request_uri: Some("https://app.example.org/r"),
+                ..base
+            },
+        ] {
+            assert_eq!(
+                pushing.send(&query),
+                "invalid_request",
+                "a node that takes no push does not lift the requirement"
+            );
+            assert_eq!(published.list_read(), Vec::new(), "nothing read");
+        }
+        assert_eq!(
+            storage.count_recorded_attempts(),
+            attempts,
+            "no sign-in left waiting"
+        );
+    }
+
+    #[test]
+    fn a_reference_already_given_serves_once_on_a_node_that_takes_no_push() {
+        let mut pushing = start();
+        let pushed = pushing.push(&pushing.form()).expect("a reference");
+        pushing.scenario.app.features = taking_no_push(pushing.app());
+
+        assert_eq!(
+            pushing.authorize(Some("portal"), &pushed.request_uri),
+            "served",
+            "a browser that arrives with a reference another node gave signs in"
+        );
+        assert_eq!(
+            pushing.authorize(Some("portal"), &pushed.request_uri),
+            ErrorCode::AuthorizationRequestExpired.slug(),
+            "and it serves that once"
+        );
+    }
+
     #[test]
     fn a_reference_of_a_client_made_again_under_its_identifier_shows_the_expired_page() {
         let pushing = start();

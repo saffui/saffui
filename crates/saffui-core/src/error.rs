@@ -44,6 +44,7 @@ pub enum ErrorCode {
     MediaTypeUnsupported = 9,
     RouteUnknown = 10,
     ListSortUnknown = 11,
+    FeatureOff = 12,
     RealmNotFound = 100,
     RealmNameInvalid = 101,
     RealmNameTaken = 102,
@@ -176,7 +177,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 138] = [
+    pub const ALL: [Self; 139] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -315,6 +316,7 @@ impl ErrorCode {
         Self::SignInLinkNotEnough,
         Self::SignInLinkClosed,
         Self::SignInLinksSpent,
+        Self::FeatureOff,
     ];
 
     #[must_use]
@@ -417,7 +419,8 @@ impl ErrorCode {
             | Self::RegistrationChangesSpent
             | Self::SignInLinkNotEnough
             | Self::SignInLinkClosed
-            | Self::SecurityKeysNotServed => ErrorKind::Forbidden,
+            | Self::SecurityKeysNotServed
+            | Self::FeatureOff => ErrorKind::Forbidden,
             Self::RealmNameInvalid
             | Self::TenantNameInvalid
             | Self::RoleNameInvalid
@@ -482,6 +485,7 @@ impl ErrorCode {
             Self::MediaTypeUnsupported => "platform.media_type_unsupported",
             Self::RouteUnknown => "platform.route_unknown",
             Self::ListSortUnknown => "platform.list_sort_unknown",
+            Self::FeatureOff => "platform.feature_off",
             Self::RealmNotFound => "realm.not_found",
             Self::RealmNameInvalid => "realm.name_invalid",
             Self::RealmNameTaken => "realm.name_taken",
@@ -714,6 +718,7 @@ impl ErrorCode {
             Self::ListSortUnknown => {
                 "A list is sorted by one of its keys, alone or followed by :asc or :desc."
             }
+            Self::FeatureOff => "This node does not serve this.",
             Self::ClientNotFound => "No such client.",
             Self::PersonNotFound => "No such person.",
             Self::CapabilityUnknown => "A capability that was asked for does not exist.",
@@ -1126,6 +1131,7 @@ mod tests {
         SignInLinkNotEnough => 135,
         SignInLinkClosed => 136,
         SignInLinksSpent => 137,
+        FeatureOff => 138,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

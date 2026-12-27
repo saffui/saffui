@@ -322,7 +322,9 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
                 ops = %planes.addresses.ops,
                 "listening"
             );
-            // After the node said it listens: its first line is where it serves.
+            // After the node said it listens: its first line is where it
+            // serves, the next which capabilities it serves.
+            say_served_features(wired.app.features);
             say_changed_settings(&wired.app.settings, &library_roots);
             let stopping = Arc::new(AtomicBool::new(false));
             let mail = mail_described.as_deref();
@@ -389,6 +391,18 @@ fn resolve_database_trust(
     let authorities = resolve_database_authorities(read_variable)?;
     let library_roots = describe_library_roots(read_library, authorities.as_ref());
     Ok((authorities, library_roots))
+}
+
+/// Says which capabilities this node serves and which it does not, the
+/// whole registry in one line, then what each choice worth saying costs.
+/// Two nodes are compared by comparing their lines.
+fn say_served_features(features: saffui_core::features::Features) {
+    let (on, off) = features.name_both_lists();
+    // Quoted, so that a node that serves none is read as such.
+    info!(on = ?on, off = ?off, "features");
+    for said in features.warn_of_what_was_chosen() {
+        warn!("{said}");
+    }
 }
 
 /// Says what every realm of this node is held to that is not the default,

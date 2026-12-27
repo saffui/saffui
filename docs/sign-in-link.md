@@ -4,8 +4,9 @@ A person types their verified email address on the page of sign-in, and opens
 the link they are mailed in the same browser. It is off until both are done:
 
 1. Set `SAFFUI_FEATURES=+email-sign-in` on every server, once all of them run a
-   release that reads it. It needs an HTTPS public origin, and a server that
-   sends mail (`SAFFUI_SMTP_URL`).
+   release that reads it (see [the capabilities a node
+   serves](features.md)). It needs a server that sends mail
+   (`SAFFUI_SMTP_URL`).
 2. Open it for the realm with
    `PUT /admin/v1/realms/{realm}/settings/sign-in-link`, `{"open":true}` and
    `realm:write` (see [Sign-in by a link](admin-api.md#sign-in-by-a-link)).

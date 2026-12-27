@@ -11,6 +11,7 @@ mod consent;
 mod decisions;
 mod discovery;
 mod email;
+mod features;
 mod headers;
 mod health;
 mod introspect;

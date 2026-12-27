@@ -923,8 +923,13 @@ A client bound to sign its requests pushes its object alone, in `request`
 beside `client_id`: another parameter this endpoint reads is refused
 `invalid_request`, one it does not read is left out. A client may be bound to
 push (`require_pushed_authorization_requests`): any request it did not push is
-refused before anything is fetched for it. A client that registers itself, or a
-public one, may not be. A pushed request object and an ID token hint are
+refused before anything is fetched for it, whatever the node serves. A client
+that registers itself, or a public one, may not be, and neither may any client
+on a node that takes no push: there, this endpoint answers 404 with
+`platform.route_unknown`, the discovery document leaves
+`pushed_authorization_request_endpoint` out, creating such a client is refused
+403 with `platform.feature_off`, and a reference another node gave is still
+served once (see [the capabilities a node serves](features.md)). A pushed request object and an ID token hint are
 verified when the request is pushed: a key or a secret retired within the 60
 seconds does not stop that request.
 
@@ -1594,6 +1599,27 @@ Limits:
 - A self-contained access token already issued stays valid until it expires, five minutes at most, at a resource server that does not introspect it. A request that read its session before the closing may still answer after it, once.
 - A server without the `email-sign-in` feature silences these sessions as well, for what it serves. Turn the feature on again, and those of a realm left open answer again: close the realm to silence them for good.
 - What a person allowed a client from such a session stays allowed, until they withdraw it.
+
+## The capabilities of a node
+
+`GET /admin/v1/realms/{realm}/features`, with `realm:read`, answers every
+capability this release knows, in the order of its registry, each with its
+`name`, its `stage` (`stable`, `preview`, `experimental` or `deprecated`),
+`enabled_by_default`, whether the node answering has it `enabled`, and
+`lost_when_off`, one sentence saying what that node no longer does without
+it. No row of the realm is read for the answer, which comes from the
+registry and from the switches of that node; the guard before it costs what
+it costs on every route of this plane.
+
+It speaks of the node that answered, not of the deployment: two calls may land
+on two nodes and answer differently. `enabled` says the capability is turned
+on there, not that it can be used: one may still wait on a setting of its own,
+such as mail for sign-in by a link. The `features` member of the realm
+settings lists the names that node serves, and stays.
+
+What turning one off means, name by name, and how to update a fleet, is on
+[the capabilities a node serves](features.md). "Stable" is said there of a
+capability, never of this plane, which is not declared stable.
 
 ## What breaks a client
 

@@ -489,7 +489,10 @@ async fn an_administrator_sees_which_clients_are_watched_and_what_the_process_se
         None,
     )
     .await;
-    assert_eq!(settings.body["features"], json!(["session-management"]));
+    assert_eq!(
+        settings.body["features"],
+        json!(["authorization", "par", "session-management"])
+    );
 
     let wanted = json!({
         "client_id": "opted-in",
@@ -526,7 +529,7 @@ async fn an_administrator_sees_which_clients_are_watched_and_what_the_process_se
         None,
     )
     .await;
-    assert_eq!(settings.body["features"], json!([]));
+    assert_eq!(settings.body["features"], json!(["authorization", "par"]));
     let wanted = wanted.replace("opted-in", "refused");
     let refused = call(&stopped, Method::POST, path, Some(&token), Some(&wanted)).await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);

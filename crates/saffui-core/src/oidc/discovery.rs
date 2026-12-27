@@ -33,7 +33,9 @@ pub struct ProviderMetadata {
     pub introspection_endpoint: String,
     pub revocation_endpoint: String,
     pub end_session_endpoint: String,
-    pub pushed_authorization_request_endpoint: String,
+    /// Published only while this process takes pushed requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_authorization_request_endpoint: Option<String>,
     /// Published only while this process serves the session frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_session_iframe: Option<String>,
@@ -125,6 +127,10 @@ pub async fn read_provider_metadata(app: &App, realm: &str) -> Result<ProviderMe
     if settings.registration != RegistrationPolicy::Closed {
         document.registration_endpoint = Some(format!("{}/oauth2/register", document.issuer));
     }
+    if app.features.enabled(Feature::Par) {
+        document.pushed_authorization_request_endpoint =
+            Some(format!("{}/oauth2/par", document.issuer));
+    }
     if app.features.enabled(Feature::SessionManagement) {
         document.check_session_iframe = Some(format!("{}/oauth2/check-session", document.issuer));
     }
@@ -160,7 +166,7 @@ pub fn describe_provider(
         introspection_endpoint: format!("{issuer}/oauth2/introspect"),
         revocation_endpoint: format!("{issuer}/oauth2/revoke"),
         end_session_endpoint: format!("{issuer}/oauth2/logout"),
-        pushed_authorization_request_endpoint: format!("{issuer}/oauth2/par"),
+        pushed_authorization_request_endpoint: None,
         check_session_iframe: None,
         registration_endpoint: None,
         response_types_supported: ResponseType::ALL.map(ResponseType::name).to_vec(),

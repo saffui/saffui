@@ -1,9 +1,9 @@
 //! From the types of the core to what the administration API says.
 
 use api::{
-    ClientView, ConsentView, GrantView, GroupView, HeldRoleView, InitialTokenView, KeyView,
-    MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, SessionView, SignInPolicyView,
-    UserView, WebhookProgress, WebhookView,
+    ClientView, ConsentView, FeatureView, GrantView, GroupView, HeldRoleView, InitialTokenView,
+    KeyView, MapperView, PolicyView, RealmSettingsView, RealmView, RoleView, SessionView,
+    SignInPolicyView, UserView, WebhookProgress, WebhookView,
 };
 use saffui_core::authz::grants::{Grant, HeldRole};
 use saffui_core::authz::policy::Policy;
@@ -55,6 +55,22 @@ pub(super) fn show_realm_settings(
             .map(|kind| kind.name().to_owned())
             .collect(),
         registered_clients_pkce: settings.registered_clients_pkce.name().to_owned(),
+    }
+}
+
+/// A capability as the registry declares it, and whether the node
+/// answering serves it. Nothing of the realm is read for this.
+pub(super) fn show_feature(
+    feature: saffui_core::features::Feature,
+    features: saffui_core::features::Features,
+) -> FeatureView {
+    let described = feature.describe();
+    FeatureView {
+        name: described.name.to_owned(),
+        stage: described.stage.name().to_owned(),
+        enabled_by_default: described.on_by_default,
+        enabled: features.enabled(feature),
+        lost_when_off: described.lost_when_off.to_owned(),
     }
 }
 

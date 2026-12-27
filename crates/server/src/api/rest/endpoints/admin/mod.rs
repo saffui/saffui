@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod client;
+pub mod features;
 pub mod group;
 pub mod key;
 mod listing;

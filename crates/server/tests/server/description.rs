@@ -14,6 +14,7 @@ use saffui_core::audit::EventKind;
 use saffui_core::authz::capability::Capability;
 use saffui_core::clients::store::ListWindow;
 use saffui_core::events::webhooks::kinds::KINDS;
+use saffui_core::features::Feature;
 use serde_json::{Value, json};
 
 use super::capabilities::{collect_handlers, read_mounted_path};
@@ -446,6 +447,35 @@ fn every_kind_of_event_is_in_the_page_of_the_plane_once_and_no_other_is() {
     kinds.sort_unstable();
 
     assert_eq!(named, kinds);
+}
+
+/// The page of the capabilities holds the table the registry writes: every
+/// capability once, in its order, with its stage, its default and what this
+/// node loses without it, and no other row.
+#[test]
+fn the_page_of_the_features_is_the_table_the_code_writes() {
+    let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/features.md");
+    let page = fs::read_to_string(page).expect("the page of the capabilities is readable");
+    let written: Vec<String> = page
+        .lines()
+        .filter(|line| line.starts_with("| `"))
+        .map(str::to_owned)
+        .collect();
+    let declared: Vec<String> = Feature::ALL
+        .into_iter()
+        .map(|feature| {
+            let told = feature.describe();
+            let default = if told.on_by_default { "on" } else { "off" };
+            format!(
+                "| `{}` | {} | {default} | {} |",
+                told.name,
+                told.stage.name(),
+                told.lost_when_off
+            )
+        })
+        .collect();
+
+    assert_eq!(written, declared);
 }
 
 #[test]

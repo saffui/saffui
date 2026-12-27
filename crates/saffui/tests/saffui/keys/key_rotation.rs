@@ -8,6 +8,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use crypto::adapters::open_provider;
 use crypto::adapters::sign::JoseSigner;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
@@ -57,16 +58,20 @@ fn bootstrap_with_administrator(database: &TestDatabase) -> Bootstrapped {
     }
 }
 
-fn get_token(node: &node::Node, secret: &str) -> String {
+fn ask_for_token(node: &node::Node, secret: &str) -> http::Answer {
     let basic = format!("Basic {}", STANDARD.encode(format!("operator:{secret}")));
-    let answer = http::send_request(
+    http::send_request(
         node.data,
         "POST",
         "/realms/acme/oauth2/token",
         &[("Authorization", &basic), FORM],
         "grant_type=client_credentials",
     )
-    .expect("an answer");
+    .expect("an answer")
+}
+
+fn get_token(node: &node::Node, secret: &str) -> String {
+    let answer = ask_for_token(node, secret);
     assert_eq!(answer.status, 200, "{}", answer.body);
     read_json(&answer.body)["access_token"]
         .as_str()
@@ -207,6 +212,54 @@ fn an_operator_turns_keys_over_and_what_a_retired_key_signed_stands_until_it_goe
         discovered["id_token_signing_alg_values_supported"],
         json!(["ES256", "RS256"])
     );
+}
+
+#[test]
+fn the_key_that_signs_every_access_token_leaves_by_a_rotation_and_tokens_go_on() {
+    let database = database::create_database(EMBEDDED);
+    let secret = bootstrap_with_administrator(&database).secret;
+    let node = node::Node::start(support::saffui_command(), &database);
+    let before = get_token(&node, &secret);
+    let kid = read_header(&before)["kid"].clone();
+    let key = format!("{KEYS}/{}", kid.as_str().expect("a kid"));
+    let retire = |token: &str| call(&node, "POST", &format!("{key}/retire"), token, "");
+
+    let refused = retire(&before);
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let code = read_json(&refused.body)["code"].clone();
+    assert_eq!(code, "realm.key_needs_successor");
+    let meanwhile = get_token(&node, &secret);
+    assert_eq!(read_header(&meanwhile)["kid"], kid, "it signs as before");
+
+    let rotated = call(&node, "POST", KEYS, &before, r#"{"alg":"ES256"}"#);
+    assert_eq!(rotated.status, 201, "{}", rotated.body);
+    let after = get_token(&node, &secret);
+    assert_ne!(read_header(&after)["kid"], kid, "the new key signs");
+    assert_eq!(retire(&after).status, 204, "retired already");
+    let removed = call(&node, "DELETE", &key, &after, "");
+    assert_eq!(removed.status, 204, "{}", removed.body);
+}
+
+/// The realm lost its key to a hand in the database.
+#[test]
+fn a_token_no_key_can_sign_names_its_realm_in_the_journal_and_not_in_the_answer() {
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_with_administrator(&database);
+    let retired = "UPDATE signing_keys SET status = 'retired' WHERE algorithm = 'ES256';";
+    write_as_owner(&database, &made, retired);
+    let node = node::Node::start(support::saffui_command(), &database);
+
+    let refused = ask_for_token(&node, &made.secret);
+
+    assert_eq!(refused.status, 500);
+    let said = json!({
+        "error": "server_error",
+        "error_description": "The request could not be completed.",
+    });
+    assert_eq!(read_json(&refused.body), said);
+    let parts = [made.realm.as_str(), "ES256", "a request failed"];
+    let told = node.wait_for_journal_line(&parts, Duration::from_secs(5));
+    assert!(told.is_some(), "the journal names the realm");
 }
 
 /// `saffui operator` with `arguments`, on `database`.

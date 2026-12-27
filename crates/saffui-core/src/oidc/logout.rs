@@ -1018,6 +1018,32 @@ mod tests {
     }
 
     #[test]
+    fn a_client_whose_key_is_retired_is_never_told_the_session_ended() {
+        use crate::authz::capability::Capability;
+        use crate::keys::rotate::{retire_active_key, rotate_signing_key};
+        use crate::ports::crypto::SignatureAlgorithm;
+
+        let scenario = Scenario::start();
+        let operator = scenario.name_operator(&[Capability::KeyWrite]);
+        let ps256 = SignatureAlgorithm::Ps256;
+        let key = complete(rotate_signing_key(&scenario.app, &operator, ps256)).expect("a key");
+        scenario.register_posted("in-ps256", POSTED, Some(ps256));
+        scenario.register_posted("in-default", POSTED, None);
+        let signed_in = scenario.sign_in("openid");
+        for client_id in ["in-ps256", "in-default"] {
+            scenario.grant_in_session(client_id, "openid", None, &signed_in.ticket);
+        }
+        complete(retire_active_key(&scenario.app, &operator, &key.key_id)).expect("retired");
+
+        complete(confirm_logout(&scenario.app, "acme", &signed_in.ticket)).expect("a sign-out");
+
+        assert_eq!(list_told(&scenario), ["in-default"]);
+        let ending = read_last_ending(&scenario);
+        assert_eq!(ending["backchannel_clients_untold"], 1);
+        assert_eq!(ending["backchannel_notices_deferred"], 0, "nor kept");
+    }
+
+    #[test]
     fn the_identity_token_of_the_session_ends_it_and_the_browser_returns_to_a_registered_address() {
         let scenario = Scenario::start();
         let signed_in = scenario.sign_in("openid");

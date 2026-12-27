@@ -846,6 +846,35 @@ or followed by another. It answers 409 with `realm.audit_chain_broken`, as it
 does for a page that holds an envelope that is not text, and writes an error
 that names the realm in its journal.
 
+## The signing keys of a realm
+
+A realm signs with its `active` keys, one of each algorithm at most. A
+`retired` key signs nothing more: it is still published, and what it signed
+still verifies. `GET /admin/v1/realms/{realm}/keys` lists both and takes
+`key:read`; what follows takes `key:write`.
+
+- `POST .../keys`, with `{"alg": "ES256"}`, rotates: a new key signs at once,
+  and the active key of that algorithm, if there is one, is retired.
+- `POST .../keys/{kid}/retire` retires a key and makes none in its place. Asked
+  again, it answers 204 and writes nothing. The active `ES256` and `RS256` keys
+  are refused with 409 and `realm.key_needs_successor`: only a rotation replaces
+  them.
+- `DELETE .../keys/{kid}` removes a retired key: it is published no more, and
+  what it signed no longer verifies. An active key is refused with 409 and
+  `realm.key_still_active`: rotate it first, or retire it if its algorithm
+  allows.
+
+A client whose identity tokens are signed in an algorithm you retired is granted
+nothing with `openid`, its access token included, until you rotate in a key of
+it or register the client anew with another. Nor is it posted a logout token for
+a session that ends meanwhile: its notice is lost, not kept for later, and the
+journal of the node says so.
+
+Rotate a key that leaked, then remove the old one at once: retired, it still
+verifies what whoever holds it signs. An application that keeps a copy of the
+key set accepts it until it reads the set again: have each one read it. A realm
+that holds twenty keys refuses the rotation: remove another retired key first.
+
 ## Keys and requests a client publishes
 
 A client that proves itself with a key (`private_key_jwt`) may be given

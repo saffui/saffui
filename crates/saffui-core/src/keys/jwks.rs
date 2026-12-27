@@ -125,7 +125,10 @@ pub(crate) async fn open_signing_keys_and_secret(
         let at = active
             .iter()
             .position(|sealed| sealed.key.algorithm == *algorithm)
-            .ok_or_else(|| unavailable("the realm has no active signing key of this algorithm"))?;
+            .ok_or_else(|| {
+                let (realm, name) = (scope.realm().as_uuid(), algorithm.name());
+                unavailable(&format!("realm {realm} has no active {name} key"))
+            })?;
         let sealed = active.swap_remove(at);
         let place = SealPlace {
             tenant: scope.tenant().as_uuid(),

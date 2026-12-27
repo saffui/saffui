@@ -1922,7 +1922,66 @@
         "operationId": "remove_key",
         "responses": {
           "204": {
-            "description": "The retired key is removed."
+            "description": "The retired key is removed: what it signed no longer verifies."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "key:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/admin/v1/realms/{realm}/keys/{kid}/retire": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "kid",
+          "in": "path",
+          "description": "The `kid` of a signing key of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "description": "Retires a key and makes none in its place: it signs nothing more, and what it signed still verifies. The active `ES256` and `RS256` keys are refused with 409 and `realm.key_needs_successor`: only a rotation replaces them. A client whose identity tokens are signed in the retired algorithm is granted nothing with `openid`, its access token included, until a key of it is rotated in or the client is registered anew with another.",
+        "operationId": "retire_key",
+        "responses": {
+          "204": {
+            "description": "The key is retired, or was already: nothing more is written then."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"

@@ -1,10 +1,12 @@
 //! The keys of a realm, as an administrator turns them over. A new key
 //! signs at once; the one it replaces keeps verifying what it signed until
-//! it is removed, and only a retired key is ever removed.
+//! it is removed. A key is retired by the one that replaces it or, in an
+//! algorithm no realm is born with, when it is asked. Only a retired key is
+//! ever removed.
 
 use serde_json::{Value, json};
 
-use super::generate::{generate_signing_key, seal_signing_key};
+use super::generate::{FIRST_ALGORITHMS, generate_signing_key, seal_signing_key};
 use super::{KeyStatus, MAX_SIGNING_KEYS, SigningKey};
 use crate::app::App;
 use crate::audit::EventKind;
@@ -118,14 +120,51 @@ async fn turn_key_over(
     Ok(key)
 }
 
-/// Removes a retired key: what it signed no longer verifies. A key of an
-/// algorithm this build does not sign in is retired and removed at once,
-/// whatever it was: nothing here could turn it over.
+/// Retires the key of that `kid`, whether or not this node signs in its
+/// algorithm: it signs nothing more, and still verifies. No key is made in
+/// its place, so the active key of one of [`FIRST_ALGORITHMS`] waits for a
+/// rotation. Of a key that is retired already, nothing is written.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::KeyNotFound`], [`ErrorCode::KeyStillActive`] for a
-/// key that signs, or the storage failure.
+/// Returns [`ErrorCode::KeyNotFound`], [`ErrorCode::KeyNeedsSuccessor`], or
+/// the storage failure.
+pub async fn retire_active_key(
+    app: &App,
+    caller: &AdminCaller,
+    key_id: &str,
+) -> Result<(), Failure> {
+    let mut work = app.storage.begin(caller.scope).await?;
+    // Taken first, as a rotation takes them: the two take turns.
+    work.lock_signing_keys().await?;
+    let key = work
+        .read_signing_key(key_id)
+        .await?
+        .ok_or(Failure::new(ErrorCode::KeyNotFound))?;
+    // Read under the lock, a key a rotation has just replaced is retired.
+    if key.status == KeyStatus::Active && FIRST_ALGORITHMS.contains(&key.algorithm) {
+        return Err(Failure::new(ErrorCode::KeyNeedsSuccessor));
+    }
+    if !work.retire_signing_key(key.id).await? {
+        return Ok(());
+    }
+    let told = json!({
+        "actor": describe_actor(caller),
+        "alg": key.algorithm.name(),
+        "kid": key.key_id,
+    });
+    record_event(app, work.as_mut(), EventKind::SigningKeyRetired, told).await?;
+    work.commit().await?;
+    Ok(())
+}
+
+/// Removes a retired key: what it signed no longer verifies. An active one
+/// stays, whether or not this node signs in its algorithm.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::KeyNotFound`], [`ErrorCode::KeyStillActive`], or the
+/// storage failure.
 pub async fn remove_retired_key(
     app: &App,
     caller: &AdminCaller,
@@ -136,23 +175,18 @@ pub async fn remove_retired_key(
         .read_signing_key(key_id)
         .await?
         .ok_or(Failure::new(ErrorCode::KeyNotFound))?;
-    let actor = describe_actor(caller);
-    let told = json!({ "actor": actor, "alg": key.algorithm.name(), "kid": key.key_id });
-    let mut retired = false;
     if key.status == KeyStatus::Active {
-        if app.signer.signs_in(key.algorithm) {
-            return Err(Failure::new(ErrorCode::KeyStillActive));
-        }
-        retired = work.retire_signing_key(key.id).await?;
+        return Err(Failure::new(ErrorCode::KeyStillActive));
     }
     // Another administrator removed it meanwhile.
     if !work.delete_retired_key(key.id).await? {
         return Err(Failure::new(ErrorCode::KeyNotFound));
     }
-    if retired {
-        let retirement = told.clone();
-        record_event(app, work.as_mut(), EventKind::SigningKeyRetired, retirement).await?;
-    }
+    let told = json!({
+        "actor": describe_actor(caller),
+        "alg": key.algorithm.name(),
+        "kid": key.key_id,
+    });
     record_event(app, work.as_mut(), EventKind::SigningKeyDeleted, told).await?;
     work.commit().await?;
     Ok(())
@@ -196,7 +230,10 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::Value;
 
-    use super::{list_active_algorithms, list_realm_keys, remove_retired_key, rotate_signing_key};
+    use super::{
+        list_active_algorithms, list_realm_keys, remove_retired_key, retire_active_key,
+        rotate_signing_key,
+    };
     use crate::authz::admin::{AdminCaller, authorize_admin_call};
     use crate::authz::capability::Capability;
     use crate::clients::register::NewClient;
@@ -204,11 +241,13 @@ mod tests {
     use crate::error::ErrorCode;
     use crate::keys::jwks::publish_key_set;
     use crate::keys::{KeyStatus, MAX_SIGNING_KEYS, SigningKey};
+    use crate::oidc::authorize::Authorization;
     use crate::oidc::discovery::read_provider_metadata;
+    use crate::oidc::errors::OAuthError;
     use crate::oidc::introspect::introspect_token;
     use crate::oidc::logout::{Logout, LogoutParameters, begin_logout};
-    use crate::oidc::scenario::{CALLBACK, GOODBYE, PASSWORD, Scenario};
-    use crate::oidc::token::{TokenRequest, grant_token};
+    use crate::oidc::scenario::{CALLBACK, GOODBYE, PASSWORD, Scenario, VERIFIER};
+    use crate::oidc::token::{TokenRequest, TokenResponse, grant_token};
     use crate::oidc::userinfo::read_user_info;
     use crate::ports::crypto::{
         CryptoFailure, GeneratedSigningKey, KeyCheckLane, KeyMakingFailure, KeyMakingGuard,
@@ -319,6 +358,10 @@ mod tests {
     fn remove(scenario: &Scenario, operator: &AdminCaller, key_id: &str) -> Result<(), ErrorCode> {
         complete(remove_retired_key(&scenario.app, operator, key_id))
             .map_err(|failure| failure.code)
+    }
+
+    fn retire(scenario: &Scenario, operator: &AdminCaller, key_id: &str) -> Result<(), ErrorCode> {
+        complete(retire_active_key(&scenario.app, operator, key_id)).map_err(|failure| failure.code)
     }
 
     fn list_keys(scenario: &Scenario) -> Vec<SigningKey> {
@@ -706,40 +749,144 @@ mod tests {
         assert_eq!(held.len(), 3, "the key is kept until it is removed");
     }
 
-    #[test]
-    fn a_key_this_build_does_not_sign_in_is_retired_and_removed_at_once() {
-        let mut scenario = Scenario::start();
-        let operator = scenario.name_operator(&[Capability::KeyWrite]);
-        let eddsa = rotate(&scenario, &operator, SignatureAlgorithm::EdDsa).expect("a key");
-        scenario.app.signer = Arc::new(WeakSigner::refusing(SignatureAlgorithm::EdDsa));
+    /// The status of the key of that `kid`, or none once it is removed.
+    fn find_status(scenario: &Scenario, key_id: &str) -> Option<KeyStatus> {
+        let mut keys = list_keys(scenario).into_iter();
+        keys.find(|key| key.key_id == key_id).map(|key| key.status)
+    }
 
-        assert_eq!(remove(&scenario, &operator, &eddsa.key_id), Ok(()));
-
-        assert!(
-            list_keys(&scenario)
-                .iter()
-                .all(|key| key.key_id != eddsa.key_id)
-        );
-        let told: Vec<(String, Value)> = scenario
+    /// What the chain says of the key of that `kid`, in order.
+    fn list_said_of(scenario: &Scenario, key_id: &str) -> Vec<(Value, Value)> {
+        let said = scenario
             .storage
-            .read_audit_envelopes(scenario.scope.realm())
-            .into_iter()
-            .filter(|event| event["payload"]["kid"] == eddsa.key_id.as_str())
-            .map(|event| {
-                let kind = event["kind"].as_str().expect("a kind").to_owned();
-                (kind, event["payload"].clone())
-            })
-            .collect();
-        let kinds: Vec<&str> = told.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds, ["key.created", "key.retired", "key.deleted"]);
-        assert_eq!(
-            told[1].1,
-            serde_json::json!({
+            .read_audit_envelopes(scenario.scope.realm());
+        said.into_iter()
+            .filter(|event| event["payload"]["kid"] == key_id)
+            .map(|event| (event["kind"].clone(), event["payload"].clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_key_goes_in_two_acts_whether_or_not_this_node_signs_in_its_algorithm() {
+        for (algorithm, signed_here) in [
+            SignatureAlgorithm::Es384,
+            SignatureAlgorithm::Ps256,
+            SignatureAlgorithm::EdDsa,
+        ]
+        .into_iter()
+        .flat_map(|algorithm| [(algorithm, true), (algorithm, false)])
+        {
+            let case = format!("{algorithm:?}, signed in here: {signed_here}");
+            let mut scenario = Scenario::start();
+            let operator = scenario.name_operator(&[Capability::KeyWrite]);
+            let key_id = rotate(&scenario, &operator, algorithm)
+                .expect("a key")
+                .key_id;
+            if !signed_here {
+                scenario.app.signer = Arc::new(WeakSigner::refusing(algorithm));
+            }
+            let held = list_keys(&scenario).len();
+            let find = || find_status(&scenario, &key_id);
+
+            let at_once = remove(&scenario, &operator, &key_id);
+            assert_eq!(at_once, Err(ErrorCode::KeyStillActive), "{case}");
+            assert_eq!(find(), Some(KeyStatus::Active), "{case}");
+            assert_eq!(retire(&scenario, &operator, &key_id), Ok(()), "{case}");
+            assert_eq!(find(), Some(KeyStatus::Retired), "{case}");
+            assert_eq!(list_keys(&scenario).len(), held, "{case}: none is made");
+            let again = retire(&scenario, &operator, &key_id);
+            assert_eq!(again, Ok(()), "{case}: retired already");
+            assert_eq!(remove(&scenario, &operator, &key_id), Ok(()), "{case}");
+            assert_eq!(find(), None, "{case}");
+            let gone = retire(&scenario, &operator, &key_id);
+            assert_eq!(gone, Err(ErrorCode::KeyNotFound), "{case}");
+
+            let payload = serde_json::json!({
                 "actor": { "client_id": "operator" },
-                "alg": "EdDSA",
-                "kid": eddsa.key_id,
-            }),
-            "nothing replaced it"
+                "alg": algorithm.name(),
+                "kid": key_id,
+            });
+            let expected = ["key.created", "key.retired", "key.deleted"]
+                .map(|kind| (Value::from(kind), payload.clone()));
+            assert_eq!(
+                list_said_of(&scenario, &key_id),
+                expected,
+                "{case}: each act once, and nothing replaced it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_of_an_algorithm_a_realm_is_born_with_is_retired_by_a_rotation_alone() {
+        for algorithm in [SignatureAlgorithm::Es256, SignatureAlgorithm::Rs256] {
+            let scenario = Scenario::start();
+            let operator = scenario.name_operator(&[Capability::KeyWrite]);
+            let mut born = list_keys(&scenario).into_iter();
+            let key_id = born
+                .find(|key| key.algorithm == algorithm)
+                .expect("a key")
+                .key_id;
+            let retire = || retire(&scenario, &operator, &key_id);
+            let count_said = || list_said_of(&scenario, &key_id).len();
+
+            assert_eq!(retire(), Err(ErrorCode::KeyNeedsSuccessor), "{algorithm:?}");
+            assert_eq!(find_status(&scenario, &key_id), Some(KeyStatus::Active));
+            assert_eq!(count_said(), 1, "made, and nothing since");
+
+            rotate(&scenario, &operator, algorithm).expect("another");
+            assert_eq!(retire(), Ok(()), "{algorithm:?}: retired already");
+            assert_eq!(count_said(), 2, "retired once, by the rotation");
+            assert_eq!(remove(&scenario, &operator, &key_id), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_client_whose_identity_key_is_retired_gets_no_token_with_openid_until_one_is_rotated_in() {
+        let ps256 = SignatureAlgorithm::Ps256;
+        let scenario = Scenario::start();
+        let operator = scenario.name_operator(&[Capability::KeyWrite]);
+        let key_id = rotate(&scenario, &operator, ps256).expect("a key").key_id;
+        register_reader(&scenario, ps256).expect("a client");
+        let signed_in = scenario.sign_in("openid");
+        let given = scenario.grant_in_session("reader", "openid", None, &signed_in.ticket);
+        let refresh = |client_id, given: &TokenResponse| {
+            let token = given.refresh_token.as_deref().expect("a refresh token");
+            scenario.refresh_as(client_id, token, None)
+        };
+
+        assert_eq!(retire(&scenario, &operator, &key_id), Ok(()));
+
+        let asked = scenario.ask_code("reader", Some(&signed_in.ticket), None, None);
+        let Ok(Authorization::Granted { response }) = asked else {
+            panic!("a person signed in is given a code");
+        };
+        let exchange = TokenRequest {
+            grant_type: Some("authorization_code"),
+            client_id: Some("reader"),
+            code: response.read_parameter("code"),
+            redirect_uri: Some(CALLBACK),
+            code_verifier: Some(VERIFIER),
+            ..TokenRequest::default()
+        };
+        let refused = complete(grant_token(&scenario.app, "acme", exchange));
+        let refused = refused.expect_err("nor the access token, which ES256 signs");
+        assert_eq!(refused.error, OAuthError::ServerError);
+        let realm = scenario.scope.realm().as_uuid();
+        let detail = format!("realm {realm} has no active PS256 key");
+        assert_eq!(refused.cause.detail, Some(detail), "for the journal alone");
+        assert_eq!(
+            refresh("reader", &given).map(|_| ()),
+            Err(OAuthError::ServerError)
+        );
+        assert!(
+            refresh("webapp", &signed_in.tokens).is_ok(),
+            "a client in ES256 is served"
+        );
+
+        rotate(&scenario, &operator, ps256).expect("a new key");
+        assert!(
+            refresh("reader", &given).is_ok(),
+            "the refusal did not spend the refresh token"
         );
     }
 

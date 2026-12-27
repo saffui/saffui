@@ -120,6 +120,7 @@ the repository.";
         operations::delete_initial_token,
         operations::list_keys,
         operations::rotate_key,
+        operations::retire_key,
         operations::remove_key,
         operations::list_mappers,
         operations::add_mapper,

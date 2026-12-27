@@ -1,8 +1,10 @@
 //! The keys of a realm are turned over under the lock of its data key: of
 //! two rotations at once on two nodes, the second waits for the first, then
 //! counts and retires what the first kept. On one node, a tenant makes one
-//! key at a time, and the core holds that. Of two removals of one key at once, the
-//! second waits for the first, then finds nothing to remove.
+//! key at a time, and the core holds that. A retirement takes its turn with
+//! them: one that comes second finds the key retired, and says nothing of it.
+//! Of two removals of one key at once, the second waits for the first, then
+//! finds nothing to remove.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -14,7 +16,9 @@ use saffui_core::app::App;
 use saffui_core::authz::admin::{AdminCaller, authorize_admin_call};
 use saffui_core::authz::capability::Capability;
 use saffui_core::error::ErrorCode;
-use saffui_core::keys::rotate::{list_realm_keys, remove_retired_key, rotate_signing_key};
+use saffui_core::keys::rotate::{
+    list_realm_keys, remove_retired_key, retire_active_key, rotate_signing_key,
+};
 use saffui_core::keys::{KeyStatus, MAX_SIGNING_KEYS};
 use saffui_core::ports::crypto::SignatureAlgorithm;
 use saffui_core::ports::storage::StorageError;
@@ -143,6 +147,92 @@ fn remove(
         remove_retired_key(&app, &caller, &key_id)
             .await
             .map_err(|failure| failure.code)
+    }
+}
+
+fn retire(
+    app: &App,
+    caller: &AdminCaller,
+    key_id: &str,
+) -> impl Future<Output = Result<(), ErrorCode>> + Send + 'static {
+    let (app, caller, key_id) = (app.clone(), caller.clone(), key_id.to_owned());
+    async move {
+        retire_active_key(&app, &caller, &key_id)
+            .await
+            .map_err(|failure| failure.code)
+    }
+}
+
+/// What the chain says of the key of that `kid`, in order.
+async fn list_said_of(database: &TestDatabase, key_id: &str) -> Vec<String> {
+    connect(database, MAINTENANCE_ROLE)
+        .await
+        .query(
+            "SELECT kind FROM audit_events
+             WHERE convert_from(envelope, 'UTF8')::jsonb -> 'payload' ->> 'kid' = $1
+             ORDER BY seq",
+            &[&key_id],
+        )
+        .await
+        .expect("the chain")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn two_retirements_of_one_key_at_once_retire_it_once_and_say_so_once() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let scope = create_realm(&app, "acme").await;
+    let caller = name_operator(&app, scope).await;
+    let key_id = rotate(&app, &caller, SignatureAlgorithm::Ps256)
+        .await
+        .expect("a key");
+
+    let (waited, first, second) = race_two_writers(
+        &database,
+        KEYS_READ_ONLY,
+        retire(&app, &caller, &key_id),
+        retire(&start_second_node(&app), &caller, &key_id),
+    )
+    .await;
+
+    assert!(waited, "the second retirement waits for the first");
+    assert_eq!((first, second), (Ok(()), Ok(())));
+    let said = list_said_of(&database, &key_id).await;
+    assert_eq!(said, ["key.created", "key.retired"]);
+}
+
+#[tokio::test]
+async fn a_retirement_beside_a_rotation_retires_the_old_key_once_and_never_the_new_one() {
+    let (es256, ps256) = (SignatureAlgorithm::Es256, SignatureAlgorithm::Ps256);
+    for (algorithm, retired_first) in [(es256, false), (ps256, true), (ps256, false)] {
+        let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+        let scope = create_realm(&app, "acme").await;
+        let caller = name_operator(&app, scope).await;
+        let old = rotate(&app, &caller, algorithm).await.expect("a key");
+        let retirement = retire(&app, &caller, &old);
+        let rotation = rotate(&start_second_node(&app), &caller, algorithm);
+
+        let (waited, retired, new) = if retired_first {
+            race_two_writers(&database, KEYS_READ_ONLY, retirement, rotation).await
+        } else {
+            let raced = race_two_writers(&database, KEYS_READ_ONLY, rotation, retirement).await;
+            (raced.0, raced.2, raced.1)
+        };
+
+        let case = format!("{algorithm:?}, retired first: {retired_first}");
+        assert!(waited, "{case}: the second waits for the first");
+        assert_eq!(retired, Ok(()), "{case}");
+        let new = new.expect("a new key");
+        let keys = list_realm_keys(&app, scope).await.expect("the keys");
+        let find = |key_id: &str| keys.iter().find(|key| key.key_id == key_id);
+        assert_eq!(find(&old).map(|key| key.status), Some(KeyStatus::Retired));
+        assert_eq!(find(&new).map(|key| key.status), Some(KeyStatus::Active));
+        let said = list_said_of(&database, &old).await;
+        assert_eq!(said, ["key.created", "key.retired"], "{case}");
+        let said = list_said_of(&database, &new).await;
+        assert_eq!(said, ["key.created"], "{case}");
     }
 }
 
@@ -299,7 +389,7 @@ async fn a_key_no_node_can_read_is_a_failure_of_its_realm_alone() {
 }
 
 /// Under the rules of the schema, the serving role retires an active key,
-/// then removes it: what a build that no longer signs in its algorithm does.
+/// then removes it, on a node that does not sign in its algorithm too.
 #[tokio::test]
 async fn a_key_this_build_does_not_sign_in_is_retired_then_removed() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
@@ -313,23 +403,14 @@ async fn a_key_this_build_does_not_sign_in_is_retired_then_removed() {
         ..app.clone()
     };
 
+    let at_once = remove(&without_eddsa, &caller, &eddsa).await;
+    let retired = retire(&without_eddsa, &caller, &eddsa).await;
     let removed = remove(&without_eddsa, &caller, &eddsa).await;
 
-    assert_eq!(removed, Ok(()));
+    assert_eq!(at_once, Err(ErrorCode::KeyStillActive));
+    assert_eq!((retired, removed), (Ok(()), Ok(())));
     let keys = list_realm_keys(&app, scope).await.expect("the keys");
     assert!(keys.iter().all(|key| key.key_id != eddsa));
-    let said: Vec<String> = connect(&database, MAINTENANCE_ROLE)
-        .await
-        .query(
-            "SELECT kind FROM audit_events
-             WHERE convert_from(envelope, 'UTF8')::jsonb -> 'payload' ->> 'kid' = $1
-             ORDER BY seq",
-            &[&eddsa],
-        )
-        .await
-        .expect("the chain")
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
+    let said = list_said_of(&database, &eddsa).await;
     assert_eq!(said, ["key.created", "key.retired", "key.deleted"]);
 }

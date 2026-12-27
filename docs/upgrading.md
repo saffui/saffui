@@ -415,3 +415,14 @@ Leave `SAFFUI_PASSWORD_RESETS` closed until every node runs this version (see [a
 forgotten password](password-reset.md)). Before going back to an earlier
 version, close it: a session that a new password silenced without ending it
 could answer again there.
+
+## Removing a signing key
+
+Only a retired key is removed: `DELETE .../keys/{kid}` refuses an active one
+with 409 and `realm.key_still_active`. A script that removes keys rotates first
+or, in `ES384`, `PS256` or `EdDSA`, calls `POST .../keys/{kid}/retire`. Put this
+version on every node before it runs: a node of the version before answers 404
+to that call. It takes `key:write` and may stop a client from being served:
+review who holds that capability. [The signing keys of a
+realm](admin-api.md#the-signing-keys-of-a-realm) says more. There is no
+migration.

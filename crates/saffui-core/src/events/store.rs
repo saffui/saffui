@@ -100,6 +100,11 @@ pub trait WebhookStore {
     /// write one.
     async fn count_webhooks(&mut self) -> Result<u64, StorageError>;
 
-    /// Removes a webhook. Answers the host it led to, when there was one.
+    /// The host a webhook of the realm leads to, read without a lock. `None`
+    /// when there is none.
+    async fn read_webhook_host(&mut self, webhook: Uuid) -> Result<Option<String>, StorageError>;
+
+    /// Removes a webhook, after the event that says so. Answers the host it
+    /// led to, when there was one.
     async fn delete_webhook(&mut self, webhook: Uuid) -> Result<Option<String>, StorageError>;
 }

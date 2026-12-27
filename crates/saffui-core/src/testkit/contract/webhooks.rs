@@ -65,6 +65,11 @@ async fn count(app: &App, scope: RealmScope) -> u64 {
     work.count_webhooks().await.expect("a count")
 }
 
+async fn read_host(app: &App, scope: RealmScope, webhook: Uuid) -> Option<String> {
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    work.read_webhook_host(webhook).await.expect("a read")
+}
+
 async fn delete(
     app: &App,
     scope: RealmScope,
@@ -117,6 +122,8 @@ async fn check_that_a_webhook_is_there_once_committed(app: &App) {
     let listed = snapshot.list_webhooks().await.map(read_webhooks);
     assert_eq!(listed, Ok(written));
     assert_eq!(snapshot.count_webhooks().await, Ok(1));
+    let host = snapshot.read_webhook_host(webhook.id).await;
+    assert_eq!(host, Ok(Some("hooks.saffui.github.io".to_owned())));
     assert!(snapshot.delete_webhook(webhook.id).await.is_err());
     let mut snapshot = app.storage.begin_snapshot(scope).await.expect("a snapshot");
     let other = describe(app, "other.saffui.github.io");
@@ -127,6 +134,7 @@ async fn check_that_a_webhook_is_there_once_committed(app: &App) {
         delete(app, scope, webhook.id).await,
         Ok(Some("hooks.saffui.github.io".to_owned()))
     );
+    assert_eq!(read_host(app, scope, webhook.id).await, None);
     assert_eq!(delete(app, scope, webhook.id).await, Ok(None), "once");
     assert_eq!(delete(app, scope, Uuid::nil()).await, Ok(None));
     assert_eq!(count(app, scope).await, 0);
@@ -198,12 +206,15 @@ async fn check_that_a_webhook_stays_in_its_realm(app: &App) {
 
     assert_eq!(count(app, other).await, 0);
     assert_eq!(list(app, other).await, Vec::new());
+    assert_eq!(read_host(app, other, webhook.id).await, None);
     assert_eq!(delete(app, other, webhook.id).await, Ok(None));
     assert_eq!(list(app, scope).await, written, "it is there as it was");
     // An identifier is one of its realm.
     let mut twin = describe(app, "twin.saffui.github.io");
     twin.id = webhook.id;
     write(app, other, &[&twin]).await;
+    let host = read_host(app, scope, webhook.id).await;
+    assert_eq!(host.as_deref(), Some("hooks.saffui.github.io"));
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     assert!(
         work.insert_webhook(&twin).await.is_err(),

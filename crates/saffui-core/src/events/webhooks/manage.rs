@@ -274,7 +274,7 @@ pub async fn list_webhooks(app: &App, caller: &AdminCaller) -> Result<Vec<Webhoo
 pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> Result<(), Failure> {
     let mut work = app.storage.begin(caller.scope).await?;
     let host = work
-        .delete_webhook(webhook)
+        .read_webhook_host(webhook)
         .await?
         .ok_or_else(|| Failure::new(ErrorCode::WebhookNotFound))?;
     let told = json!({
@@ -282,7 +282,12 @@ pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
         "host": host,
         "webhook_id": webhook.to_string(),
     });
+    // Not last, as for an enable: a removal that waits for the head holds no
+    // delivery. One that finds nothing to remove is given up with its event.
     record_event(app, work.as_mut(), EventKind::WebhookDeleted, told).await?;
+    if work.delete_webhook(webhook).await?.is_none() {
+        return Err(Failure::new(ErrorCode::WebhookNotFound));
+    }
     work.commit().await?;
     Ok(())
 }

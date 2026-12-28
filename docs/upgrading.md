@@ -450,7 +450,9 @@ a head](admin-api.md#the-audit-chain). The first locks `signing_keys` against
 reads and writes, briefly: it checks no row there. The second checks the rows
 under a lock that blocks no read and no write. Stop the nodes, run `migrate`, then
 start the nodes of this version. `double-signed-heads` is off until you name it:
-turn it on once every node runs this version.
+turn it on once every node runs this version, and so does every machine that
+runs `saffui chronicle verify`: the version before does not read [a copy that
+keeps both signatures](audit-export.md#keeping-both-signatures).
 
 No earlier version serves on the migrated schema: going back means restoring the
 copy of the database taken with the nodes stopped, just before the migration. It

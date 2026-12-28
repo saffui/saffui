@@ -833,8 +833,9 @@ say `pq_kid`, the thumbprint of `pq_key` (RFC 9964, 6). An administrator makes
 that key, with `{"alg": "ML-DSA-87"}`, on a node that serves
 [`double-signed-heads`](features.md) with OpenSSL 3.5 or later, and notes the
 `kid` it answers. It signs no token, and the realm does not publish it. With a
-key that does not sign, the call is refused. A copy does not keep the second
-signature: make it with the answer without `pq`, not this one.
+key that does not sign, the call is refused. [A copy](audit-export.md) may keep
+both signatures, for `saffui chronicle verify` to check each under the key you
+name. One begun with a single signature goes on that way.
 
 Check `pq_head` as `head`, in `ML-DSA-87` alone. Compute the thumbprint of
 `pq_key` yourself and check that it is the one you noted: `pq_kid` is only what

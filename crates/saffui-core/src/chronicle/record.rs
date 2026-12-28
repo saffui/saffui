@@ -5,19 +5,19 @@
 use std::io::{self, BufRead, Read as _};
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// The most bytes a line holds, its end left out: far more than the largest
 /// event saffui writes.
 pub const MOST_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The most bytes the line of a head holds. Its key is any JSON, which takes
-/// far more memory than its text: a longer one is not parsed at all.
-pub const MOST_HEAD_BYTES: usize = 8 * 1024;
+/// The most bytes the line of a head holds, then that of one signed twice: a
+/// key is any JSON, which takes far more memory than its text.
+pub const MOST_HEAD_BYTES: [usize; 2] = [8 * 1024, 16 * 1024];
 
-/// The one version of the format there is.
-const FORMAT_VERSION: u64 = 1;
+/// The format whose heads hold one signature, and the one whose may hold two.
+const FORMAT_VERSIONS: [u64; 2] = [1, 2];
 
 /// Whose chain a copy says it holds. Nothing signs it: each event and each
 /// head names the same two, and they are compared.
@@ -33,10 +33,27 @@ pub struct CopyHeader {
 impl CopyHeader {
     pub(super) fn name_realm(tenant_id: String, realm_id: String) -> Self {
         Self {
-            version: FORMAT_VERSION,
+            version: FORMAT_VERSIONS[0],
             tenant_id,
             realm_id,
         }
+    }
+
+    /// The same, for a copy that may keep both signatures of a head.
+    #[must_use]
+    pub fn keeping_both(self) -> Self {
+        let version = FORMAT_VERSIONS[1];
+        Self { version, ..self }
+    }
+
+    #[must_use]
+    pub fn keeps_both(&self) -> bool {
+        self.version == FORMAT_VERSIONS[1]
+    }
+
+    /// Whether both are of one realm, whatever their formats.
+    pub(super) fn is_of_realm(&self, other: &Self) -> bool {
+        (&self.tenant_id, &self.realm_id) == (&other.tenant_id, &other.realm_id)
     }
 }
 
@@ -57,6 +74,21 @@ pub struct CopiedHead {
     pub head: String,
     /// The public key it says it was signed with: a word of the file.
     pub key: Value,
+    /// The same claims, signed a second time.
+    #[serde(default, deserialize_with = "read_some")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_head: Option<String>,
+    /// The key of `pq_head`, or none where it is the last one written before.
+    #[serde(default, deserialize_with = "read_some")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_key: Option<Value>,
+}
+
+/// Reads a member that is there: `null` is no way to leave it out.
+fn read_some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    member: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(member).map(Some)
 }
 
 /// What a line of a copy is, after the first.
@@ -83,6 +115,8 @@ pub enum CopyFailure {
     AnotherRealm,
     #[error("the kept file holds a line that is neither an event nor a signed head")]
     KeptUnreadable,
+    #[error("the cryptographic library here checks no second signature: this is no verdict")]
+    Unchecked,
 }
 
 /// Reads a copy one line at a time, whatever its size.
@@ -108,7 +142,7 @@ impl<R: BufRead> CopyReader<R> {
             Line::Whole(text) => read_object::<CopyHeader>(text),
             Line::TooLong | Line::Cut(_) | Line::End => None,
         }
-        .filter(|header| header.version == FORMAT_VERSION)
+        .filter(|header| FORMAT_VERSIONS.contains(&header.version))
         .ok_or(CopyFailure::NotACopy)?;
         Ok(Self {
             source,
@@ -141,7 +175,7 @@ impl<R: BufRead> CopyReader<R> {
         let line = read_line(&mut self.source, &mut self.line)?;
         self.ended = matches!(line, Line::Cut(_) | Line::End);
         Ok(match line {
-            Line::Whole(text) => Some(read_whole(text)),
+            Line::Whole(text) => Some(read_whole(text, self.header.keeps_both())),
             Line::TooLong => Some(Record::TooLong),
             Line::Cut(text) => Some(Record::Cut(read_object(text))),
             Line::End => None,
@@ -170,11 +204,16 @@ fn read_line<'a>(source: &mut impl BufRead, line: &'a mut Vec<u8>) -> io::Result
     })
 }
 
-fn read_whole(text: &[u8]) -> Record {
+fn read_whole(text: &[u8], keeps_both: bool) -> Record {
+    let is_kept = |head: &CopiedHead| match (&head.pq_head, &head.pq_key) {
+        (None, None) => true,
+        (Some(_), _) => keeps_both,
+        (None, Some(_)) => false,
+    };
     if let Some(event) = read_object(text) {
         Record::Event(event)
-    } else if text.len() <= MOST_HEAD_BYTES
-        && let Some(head) = read_object(text)
+    } else if text.len() <= MOST_HEAD_BYTES[usize::from(keeps_both)]
+        && let Some(head) = read_object(text).filter(is_kept)
     {
         Record::Head(head)
     } else {
@@ -200,7 +239,11 @@ mod tests {
 
     /// The one line after the header, and whatever follows it.
     fn read_line_after_header(line: &[u8]) -> Option<Record> {
-        let file = [HEADER.as_bytes(), b"\n", line].concat();
+        read_line_after(HEADER, line)
+    }
+
+    fn read_line_after(header: &str, line: &[u8]) -> Option<Record> {
+        let file = [header.as_bytes(), b"\n", line].concat();
         let mut copy = CopyReader::open(file.as_slice()).expect("a copy");
         let read = copy.read_record().expect("memory reads");
         let after = copy.read_record().expect("memory reads");
@@ -216,7 +259,8 @@ mod tests {
             HEADER.to_owned(),
             format!("{HEADER}{HEADER}\n"),
             format!("\n{HEADER}\n"),
-            HEADER.replace(":1,", ":2,") + "\n",
+            HEADER.replace(":1,", ":0,") + "\n",
+            HEADER.replace(":1,", ":3,") + "\n",
             HEADER.replace(":1,", ":\"1\",") + "\n",
             HEADER.replace(r#","realm_id":"r""#, "") + "\n",
             HEADER.replace('}', r#","name":"acme"}"#) + "\n",
@@ -276,6 +320,28 @@ mod tests {
     }
 
     #[test]
+    fn a_second_signature_is_read_in_format_2_alone_and_with_or_without_its_key() {
+        let format_2 = HEADER.replace(":1,", ":2,");
+        let read = |header: &str, more: &str| {
+            let line = format!(r#"{{"head":"a.b.c","key":{{}}{more}}}"#) + "\n";
+            read_line_after(header, line.as_bytes())
+        };
+        for (more, kept) in [
+            ("", true),
+            (r#","pq_head":"d.e.f","pq_key":{}"#, true),
+            (r#","pq_head":"d.e.f""#, true),
+            (r#","pq_key":{}"#, false),
+            (r#","pq_head":null"#, false),
+            (r#","pq_head":"d.e.f","pq_kid":"k""#, false),
+        ] {
+            let told = read(&format_2, more);
+            assert_eq!(matches!(told, Some(Record::Head(_))), kept, "{more}");
+            let told = read(HEADER, more);
+            assert_eq!(matches!(told, Some(Record::Head(_))), more.is_empty());
+        }
+    }
+
+    #[test]
     fn a_line_past_the_bound_is_told_apart_and_one_at_the_bound_is_read() {
         let mut line = vec![b' '; MOST_LINE_BYTES];
         assert_eq!(read_line_after_header(&line), Some(Record::Cut(None)));
@@ -291,6 +357,13 @@ mod tests {
         let head = r#"{"head":"a.b.c","key":{}}"#;
         assert!(matches!(read(head, 8 * 1024), Some(Record::Head(_))));
         assert_eq!(read(head, 8 * 1024 + 1), Some(Record::Unreadable));
+        let read_twice = |bytes: usize| {
+            let line = r#"{"head":"a.b.c","key":{},"pq_head":"d.e.f","pq_key":{}}"#;
+            let line = format!("{line:bytes$}\n");
+            read_line_after(&HEADER.replace(":1,", ":2,"), line.as_bytes())
+        };
+        assert!(matches!(read_twice(16_384), Some(Record::Head(_))));
+        assert_eq!(read_twice(16_385), Some(Record::Unreadable));
         let event = r#"{"seq":1,"hash":"aa","envelope":"{}"}"#;
         let read = read(event, 8 * 1024 + 1);
         assert!(matches!(read, Some(Record::Event(_))));

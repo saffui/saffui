@@ -48,15 +48,10 @@ pub(super) struct HeadClaims {
     pub(super) realm_id: String,
     pub(super) seq: i64,
     pub(super) hash: String,
-}
-
-/// What a head signed twice says under both signatures: the `kid` of the second
-/// too, so that the first alone tells there was another.
-#[derive(Serialize)]
-struct TwiceSignedClaims {
-    #[serde(flatten)]
-    head: HeadClaims,
-    pq_kid: String,
+    /// The `kid` of the second key, under both signatures of a head signed
+    /// twice: the first alone tells there was another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) pq_kid: Option<String>,
 }
 
 /// Signs the rank and the hash of the last event of the chain of `scope`,
@@ -92,7 +87,7 @@ pub async fn sign_audit_head_twice(
         return Ok((sign_audit_head(app, scope).await?, None));
     }
     let mut work = app.storage.begin_snapshot(scope).await?;
-    let claims = read_confirmed_head(app, work.as_mut()).await?;
+    let mut claims = read_confirmed_head(app, work.as_mut()).await?;
     let asked = [KeyAlgorithm::from(HEAD_ALGORITHM), SECOND_ALGORITHM.into()];
     let opened = open_signing_keys_apart(app, work.as_mut(), &asked, DataKeyRead::Alone).await?;
     work.abandon().await;
@@ -111,10 +106,7 @@ pub async fn sign_audit_head_twice(
         }
         second => second.map_err(|fault| refuse(SECOND_ALGORITHM.name(), fault))?,
     };
-    let claims = TwiceSignedClaims {
-        head: claims,
-        pq_kid: second_key.key_id.clone(),
-    };
+    claims.pq_kid = Some(second_key.key_id.clone());
     let first = sign_claims(app, key, &private_key, &claims)?;
     let second = sign_claims(app, second_key, &second_private_key, &claims)?;
     Ok((first, Some(second)))
@@ -141,6 +133,7 @@ async fn read_confirmed_head(app: &App, work: &mut dyn UnitOfWork) -> Result<Hea
         realm_id: scope.realm().as_uuid().to_string(),
         seq: head.seq,
         hash: URL_SAFE_NO_PAD.encode(&head.hash),
+        pq_kid: None,
     })
 }
 

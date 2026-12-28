@@ -181,7 +181,7 @@ pub struct GeneratedSigningKey {
     pub algorithm: SignatureAlgorithm,
     /// The RFC 7638 thumbprint of the public key, in base64url without padding.
     pub key_id: String,
-    /// The private key, as PKCS#8 DER.
+    /// The private key in DER: SEC 1 for an EC key, PKCS#8 for any other.
     pub private_key: Secret,
     /// The public key as a JWK carrying `kid`, `use` and `alg`.
     pub public_jwk: serde_json::Value,
@@ -351,7 +351,8 @@ pub trait Signer: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Fails for a key that cannot be read or that is not of this algorithm.
+    /// Fails for a key that cannot be read or that is not of this algorithm,
+    /// and when the library cannot tell.
     fn verify(
         &self,
         algorithm: SignatureAlgorithm,

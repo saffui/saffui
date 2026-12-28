@@ -1,5 +1,7 @@
 pub mod openssl;
 
+use std::borrow::Cow;
+
 use async_trait::async_trait;
 use secrecy::SecretBox;
 use serde::{Deserialize, Serialize};
@@ -208,17 +210,29 @@ pub enum SignAlg {
     Es512,
     #[serde(rename = "EdDSA")]
     EdDsa,
+    /// The three parameter sets of FIPS 204, named by RFC 9964.
+    #[cfg(feature = "pq-hybrid")]
+    #[serde(rename = "ML-DSA-44")]
+    MlDsa44,
+    #[cfg(feature = "pq-hybrid")]
+    #[serde(rename = "ML-DSA-65")]
+    MlDsa65,
+    #[cfg(feature = "pq-hybrid")]
+    #[serde(rename = "ML-DSA-87")]
+    MlDsa87,
 }
 
 impl SignAlg {
-    /// The digest paired with this algorithm. `None` for EdDSA, which hashes
-    /// internally and must not be pre-hashed.
+    /// The digest paired with this algorithm. `None` for EdDSA and ML-DSA,
+    /// which hash internally and must not be pre-hashed.
     pub fn hash(self) -> Option<HashAlg> {
         match self {
             Self::Rs256 | Self::Ps256 | Self::Es256 => Some(HashAlg::Sha256),
             Self::Rs384 | Self::Ps384 | Self::Es384 => Some(HashAlg::Sha384),
             Self::Rs512 | Self::Ps512 | Self::Es512 => Some(HashAlg::Sha512),
             Self::EdDsa => None,
+            #[cfg(feature = "pq-hybrid")]
+            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => None,
         }
     }
 
@@ -229,7 +243,17 @@ impl SignAlg {
 
     /// Whether this algorithm produces ECDSA signatures.
     pub fn is_ecdsa(self) -> bool {
-        matches!(self, Self::Es256 | Self::Es384 | Self::Es512)
+        self.curve().is_some()
+    }
+
+    /// The curve of an ECDSA algorithm: each names exactly one (RFC 7518, 3.4).
+    pub fn curve(self) -> Option<EcCurve> {
+        match self {
+            Self::Es256 => Some(EcCurve::P256),
+            Self::Es384 => Some(EcCurve::P384),
+            Self::Es512 => Some(EcCurve::P521),
+            _ => None,
+        }
     }
 
     /// Every algorithm this build can sign with.
@@ -237,7 +261,7 @@ impl SignAlg {
     /// The one list. Discovery metadata, a stored catalogue and any database
     /// constraint all read it, so none of them can advertise an algorithm the
     /// signer would refuse.
-    pub const ALL: [SignAlg; 10] = [
+    pub const ALL: [SignAlg; if cfg!(feature = "pq-hybrid") { 13 } else { 10 }] = [
         Self::Rs256,
         Self::Rs384,
         Self::Rs512,
@@ -248,6 +272,12 @@ impl SignAlg {
         Self::Es384,
         Self::Es512,
         Self::EdDsa,
+        #[cfg(feature = "pq-hybrid")]
+        Self::MlDsa44,
+        #[cfg(feature = "pq-hybrid")]
+        Self::MlDsa65,
+        #[cfg(feature = "pq-hybrid")]
+        Self::MlDsa87,
     ];
 
     /// The JWS `alg` name (RFC 7518 §3.1), as it appears in a token header and
@@ -264,10 +294,16 @@ impl SignAlg {
             Self::Es384 => "ES384",
             Self::Es512 => "ES512",
             Self::EdDsa => "EdDSA",
+            #[cfg(feature = "pq-hybrid")]
+            Self::MlDsa44 => "ML-DSA-44",
+            #[cfg(feature = "pq-hybrid")]
+            Self::MlDsa65 => "ML-DSA-65",
+            #[cfg(feature = "pq-hybrid")]
+            Self::MlDsa87 => "ML-DSA-87",
         }
     }
 
-    /// The JWK `kty` this algorithm implies: `EC`, `RSA` or `OKP`.
+    /// The JWK `kty` this algorithm implies: `EC`, `RSA`, `OKP` or `AKP`.
     ///
     /// Derived rather than stored beside the algorithm, so the pair cannot be
     /// written down disagreeing.
@@ -277,6 +313,8 @@ impl SignAlg {
             Self::Rs256 | Self::Rs384 | Self::Rs512 => "RSA",
             Self::Ps256 | Self::Ps384 | Self::Ps512 => "RSA",
             Self::EdDsa => "OKP",
+            #[cfg(feature = "pq-hybrid")]
+            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => "AKP",
         }
     }
 }
@@ -304,18 +342,45 @@ impl std::fmt::Display for SignAlg {
     }
 }
 
+/// A curve ECDSA signs on.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum EcCurve {
+    P256,
+    P384,
+    P521,
+}
+
+impl EcCurve {
+    /// The JWK `crv` (RFC 7518, 6.2.1.1).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::P256 => "P-256",
+            Self::P384 => "P-384",
+            Self::P521 => "P-521",
+        }
+    }
+
+    /// How many bytes a coordinate takes, and each half of a signature.
+    pub fn coordinate_len(self) -> usize {
+        match self {
+            Self::P256 => 32,
+            Self::P384 => 48,
+            Self::P521 => 66,
+        }
+    }
+}
+
 // Key material
 
 /// A private key, carried as DER so this module names no backend type.
 ///
-/// The backend parses on use. That is a cost per operation, and it is what buys
-/// a seam an OpenSSL type never crosses. Its bytes are erased when it is
-/// dropped, and so are those of every copy: freed memory keeps no key.
+/// A backend parses it where it is given, once for a key held open. The bytes of
+/// each copy are erased as it is dropped: freed memory keeps no key.
 #[derive(Clone)]
 pub struct PrivateKey(Vec<u8>);
 
 impl PrivateKey {
-    /// From a PKCS#8 DER encoding.
+    /// From its DER: SEC 1 for an EC key at rest, PKCS#8 for any other.
     pub fn from_der(der: impl Into<Vec<u8>>) -> Self {
         Self(der.into())
     }
@@ -351,6 +416,31 @@ impl PublicKey {
         &self.0
     }
 }
+
+/// The public half of a signing key as the numbers a JWK writes, big-endian:
+/// what every library reads without a structure built around them.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum PublicNumbers<'a> {
+    Rsa {
+        n: Cow<'a, [u8]>,
+        e: Cow<'a, [u8]>,
+    },
+    Ec {
+        curve: EcCurve,
+        x: Cow<'a, [u8]>,
+        y: Cow<'a, [u8]>,
+    },
+    Ed25519 {
+        x: Cow<'a, [u8]>,
+    },
+    #[cfg(feature = "pq-hybrid")]
+    MlDsa {
+        public: Cow<'a, [u8]>,
+    },
+}
+
+/// The numbers of a key just made, borrowed from nothing.
+pub type OwnedPublicNumbers = PublicNumbers<'static>;
 
 /// A reference to a key held by a [`KeyStoreProvider`].
 ///
@@ -426,8 +516,6 @@ pub trait CryptoProvider: Send + Sync {
     fn digest(&self) -> &dyn DigestProvider;
 
     #[cfg(feature = "pq-hybrid")]
-    fn pq_signature(&self) -> &dyn PqSignatureProvider;
-    #[cfg(feature = "pq-hybrid")]
     fn pq_kem(&self) -> &dyn PqKemProvider;
 }
 
@@ -474,43 +562,6 @@ pub enum LegacyDigest {
     Sha512,
 }
 
-/// ML-DSA parameter sets (FIPS 204).
-///
-/// Deliberately not a [`SignAlg`]. That type answers `hash`, `is_pss` and
-/// `is_ecdsa`, and none of the three means anything here: ML-DSA signs a
-/// message directly with no external digest and belongs to neither family.
-/// Folding them together would make those methods lie for three variants.
-#[cfg(feature = "pq-hybrid")]
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum MlDsaAlg {
-    MlDsa44,
-    MlDsa65,
-    MlDsa87,
-}
-
-/// Post-quantum signatures.
-///
-/// Separate from [`SignerProvider`] because the two share no algorithm and no
-/// key shape. Keys cross here as DER like everywhere else in this seam, so a
-/// caller holds bytes rather than a backend handle.
-///
-/// Every operation needs libcrypto 3.5 or newer. On an older library the
-/// algorithm cannot be fetched at all and these report
-/// [`CryptoError::UnsupportedAlgorithm`], which is the honest answer: a
-/// post-quantum signature that silently became something else would be worse
-/// than none.
-#[cfg(feature = "pq-hybrid")]
-pub trait PqSignatureProvider: Send + Sync {
-    /// A fresh key pair, private as PKCS#8 DER and public as SPKI DER.
-    fn generate(&self, alg: MlDsaAlg) -> Result<(PrivateKey, PublicKey)>;
-
-    /// Sign a message. ML-DSA hashes internally, so there is no digest to pick
-    /// and nothing for a caller to get wrong.
-    fn sign(&self, key: &PrivateKey, message: &[u8]) -> Result<Vec<u8>>;
-
-    fn verify(&self, key: &PublicKey, message: &[u8], signature: &[u8]) -> Result<bool>;
-}
-
 /// ML-KEM parameter sets (FIPS 203).
 #[cfg(feature = "pq-hybrid")]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -549,9 +600,8 @@ impl std::fmt::Debug for Encapsulation {
 /// key recover it. There is no plaintext to choose, which is why this has no
 /// resemblance to [`AeadProvider`] and needs its own trait.
 ///
-/// Like [`PqSignatureProvider`], every operation needs libcrypto 3.5 or newer
-/// and reports [`CryptoError::UnsupportedAlgorithm`] when the algorithm cannot
-/// be fetched.
+/// Every operation needs libcrypto 3.5 or newer and reports
+/// [`CryptoError::UnsupportedAlgorithm`] when the algorithm cannot be fetched.
 #[cfg(feature = "pq-hybrid")]
 pub trait PqKemProvider: Send + Sync {
     /// A fresh key pair, private as PKCS#8 DER and public as SPKI DER.
@@ -667,11 +717,38 @@ pub trait KeyTransportProvider: Send + Sync {
     ) -> Result<SecretBox<Vec<u8>>>;
 }
 
+/// The length in bits of an RSA key a provider makes: above the 2048 it reads,
+/// for keys that outlive their first years.
+pub const RSA_KEY_BITS: u32 = 3072;
+
+/// Signatures in the form a JWS carries: ECDSA as `r || s`, each half as long as
+/// a coordinate. A key is read for one algorithm, and serves no other.
 pub trait SignerProvider: Send + Sync {
-    /// ECDSA signatures come out DER-encoded. A JOSE caller wanting fixed-width
-    /// R‖S transcodes them itself.
-    fn sign(&self, alg: SignAlg, key: &PrivateKey, data: &[u8]) -> Result<Vec<u8>>;
-    fn verify(&self, alg: SignAlg, key: &PublicKey, data: &[u8], sig: &[u8]) -> Result<bool>;
+    /// Reads a private key once, to sign several messages under it.
+    fn open_private(&self, alg: SignAlg, key: &PrivateKey) -> Result<Box<dyn OpenedPrivate>>;
+
+    /// Reads a public key from its numbers. Its caller judges before what the key is
+    /// for, the exponent and bounds of an RSA key, and the small order of Ed25519.
+    fn open_public(&self, alg: SignAlg, key: &PublicNumbers<'_>) -> Result<Box<dyn OpenedPublic>>;
+
+    /// A fresh pair: the private half in the one form kept at rest for `alg`,
+    /// and the numbers of the public half.
+    fn generate(&self, alg: SignAlg) -> Result<(PrivateKey, OwnedPublicNumbers)>;
+}
+
+/// A private key held open: it signs as many times as asked, read once.
+pub trait OpenedPrivate: Send + Sync {
+    fn algorithm(&self) -> SignAlg;
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>>;
+}
+
+/// A public key held open.
+pub trait OpenedPublic: Send + Sync {
+    fn algorithm(&self) -> SignAlg;
+
+    /// Whether `signature` is one of `data` under this key. One of any other
+    /// shape is not; an error means that the library could not tell.
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<bool>;
 }
 
 /// Key derivation. Produces key material from key material, never from a stored
@@ -774,6 +851,7 @@ pub trait KeyStoreProvider: Send + Sync {
     async fn list_keys(&self) -> Result<Vec<KeyHandle>>;
     async fn create_key(&self, spec: KeyGenSpec) -> Result<KeyHandle>;
     async fn delete_key(&self, handle: &KeyHandle) -> Result<()>;
+    /// Signs as [`OpenedPrivate::sign`] does, in the same form.
     async fn sign_with_key(&self, handle: &KeyHandle, alg: SignAlg, data: &[u8])
     -> Result<Vec<u8>>;
 
@@ -803,6 +881,8 @@ mod tests {
             (SignAlg::Es384, Some(HashAlg::Sha384)),
             (SignAlg::Es512, Some(HashAlg::Sha512)),
             (SignAlg::EdDsa, None),
+            #[cfg(feature = "pq-hybrid")]
+            (SignAlg::MlDsa65, None),
         ] {
             assert_eq!(alg.hash(), hash, "{alg:?}");
         }
@@ -879,7 +959,7 @@ mod tests {
     fn every_algorithm_implies_a_registered_key_type() {
         for alg in SignAlg::ALL {
             assert!(
-                matches!(alg.key_type(), "EC" | "RSA" | "OKP"),
+                matches!(alg.key_type(), "EC" | "RSA" | "OKP" | "AKP"),
                 "{alg} implies unregistered kty {}",
                 alg.key_type()
             );
@@ -915,7 +995,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), count, "duplicate name in ALL");
-        assert_eq!(count, 10);
+        assert_eq!(count, if cfg!(feature = "pq-hybrid") { 13 } else { 10 });
     }
 
     /// The AEAD key length is what the backend checks a caller's key against,

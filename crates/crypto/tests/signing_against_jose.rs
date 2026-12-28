@@ -1,8 +1,6 @@
 //! Keys and signatures of the provider against those of the JOSE layer, a witness
 //! here: each reads what the other wrote.
 
-use std::time::{Duration, Instant};
-
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use crypto::adapters::open_provider;
@@ -23,6 +21,10 @@ use saffui_core::secret::Secret;
 use serde_json::Value;
 
 use SignatureAlgorithm::{EdDsa, Es256, Es384, Ps256, Rs256};
+
+mod measure;
+
+use measure::compare;
 
 /// The algorithms in the order of the columns of the tables below.
 const ALGORITHMS: [SignatureAlgorithm; 5] = [Es256, Es384, Rs256, Ps256, EdDsa];
@@ -247,33 +249,6 @@ fn each_key_serves_the_algorithms_a_table_written_by_hand_gives_it() {
             }
         }
     }
-}
-
-/// Runs both in turn, in batches of some milliseconds, for three seconds, and
-/// prints the median of each and the cost of the provider beside the layer.
-fn compare(what: &str, mut layer: impl FnMut(), mut provider: impl FnMut()) {
-    let started = Instant::now();
-    layer();
-    provider();
-    let once = started.elapsed() / 2;
-    let batch = (Duration::from_millis(4).as_nanos() / once.as_nanos().max(1)).clamp(1, 1000);
-    let time = |run: &mut dyn FnMut()| {
-        let started = Instant::now();
-        (0..batch).for_each(|_| run());
-        started.elapsed().as_secs_f64() * 1e6 / f64::from(u32::try_from(batch).expect("a count"))
-    };
-    let (mut of_layer, mut of_provider) = (Vec::new(), Vec::new());
-    while started.elapsed() < Duration::from_secs(3) {
-        of_layer.push(time(&mut layer));
-        of_provider.push(time(&mut provider));
-    }
-    let find_median = |times: &mut Vec<f64>| {
-        times.sort_by(f64::total_cmp);
-        times[times.len() / 2]
-    };
-    let (layer, provider) = (find_median(&mut of_layer), find_median(&mut of_provider));
-    let more = (provider / layer - 1.0) * 100.0;
-    println!("{what:<28}{layer:>10.1} us {provider:>10.1} us {more:>+7.1} %");
 }
 
 /// `cargo test -p crypto --release --test signing_against_jose -- --ignored

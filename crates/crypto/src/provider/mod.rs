@@ -1,3 +1,6 @@
+#[cfg(feature = "aws-lc")]
+pub mod aws_lc;
+mod key_forms;
 pub mod openssl;
 
 use std::borrow::Cow;

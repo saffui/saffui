@@ -183,13 +183,14 @@ produces a thumbprint that agrees with nobody.
 ## Beside the vendored tree
 
 The rest of the `crypto` crate is this repository's own code: the provider seam
-and its OpenSSL and PKCS#11 backends, the envelope, password storage, one-time
-passwords, thumbprints and the certificate helpers. None of it is vendored or
-carries a notice. It shares a crate with the vendored layer all the same, so a
-change that adds to the crate's public surface or moves code between its modules
-is recorded here, numbered in the order it landed, in the commit that makes it.
-Code meant for the whole crate goes into a module of its own rather than into
-`jose/`, which keeps the vendored files diffable against upstream.
+and its OpenSSL, AWS-LC and PKCS#11 backends, the envelope, password storage,
+one-time passwords, thumbprints and the certificate helpers. None of it is
+vendored or carries a notice. It shares a crate with the vendored layer all the
+same, so a change that adds to the crate's public surface or moves code between
+its modules is recorded here, numbered in the order it landed, in the commit
+that makes it. Code meant for the whole crate goes into a module of its own
+rather than into `jose/`, which keeps the vendored files diffable against
+upstream.
 
 1. `ecdsa::der_from_raw_signature` (2026-09-14, SAML signature verification):
    moved out of the PKCS#11 store, where it was private, into a public module
@@ -395,6 +396,16 @@ Code meant for the whole crate goes into a module of its own rather than into
     (https://github.com/C2SP/wycheproof, commit
     `e0df04e0c033f2d25c5051dd06230336c7822358`, 2025-10-07, Apache-2.0), taken
     on 2026-12-28. The project has no `NOTICE` file at that commit.
+
+27. `provider::aws_lc::signer` (keys and signatures by a second library): under
+    the feature `aws-lc`, `AwsLcSigner` signs and verifies through the stable
+    interface of `aws-lc-rs`, and keeps a private key in the bytes OpenSSL
+    keeps it in: `provider::key_forms`, moved out of `provider::openssl::signer`,
+    writes for both what goes around an RSA key held to PSS and an ML-DSA seed.
+    A key it makes is given out once both libraries found the same numbers in
+    it, and each verified what the other signed under it.
+    `tests/providers_agree.rs` holds the two to each other, and writes down
+    where they part. No code of AWS-LC or of its binding is here.
 
 ## Before vendoring anything
 

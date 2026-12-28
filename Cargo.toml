@@ -31,7 +31,7 @@ clap = { version = "4.6.7", default-features = false, features = ["derive", "err
 crypto = { path = "crates/crypto" }
 cryptoki = "0.12.1"
 data-encoding = "2.11.1"
-deadpool-postgres = { version = "0.14.2", default-features = false, features = ["rt_tokio_1"] }
+deadpool-postgres = { version = "0.15.0", default-features = false, features = ["rt_tokio_1"] }
 flate2 = "1.1.10"
 foreign-types = "0.3.2"
 futures-util = { version = "0.3.34", default-features = false }

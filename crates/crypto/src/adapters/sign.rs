@@ -1433,12 +1433,14 @@ mod tests {
     async fn a_modulus_cheap_to_factor_is_refused_at_registration_and_read_to_verify() {
         let signer = open_signer();
         let (prime, other) = (draw_prime(2048), draw_prime(2048));
+        let two = BigNum::from_u32(2).expect("the first prime");
         let below_old_bound = BigNum::from_u32(8209).expect("a prime above 2^13");
         let below_bound = BigNum::from_u32(65_521).expect("the last prime below 2^16");
 
         for (modulus, why) in [
             (prime.to_owned().expect("a copy"), "a prime of 2048 bits"),
             (multiply(&prime, &prime), "the square of a prime"),
+            (multiply(&two, &other), "twice a prime"),
             (multiply(&below_old_bound, &other), "8209 times a prime"),
             (multiply(&below_bound, &other), "65521 times a prime"),
             (

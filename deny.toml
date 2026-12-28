@@ -14,7 +14,7 @@ include-dev = true
 allow = [
     "Apache-2.0",
     "BSD-3-Clause",
-    # libloading, which the optional PKCS#11 key store loads its module with.
+    # libloading, which the optional PKCS#11 key store loads its module with, and AWS-LC.
     "ISC",
     "MIT",
     # Weak file-level copyleft. The webauthn-rs stack ships under it; consumed
@@ -48,6 +48,8 @@ skip-tree = [
 deny = [
     { crate = "openssl", wrappers = ["crypto", "pgcore", "postgres-openssl", "tokio-openssl", "webauthn-attestation-ca", "webauthn-rs-core"], reason = "OpenSSL is used by the crypto crate, by the WebAuthn library it verifies security keys with, and by pgcore for the TLS of the database link." },
     { crate = "openssl-sys", wrappers = ["crypto", "openssl", "tokio-openssl", "webauthn-attestation-ca", "webauthn-rs-core"], reason = "The C API of OpenSSL is reached by the crypto crate, and by the WebAuthn library under it." },
+    { crate = "aws-lc-rs", wrappers = ["crypto"], reason = "The second library for keys and signatures is reached by the crypto crate alone, in a build that asks for it." },
+    { crate = "aws-lc-sys", wrappers = ["aws-lc-rs"], reason = "The C API of AWS-LC is reached by its binding alone." },
     { crate = "webauthn-rs", wrappers = ["crypto"], reason = "Security keys are verified by the crypto crate alone." },
     { crate = "argon2", wrappers = ["crypto"], reason = "Passwords are hashed by the crypto crate alone." },
     { crate = "bcrypt", wrappers = ["crypto"], reason = "Imported passwords are verified by the crypto crate alone." },

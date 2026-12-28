@@ -12,6 +12,9 @@ use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
 use zeroize::Zeroizing;
 
 use crate::ecdsa::{der_from_raw_signature, raw_from_der_signature};
+use crate::provider::key_forms::{
+    SEED_LEN, read_seed, wrap_rsa_key, write_pss_identifier, write_seed_head,
+};
 use crate::provider::openssl::digest::message_digest;
 use crate::provider::{
     CryptoError, EcCurve, OpenedPrivate, OpenedPublic, OwnedPublicNumbers, PrivateKey,
@@ -77,60 +80,10 @@ fn find_nid(curve: EcCurve) -> Nid {
     }
 }
 
-/// The `AlgorithmIdentifier` of an RSA key held to PSS (RFC 4055, 3.1): its
-/// digest, the same digest under MGF1, and a salt as long as the digest.
-fn write_pss_identifier(digest: u8, len: u8) -> Vec<u8> {
-    let pkcs1 = |arc| [6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, arc];
-    let sha2 = [0x30, 11, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, digest];
-    [
-        &[0x30, 61][..],
-        &pkcs1(10), // id-RSASSA-PSS
-        &[0x30, 48, 0xa0, 13],
-        &sha2,
-        &[0xa1, 26, 0x30, 24],
-        &pkcs1(8), // id-mgf1
-        &sha2,
-        &[0xa2, 3, 2, 1, len],
-    ]
-    .concat()
-}
-
-/// PKCS#8 version 0 around an `RSAPrivateKey`, whose lengths take two bytes from
-/// [`MIN_RSA_BITS`] on: in one buffer of its size, so that no copy is left behind.
-fn wrap_pss_key(identifier: &[u8], rsa_key: &[u8]) -> Result<PrivateKey> {
-    let write_len = |len: usize| {
-        let len = u16::try_from(len).map_err(|_| CryptoError::OperationFailed)?;
-        Ok::<_, CryptoError>(len.to_be_bytes())
-    };
-    let body = 3 + identifier.len() + 4 + rsa_key.len();
-    let (outer, inner) = (write_len(body)?, write_len(rsa_key.len())?);
-    let mut der = Vec::with_capacity(4 + body);
-    der.extend_from_slice(&[0x30, 0x82, outer[0], outer[1], 2, 1, 0]);
-    der.extend_from_slice(identifier);
-    der.extend_from_slice(&[4, 0x82, inner[0], inner[1]]);
-    der.extend_from_slice(rsa_key);
-    Ok(PrivateKey::from_der(der))
-}
-
-/// The length of an ML-DSA seed, whatever the set (FIPS 204, 5.1).
-const SEED_LEN: usize = 32;
-
-/// What stands before the seed in the PKCS#8 of a seed alone (RFC 9881, 6).
-fn write_seed_head(arc: u8) -> Vec<u8> {
-    let identifier = [0x30, 11, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 3, arc];
-    [&[0x30, 52, 2, 1, 0][..], &identifier, &[4, 34, 0x80, 32]].concat()
-}
-
-/// Whether `der` is the PKCS#8 of the seed alone of a key of the set `arc`.
-fn holds_seed_alone(arc: u8, der: &[u8]) -> bool {
-    let seed = der.strip_prefix(&write_seed_head(arc)[..]);
-    seed.is_some_and(|seed| seed.len() == SEED_LEN)
-}
-
 /// Keeps the seed alone of a key the library wrote: as it is, where its
 /// configuration has it write no more. Moved then, and not copied.
 fn keep_seed(arc: u8, mut written: Zeroizing<Vec<u8>>) -> Option<PrivateKey> {
-    if holds_seed_alone(arc, &written) {
+    if read_seed(arc, &written).is_some() {
         return Some(PrivateKey::from_der(std::mem::take(&mut *written)));
     }
     cut_to_seed(arc, &written)
@@ -169,7 +122,7 @@ fn is_of_family(family: Family, key: &PKeyRef<Private>, der: &[u8]) -> bool {
             .ec_key()
             .is_ok_and(|key| key.group().curve_name() == Some(find_nid(curve))),
         Family::Ed25519 => key.id() == Id::ED25519,
-        Family::MlDsa(_, arc) => holds_seed_alone(arc, der),
+        Family::MlDsa(_, arc) => read_seed(arc, der).is_some(),
     }
 }
 
@@ -357,7 +310,7 @@ impl SignerProvider for OpenSslSigner {
             // PKCS#1 alone, which the envelope of PSS goes around.
             Family::RsaPss { digest, len } => {
                 let rsa_key = Zeroizing::new(key.private_key_to_der().map_err(failed)?);
-                wrap_pss_key(&write_pss_identifier(digest, len), &rsa_key)?
+                wrap_rsa_key(&write_pss_identifier(digest, len), &rsa_key)?
             }
             Family::MlDsa(_, arc) => {
                 let written = Zeroizing::new(key.private_key_to_pkcs8().map_err(failed)?);
@@ -405,7 +358,7 @@ impl OpenedPublic for OpenSslPublic {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use data_encoding::BASE64URL_NOPAD;
     use openssl::ec::{EcGroup, EcPoint};
 
@@ -489,10 +442,30 @@ mod tests {
         r.to_vec_padded(curve.coordinate_len() as i32).unwrap()
     }
 
+    /// The order of the base point of Ed25519, from its least byte on.
+    const ED25519_ORDER: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ];
+
+    /// `S` and once more the order, for which the same equation holds.
+    fn add_order(s: &[u8]) -> Vec<u8> {
+        let mut sum = 0;
+        let add = |(byte, of_order): (&u8, u8)| {
+            sum = u16::from(*byte) + u16::from(of_order) + (sum >> 8);
+            sum as u8
+        };
+        s.iter().zip(ED25519_ORDER).map(add).collect()
+    }
+
     /// Each is an answer, not an error: whoever sends a signature chooses its
     /// bytes, and none of them may pass for a library that fails.
     #[test]
     fn whatever_is_no_signature_is_answered_no() {
+        assert_no_forgery_verifies(&OpenSslSigner);
+    }
+
+    pub(crate) fn assert_no_forgery_verifies(verifier: &dyn SignerProvider) {
         for (alg, (private, public)) in generate_all() {
             let signature = sign(alg, &private, DATA).expect("a signature");
             let len = signature.len();
@@ -521,8 +494,18 @@ mod tests {
                     ("in DER", der_from_raw_signature(&signature).unwrap()),
                 ]);
             }
+            if alg == SignAlg::EdDsa {
+                let (r, s) = signature.split_at(32);
+                let beyond = add_order(s);
+                shapes.extend([
+                    ("S of the order", [r, &ED25519_ORDER].concat()),
+                    ("S beyond the order", [r, &beyond].concat()),
+                    ("S twice beyond", [r, &add_order(&beyond)].concat()),
+                ]);
+            }
             for (shape, forged) in shapes {
-                let answered = verify(alg, &public, DATA, &forged);
+                let read = verifier.open_public(alg, &public).expect("a key");
+                let answered = read.verify(DATA, &forged);
                 assert!(matches!(answered, Ok(false)), "{alg}, {shape}");
                 assert_no_error_left(shape);
             }
@@ -567,17 +550,29 @@ mod tests {
         }
     }
 
-    /// The keys of a seed of zeros, by the thumbprints of RFC 9964, A.1.
+    /// The keys of a seed of zeros in the three sets of ML-DSA, by the last arc of
+    /// the set and the thumbprint of the key (RFC 9964, A.1).
+    pub(crate) const KEYS_OF_ZEROS: [(u8, &str); 3] = [
+        (17, "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o"),
+        (18, "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM"),
+        (19, "tRn1JNIkgMsABVQBlXeDHxAIcclh-2IX0UdDEzPt5XU"),
+    ];
+
+    /// The thumbprint of an ML-DSA key (RFC 9964, 6).
+    pub(crate) fn name_ml_dsa_key(alg: SignAlg, public: &PublicNumbers<'_>) -> String {
+        let PublicNumbers::MlDsa { public } = public else {
+            panic!("{alg} has numbers of another kind");
+        };
+        let public = BASE64URL_NOPAD.encode(public);
+        let hashed = format!(r#"{{"alg":"{alg}","kty":"AKP","pub":"{public}"}}"#);
+        BASE64URL_NOPAD.encode(&openssl::sha::sha256(hashed.as_bytes()))
+    }
+
     #[test]
     fn an_ml_dsa_key_is_kept_as_its_seed_alone_which_gives_it_back() {
-        let named = [
-            "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o",
-            "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM",
-            "tRn1JNIkgMsABVQBlXeDHxAIcclh-2IX0UdDEzPt5XU",
-        ];
         let keys = generate_all().into_iter();
         let of_a_seed = keys.filter(|(alg, _)| alg.key_type() == "AKP");
-        for ((alg, (private, public)), named) in of_a_seed.zip(named) {
+        for ((alg, (private, public)), (arc, named)) in of_a_seed.zip(KEYS_OF_ZEROS) {
             let der = private.der();
             assert_eq!(der.len(), 54, "{alg}");
             let read = PKey::private_key_from_der(der).expect("a key");
@@ -585,16 +580,10 @@ mod tests {
 
             let zeros = [&der[..22], &[0; 32]].concat();
             let read = PKey::private_key_from_der(&zeros).expect("a key");
-            let written = read.raw_public_key().expect("a public key");
-            let written = BASE64URL_NOPAD.encode(&written);
-            let hashed = format!(r#"{{"alg":"{alg}","kty":"AKP","pub":"{written}"}}"#);
-            let kid = openssl::sha::sha256(hashed.as_bytes());
-            assert_eq!(BASE64URL_NOPAD.encode(&kid), named);
+            let written = write_public_numbers(alg, &read).expect("numbers");
+            assert_eq!(name_ml_dsa_key(alg, &written), named);
 
             // The library reads the key it writes whole, and what a byte follows.
-            let Family::MlDsa(_, arc) = find_family(alg) else {
-                panic!("{alg} is of another family");
-            };
             let whole = read.private_key_to_pkcs8().expect("a key");
             for written in [&whole, &zeros] {
                 let kept = keep_seed(arc, Zeroizing::new(written.clone()));
@@ -664,7 +653,7 @@ mod tests {
     fn a_pss_key_of_other_parameters_is_refused() {
         let key = make_key(Id::RSA, |context| context.set_rsa_keygen_bits(2048)).expect("a key");
         let rsa_key = key.private_key_to_der().expect("PKCS#1");
-        let wrap = |digest, len| wrap_pss_key(&write_pss_identifier(digest, len), &rsa_key);
+        let wrap = |digest, len| wrap_rsa_key(&write_pss_identifier(digest, len), &rsa_key);
 
         assert!(sign(SignAlg::Ps256, &wrap(1, 32).expect("a key"), DATA).is_ok());
         for (digest, len) in [(1, 20), (1, 0), (1, 48), (2, 32), (2, 48)] {
@@ -696,7 +685,7 @@ mod tests {
             let public = write_public_numbers(SignAlg::Rs256, &key).expect("its numbers");
             let plain = PrivateKey::from_der(key.private_key_to_pkcs8().expect("PKCS#8"));
             let rsa_key = key.private_key_to_der().expect("PKCS#1");
-            let pss = wrap_pss_key(&write_pss_identifier(1, 32), &rsa_key).expect("a key");
+            let pss = wrap_rsa_key(&write_pss_identifier(1, 32), &rsa_key).expect("a key");
             for (alg, private) in [(SignAlg::Rs256, &plain), (SignAlg::Ps256, &pss)] {
                 let opened = OpenSslSigner.open_private(alg, private);
                 assert_eq!(opened.is_ok(), reads, "{alg}, {bits} bits, to sign");

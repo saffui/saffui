@@ -10,6 +10,11 @@
 #[cfg(all(feature = "fips-strict", feature = "chacha20"))]
 compile_error!("feature 'fips-strict' is incompatible with the non-FIPS 'chacha20' cipher");
 
+#[cfg(all(feature = "fips-strict", feature = "aws-lc"))]
+compile_error!(
+    "feature 'fips-strict' is incompatible with 'aws-lc', which links AWS-LC without its FIPS module"
+);
+
 /// Re-exported because this crate's API hands back secrets in its types, and
 /// a consumer that pulled its own copy could hold a different version of them.
 pub use secrecy;

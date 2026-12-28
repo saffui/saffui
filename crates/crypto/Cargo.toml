@@ -1,6 +1,6 @@
 [package]
 name = "crypto"
-description = "The cryptography of saffui, on OpenSSL. The only crate that links a cryptographic library."
+description = "The cryptography of saffui, on OpenSSL and, under a feature, AWS-LC."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,9 +11,10 @@ publish.workspace = true
 # Ground rules for this crate:
 #   - never reinvent a primitive; write only the glue,
 #   - one library per layer,
-#   - OpenSSL 3.x is THE backend (signatures, AEAD, HMAC, PBKDF2, RNG, PEM/DER),
+#   - OpenSSL 3.x is THE backend (signatures, AEAD, HMAC, PBKDF2, RNG, PEM/DER);
+#     under `aws-lc`, AWS-LC stands beside it for keys and signatures,
 #   - every FFI call stays behind the CryptoProvider trait, so the rest of the
-#     server depends on the trait object and never on OpenSSL directly.
+#     server depends on the trait object and never on a library directly.
 
 [features]
 default = []
@@ -21,6 +22,11 @@ default = []
 # ChaCha20-Poly1305: non-FIPS, worth having on mobile hardware without AES-NI.
 # Off by default so a FIPS build cannot select a non-validated cipher.
 chacha20 = []
+
+# A second library for keys and signatures, AWS-LC, linked into the binary.
+# Build with AWS_LC_SYS_USE_SYSTEM=0: unless told so, its build script takes a
+# library found on the machine over the one Cargo.lock names.
+aws-lc = ["dep:aws-lc-rs"]
 
 # A key store backed by a PKCS#11 token, where the private key is created
 # inside the device and never leaves it. Off by default: it needs a module to
@@ -60,6 +66,7 @@ async-trait.workspace = true
 # how many at once.
 tokio = { workspace = true, features = ["sync"] }
 argon2.workspace = true
+aws-lc-rs = { workspace = true, optional = true }
 bcrypt.workspace = true
 webauthn-rs.workspace = true
 serde_cbor_2 = { workspace = true, optional = true }

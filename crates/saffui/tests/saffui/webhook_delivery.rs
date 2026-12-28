@@ -48,12 +48,18 @@ impl Receiver {
         let server = authority.certify(&Certified::by_addresses(&own), Speech::Tls13);
         let answers = Answers::new(AtomicU16::new(204));
         let told = Arc::clone(&answers);
-        let (address, requests) = start_receiver(server, move |_, stream| {
+        let (taken, requests) = mpsc::channel();
+        let (address, _) = start_receiver(server, move |request, stream| {
+            // Read before the test holds the request: it may then ask for
+            // another answer, which is for the next one.
+            let mut status = told.load(Ordering::SeqCst);
+            let _ = taken.send(request.clone());
             let asked = Instant::now();
-            while told.load(Ordering::SeqCst) == 0 && asked.elapsed() < PATIENCE {
+            while status == 0 && asked.elapsed() < PATIENCE {
                 std::thread::sleep(Duration::from_millis(10));
+                status = told.load(Ordering::SeqCst);
             }
-            answer_status(stream, told.load(Ordering::SeqCst));
+            answer_status(stream, status);
         });
         Self {
             address,

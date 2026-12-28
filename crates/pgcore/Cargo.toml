@@ -10,6 +10,9 @@ publish.workspace = true
 [features]
 # A database per test, cloned from a migrated template.
 testkit = []
+# Sets the suites and the groups a link offers, as `crypto` does under the
+# feature of the same name.
+fips-strict = []
 
 [dependencies]
 deadpool-postgres.workspace = true

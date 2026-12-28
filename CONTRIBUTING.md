@@ -50,7 +50,7 @@ again, and `cargo test` fails while the committed file differs from it.
 Run the five commands before you push. `unsafe` code is forbidden and
 clippy's pedantic lints are enabled across the workspace, except in the
 crypto crate, a fork kept as it is: it reaches the C API of OpenSSL where
-its binding exposes nothing, allows `unsafe` back in the five modules
+its binding exposes nothing, allows `unsafe` back in the six modules
 that need it, and holds only its adapters to the pedantic lints. CI
 treats every warning as an error.
 

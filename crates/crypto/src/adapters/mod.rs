@@ -22,6 +22,7 @@ use std::sync::Arc;
 use saffui_core::ports::crypto::CryptoFailure;
 
 use crate::provider::openssl::OpenSslProvider;
+use crate::provider::openssl::fips::{ModuleRefusal, take_module};
 use crate::provider::{CryptoConfig, CryptoProvider, HashAlg};
 
 /// The provider every adapter of a process shares.
@@ -32,6 +33,33 @@ pub(crate) const DIGEST_OF_ABC: [u8; 32] = [
     0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
     0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
 ];
+
+/// Why the library cannot serve this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LibraryRefusal {
+    #[error("the cryptographic library failed its self-test")]
+    Unfit,
+    #[error(transparent)]
+    Module(#[from] ModuleRefusal),
+}
+
+/// Whether this build is `fips-strict`.
+pub const FIPS_STRICT: bool = cfg!(feature = "fips-strict");
+
+/// Opens the library for a whole process, before any thread and before anything
+/// else in it uses the library. A `fips-strict` build asks it for the FIPS
+/// module first.
+///
+/// # Errors
+///
+/// Says why the module that is asked for is refused, or that the library fails
+/// its self-test.
+pub fn open_library() -> Result<(), LibraryRefusal> {
+    if FIPS_STRICT {
+        take_module()?;
+    }
+    open_provider().map(drop).map_err(|_| LibraryRefusal::Unfit)
+}
 
 /// Opens the provider, and refuses one that does not answer a known digest:
 /// a library that fails its own vector signs and seals nothing.
@@ -49,6 +77,13 @@ pub fn open_provider() -> Result<SharedProvider, CryptoFailure> {
         return Err(CryptoFailure);
     }
     Ok(Arc::new(provider))
+}
+
+/// Whether this machine has a provider of that name, for tests.
+#[cfg(feature = "testkit")]
+#[must_use]
+pub fn has_library_provider(name: &str) -> bool {
+    openssl::provider::Provider::try_load(None, name, true).is_ok()
 }
 
 #[cfg(test)]

@@ -55,8 +55,9 @@ jobs:
           # The daily run builds from source, so that its verdict owes nothing to a cache.
           lookup-only: ${{ github.event_name == 'schedule' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The workspace leaves this feature off: the crypto crate is checked under it too.
+      # The workspace leaves this feature off: the crates that read it are checked under it too.
       - run: cargo clippy -p crypto --features fips-strict --all-targets --locked -- -D warnings
+      - run: cargo clippy -p saffui -p pgcore --features saffui/fips-strict --all-targets --locked -- -D warnings
       # GitHub keeps a pull request's entries under its merge ref, which only its own re-runs read: leaving pull requests out only spares the quota.
       # Anything a push or schedule run executes can write here too: after a bad merge, delete every cache (gh cache delete --all) before trusting a run again.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -92,6 +93,29 @@ jobs:
       # The constants of the schema are the ones the migrations build.
       - name: Check the generated schema
         run: SAFFUI_DEV_PG_BIN="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)" scripts/dev-postgres.sh gen-schema --check
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'schedule')
+        with:
+          path: ${{ env.CACHED_PATHS }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  strict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: ${{ env.CACHED_PATHS }}
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          lookup-only: ${{ github.event_name == 'schedule' }}
+      # Without this module, a test leaves out the order of the opening.
+      - run: ls /usr/lib/*/ossl-modules/legacy.so
+      - run: "cargo test -p pgcore --lib --features fips-strict --locked connect::"
+      - run: cargo test -p saffui --test saffui --features fips-strict --locked cli::files
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'schedule')
         with:

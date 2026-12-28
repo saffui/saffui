@@ -1,6 +1,6 @@
 // OpenSSL is reached through its C API where the Rust binding exposes no
 // equivalent, and two futures that never suspend are driven by a waker built
-// by hand. The crate denies unsafe rather than forbidding it, and the five
+// by hand. The crate denies unsafe rather than forbidding it, and the six
 // modules that need it allow it back for themselves: unsafe written anywhere
 // else in the crate fails the build.
 #![deny(unsafe_code)]

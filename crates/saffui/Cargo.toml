@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Asks the library for its FIPS module before any command starts, and sets the
+# suites and the groups of the links, that to the database included.
+fips-strict = ["crypto/fips-strict", "pgcore/fips-strict"]
+
 [dependencies]
 actix-rt.workspace = true
 api.workspace = true

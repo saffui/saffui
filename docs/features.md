@@ -28,6 +28,7 @@ Turning it back on gives everything back.
 | `hybrid-links` | stable | on | This node offers no hybrid key exchange on its links to webhooks, signal streams, clients and the mail relay: an elliptic curve alone agrees their keys. |
 | `session-management` | experimental | off | This node does not tell the page of a client that the session of its browser changed. |
 | `email-sign-in` | experimental | off | This node signs nobody in by a mailed link, and a session a link alone opened does not answer on it. |
+| `double-signed-heads` | preview | off | This node signs the head of an audit chain once, in ES256, and makes no key for a second signature. |
 
 Turning `session-management` on asks for a public origin over TLS, and it
 alone does. Turning a capability off never asks for one. What each of the

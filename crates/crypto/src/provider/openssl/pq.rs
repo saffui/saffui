@@ -229,6 +229,7 @@ mod tests {
 
     #[test]
     fn each_ml_dsa_set_has_the_sizes_the_standard_gives_it() {
+        let true = is_carried() else { return };
         for (alg, public_len, signature_len) in ML_DSA {
             let (private, numbers) = OpenSslSigner.generate(alg).unwrap();
             let (again, _) = OpenSslSigner.generate(alg).unwrap();
@@ -251,6 +252,7 @@ mod tests {
     /// another, on either half.
     #[test]
     fn an_ml_dsa_key_and_its_signatures_stay_in_their_parameter_set() {
+        let true = is_carried() else { return };
         for (alg, _, _) in ML_DSA {
             let (private, numbers) = OpenSslSigner.generate(alg).unwrap();
             let opened = OpenSslSigner.open_private(alg, &private).unwrap();
@@ -263,6 +265,16 @@ mod tests {
                 assert!(OpenSslSigner.open_public(other, &numbers).is_err());
             }
         }
+    }
+
+    /// Whether the library carries these algorithms: one before OpenSSL 3.5
+    /// refuses each by its name, and that is what a test holds there.
+    fn is_carried() -> bool {
+        let carried = openssl::version::number() >= 0x3050_0000;
+        for name in ["ML-DSA-87", "ML-KEM-768"] {
+            assert_eq!(generate_named(name).is_ok(), carried, "{name}");
+        }
+        carried
     }
 
     #[test]
@@ -281,6 +293,7 @@ mod tests {
     /// secret. That is the whole of what a KEM promises.
     #[test]
     fn both_sides_reach_the_same_secret() {
+        let true = is_carried() else { return };
         for alg in KEMS {
             let (private, public) = OpenSslMlKem.generate(alg).unwrap();
             let sent = OpenSslMlKem.encapsulate(&public).unwrap();
@@ -301,6 +314,7 @@ mod tests {
     /// exchanges without any of them sharing a key.
     #[test]
     fn every_encapsulation_draws_a_new_secret() {
+        let true = is_carried() else { return };
         let (private, public) = OpenSslMlKem.generate(MlKemAlg::MlKem768).unwrap();
 
         let first = OpenSslMlKem.encapsulate(&public).unwrap();
@@ -331,6 +345,7 @@ mod tests {
     /// ciphertext sizes differ and the shared secret is 32 bytes throughout.
     #[test]
     fn each_parameter_set_has_the_sizes_the_standard_gives_it() {
+        let true = is_carried() else { return };
         for (alg, ciphertext_len) in [
             (MlKemAlg::MlKem512, 768usize),
             (MlKemAlg::MlKem768, 1088),
@@ -347,6 +362,7 @@ mod tests {
     /// Another key does not open it, and neither does another parameter set.
     #[test]
     fn another_key_reaches_a_different_secret_or_none() {
+        let true = is_carried() else { return };
         let (_, public) = OpenSslMlKem.generate(MlKemAlg::MlKem768).unwrap();
         let sent = OpenSslMlKem.encapsulate(&public).unwrap();
 
@@ -371,6 +387,7 @@ mod tests {
     /// A ciphertext that moved gives a different secret, never the original.
     #[test]
     fn a_ciphertext_that_moved_does_not_recover_the_secret() {
+        let true = is_carried() else { return };
         let (private, public) = OpenSslMlKem.generate(MlKemAlg::MlKem768).unwrap();
         let sent = OpenSslMlKem.encapsulate(&public).unwrap();
 
@@ -396,6 +413,7 @@ mod tests {
     /// A ciphertext of the wrong length is refused rather than indexed into.
     #[test]
     fn a_ciphertext_of_the_wrong_length_is_refused() {
+        let true = is_carried() else { return };
         let (private, public) = OpenSslMlKem.generate(MlKemAlg::MlKem768).unwrap();
         let sent = OpenSslMlKem.encapsulate(&public).unwrap();
 
@@ -416,6 +434,7 @@ mod tests {
     /// The KEM does not take signature keys, nor the signer KEM keys.
     #[test]
     fn the_two_post_quantum_paths_do_not_share_keys() {
+        let true = is_carried() else { return };
         let (kem_private, kem_public) = OpenSslMlKem.generate(MlKemAlg::MlKem768).unwrap();
         let dsa = generate_named("ML-DSA-44").unwrap();
         let dsa_private = PrivateKey::from_der(dsa.private_key_to_pkcs8().unwrap());
@@ -439,6 +458,7 @@ mod tests {
     /// The secret does not reach a log through a formatter.
     #[test]
     fn an_encapsulation_does_not_render_its_secret() {
+        let true = is_carried() else { return };
         let (_, public) = OpenSslMlKem.generate(MlKemAlg::MlKem768).unwrap();
         let sent = OpenSslMlKem.encapsulate(&public).unwrap();
 
@@ -457,6 +477,7 @@ mod tests {
     /// The provider reaches the KEM too.
     #[test]
     fn the_provider_exposes_the_kem() {
+        let true = is_carried() else { return };
         let provider =
             crate::provider::openssl::OpenSslProvider::new(&CryptoConfig::default()).unwrap();
         let provider: &dyn CryptoProvider = &provider;

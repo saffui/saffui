@@ -3,7 +3,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{SealedSigningKey, SigningKey};
-use crate::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
+use crate::ports::crypto::{KeyAlgorithm, WrappedDataKey};
 use crate::ports::storage::StorageError;
 
 #[async_trait]
@@ -38,12 +38,18 @@ pub trait KeyStore {
     /// Refused for a second active key of one algorithm.
     async fn insert_signing_key(&mut self, key: &SealedSigningKey) -> Result<(), StorageError>;
 
-    /// The public half of every signing key of the realm, oldest first. A
-    /// realm past [`MAX_SIGNING_KEYS`](super::MAX_SIGNING_KEYS) is a failure.
-    async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey>, StorageError>;
+    /// The public half of every signing key, oldest first, to administer them.
+    /// A realm past [`MAX_SIGNING_KEYS`](super::MAX_SIGNING_KEYS) is a failure.
+    async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey<KeyAlgorithm>>, StorageError>;
+
+    /// As [`KeyStore::list_signing_keys`], the keys of tokens alone.
+    async fn list_token_keys(&mut self) -> Result<Vec<SigningKey>, StorageError>;
 
     /// The public half of the key of that `kid`.
-    async fn read_signing_key(&mut self, key_id: &str) -> Result<Option<SigningKey>, StorageError>;
+    async fn read_signing_key(
+        &mut self,
+        key_id: &str,
+    ) -> Result<Option<SigningKey<KeyAlgorithm>>, StorageError>;
 
     async fn count_signing_keys(&mut self) -> Result<usize, StorageError>;
 
@@ -51,7 +57,7 @@ pub trait KeyStore {
     /// private half: the one read that carries one, made to sign.
     async fn read_active_keys(
         &mut self,
-        algorithms: &[SignatureAlgorithm],
+        algorithms: &[KeyAlgorithm],
     ) -> Result<Vec<SealedSigningKey>, StorageError>;
 
     /// Takes the keys of the realm until the commit, and returns the latest

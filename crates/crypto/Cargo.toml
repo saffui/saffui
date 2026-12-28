@@ -22,12 +22,6 @@ default = []
 # Off by default so a FIPS build cannot select a non-validated cipher.
 chacha20 = []
 
-# ML-DSA signatures and ML-KEM encapsulation, through OpenSSL's default
-# provider. Off by default because it needs libcrypto 3.5 or newer at link and
-# at run time: an older library has no such algorithms, and the failure is a
-# provider that builds and then refuses every post-quantum operation.
-pq-hybrid = []
-
 # A key store backed by a PKCS#11 token, where the private key is created
 # inside the device and never leaves it. Off by default: it needs a module to
 # load and a token to talk to, and a build without either should not carry the

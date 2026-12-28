@@ -10,13 +10,6 @@
 #[cfg(all(feature = "fips-strict", feature = "chacha20"))]
 compile_error!("feature 'fips-strict' is incompatible with the non-FIPS 'chacha20' cipher");
 
-// ML-DSA and ML-KEM live in OpenSSL's default provider, not the validated one,
-// so a build cannot claim FIPS and call them as `pq-hybrid` does.
-#[cfg(all(feature = "fips-strict", feature = "pq-hybrid"))]
-compile_error!(
-    "feature 'fips-strict' is incompatible with 'pq-hybrid': ML-DSA and ML-KEM are not FIPS-validated"
-);
-
 /// Re-exported because this crate's API hands back secrets in its types, and
 /// a consumer that pulled its own copy could hold a different version of them.
 pub use secrecy;
@@ -43,8 +36,6 @@ pub fn compiled_features() -> &'static [&'static str] {
     const CARRIED: &[&str] = &[
         #[cfg(feature = "chacha20")]
         "chacha20",
-        #[cfg(feature = "pq-hybrid")]
-        "pq-hybrid",
         #[cfg(feature = "fips-strict")]
         "fips-strict",
         #[cfg(feature = "pkcs11")]

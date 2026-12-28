@@ -83,7 +83,7 @@ pub(crate) async fn sign_signals(
     let (key, private_key) = opened?
         .keys
         .into_iter()
-        .find_map(|(_, opened)| opened)
+        .find_map(|(_, opened)| opened.ok())
         .ok_or(Unsigned::KeyMissing)?;
     let iat = app.now().unix_timestamp();
     let written = said

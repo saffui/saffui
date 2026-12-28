@@ -1,12 +1,12 @@
 use actix_web::{HttpResponse, get, web};
-use api::{AuditEvent, AuditEvents, AuditHead, ChainReport, EventParameters};
+use api::{AuditEvent, AuditEvents, AuditHead, ChainReport, EventParameters, HeadParameters};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use saffui_core::app::App as Product;
 use saffui_core::audit::store::ChainedEvent;
 use saffui_core::audit::verify::{ChainBreak, ChainVerdict, verify_chain};
 use saffui_core::authz::capability::Capability;
-use saffui_core::chronicle::head::sign_audit_head;
+use saffui_core::chronicle::head::{sign_audit_head, sign_audit_head_twice};
 use saffui_core::chronicle::page::list_events;
 use saffui_core::error::{ErrorCode, Failure};
 
@@ -52,12 +52,27 @@ pub async fn verify_audit_chain(caller: Caller, product: web::Data<Product>) -> 
     "/admin/v1/realms/{realm}/audit/head",
     wrap = "RequireCapability(Capability::AuditRead)"
 )]
-pub async fn read_audit_head(caller: Caller, product: web::Data<Product>) -> HttpResponse {
-    match sign_audit_head(&product, caller.scope).await {
-        Ok(signed) => HttpResponse::Ok().json(AuditHead {
-            head: signed.token,
-            key: signed.key,
-        }),
+pub async fn read_audit_head(
+    caller: Caller,
+    product: web::Data<Product>,
+    parameters: web::Query<HeadParameters>,
+) -> HttpResponse {
+    let signed = if parameters.pq == Some(1) {
+        sign_audit_head_twice(&product, caller.scope).await
+    } else {
+        let signed = sign_audit_head(&product, caller.scope).await;
+        signed.map(|head| (head, None))
+    };
+    match signed {
+        Ok((signed, second)) => {
+            let (pq_head, pq_key) = second.map(|second| (second.token, second.key)).unzip();
+            HttpResponse::Ok().json(AuditHead {
+                head: signed.token,
+                key: signed.key,
+                pq_head,
+                pq_key,
+            })
+        }
         Err(failure) => render_failure(&failure),
     }
 }

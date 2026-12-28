@@ -827,6 +827,22 @@ old head again. Then hash the events yourself, and compare with `hash` at
 that events were taken away. Keep `key` beside `head`: a key that was removed
 is no longer published.
 
+`GET .../audit/head?pq=1` may answer a second signature: `pq_head`, the same
+claims in `ML-DSA-87`, and `pq_key`, the key that verifies it. Both heads then
+say `pq_kid`, the thumbprint of `pq_key` (RFC 9964, 6). An administrator makes
+that key, with `{"alg": "ML-DSA-87"}`, on a node that serves
+[`double-signed-heads`](features.md) with OpenSSL 3.5 or later, and notes the
+`kid` it answers. It signs no token, and the realm does not publish it. With a
+key that does not sign, the call is refused. A copy does not keep the second
+signature: make it with the answer without `pq`, not this one.
+
+Check `pq_head` as `head`, in `ML-DSA-87` alone. Compute the thumbprint of
+`pq_key` yourself and check that it is the one you noted: `pq_kid` is only what
+the heads say. The two hold the same text between their dots: an old `pq_head`
+verifies on its own. While the realm has no active key of that algorithm, `head`
+comes alone. While it has one, refuse an answer without `pq_head`: a node that
+does not serve the capability gives `head` alone. Whoever retires it says so.
+
 Ask for the head first. An empty page says that nothing follows the rank you
 gave, not that you hold the whole chain: a database restored to an earlier
 state answers the same.
@@ -851,7 +867,9 @@ that names the realm in its journal.
 A realm signs with its `active` keys, one of each algorithm at most. A
 `retired` key signs nothing more: it is still published, and what it signed
 still verifies. `GET /admin/v1/realms/{realm}/keys` lists both and takes
-`key:read`; what follows takes `key:write`.
+`key:read`; what follows takes `key:write`. An `ML-DSA-87` key, which signs the
+head of [the audit chain](#the-audit-chain) a second time, is never published,
+active or retired: keep `pq_key` beside `pq_head`.
 
 - `POST .../keys`, with `{"alg": "ES256"}`, rotates: a new key signs at once,
   and the active key of that algorithm, if there is one, is retired.

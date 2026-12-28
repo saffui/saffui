@@ -931,6 +931,7 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
             "0132_first_factor_password",
             &["authorization_requests_first_factor_password"],
         ),
+        ("0134_head_signing_keys", &["signing_keys_algorithm_check"]),
     ] {
         let set_at = EMBEDDED
             .iter()

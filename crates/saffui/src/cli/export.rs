@@ -196,7 +196,7 @@ impl EventSource for NodeSource<'_> {
     fn ask_head(&mut self) -> Result<CopiedHead, CallFailure> {
         let answer = self.read("/audit/head", ANSWER_LIMIT, CALL_PATIENCE)?;
         let read = serde_json::from_str(&answer).map_err(|_| CallFailure::Unreadable);
-        let AuditHead { head, key } = read?;
+        let AuditHead { head, key, .. } = read?;
         Ok(CopiedHead { head, key })
     }
 

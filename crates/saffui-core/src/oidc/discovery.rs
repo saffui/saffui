@@ -116,7 +116,7 @@ pub fn name_issuer(settings: &Settings, realm: &RealmName) -> String {
 pub async fn read_provider_metadata(app: &App, realm: &str) -> Result<ProviderMetadata, Failure> {
     let (name, scope) = resolve_realm(app, realm).await?;
     let mut work = app.storage.begin(scope).await?;
-    let keys = work.list_signing_keys().await?;
+    let keys = work.list_token_keys().await?;
     let signing = list_active_algorithms(app.signer.as_ref(), &keys);
     let verifying: Vec<SignatureAlgorithm> = SignatureAlgorithm::ALL
         .into_iter()

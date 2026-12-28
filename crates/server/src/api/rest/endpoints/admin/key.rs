@@ -8,7 +8,7 @@ use saffui_core::error::{ErrorCode, Failure};
 use saffui_core::keys::rotate::{
     list_realm_keys, remove_retired_key, retire_active_key, rotate_signing_key,
 };
-use saffui_core::ports::crypto::SignatureAlgorithm;
+use saffui_core::ports::crypto::KeyAlgorithm;
 
 use super::listing::answer_items;
 use super::views::show_key;
@@ -41,7 +41,7 @@ pub async fn rotate_key(
     product: web::Data<Product>,
     wanted: web::Json<NewKey>,
 ) -> HttpResponse {
-    let Some(algorithm) = SignatureAlgorithm::parse(&wanted.alg) else {
+    let Some(algorithm) = KeyAlgorithm::parse(&wanted.alg) else {
         return render_failure(&Failure::new(ErrorCode::AlgorithmUnknown));
     };
     match rotate_signing_key(&product, &caller, algorithm).await {

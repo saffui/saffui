@@ -7,8 +7,8 @@ use crate::audit::append::record_event;
 use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
 use crate::ports::crypto::{
-    GeneratedSigningKey, KeyMakingFailure, KeyMakingGuard, SealPlace, SignatureAlgorithm,
-    WrappedDataKey,
+    GeneratedSigningKey, KeyAlgorithm, KeyMakingFailure, KeyMakingGuard, SealPlace,
+    SignatureAlgorithm, WrappedDataKey,
 };
 use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
@@ -29,20 +29,28 @@ pub const FIRST_ALGORITHMS: [SignatureAlgorithm; 2] =
 /// [`ErrorCode::CryptoUnavailable`] when the key cannot be made.
 pub(crate) async fn generate_signing_key(
     app: &App,
-    algorithm: SignatureAlgorithm,
+    algorithm: KeyAlgorithm,
     guard: KeyMakingGuard,
-) -> Result<GeneratedSigningKey, Failure> {
-    app.signer
-        .generate_key(algorithm, guard)
-        .await
-        .map_err(|failure| match failure {
-            KeyMakingFailure::Busy | KeyMakingFailure::TenantBusy => {
-                Failure::new(ErrorCode::KeyMakingBusy)
-            }
-            KeyMakingFailure::Failed => {
-                Failure::with_detail(ErrorCode::CryptoUnavailable, "a signing key cannot be made")
-            }
-        })
+) -> Result<GeneratedSigningKey<KeyAlgorithm>, Failure> {
+    let made = match (algorithm, app.signer.heads()) {
+        (KeyAlgorithm::Token(algorithm), _) => {
+            let made = app.signer.generate_key(algorithm, guard).await;
+            made.map(GeneratedSigningKey::into_any)
+        }
+        (KeyAlgorithm::Head(algorithm), Some(heads)) => {
+            let made = heads.generate_key(algorithm, guard).await;
+            made.map(GeneratedSigningKey::into_any)
+        }
+        (KeyAlgorithm::Head(_), None) => Err(KeyMakingFailure::Failed),
+    };
+    made.map_err(|failure| match failure {
+        KeyMakingFailure::Busy | KeyMakingFailure::TenantBusy => {
+            Failure::new(ErrorCode::KeyMakingBusy)
+        }
+        KeyMakingFailure::Failed => {
+            Failure::with_detail(ErrorCode::CryptoUnavailable, "a signing key cannot be made")
+        }
+    })
 }
 
 /// Makes the first keys of a realm, one per algorithm it is born with.
@@ -50,11 +58,13 @@ pub(crate) async fn generate_signing_key(
 /// # Errors
 ///
 /// As [`generate_signing_key`].
-pub async fn generate_first_keys(app: &App) -> Result<Vec<GeneratedSigningKey>, Failure> {
+pub async fn generate_first_keys(
+    app: &App,
+) -> Result<Vec<GeneratedSigningKey<KeyAlgorithm>>, Failure> {
     let mut made = Vec::with_capacity(FIRST_ALGORITHMS.len());
     for algorithm in FIRST_ALGORITHMS {
         // A new tenant makes no other key meanwhile: nothing to hold.
-        made.push(generate_signing_key(app, algorithm, Box::new(())).await?);
+        made.push(generate_signing_key(app, algorithm.into(), Box::new(())).await?);
     }
     Ok(made)
 }
@@ -70,7 +80,7 @@ pub(crate) fn seal_signing_key(
     app: &App,
     scope: RealmScope,
     data_key: &WrappedDataKey,
-    made: GeneratedSigningKey,
+    made: GeneratedSigningKey<KeyAlgorithm>,
 ) -> Result<SealedSigningKey, Failure> {
     let id = mint_id(app)?;
     let place = SealPlace {
@@ -110,7 +120,7 @@ pub(crate) fn seal_signing_key(
 pub async fn create_first_keys(
     app: &App,
     work: &mut dyn UnitOfWork,
-    made: Vec<GeneratedSigningKey>,
+    made: Vec<GeneratedSigningKey<KeyAlgorithm>>,
 ) -> Result<(), Failure> {
     let scope = work.scope();
     let data_key = app

@@ -68,6 +68,12 @@ fn canonical_json(jwk: &Jwk) -> Result<String> {
 
     // Already in lexicographic order by name, per key type.
     let members: Vec<(&str, &str)> = match kty {
+        // RFC 9964, 6: the algorithm is one of its members, as it names the set.
+        "AKP" => vec![
+            ("alg", required(jwk, "alg")?),
+            ("kty", kty),
+            ("pub", required(jwk, "pub")?),
+        ],
         "RSA" => vec![
             ("e", required(jwk, "e")?),
             ("kty", kty),
@@ -238,7 +244,7 @@ mod tests {
             &'static str,
         );
 
-        let cases: [Case; 4] = [
+        let cases: [Case; 5] = [
             ("RSA", vec![("e", "AQAB"), ("n", RFC7638_N)], "n"),
             (
                 "EC",
@@ -258,6 +264,7 @@ mod tests {
                 "x",
             ),
             ("oct", vec![("k", "GawgguFyGrWKav7AX4VKUg")], "k"),
+            ("AKP", vec![("alg", "ML-DSA-87"), ("pub", "AQAB")], "alg"),
         ];
 
         for (kty, members, changed) in cases {
@@ -318,7 +325,7 @@ mod tests {
     /// under a guess.
     #[test]
     fn an_unknown_key_type_is_refused() {
-        for kty in ["", "rsa", "RSA1", "AKP", "unknown"] {
+        for kty in ["", "rsa", "RSA1", "akp", "unknown"] {
             assert!(
                 matches!(
                     jwk_sha256_thumbprint(&provider(), &jwk(kty, &[("n", "x"), ("e", "AQAB")])),

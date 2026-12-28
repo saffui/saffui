@@ -792,6 +792,14 @@ mod tests {
                 with("token_endpoint_auth_signing_alg", json!("none")),
                 "an unsigned assertion",
             ),
+            (
+                with("id_token_signed_response_alg", json!("ML-DSA-87")),
+                "a token signed as a head is",
+            ),
+            (
+                with("token_endpoint_auth_signing_alg", json!("ML-DSA-87")),
+                "an assertion signed as a head is",
+            ),
             (with("jwks", json!(["a list"])), "keys that are no set"),
             (with("client_name", json!(42)), "a name that is no text"),
             (json!(["not", "an", "object"]), "no object"),

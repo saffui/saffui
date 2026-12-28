@@ -193,7 +193,7 @@ mod tests {
                 apart
                     .keys
                     .iter()
-                    .map(|(_, key)| key.is_some())
+                    .map(|(_, key)| key.is_ok())
                     .collect::<Vec<_>>(),
                 apart.subject_secret.is_some(),
                 apart.data_key.map(|key| key.generation),

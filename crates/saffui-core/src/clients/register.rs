@@ -850,7 +850,7 @@ async fn check_id_token_algorithm(
     let Some(algorithm) = algorithm else {
         return Ok(());
     };
-    let keys = work.list_signing_keys().await?;
+    let keys = work.list_token_keys().await?;
     if list_active_algorithms(app.signer.as_ref(), &keys).contains(&algorithm) {
         Ok(())
     } else {

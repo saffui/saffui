@@ -464,8 +464,9 @@ mod tests {
 
         let mut work =
             complete(scenario.app.storage.begin(scenario.scope)).expect("a unit of work");
-        let keys = complete(work.list_signing_keys()).expect("the keys");
-        verify_compact(scenario.app.signer.as_ref(), token, &keys).is_some()
+        let keys = complete(work.list_token_keys()).expect("the keys");
+        let typed = crate::tokens::LOGOUT_TOKEN_TYPE;
+        verify_compact(scenario.app.signer.as_ref(), token, &keys, typed).is_some()
     }
 
     #[test]

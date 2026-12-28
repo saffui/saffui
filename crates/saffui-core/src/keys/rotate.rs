@@ -7,14 +7,14 @@
 use serde_json::{Value, json};
 
 use super::generate::{FIRST_ALGORITHMS, generate_signing_key, seal_signing_key};
-use super::{KeyStatus, MAX_SIGNING_KEYS, SigningKey};
+use super::{KeyStatus, MAX_SIGNING_KEYS, SigningKey, is_served};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::authz::admin::AdminCaller;
 use crate::authz::roles::{describe_actor, describe_operator};
 use crate::error::{ErrorCode, Failure};
-use crate::ports::crypto::{SignatureAlgorithm, Signer};
+use crate::ports::crypto::{KeyAlgorithm, SignatureAlgorithm, Signer};
 use crate::tenancy::RealmScope;
 use crate::tenancy::resolve::resolve_realm;
 
@@ -23,7 +23,7 @@ use crate::tenancy::resolve::resolve_realm;
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::AlgorithmUnknown`] for an algorithm this build does
+/// Returns [`ErrorCode::AlgorithmUnknown`] for an algorithm this node does
 /// not sign in, [`ErrorCode::SigningKeyLimitReached`] for a realm that holds
 /// [`MAX_SIGNING_KEYS`] already, [`ErrorCode::KeyMakingBusy`] while its
 /// tenant makes or checks other keys or every key maker is at work,
@@ -32,13 +32,13 @@ use crate::tenancy::resolve::resolve_realm;
 pub async fn rotate_signing_key(
     app: &App,
     caller: &AdminCaller,
-    algorithm: SignatureAlgorithm,
-) -> Result<SigningKey, Failure> {
-    turn_key_over(app, caller.scope, algorithm, describe_actor(caller)).await
+    algorithm: impl Into<KeyAlgorithm>,
+) -> Result<SigningKey<KeyAlgorithm>, Failure> {
+    turn_key_over(app, caller.scope, algorithm.into(), describe_actor(caller)).await
 }
 
 /// As [`rotate_signing_key`], asked by the operator for the realm of that
-/// name.
+/// name, for the keys of tokens alone.
 ///
 /// # Errors
 ///
@@ -47,18 +47,18 @@ pub async fn rotate_signing_key_as_operator(
     app: &App,
     realm: &str,
     algorithm: SignatureAlgorithm,
-) -> Result<SigningKey, Failure> {
+) -> Result<SigningKey<KeyAlgorithm>, Failure> {
     let (_name, scope) = resolve_realm(app, realm).await?;
-    turn_key_over(app, scope, algorithm, describe_operator()).await
+    turn_key_over(app, scope, algorithm.into(), describe_operator()).await
 }
 
 async fn turn_key_over(
     app: &App,
     scope: RealmScope,
-    algorithm: SignatureAlgorithm,
+    algorithm: KeyAlgorithm,
     actor: Value,
-) -> Result<SigningKey, Failure> {
-    if !app.signer.signs_in(algorithm) {
+) -> Result<SigningKey<KeyAlgorithm>, Failure> {
+    if !is_served(app, algorithm) {
         return Err(Failure::new(ErrorCode::AlgorithmUnknown));
     }
     let full = || Failure::new(ErrorCode::SigningKeyLimitReached);
@@ -86,8 +86,8 @@ async fn turn_key_over(
         .await?
         .ok_or_else(|| Failure::with_detail(ErrorCode::CryptoUnavailable, "no data key"))?;
     let held = work.list_signing_keys().await?;
-    // Retired keys stay until an administrator removes them, and each is
-    // published to whoever asks: their number is bounded here.
+    // Retired keys stay until an administrator removes them, and those of
+    // tokens are published to whoever asks: their number is bounded here.
     if held.len() >= MAX_SIGNING_KEYS {
         return Err(full());
     }
@@ -142,7 +142,8 @@ pub async fn retire_active_key(
         .await?
         .ok_or(Failure::new(ErrorCode::KeyNotFound))?;
     // Read under the lock, a key a rotation has just replaced is retired.
-    if key.status == KeyStatus::Active && FIRST_ALGORITHMS.contains(&key.algorithm) {
+    let first = FIRST_ALGORITHMS.map(KeyAlgorithm::from);
+    if key.status == KeyStatus::Active && first.contains(&key.algorithm) {
         return Err(Failure::new(ErrorCode::KeyNeedsSuccessor));
     }
     if !work.retire_signing_key(key.id).await? {
@@ -197,13 +198,16 @@ pub async fn remove_retired_key(
 /// # Errors
 ///
 /// Returns the storage failure.
-pub async fn list_realm_keys(app: &App, scope: RealmScope) -> Result<Vec<SigningKey>, Failure> {
+pub async fn list_realm_keys(
+    app: &App,
+    scope: RealmScope,
+) -> Result<Vec<SigningKey<KeyAlgorithm>>, Failure> {
     let mut work = app.storage.begin_snapshot(scope).await?;
     Ok(work.list_signing_keys().await?)
 }
 
-/// The algorithms a realm signs in now, in the order of the catalog: those
-/// it holds an active key of, and this build signs in.
+/// The algorithms a realm signs tokens in now, in the order of the catalog:
+/// those it holds an active key of, and this build signs in.
 #[must_use]
 pub fn list_active_algorithms(signer: &dyn Signer, keys: &[SigningKey]) -> Vec<SignatureAlgorithm> {
     SignatureAlgorithm::ALL
@@ -239,6 +243,7 @@ mod tests {
     use crate::clients::register::NewClient;
     use crate::clients::subject::WantedSubject;
     use crate::error::ErrorCode;
+    use crate::features::Features;
     use crate::keys::jwks::publish_key_set;
     use crate::keys::{KeyStatus, MAX_SIGNING_KEYS, SigningKey};
     use crate::oidc::authorize::Authorization;
@@ -250,8 +255,8 @@ mod tests {
     use crate::oidc::token::{TokenRequest, TokenResponse, grant_token};
     use crate::oidc::userinfo::read_user_info;
     use crate::ports::crypto::{
-        CryptoFailure, GeneratedSigningKey, KeyCheckLane, KeyMakingFailure, KeyMakingGuard,
-        SignatureAlgorithm, Signer,
+        CryptoFailure, GeneratedSigningKey, HeadAlgorithm, KeyAlgorithm, KeyCheckLane,
+        KeyMakingFailure, KeyMakingGuard, SignatureAlgorithm, Signer,
     };
     use crate::secret::Secret;
     use crate::testkit::crypto::WeakSigner;
@@ -349,8 +354,8 @@ mod tests {
     fn rotate(
         scenario: &Scenario,
         operator: &AdminCaller,
-        algorithm: SignatureAlgorithm,
-    ) -> Result<SigningKey, ErrorCode> {
+        algorithm: impl Into<KeyAlgorithm>,
+    ) -> Result<SigningKey<KeyAlgorithm>, ErrorCode> {
         complete(rotate_signing_key(&scenario.app, operator, algorithm))
             .map_err(|failure| failure.code)
     }
@@ -364,7 +369,7 @@ mod tests {
         complete(retire_active_key(&scenario.app, operator, key_id)).map_err(|failure| failure.code)
     }
 
-    fn list_keys(scenario: &Scenario) -> Vec<SigningKey> {
+    fn list_keys(scenario: &Scenario) -> Vec<SigningKey<KeyAlgorithm>> {
         complete(list_realm_keys(&scenario.app, scenario.scope)).expect("the keys")
     }
 
@@ -423,7 +428,9 @@ mod tests {
 
         let old = list_keys(&scenario)
             .into_iter()
-            .find(|key| key.key_id != new.key_id && key.algorithm == SignatureAlgorithm::Es256)
+            .find(|key| {
+                key.key_id != new.key_id && key.algorithm == SignatureAlgorithm::Es256.into()
+            })
             .expect("the first key");
         assert_eq!(old.status, KeyStatus::Retired);
         assert_eq!(new.status, KeyStatus::Active);
@@ -677,7 +684,7 @@ mod tests {
         let operator = scenario.name_operator(&[Capability::KeyWrite]);
         let first = list_keys(&scenario)
             .into_iter()
-            .find(|key| key.algorithm == SignatureAlgorithm::Rs256)
+            .find(|key| key.algorithm == SignatureAlgorithm::Rs256.into())
             .expect("the first RSA key");
 
         let new = rotate(&scenario, &operator, SignatureAlgorithm::Rs256).expect("a new key");
@@ -739,14 +746,55 @@ mod tests {
             Err(ErrorCode::KeyAlgorithmUnavailable)
         );
         let held = list_keys(&scenario);
+        let mut work = complete(scenario.app.storage.begin(scenario.scope)).expect("a unit");
+        let of_tokens = complete(work.list_token_keys()).expect("the keys of tokens");
         assert_eq!(
-            list_active_algorithms(scenario.app.signer.as_ref(), &held),
+            list_active_algorithms(scenario.app.signer.as_ref(), &of_tokens),
             [SignatureAlgorithm::Es256, SignatureAlgorithm::Rs256]
         );
         let published = complete(publish_key_set(&scenario.app, scenario.scope)).expect("a set");
         assert_eq!(published.keys.len(), 2);
         assert!(published.keys.iter().all(|key| key["alg"] != "EdDSA"));
         assert_eq!(held.len(), 3, "the key is kept until it is removed");
+    }
+
+    #[test]
+    fn a_key_of_a_head_is_made_where_it_signs_and_published_nowhere() {
+        let head = HeadAlgorithm::MlDsa87;
+        let unknown = Err(ErrorCode::AlgorithmUnknown);
+        let mut scenario = Scenario::start();
+        let operator = scenario.name_operator(&[Capability::KeyWrite]);
+        let read_published = |scenario: &Scenario| {
+            let set = complete(publish_key_set(&scenario.app, scenario.scope)).expect("a set");
+            let told = complete(read_provider_metadata(&scenario.app, "acme"));
+            let told = told.expect("a document");
+            (set.keys, told.id_token_signing_alg_values_supported)
+        };
+        let before = read_published(&scenario);
+        let ask = |scenario: &Scenario| rotate(scenario, &operator, head).map(|_| ());
+
+        assert_eq!(ask(&scenario), unknown, "not served here");
+        let origin = &scenario.app.settings.public_origin;
+        scenario.app.features = Features::read("+double-signed-heads", origin).expect("served");
+        let lacking = Arc::new(WeakSigner::without_heads());
+        let able = std::mem::replace(&mut scenario.app.signer, lacking);
+        assert_eq!(ask(&scenario), unknown, "not in the library of this node");
+        scenario.app.signer = able;
+        let made = rotate(&scenario, &operator, head).expect("a key");
+        assert_eq!(made.algorithm, head.into());
+        assert_eq!(list_keys(&scenario).len(), 3);
+        assert_eq!(read_published(&scenario), before);
+
+        let next = rotate(&scenario, &operator, head).expect("another");
+        // A node that no longer signs in it still lets it go, in two acts.
+        scenario.app.features = Features::default();
+        scenario.app.signer = Arc::new(WeakSigner::without_heads());
+        let at_once = remove(&scenario, &operator, &next.key_id);
+        assert_eq!(at_once, Err(ErrorCode::KeyStillActive));
+        assert_eq!(retire(&scenario, &operator, &next.key_id), Ok(()));
+        for key_id in [&next.key_id, &made.key_id] {
+            assert_eq!(remove(&scenario, &operator, key_id), Ok(()));
+        }
     }
 
     /// The status of the key of that `kid`, or none once it is removed.
@@ -823,7 +871,7 @@ mod tests {
             let operator = scenario.name_operator(&[Capability::KeyWrite]);
             let mut born = list_keys(&scenario).into_iter();
             let key_id = born
-                .find(|key| key.algorithm == algorithm)
+                .find(|key| key.algorithm == algorithm.into())
                 .expect("a key")
                 .key_id;
             let retire = || retire(&scenario, &operator, &key_id);

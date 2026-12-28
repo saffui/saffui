@@ -358,12 +358,17 @@ Code meant for the whole crate goes into a module of its own rather than into
     reads a key once, private from its DER or public from the numbers of its
     JWK, signs and verifies in the form a JWS carries, and makes keys. A key
     serves the one algorithm it is read for; the three sets of ML-DSA are
-    among them under `pq-hybrid`. `adapters::sign` signs, verifies and makes
+    among them, from OpenSSL 3.5 on. `adapters::sign` signs, verifies and makes
     keys through it, and judges `use`, `key_ops` and `alg` of a public key and
     the length of its coordinates. `ecdsa::raw_from_der_signature` is the way
     back of the first entry. The vendored `jose` layer, which is not modified,
     writes and reads the JWK; `tests/signing_against_jose.rs` holds it and the
     provider to what each other writes.
+
+24. `adapters::heads` and `thumbprint` (ML-DSA keys): the library is asked for
+    the algorithm as the node starts. It makes the key, kept as the PKCS#8 of
+    its seed alone (RFC 9881, 6): no other form is read. The thumbprint covers
+    `alg`, `kty` and `pub` (RFC 9964, 6).
 
 ## Before vendoring anything
 

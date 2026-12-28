@@ -9,9 +9,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use openssl::bn::{BigNum, BigNumContext, BigNumContextRef, BigNumRef};
 use openssl::error::ErrorStack;
 use saffui_core::ports::crypto::{
-    CryptoFailure, GeneratedSigningKey, KeyCheckLane, KeyMakingFailure, KeyMakingGuard,
-    SignatureAlgorithm, SignedSet, Signer, SigningPlaces, SigningSet, SigningTurn,
-    cut_signing_places,
+    CryptoFailure, GeneratedSigningKey, HeadAlgorithm, HeadSigner, KeyAlgorithm, KeyCheckLane,
+    KeyMakingFailure, KeyMakingGuard, SignatureAlgorithm, SignedSet, Signer, SigningPlaces,
+    SigningSet, SigningTurn, cut_signing_places,
 };
 use saffui_core::secret::Secret;
 use saffui_core::tenancy::TenantId;
@@ -20,6 +20,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::task::spawn_blocking;
 
 use super::SharedProvider;
+use super::heads::JoseHeadSigner;
 use crate::jose::jwk::Jwk;
 use crate::provider::{
     CryptoProvider, EcCurve, OpenedPrivate, OpenedPublic, PrivateKey, PublicNumbers, SignAlg,
@@ -52,6 +53,7 @@ const RSA_MODULUS_BITS: RangeInclusive<usize> = 2048..=4096;
 /// The keys and signatures of the provider, behind the signing port of the
 /// core: a private key as the DER the provider writes, a public one as a JWK.
 pub struct JoseSigner {
+    heads: Option<JoseHeadSigner>,
     provider: SharedProvider,
     makers: Arc<Semaphore>,
     registration_checkers: Arc<Semaphore>,
@@ -86,9 +88,11 @@ impl JoseSigner {
     /// A signer of the places to sign sets of tokens a node was cut.
     #[must_use]
     pub fn signing_on(provider: SharedProvider, places: SigningPlaces) -> Self {
+        let makers = Arc::new(Semaphore::new(KEY_MAKERS));
         Self {
+            heads: JoseHeadSigner::probe(&provider, &makers),
             provider,
-            makers: Arc::new(Semaphore::new(KEY_MAKERS)),
+            makers,
             registration_checkers: Arc::new(Semaphore::new(REGISTRATION_CHECKERS)),
             published_checkers: Arc::new(Semaphore::new(PUBLISHED_CHECKERS)),
             self_registered_checkers: Arc::new(Semaphore::new(SELF_REGISTERED_CHECKERS)),
@@ -138,8 +142,8 @@ impl JoseSigner {
     }
 }
 
-/// Whether this build signs in `algorithm`. A `fips-strict` build keeps to
-/// the signatures of FIPS 186-4, which has no Ed25519.
+/// Whether this build signs tokens in `algorithm`: a `fips-strict` one has
+/// no Ed25519.
 fn admits(algorithm: SignatureAlgorithm) -> bool {
     match algorithm {
         SignatureAlgorithm::EdDsa => !cfg!(feature = "fips-strict"),
@@ -151,18 +155,19 @@ fn admits(algorithm: SignatureAlgorithm) -> bool {
 }
 
 /// The algorithm of the provider that `algorithm` names.
-fn find_provider_algorithm(algorithm: SignatureAlgorithm) -> SignAlg {
-    match algorithm {
-        SignatureAlgorithm::Es256 => SignAlg::Es256,
-        SignatureAlgorithm::Es384 => SignAlg::Es384,
-        SignatureAlgorithm::Rs256 => SignAlg::Rs256,
-        SignatureAlgorithm::Ps256 => SignAlg::Ps256,
-        SignatureAlgorithm::EdDsa => SignAlg::EdDsa,
+pub(super) fn find_provider_algorithm(algorithm: impl Into<KeyAlgorithm>) -> SignAlg {
+    match algorithm.into() {
+        KeyAlgorithm::Token(SignatureAlgorithm::Es256) => SignAlg::Es256,
+        KeyAlgorithm::Token(SignatureAlgorithm::Es384) => SignAlg::Es384,
+        KeyAlgorithm::Token(SignatureAlgorithm::Rs256) => SignAlg::Rs256,
+        KeyAlgorithm::Token(SignatureAlgorithm::Ps256) => SignAlg::Ps256,
+        KeyAlgorithm::Token(SignatureAlgorithm::EdDsa) => SignAlg::EdDsa,
+        KeyAlgorithm::Head(HeadAlgorithm::MlDsa87) => SignAlg::MlDsa87,
     }
 }
 
-/// Writes the numbers of a public key as a JWK (RFC 7518, 6; RFC 8037, 2). That
-/// of a PS256 key is the JWK of an RSA key: its `alg` says which one reads it.
+/// Writes the numbers of a public key as a JWK (RFC 7518, 6; RFC 8037, 2; RFC
+/// 9964, 3). That of a PS256 key is one of an RSA key: its `alg` says which.
 fn write_public_jwk(numbers: &PublicNumbers<'_>) -> Result<Jwk, CryptoFailure> {
     let encode = |number: &[u8]| URL_SAFE_NO_PAD.encode(number);
     let (kty, members) = match numbers {
@@ -175,8 +180,7 @@ fn write_public_jwk(numbers: &PublicNumbers<'_>) -> Result<Jwk, CryptoFailure> {
             let crv = ("crv", "Ed25519".to_owned());
             ("OKP", vec![crv, ("x", encode(x))])
         }
-        #[cfg(feature = "pq-hybrid")]
-        PublicNumbers::MlDsa { .. } => return Err(CryptoFailure),
+        PublicNumbers::MlDsa { public } => ("AKP", vec![("pub", encode(public))]),
     };
     let mut jwk = Jwk::new(kty);
     for (name, value) in members {
@@ -186,20 +190,20 @@ fn write_public_jwk(numbers: &PublicNumbers<'_>) -> Result<Jwk, CryptoFailure> {
     Ok(jwk)
 }
 
-fn make_key(
+pub(super) fn make_key<A: Copy + Into<KeyAlgorithm>>(
     provider: &dyn CryptoProvider,
-    algorithm: SignatureAlgorithm,
-) -> Result<GeneratedSigningKey, CryptoFailure> {
+    algorithm: A,
+) -> Result<GeneratedSigningKey<A>, CryptoFailure> {
     let (private_key, numbers) = provider
         .signer()
         .generate(find_provider_algorithm(algorithm))
         .map_err(|_| CryptoFailure)?;
     let mut public = write_public_jwk(&numbers)?;
-    // The identifier is the thumbprint of the key alone (RFC 7638): it is
-    // computed before anything else is written on the key.
+    // The identifier is the thumbprint of the key alone (RFC 7638), which
+    // covers the algorithm of one of ML-DSA (RFC 9964, 6), and no other.
+    public.set_algorithm(algorithm.into().name());
     let key_id = jwk_sha256_thumbprint(provider, &public).map_err(|_| CryptoFailure)?;
     public.set_key_id(&key_id);
-    public.set_algorithm(algorithm.name());
     public.set_key_use("sig");
     Ok(GeneratedSigningKey {
         algorithm,
@@ -207,6 +211,26 @@ fn make_key(
         private_key: Secret::new(private_key.der().to_vec()),
         public_jwk: Value::Object(public.into()),
     })
+}
+
+/// Makes a key on a blocking thread, under a place of `makers`.
+pub(super) async fn make_key_apart<A: Copy + Into<KeyAlgorithm> + Send + 'static>(
+    provider: &SharedProvider,
+    makers: &Arc<Semaphore>,
+    algorithm: A,
+    guard: KeyMakingGuard,
+) -> Result<GeneratedSigningKey<A>, KeyMakingFailure> {
+    let (provider, maker) = (Arc::clone(provider), take_place(makers)?);
+    // The permit and the guard go with the work: a caller that gives up
+    // frees neither a maker nor its share while it works.
+    spawn_blocking(move || {
+        // The share first, then its maker: one asked meanwhile is at worst refused as busy.
+        let _held = (guard, maker);
+        make_key(provider.as_ref(), algorithm)
+    })
+    .await
+    .map_err(|_| KeyMakingFailure::Failed)?
+    .map_err(|_| KeyMakingFailure::Failed)
 }
 
 /// Reads a private key of a realm, to sign in `algorithm` as many times as asked.
@@ -251,14 +275,12 @@ fn is_ordinary_rsa_key(members: &Map<String, Value>) -> bool {
     members.get("e").and_then(Value::as_str) == Some("AQAB") && modulus_fits
 }
 
-/// Whether a key says nothing against verifying a signature in `algorithm`: its
+/// Whether a key says nothing against verifying a signature in `named`: its
 /// `use`, its `key_ops` and its `alg` (RFC 7517, 4.2 to 4.4), each if it is there.
-fn is_meant_to_verify(algorithm: SignatureAlgorithm, key: &Jwk) -> bool {
+pub(super) fn is_meant_to_verify(named: &str, key: &Jwk) -> bool {
     key.key_use().is_none_or(|usage| usage == "sig")
         && key.is_for_key_operation("verify")
-        && key
-            .algorithm()
-            .is_none_or(|named| named == algorithm.name())
+        && key.algorithm().is_none_or(|algorithm| algorithm == named)
 }
 
 /// The numbers of a public key for `algorithm`. A key of another type, or
@@ -478,7 +500,7 @@ fn read_public_key(
         return Err(CryptoFailure);
     }
     let key = Jwk::from_map(members.clone()).map_err(|_| CryptoFailure)?;
-    if !is_meant_to_verify(algorithm, &key) {
+    if !is_meant_to_verify(algorithm.name(), &key) {
         return Err(CryptoFailure);
     }
     let numbers = read_public_numbers(algorithm, &key)?;
@@ -513,6 +535,10 @@ impl Signer for JoseSigner {
         admits(algorithm)
     }
 
+    fn heads(&self) -> Option<&dyn HeadSigner> {
+        self.heads.as_ref().map(|heads| heads as &dyn HeadSigner)
+    }
+
     async fn generate_key(
         &self,
         algorithm: SignatureAlgorithm,
@@ -521,18 +547,7 @@ impl Signer for JoseSigner {
         if !admits(algorithm) {
             return Err(KeyMakingFailure::Failed);
         }
-        // The permit and the guard go with the work: a caller that gives up
-        // frees neither a maker nor its share while it works.
-        let maker = self.take_maker()?;
-        let provider = Arc::clone(&self.provider);
-        spawn_blocking(move || {
-            // The share first, then its maker: one asked meanwhile is at worst refused as busy.
-            let _held = (guard, maker);
-            make_key(provider.as_ref(), algorithm)
-        })
-        .await
-        .map_err(|_| KeyMakingFailure::Failed)?
-        .map_err(|_| KeyMakingFailure::Failed)
+        make_key_apart(&self.provider, &self.makers, algorithm, guard).await
     }
 
     fn sign(
@@ -626,8 +641,8 @@ mod tests {
     use openssl::bn::{BigNum, BigNumContext, BigNumRef};
 
     use saffui_core::ports::crypto::{
-        CryptoFailure, KeyCheckLane, KeyMakingFailure, SignatureAlgorithm, Signer, SigningPlaces,
-        SigningSet, SigningTurn,
+        CryptoFailure, HeadAlgorithm, KeyCheckLane, KeyMakingFailure, SignatureAlgorithm, Signer,
+        SigningPlaces, SigningSet, SigningTurn,
     };
     use saffui_core::secret::Secret;
     use saffui_core::tenancy::TenantId;
@@ -1795,7 +1810,8 @@ mod tests {
     }
 
     /// The provider of this machine, which counts its digests, the thumbprint of a
-    /// key alone, and the private keys it reads, and fails on every verification.
+    /// key alone, and the private keys it reads, fails on every verification, and
+    /// carries no ML-DSA, as a library before OpenSSL 3.5.
     struct CountingProvider {
         inner: SharedProvider,
         digest: CountingDigest,
@@ -1831,6 +1847,9 @@ mod tests {
         }
 
         fn generate(&self, alg: SignAlg) -> Answer<(PrivateKey, OwnedPublicNumbers)> {
+            if alg.key_type() == "AKP" {
+                return Err(CryptoError::UnsupportedAlgorithm);
+            }
             self.inner.signer().generate(alg)
         }
     }
@@ -1908,7 +1927,6 @@ mod tests {
         fn digest(&self) -> &dyn DigestProvider {
             &self.digest
         }
-        #[cfg(feature = "pq-hybrid")]
         fn pq_kem(&self) -> &dyn crate::provider::PqKemProvider {
             self.inner.pq_kem()
         }
@@ -1928,6 +1946,47 @@ mod tests {
 
         assert_eq!(answered.expect("the places").len(), 2);
         assert_eq!(opened.load(Ordering::SeqCst), 2, "once for each set");
+    }
+
+    #[tokio::test]
+    async fn heads_are_signed_twice_by_a_library_that_carries_the_algorithm_alone() {
+        let without = CountingProvider::new(&Arc::default(), &Arc::default());
+        let without = JoseSigner::new(Arc::new(without));
+        assert!(without.heads().is_none());
+
+        let signer = open_signer();
+        let carried = openssl::version::number() >= 0x3050_0000;
+        assert_eq!(signer.heads().is_some(), carried);
+        let Some(heads) = signer.heads() else { return };
+        let algorithm = HeadAlgorithm::MlDsa87;
+        let made = heads.generate_key(algorithm, Box::new(())).await;
+        let key = made.expect("a key");
+        let other = heads.generate_key(algorithm, Box::new(())).await;
+        let (_, members) = list_members(&key.public_jwk);
+        assert_eq!(members, ["alg", "kid", "kty", "pub", "use"]);
+        assert_eq!(key.public_jwk["kid"], key.key_id.as_str());
+        assert_eq!(key.private_key.expose().len(), 54);
+        let signature = heads.sign(algorithm, &key.private_key, MESSAGE);
+        let signature = signature.expect("a signature");
+        let verify = |key: &Value, signed: &[u8]| heads.verify(algorithm, key, MESSAGE, signed);
+        assert_eq!(verify(&key.public_jwk, &signature), Ok(true));
+        let other = other.expect("another key").public_jwk;
+        assert_eq!(verify(&other, &signature), Ok(false));
+
+        for (member, value) in [
+            ("alg", None),
+            ("alg", Some("ML-DSA-65")),
+            ("kty", Some("EC")),
+            ("use", Some("enc")),
+            ("pub", Some("AAAA")),
+        ] {
+            let mut read = key.public_jwk.clone();
+            let members = read.as_object_mut().expect("an object");
+            members.remove(member);
+            members.extend(value.map(|value| (member.to_owned(), json!(value))));
+            let refused = verify(&read, &signature);
+            assert_eq!(refused, Err(CryptoFailure), "{member} {value:?}");
+        }
     }
 
     /// Whoever asks takes `Ok(true)` alone for a yes: a failure lets nobody in.

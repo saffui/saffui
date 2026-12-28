@@ -91,6 +91,13 @@ async fn a_realm_reader_is_told_each_feature_and_no_other_setting() {
                 "enabled": false,
                 "lost_when_off": Feature::EmailSignIn.describe().lost_when_off,
             },
+            {
+                "name": "double-signed-heads",
+                "stage": "preview",
+                "enabled_by_default": false,
+                "enabled": false,
+                "lost_when_off": Feature::DoubleSignedHeads.describe().lost_when_off,
+            },
         ] }),
         "the state of the node answering, never the default taken for it"
     );
@@ -114,6 +121,7 @@ async fn a_realm_reader_is_told_each_feature_and_no_other_setting() {
             (json!("hybrid-links"), json!(true)),
             (json!("session-management"), json!(false)),
             (json!("email-sign-in"), json!(false)),
+            (json!("double-signed-heads"), json!(false)),
         ],
         "a node told nothing serves what the registry has on by default"
     );

@@ -87,7 +87,7 @@ async fn two_rotations_at_once_leave_one_active_key_of_their_algorithm() {
     let keys = list_realm_keys(&app, scope).await.expect("the keys");
     let es256: Vec<(&str, KeyStatus)> = keys
         .iter()
-        .filter(|key| key.algorithm == SignatureAlgorithm::Es256)
+        .filter(|key| key.algorithm == SignatureAlgorithm::Es256.into())
         .map(|key| (key.key_id.as_str(), key.status))
         .collect();
     assert_eq!(es256.len(), 3, "the first key and one for each rotation");
@@ -247,7 +247,7 @@ async fn two_removals_of_one_key_at_once_remove_it_once_and_say_so_once() {
         .await
         .expect("the keys")
         .into_iter()
-        .find(|key| key.algorithm == SignatureAlgorithm::Rs256)
+        .find(|key| key.algorithm == SignatureAlgorithm::Rs256.into())
         .expect("the first RSA key");
     rotate(&app, &caller, SignatureAlgorithm::Rs256)
         .await
@@ -381,11 +381,18 @@ async fn a_key_no_node_can_read_is_a_failure_of_its_realm_alone() {
         let mut work = app.storage.begin(scope).await.expect("a unit of work");
         let failed = Some(StorageError::Failed);
         assert_eq!(work.list_signing_keys().await.err(), failed, "{columns}");
-        let signing = work.read_active_keys(&[SignatureAlgorithm::Es384]).await;
+        let es384 = SignatureAlgorithm::Es384.into();
+        let signing = work.read_active_keys(&[es384]).await;
         assert_eq!(signing.err(), failed, "{columns}");
     }
     let keys = list_realm_keys(&app, globex).await.expect("the keys");
     assert_eq!(keys.len(), 2, "another realm reads its own");
+
+    // A key of a head is not read with those of tokens: it stops none of them.
+    let of_a_head = format!("'ML-DSA-87', 'active', {nested}, now()");
+    plant_key(&database, globex, &of_a_head).await;
+    let mut work = app.storage.begin(globex).await.expect("a unit of work");
+    assert_eq!(work.list_token_keys().await.map(|keys| keys.len()), Ok(2));
 }
 
 /// Under the rules of the schema, the serving role retires an active key,

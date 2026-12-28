@@ -5,6 +5,7 @@ use saffui_core::app::App as Product;
 use saffui_core::audit::append::record_event;
 use saffui_core::audit::{EventKind, GENESIS_HASH, hash_link};
 use saffui_core::authz::capability::Capability;
+use saffui_core::features::Features;
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::fixtures::{create_administrator, create_realm};
 use saffui_core::testkit::memory::MemoryStorage;
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use super::admin::{Answer, call};
 
 const HEAD: &str = "/admin/v1/realms/acme/audit/head";
+const HEAD_TWICE: &str = "/admin/v1/realms/acme/audit/head?pq=1";
 const EVENTS: &str = "/admin/v1/realms/acme/audit/events";
 
 /// The realm `acme`, and a token of a client that holds `capabilities` in it.
@@ -37,6 +39,69 @@ async fn append(product: &Product, scope: RealmScope, payloads: impl Iterator<It
 
 async fn read(product: &Product, path: &str, token: &str) -> Answer {
     call(product, Method::GET, path, Some(token), None).await
+}
+
+fn serve(product: &Product, features: &str) -> Features {
+    Features::read(features, &product.settings.public_origin).expect("a capability")
+}
+
+/// The answer of the head as it was recorded, byte for byte, before it could
+/// be asked for a second signature.
+const RECORDED_HEAD: &str = concat!(
+    r#"{"head":"eyJhbGciOiJFUzI1NiIsImtpZCI6ImM2MjAzNmM0YjEzYjNmNzkiLCJ0eXAiOiJhdWRpdC1oZWFkK2p3dCJ9"#,
+    r#".eyJpYXQiOjE3NjcyNjg4MDAsInRlbmFudF9pZCI6IjAxOWI3OTZkLWQ2N2ItNzIyMC1hODM5LTdiMWRjZGFmNmU3OCIsInJlYWxtX2lkIjoiMDE5Yjc5NmQtZDY3Yi03NmM0LTlkMTgtODAwOTQ1NGZmODhiIiwic2VxIjo1LCJoYXNoIjoiMUFBTTZCOHVWY3UzRDFPelVPQmU3aWY3QmtaQjEtTExsbzlpQU1lT1FLMCJ9"#,
+    r#".krUIWGgOrK9gLMbU0Eoa7pNpgLaAdSggmar91X6vHIGStQhYaA6sr2AsxtTQShruk2mAtoB1KCCZqv3Vfq8cgQ","#,
+    r#""key":{"alg":"ES256","crv":"weak","kid":"c62036c4b13b3f79""#,
+    r#","kty":"OKP","use":"sig","x":"c62036c4b13b3f79038a247b731da8e5fd53d8a469cabcf0be96f3c8dd379480"}}"#,
+);
+
+#[actix_web::test]
+async fn the_answer_of_a_head_is_the_one_recorded_until_its_realm_has_a_second_key() {
+    let (mut product, _storage, _scope, token) = start(&[Capability::AuditRead]).await;
+    for features in ["", "+double-signed-heads"] {
+        product.features = serve(&product, features);
+        for path in [HEAD, HEAD_TWICE] {
+            assert_eq!(read(&product, path, &token).await.text, RECORDED_HEAD);
+        }
+    }
+}
+
+#[actix_web::test]
+async fn a_head_is_told_with_a_second_signature_once_it_is_asked_and_that_lets_nobody_in() {
+    let (mut product, _storage, _scope, token) =
+        start(&[Capability::AuditRead, Capability::KeyWrite]).await;
+    let list_members = |answer: &Answer| {
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+        let members = answer.body.as_object().expect("an object");
+        members.keys().cloned().collect::<Vec<_>>()
+    };
+    let make = async |product: &Product| {
+        let wanted = Some(r#"{"alg":"ML-DSA-87"}"#);
+        let keys = "/admin/v1/realms/acme/keys";
+        call(product, Method::POST, keys, Some(&token), wanted).await
+    };
+    let refused = make(&product).await;
+    assert_eq!(refused.body["code"], "realm.algorithm_unknown");
+    product.features = serve(&product, "+double-signed-heads");
+    assert_eq!(make(&product).await.status, StatusCode::CREATED);
+    for query in ["?pq=x", "?pq=256"] {
+        let refused = read(&product, &format!("{HEAD}{query}"), &token).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    for query in ["", "?pq=0", "?pq=255", "?other=1"] {
+        let alone = read(&product, &format!("{HEAD}{query}"), &token).await;
+        assert_eq!(list_members(&alone), ["head", "key"], "{query}");
+        let head = alone.body["head"].as_str().expect("a head");
+        let claims = URL_SAFE_NO_PAD.decode(head.split('.').nth(1).expect("claims"));
+        let claims = String::from_utf8(claims.expect("base64url")).expect("text");
+        assert!(!claims.contains("pq_kid"), "{claims}");
+    }
+    let twice = read(&product, HEAD_TWICE, &token).await;
+    assert_eq!(list_members(&twice), ["head", "key", "pq_head", "pq_key"]);
+
+    let second = twice.body["pq_head"].as_str().expect("a head");
+    let as_access = read(&product, "/realms/acme/oauth2/userinfo", second).await;
+    assert_eq!(as_access.status, StatusCode::UNAUTHORIZED);
 }
 
 /// The ranks of the events an answer holds.

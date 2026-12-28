@@ -43,13 +43,10 @@ pub async fn verify_access_token(
     issuer: &str,
     token: &str,
 ) -> Result<AccessTokenClaims, Failure> {
-    let keys = work.list_signing_keys().await?;
+    let keys = work.list_token_keys().await?;
     let invalid = || Failure::new(ErrorCode::TokenInvalid);
-    let verified = verify_compact(app.signer.as_ref(), token, &keys).ok_or_else(invalid)?;
-    if verified.token_type.as_deref() != Some(ACCESS_TOKEN_TYPE) {
-        return Err(invalid());
-    }
-    let claims = &verified.claims;
+    let claims =
+        verify_compact(app.signer.as_ref(), token, &keys, ACCESS_TOKEN_TYPE).ok_or_else(invalid)?;
     let now = app.now().unix_timestamp();
     let expires_at = claims["exp"].as_i64().ok_or_else(invalid)?;
     let issued_at = claims["iat"].as_i64().ok_or_else(invalid)?;
@@ -121,16 +118,11 @@ pub async fn read_identity_hint(
     issuer: &str,
     token: &str,
 ) -> Result<Option<IdentityHint>, Failure> {
-    let keys = work.list_signing_keys().await?;
-    let Some(verified) = verify_compact(app.signer.as_ref(), token, &keys) else {
+    let keys = work.list_token_keys().await?;
+    let verified = verify_compact(app.signer.as_ref(), token, &keys, IDENTITY_TOKEN_TYPE);
+    let Some(claims) = verified.filter(|claims| claims["iss"].as_str() == Some(issuer)) else {
         return Ok(None);
     };
-    let claims = &verified.claims;
-    if verified.token_type.as_deref() != Some(IDENTITY_TOKEN_TYPE)
-        || claims["iss"].as_str() != Some(issuer)
-    {
-        return Ok(None);
-    }
     let session = claims["sid"]
         .as_str()
         .and_then(|text| Uuid::parse_str(text).ok());

@@ -5,11 +5,11 @@ use serde_json::Value;
 
 use super::generations::read_data_key_ring;
 use super::subjects::open_subject_secret;
-use super::{SIGNING_KEY_PURPOSE, SealedSigningKey, SigningKey};
+use super::{SIGNING_KEY_PURPOSE, SealedSigningKey, SigningKey, is_served};
 use crate::app::App;
 use crate::clients::subject::SubjectType;
 use crate::error::{ErrorCode, Failure};
-use crate::ports::crypto::{SealPlace, SignatureAlgorithm, WrappedDataKey};
+use crate::ports::crypto::{KeyAlgorithm, SealPlace, SignatureAlgorithm, WrappedDataKey};
 use crate::ports::storage::{StorageError, UnitOfWork};
 use crate::secret::Secret;
 use crate::tenancy::RealmScope;
@@ -19,15 +19,15 @@ pub struct KeySet {
     pub keys: Vec<Value>,
 }
 
-/// The key set a realm publishes: the public half of each of its keys, the
-/// retired ones included, in the algorithms this build signs in.
+/// The key set a realm publishes: the public half of each of its keys of
+/// tokens, the retired ones included, in the algorithms this build signs in.
 ///
 /// # Errors
 ///
 /// Returns the storage failure.
 pub async fn publish_key_set(app: &App, scope: RealmScope) -> Result<KeySet, Failure> {
     let mut work = app.storage.begin(scope).await?;
-    let keys = work.list_signing_keys().await?;
+    let keys = work.list_token_keys().await?;
     Ok(KeySet {
         keys: keys
             .into_iter()
@@ -115,7 +115,8 @@ pub(crate) async fn open_signing_keys_and_secret(
         return Err(unavailable("this build does not sign in this algorithm"));
     }
 
-    let mut active = work.read_active_keys(algorithms).await?;
+    let asked: Vec<KeyAlgorithm> = algorithms.iter().map(|one| (*one).into()).collect();
+    let mut active = work.read_active_keys(&asked).await?;
     let (data_key, sealed) = read_data_key_as(work, read).await?;
     let data_key = data_key.ok_or_else(|| unavailable("the realm has no data key"))?;
     let named = list_sealed(&active, sealed.as_deref());
@@ -124,7 +125,7 @@ pub(crate) async fn open_signing_keys_and_secret(
     for algorithm in algorithms {
         let at = active
             .iter()
-            .position(|sealed| sealed.key.algorithm == *algorithm)
+            .position(|sealed| sealed.key.algorithm == (*algorithm).into())
             .ok_or_else(|| {
                 let (realm, name) = (scope.realm().as_uuid(), algorithm.name());
                 unavailable(&format!("realm {realm} has no active {name} key"))
@@ -141,22 +142,35 @@ pub(crate) async fn open_signing_keys_and_secret(
             .find_sealing_key(app, stored)
             .and_then(|data_key| app.sealer.open(data_key, &place, stored).ok())
             .ok_or_else(|| unavailable("a signing key does not open where it is stored"))?;
-        opened.push((sealed.key, private_key));
+        opened.push((sealed.key.with_algorithm(*algorithm), private_key));
     }
     let secret = open_subject_secret(app, scope, &ring, sealed.as_deref());
     Ok((opened, secret))
 }
 
+/// A key with its private half, or why the realm does not sign with one now.
+pub type OpenedKey<A> = Result<(SigningKey<A>, Secret), KeyFault>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFault {
+    /// It has no active key of it.
+    Missing,
+    /// It has one, in an algorithm this node does not sign in.
+    Unserved,
+    /// It has one, which does not open where it is stored.
+    Unopenable,
+}
+
 /// The keys of a realm opened one algorithm apart from another, and its
 /// latest data key, which seals.
-pub struct OpenedKeys {
+pub struct OpenedKeys<A = SignatureAlgorithm> {
     pub data_key: Option<WrappedDataKey>,
     /// The secret of the pairwise subjects of the realm, when it was asked
     /// for and opens.
     pub subject_secret: Option<Secret>,
-    /// In the order asked: the key of each algorithm, or none when the realm
-    /// cannot sign in it now.
-    pub keys: Vec<(SignatureAlgorithm, Option<(SigningKey, Secret)>)>,
+    /// In the order asked: the key of each algorithm, or why the realm cannot
+    /// sign in it now.
+    pub keys: Vec<(A, OpenedKey<A>)>,
 }
 
 /// The keys that sign for the realm in each of `algorithms`, as
@@ -168,29 +182,26 @@ pub struct OpenedKeys {
 /// # Errors
 ///
 /// Returns the storage failure.
-pub async fn open_signing_keys_apart(
+pub async fn open_signing_keys_apart<A: Copy + Into<KeyAlgorithm>>(
     app: &App,
     work: &mut dyn UnitOfWork,
-    algorithms: &[SignatureAlgorithm],
+    algorithms: &[A],
     read: DataKeyRead,
-) -> Result<OpenedKeys, Failure> {
+) -> Result<OpenedKeys<A>, Failure> {
     let scope = work.scope();
-    let signed: Vec<SignatureAlgorithm> = algorithms
-        .iter()
-        .copied()
-        .filter(|algorithm| app.signer.signs_in(*algorithm))
-        .collect();
-    let active = work.read_active_keys(&signed).await?;
+    let asked: Vec<KeyAlgorithm> = algorithms.iter().map(|one| (*one).into()).collect();
+    let active = work.read_active_keys(&asked).await?;
     let (data_key, sealed) = read_data_key_as(work, read).await?;
     let named = list_sealed(&active, sealed.as_deref());
     let ring = read_data_key_ring(app, work, data_key.clone(), &named).await?;
-    let open = |algorithm: SignatureAlgorithm| {
-        if !app.signer.signs_in(algorithm) {
-            return None;
-        }
+    let open = |algorithm: A| {
         let sealed = active
             .iter()
-            .find(|sealed| sealed.key.algorithm == algorithm)?;
+            .find(|sealed| sealed.key.algorithm == algorithm.into())
+            .ok_or(KeyFault::Missing)?;
+        if !is_served(app, algorithm.into()) {
+            return Err(KeyFault::Unserved);
+        }
         let place = SealPlace {
             tenant: scope.tenant().as_uuid(),
             realm: scope.realm().as_uuid(),
@@ -198,9 +209,11 @@ pub async fn open_signing_keys_apart(
             row: sealed.key.id,
         };
         let stored = &sealed.sealed_private_key;
-        let data_key = ring.find_sealing_key(app, stored)?;
-        let private_key = app.sealer.open(data_key, &place, stored).ok()?;
-        Some((sealed.key.clone(), private_key))
+        let private_key = ring
+            .find_sealing_key(app, stored)
+            .and_then(|data_key| app.sealer.open(data_key, &place, stored).ok())
+            .ok_or(KeyFault::Unopenable)?;
+        Ok((sealed.key.clone().with_algorithm(algorithm), private_key))
     };
     let keys = algorithms
         .iter()

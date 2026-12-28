@@ -610,6 +610,10 @@ mod tests {
                 "an algorithm of a secret",
             ),
             (
+                json!({ "keys": [{ "kty": "AKP", "pub": "x", "alg": "ML-DSA-87" }] }),
+                "a key of a head",
+            ),
+            (
                 json!({ "keys": [{ "kty": "OKP", "crv": "Ed448", "x": "x" }] }),
                 "a curve no algorithm reads",
             ),

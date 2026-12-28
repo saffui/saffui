@@ -358,7 +358,7 @@ async fn check_that_an_envelope_of_another_scope_is_refused(
 pub async fn check_keys_contract(app: &App) {
     use crate::keys::jwks::{open_signing_key, publish_key_set};
     use crate::keys::{KeyStatus, SIGNING_KEY_PURPOSE, SealedSigningKey};
-    use crate::ports::crypto::{SealPlace, SignatureAlgorithm};
+    use crate::ports::crypto::{KeyAlgorithm, SealPlace, SignatureAlgorithm};
     use crate::tenancy::realm::{NewRealm, provision_first_realm};
 
     let provisioned = provision_first_realm(
@@ -384,8 +384,8 @@ pub async fn check_keys_contract(app: &App) {
     // Born at one instant: their order says nothing of their algorithm.
     let mut keys = work.list_signing_keys().await.expect("the keys");
     keys.sort_by_key(|key| key.algorithm.name());
-    let algorithms: Vec<SignatureAlgorithm> = keys.iter().map(|key| key.algorithm).collect();
-    assert_eq!(algorithms, [es256, rs256]);
+    let algorithms: Vec<KeyAlgorithm> = keys.iter().map(|key| key.algorithm).collect();
+    assert_eq!(algorithms, [es256.into(), rs256.into()]);
     assert!(keys.iter().all(|key| key.status == KeyStatus::Active));
     assert_eq!(keys[0].public_jwk["kid"], keys[0].key_id.as_str());
     assert_eq!(work.count_signing_keys().await, Ok(2));
@@ -403,7 +403,7 @@ pub async fn check_keys_contract(app: &App) {
         assert!(published.keys.contains(&key.public_jwk), "{}", key.key_id);
     }
     let sealed = work
-        .read_active_keys(&[es256])
+        .read_active_keys(&[es256.into()])
         .await
         .expect("the key that signs");
     assert_eq!(sealed.len(), 1, "one key per algorithm asked");
@@ -411,7 +411,7 @@ pub async fn check_keys_contract(app: &App) {
     let (key, _private_key) = open_signing_key(app, work.as_mut(), es256)
         .await
         .expect("the signing key");
-    assert_eq!(key, keys[0]);
+    assert_eq!(key.key_id, keys[0].key_id);
 
     // The sealed key opens for its own row only.
     let elsewhere = SealPlace {
@@ -486,7 +486,7 @@ pub async fn check_keys_contract(app: &App) {
     assert_eq!(status_of(key.id), Some(KeyStatus::Retired));
     assert_eq!(status_of(second.key.id), Some(KeyStatus::Active));
     let signing = work
-        .read_active_keys(&[es256, rs256])
+        .read_active_keys(&[es256.into(), rs256.into()])
         .await
         .expect("the keys that sign");
     let mut signing: Vec<&str> = signing
@@ -517,6 +517,7 @@ pub async fn check_keys_contract(app: &App) {
     );
     drop(work);
     check_that_keys_are_bounded(app, scope, &second.key).await;
+    check_that_a_key_of_a_head_is_none_of_a_token(app, scope, &second).await;
     check_that_no_more_keys_are_read_than_a_realm_holds(app, scope).await;
 }
 
@@ -526,7 +527,7 @@ pub async fn check_keys_contract(app: &App) {
 async fn check_that_keys_are_bounded(
     app: &App,
     scope: RealmScope,
-    known: &crate::keys::SigningKey,
+    known: &crate::keys::SigningKey<crate::ports::crypto::KeyAlgorithm>,
 ) {
     use crate::keys::{SealedSigningKey, SigningKey};
     use crate::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
@@ -562,7 +563,7 @@ async fn check_that_keys_are_bounded(
             key: SigningKey {
                 id: mint_id(app).expect("an identifier"),
                 key_id: fill(name),
-                algorithm: SignatureAlgorithm::Es384,
+                algorithm: SignatureAlgorithm::Es384.into(),
                 public_jwk: serde_json::json!({ "kid": "a:b,c", "x5c": ["", { "x": filler }] }),
                 ..known.clone()
             },
@@ -576,10 +577,46 @@ async fn check_that_keys_are_bounded(
     }
 }
 
+/// A key of a head is held, listed, read to sign, retired and removed as any
+/// other, and no read of the keys of tokens answers it.
+async fn check_that_a_key_of_a_head_is_none_of_a_token(
+    app: &App,
+    scope: RealmScope,
+    known: &crate::keys::SealedSigningKey,
+) {
+    use crate::ports::crypto::{HeadAlgorithm, SignatureAlgorithm};
+
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let of_tokens = work.list_token_keys().await.expect("the keys of tokens");
+    let kept = work.list_signing_keys().await.expect("the keys");
+    let told = of_tokens.iter().map(|key| &key.key_id);
+    assert!(told.eq(kept.iter().map(|key| &key.key_id)), "in one order");
+
+    let (head, es256) = (HeadAlgorithm::MlDsa87.into(), SignatureAlgorithm::Es256);
+    let mut sealed = known.clone();
+    sealed.key.id = mint_id(app).expect("an identifier");
+    "of-a-head".clone_into(&mut sealed.key.key_id);
+    sealed.key.algorithm = head;
+    assert_eq!(work.insert_signing_key(&sealed).await, Ok(()));
+    assert_eq!(work.list_token_keys().await, Ok(of_tokens));
+    let listed = work.list_signing_keys().await.expect("the keys");
+    assert!(listed.contains(&sealed.key));
+    assert_eq!(work.count_signing_keys().await, Ok(listed.len()));
+    let read = work.read_signing_key("of-a-head").await;
+    assert_eq!(read, Ok(Some(sealed.key.clone())));
+    let both = work.read_active_keys(&[es256.into(), head]).await;
+    assert_eq!(both.expect("the keys that sign").len(), 2);
+    assert_eq!(work.retire_signing_key(sealed.key.id).await, Ok(true));
+    assert_eq!(work.read_active_keys(&[head]).await, Ok(Vec::new()));
+    assert_eq!(work.delete_retired_key(sealed.key.id).await, Ok(true));
+    assert_eq!(work.list_signing_keys().await, Ok(kept));
+}
+
 /// As many keys as a realm may hold are read, and one more is a failure: of
 /// that realm, and of no other.
 async fn check_that_no_more_keys_are_read_than_a_realm_holds(app: &App, other: RealmScope) {
     use crate::keys::{KeyStatus, MAX_SIGNING_KEYS, SealedSigningKey};
+    use crate::ports::crypto::HeadAlgorithm;
     use crate::tenancy::realm::{NewRealm, provision_first_realm};
 
     let provisioned = provision_first_realm(
@@ -594,12 +631,18 @@ async fn check_that_no_more_keys_are_read_than_a_realm_holds(app: &App, other: R
     let scope = RealmScope::bind(provisioned.tenant.id, provisioned.realm.id);
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let born = work.list_signing_keys().await.expect("the keys");
-    for number in born.len()..=MAX_SIGNING_KEYS {
-        let listed = work.list_signing_keys().await.expect("as many as it may");
-        assert_eq!(listed.len(), number);
+    // Of heads, and ahead of the others: past the bound, they are read alone.
+    for number in born.len()..=MAX_SIGNING_KEYS + born.len() {
+        if number <= MAX_SIGNING_KEYS {
+            let listed = work.list_signing_keys().await.expect("as many as it may");
+            assert_eq!(listed.len(), number);
+            let of_tokens = work.list_token_keys().await.expect("the keys of tokens");
+            assert_eq!(of_tokens.len(), born.len());
+        }
         let mut key = born[0].clone();
-        key.id = mint_id(app).expect("an identifier");
+        key.id = Uuid::from_u128(number as u128);
         key.key_id = format!("retired-{number}");
+        key.algorithm = HeadAlgorithm::MlDsa87.into();
         key.status = KeyStatus::Retired;
         let sealed_private_key = vec![7];
         work.insert_signing_key(&SealedSigningKey {
@@ -611,6 +654,7 @@ async fn check_that_no_more_keys_are_read_than_a_realm_holds(app: &App, other: R
     }
 
     assert_eq!(work.list_signing_keys().await, Err(StorageError::Failed));
+    assert_eq!(work.list_token_keys().await, Err(StorageError::Failed));
     assert_eq!(
         work.read_signing_key(&born[0].key_id).await,
         Ok(Some(born[0].clone())),

@@ -503,10 +503,10 @@ pub async fn open_logout_keys(
     };
     for (algorithm, opened) in opened.keys {
         match opened {
-            Some((key, private_key)) => {
+            Ok((key, private_key)) => {
                 keys.keys.push((algorithm, MintingKey { key, private_key }));
             }
-            None => keys.unavailable.push(algorithm),
+            Err(_) => keys.unavailable.push(algorithm),
         }
     }
     Ok(keys)
@@ -830,9 +830,9 @@ mod tests {
             claims.get("nonce").is_none(),
             "never read as an identity token"
         );
-        let verified = verify_compact(app.signer.as_ref(), &token, std::slice::from_ref(&key.key));
-        let verified = verified.expect("signed by the key of the realm");
-        assert_eq!(verified.token_type.as_deref(), Some("logout+jwt"));
+        let keys = std::slice::from_ref(&key.key);
+        let verified = verify_compact(app.signer.as_ref(), &token, keys, "logout+jwt");
+        assert!(verified.is_some(), "signed by the key of the realm");
     }
 
     #[test]
@@ -861,7 +861,7 @@ mod tests {
 
         assert!(read_written(&first).0.starts_with(r#"{"alg":"RS256","#));
         let keys = std::slice::from_ref(&key.key);
-        assert!(verify_compact(app.signer.as_ref(), &first, keys).is_some());
+        assert!(verify_compact(app.signer.as_ref(), &first, keys, "logout+jwt").is_some());
         let jti = |token: &str| {
             let claims: Value = serde_json::from_str(&read_written(token).1).expect("claims");
             claims["jti"].clone()

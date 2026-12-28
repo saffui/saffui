@@ -300,7 +300,7 @@ async fn look_at_id_token_algorithm(
         .storage
         .begin_snapshot(scope)
         .await?
-        .list_signing_keys()
+        .list_token_keys()
         .await?;
     if list_active_algorithms(app.signer.as_ref(), &keys).contains(&wanted.id_token_alg) {
         Ok(())

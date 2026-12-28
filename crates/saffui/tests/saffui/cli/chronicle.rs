@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::chronicle::{change_by_hand, copy_events, read_audit};
 use crate::support::{self, database, node};
-use crate::webhooks::{bootstrap_realm, call, get_token_of, run};
+use crate::webhooks::{Bootstrapped, bootstrap_realm, call, get_token_of, run};
 
 /// A folder of one test, removed with it.
 struct Folder(PathBuf);
@@ -51,6 +51,17 @@ fn prepare(file: &Path, kid: &str) -> Command {
     let mut command = support::saffui_command();
     command.env_clear().args(["chronicle", "verify"]).arg(file);
     command.args(["--key", kid]);
+    command
+}
+
+/// `chronicle export` of the realm of `made`, by its operator.
+fn prepare_export(node: &node::Node, made: &Bootstrapped, file: &Path, secret: &str) -> Command {
+    let mut command = support::saffui_command();
+    command.args(["chronicle", "export", "--realm=acme", "--key", &made.kid]);
+    command.arg("--to").arg(file).env("SECRET", secret);
+    command.env("SAFFUI_SERVER", format!("http://{}", node.data));
+    command.env("SAFFUI_CLIENT_ID", "operator");
+    command.env("SAFFUI_CLIENT_SECRET", "env://SECRET");
     command
 }
 
@@ -172,15 +183,7 @@ fn a_copy_grows_by_exports_until_a_hand_in_the_database_contradicts_it() {
     let node = node::Node::start(support::saffui_command(), &database);
     let folder = Folder::create("export");
     let file = folder.0.join("copy.jsonl");
-    let prepare_export = |file: &Path, secret: &str| {
-        let mut command = support::saffui_command();
-        command.args(["chronicle", "export", "--realm=acme", "--key", &made.kid]);
-        command.arg("--to").arg(file).env("SECRET", secret);
-        command.env("SAFFUI_SERVER", format!("http://{}", node.data));
-        command.env("SAFFUI_CLIENT_ID", "operator");
-        command.env("SAFFUI_CLIENT_SECRET", "env://SECRET");
-        command
-    };
+    let prepare_export = |file: &Path, secret: &str| prepare_export(&node, &made, file, secret);
     let export = |file: &Path, secret: &str| {
         let (code, told, error) = verify(&mut prepare_export(file, secret));
         assert!(!error.contains(secret), "{error}");
@@ -239,6 +242,92 @@ fn a_copy_grows_by_exports_until_a_hand_in_the_database_contradicts_it() {
         assert_eq!((code, told.as_str()), (Some(2), ""), "{refused:?}: {error}");
     }
     assert_eq!(fs::read_to_string(&stranger).expect("notes"), "c2VjcmV0");
+}
+
+#[test]
+fn a_copy_keeps_both_signatures_of_a_head_and_is_judged_by_the_keys_that_are_named() {
+    if JoseSigner::new(open_provider().expect("a provider"))
+        .heads()
+        .is_none()
+    {
+        // The journey of the head itself fails where a node should sign twice.
+        return;
+    }
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_realm(&database, "acme");
+    let mut serving = support::saffui_command();
+    serving.env("SAFFUI_FEATURES", "+double-signed-heads");
+    let node = node::Node::start(serving, &database);
+    let token = get_token_of(&node, "acme", &made.secret);
+    let keys = "/admin/v1/realms/acme/keys";
+    let answered = call(&node, "POST", keys, &token, r#"{"alg":"ML-DSA-87"}"#);
+    let second = support::read_json(&answered.body)["kid"].to_string();
+    let second = second.trim_matches('"');
+    let folder = Folder::create("twice");
+    let file = folder.0.join("copy.jsonl");
+    let both = ["--pq-key", second];
+    let export = |node: &node::Node, named: &[&str]| {
+        let (code, told, _) = verify(prepare_export(node, &made, &file, &made.secret).args(named));
+        (code, told)
+    };
+    let judge = |named: &[&str]| {
+        let (code, told, _) = verify(prepare(&file, &made.kid).args(named));
+        (code, told)
+    };
+    let named = format!("\npq_kid {second}\n");
+    let not_named = format!("\npq_key_not_named {second}\n");
+    for (keys, expected) in [(&both[..], &named), (&[], &not_named)] {
+        for (code, told) in [export(&node, keys), judge(keys)] {
+            assert!(code == Some(0) && told.ends_with(expected), "{told}");
+        }
+    }
+
+    // A node that signs once: the copy goes on, unless both are asked for.
+    drop(node);
+    let node = node::Node::start(support::saffui_command(), &database);
+    let missing = "\nreason pq_signature_missing\n";
+    let (code, told) = export(&node, &both);
+    assert!(code == Some(4) && told.contains(missing), "{told}");
+    assert_eq!(judge(&both).0, Some(0), "the refused head is not written");
+    for (code, told) in [export(&node, &[]), judge(&[])] {
+        assert!(code == Some(0) && !told.contains("pq_"), "{told}");
+    }
+    let (code, told) = judge(&both);
+    assert!(code == Some(4) && told.contains(missing), "{told}");
+
+    // The same events in the format of one signature: only the realm counts.
+    let copy = fs::read_to_string(&file).expect("a copy");
+    let events = copy.lines().filter(|line| !line.starts_with("{\"head"));
+    let events: Vec<&str> = events.collect();
+    let kept = events.join("\n").replacen(":2,", ":1,", 1) + "\n";
+    let kept = folder.write("kept.jsonl", &kept);
+    let (code, told) = judge(&["--continues", &kept.to_string_lossy()]);
+    let compared = format!("\ncompared {}\n", events.len() - 1);
+    assert!(code == Some(0) && told.ends_with(&compared), "{told}");
+}
+
+/// A copy in the format of one signature a head, that a version before the
+/// other format exported in two times.
+const RECORDED: &str = include_str!("format-1.jsonl");
+
+#[test]
+fn a_copy_an_earlier_version_made_is_told_byte_for_byte_as_it_was() {
+    let folder = Folder::create("recorded");
+    let file = folder.write("copy.jsonl", RECORDED);
+    let kid = "DbH_qAo1KnHrUfA82Lqx81QAXEcf0bLFKIlVtKM4xfk";
+    let holds = format!(
+        "verdict holds\n\
+         tenant_id 01a2bbde-fa57-774b-b2b2-5f1047b61f98\n\
+         realm_id 01a2bbde-fa57-72b4-8f7a-c213eca1e42f\n\
+         events 6\nsigned_to 6\nkid {kid}\nsigned_at 2026-12-28T08:58:06Z\n"
+    );
+    let told = verify(&mut prepare(&file, kid));
+    assert_eq!(told, (Some(0), holds, String::new()));
+    let broken =
+        format!("verdict broken\nreason key_not_named\nat_seq 6\nsigned_to 0\nkid {kid}\n");
+    let error = "error: at rank 6: the last signed head is under a key that was not named\n";
+    let told = verify(&mut prepare(&file, &write_other_kid()));
+    assert_eq!(told, (Some(4), broken, error.to_owned()));
 }
 
 #[test]

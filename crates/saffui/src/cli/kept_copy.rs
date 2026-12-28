@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use saffui_core::chronicle::record::{
     CopiedEvent, CopiedHead, CopyHeader, CopyReader, MOST_HEAD_BYTES, MOST_LINE_BYTES, Record,
 };
-use saffui_core::chronicle::walk::{BreakReason, ChronicleBreak, NamedHead, Walker};
+use saffui_core::chronicle::walk::{BreakReason, ChronicleBreak, NamedHead, NamedKeys, Walker};
 use saffui_core::ports::clock::Clock;
 use saffui_core::ports::crypto::{Digester, Signer};
 use time::Duration;
@@ -19,8 +19,12 @@ use time::Duration;
 use crate::cli::api_client::CallFailure;
 use crate::config::files::{FileRefusal, open_kept};
 
-/// How every copy begins, one that was cut in its first line too.
-const BEGINNING: &[u8] = br#"{"saffui_chronicle":1,"tenant_id":""#;
+/// How every copy begins, one that was cut in its first line too: one that
+/// keeps a signature of each head, then one that may keep two.
+const BEGINNINGS: [&[u8]; 2] = [
+    br#"{"saffui_chronicle":1,"tenant_id":""#,
+    br#"{"saffui_chronicle":2,"tenant_id":""#,
+];
 /// How much is read at once on the way back to the start of a line.
 const BLOCK_BYTES: u64 = 4096;
 /// How far from the time here a head just signed may be dated.
@@ -28,8 +32,9 @@ const MOST_SKEW: Duration = Duration::minutes(10);
 
 /// Where the chain of a realm is read from. Nothing it says is believed.
 pub(crate) trait EventSource {
-    /// The head of the chain, signed as it is asked.
-    fn ask_head(&mut self) -> Result<CopiedHead, CallFailure>;
+    /// The head of the chain, signed as it is asked: `twice` where the node
+    /// can, with the second key beside, or once.
+    fn ask_head(&mut self, twice: bool) -> Result<CopiedHead, CallFailure>;
 
     /// Some of the events after this rank.
     fn read_events(&mut self, after: i64) -> Result<Vec<CopiedEvent>, CallFailure>;
@@ -54,6 +59,10 @@ pub(crate) enum CopyError {
     NotAnExport,
     #[error("--to: this file is the copy of another realm")]
     AnotherRealm,
+    #[error("--pq-key: this file keeps one signature of each head: export to a new one")]
+    KeepsOne,
+    #[error("the cryptographic library here checks no second signature: nothing was written")]
+    Unchecked,
     /// The node does not continue the copy, or a head does not hold.
     #[error("at rank {}: {}", .found.at_seq, .found.reason)]
     Diverged {
@@ -77,8 +86,13 @@ impl CopyError {
     /// The exit code: 1 is for what may do another time.
     pub(crate) fn exit_status(&self) -> u8 {
         match self {
-            Self::File(_) | Self::Held | Self::NotAnExport | Self::AnotherRealm => 2,
+            Self::File(_)
+            | Self::Held
+            | Self::NotAnExport
+            | Self::AnotherRealm
+            | Self::KeepsOne => 2,
             Self::Diverged { .. } => 4,
+            Self::Unchecked => 6,
             Self::Damaged { .. } | Self::StaleHead | Self::Storage(_) => 1,
             Self::Source(failure) => failure.exit_status(),
         }
@@ -87,9 +101,20 @@ impl CopyError {
 
 impl From<ChronicleBreak> for CopyError {
     fn from(found: ChronicleBreak) -> Self {
+        if found.reason == BreakReason::PqUnchecked {
+            return Self::Unchecked;
+        }
         let set_aside = None;
         Self::Diverged { found, set_aside }
     }
+}
+
+/// The last signed head of a copy.
+struct LastHead {
+    head: CopiedHead,
+    said: NamedHead,
+    /// Where its line starts.
+    start: u64,
 }
 
 /// A copy, held under the lock of its file from the time there is one.
@@ -98,6 +123,11 @@ pub(crate) struct KeptCopy<'a> {
     file: Option<File>,
     clock: &'a dyn Clock,
     walker: Walker<'a>,
+    /// Its first line, once it is whole.
+    top: Vec<u8>,
+    /// Whether it may keep both signatures of a head, once that line says so.
+    keeps_both: Option<bool>,
+    last: Option<LastHead>,
     size: u64,
     /// Where its last whole line ends: what follows is the start of one.
     whole: u64,
@@ -115,7 +145,7 @@ impl<'a> KeptCopy<'a> {
     /// where a line the disk damaged must not come under a new head.
     pub(crate) fn open(
         path: &'a Path,
-        named: &'a [String],
+        named: NamedKeys<'a>,
         clock: &'a dyn Clock,
         digester: &'a dyn Digester,
         signer: &'a dyn Signer,
@@ -125,6 +155,9 @@ impl<'a> KeptCopy<'a> {
             file: None,
             clock,
             walker: Walker::start(None, named, digester, signer),
+            top: Vec::new(),
+            keeps_both: None,
+            last: None,
             size: 0,
             whole: 0,
             damaged: None,
@@ -140,32 +173,40 @@ impl<'a> KeptCopy<'a> {
             TryLockError::Error(error) => error.into(),
         })?;
         let file = &*copy.file.insert(file);
-        copy.size = file.metadata()?.len();
-        let first = read_between(file, 0, copy.size.min(MOST_HEAD_BYTES as u64))?;
-        let Some(end) = first.iter().position(|byte| *byte == b'\n') else {
-            let begun = BEGINNING.starts_with(&first) || first.starts_with(BEGINNING);
-            copy.lines = first;
-            return begun.then_some(copy).ok_or(CopyError::NotAnExport);
+        let accept = |keeps_both| match keeps_both {
+            Some(false) if !named.second.is_empty() => Err(CopyError::KeepsOne),
+            _ => Ok(keeps_both),
         };
-        let first = &first[..=end];
-        let read = CopyReader::open(first).map_err(|_| CopyError::NotAnExport)?;
-        copy.walker = Walker::start(Some(read.header().clone()), named, digester, signer);
+        copy.size = file.metadata()?.len();
+        let mut first = read_between(file, 0, copy.size.min(MOST_HEAD_BYTES[0] as u64))?;
+        let Some(end) = first.iter().position(|byte| *byte == b'\n') else {
+            let begins =
+                |beginning: &[u8]| beginning.starts_with(&first) || first.starts_with(beginning);
+            copy.keeps_both = accept(match BEGINNINGS.map(begins) {
+                [true, true] => None,
+                [true, false] => Some(false),
+                [false, true] => Some(true),
+                [false, false] => return Err(CopyError::NotAnExport),
+            })?;
+            copy.lines = first;
+            return Ok(copy);
+        };
+        first.truncate(end + 1);
+        let read = CopyReader::open(&*first).map_err(|_| CopyError::NotAnExport)?;
+        let header = read.header().clone();
+        copy.keeps_both = accept(Some(header.keeps_both()))?;
+        copy.walker = Walker::start(Some(header), named, digester, signer);
         copy.covered = first.len() as u64;
+        copy.top = first;
         copy.whole = find_line_start(file, copy.covered, copy.size)?;
 
         // Backwards: the file may hold years before its last head.
-        let (birth, mut end) = (copy.covered, copy.whole);
-        while end > birth {
-            let start = find_line_start(file, birth, end - 1)?;
-            let line = read_lines(file, first, start, end)?.read_record()?;
-            if let Some(Record::Head(head)) = line {
-                copy.walker.go_to(&head)?;
-                copy.covered = end;
-                break;
-            }
-            end = start;
+        if let Some((head, start, end)) = find_head(file, &copy.top, copy.whole, |_| true)? {
+            let said = copy.walker.go_to(&head)?;
+            copy.covered = end;
+            copy.last = Some(LastHead { head, said, start });
         }
-        let mut rest = read_lines(file, first, copy.covered, copy.whole)?;
+        let mut rest = read_lines(file, &copy.top, copy.covered, copy.whole)?;
         let mut held = copy.covered;
         while let Some(record) = rest.read_record()? {
             if let Err(found) = copy.walker.follow_record(&record) {
@@ -182,10 +223,8 @@ impl<'a> KeptCopy<'a> {
     /// that was not verified against what the copy holds.
     pub(crate) fn extend(mut self, node: &mut dyn EventSource) -> Result<ExtendedCopy, CopyError> {
         let (last, _) = self.walker.position();
-        let head = node.ask_head()?;
-        let last_line = end_line(serde_json::to_vec(&head), MOST_HEAD_BYTES)
-            .ok_or_else(|| self.walker.break_at(last, BreakReason::Unreadable))?;
-        let (header, target, _) = match self.walker.read_target(&head) {
+        let head = node.ask_head(self.keeps_both != Some(false))?;
+        let (mut header, target, _) = match self.walker.read_target(&head) {
             Err(found) if found.reason == BreakReason::Foreign => Err(CopyError::AnotherRealm),
             read => read.map_err(CopyError::from),
         }?;
@@ -197,6 +236,7 @@ impl<'a> KeptCopy<'a> {
         if target.seq < shrunk.signed_to {
             return Err(shrunk.into());
         }
+        let last_line = self.write_last_line(head.clone(), &target)?;
         if let Some(found) = self.damaged.take() {
             // The events before it stay, for the node to be compared with.
             let set_aside = self.set_aside(self.whole)?;
@@ -204,7 +244,10 @@ impl<'a> KeptCopy<'a> {
         }
         if self.covered == 0 {
             // The file holds nothing yet, or the start of this very line.
-            let first = end_line(serde_json::to_vec(&header), MOST_HEAD_BYTES);
+            if head.pq_head.is_some() || self.keeps_both == Some(true) {
+                header = header.keeping_both();
+            }
+            let first = end_line(serde_json::to_vec(&header), MOST_HEAD_BYTES[0]);
             let begun = first.filter(|first| first.starts_with(&self.lines));
             self.lines = begun.ok_or(CopyError::NotAnExport)?;
             self.covered = self.lines.len() as u64;
@@ -225,6 +268,30 @@ impl<'a> KeptCopy<'a> {
             added: target.seq - last,
             head: target,
         })
+    }
+
+    /// The line of the new `head`, that says `said`: without its second key where
+    /// that is the key of the last head, whose second signature is judged first.
+    fn write_last_line(
+        &mut self,
+        mut head: CopiedHead,
+        said: &NamedHead,
+    ) -> Result<Vec<u8>, CopyError> {
+        if let (Some(last), Some(file)) = (&mut self.last, &self.file) {
+            let same = said.second_key == last.said.second_key;
+            // Another key than the one the node just gave may stand years above.
+            if !same && last.head.pq_head.is_some() && last.head.pq_key.is_none() {
+                let writes_key = |head: &CopiedHead| head.pq_key.is_some();
+                let above = find_head(file, &self.top, last.start, writes_key)?;
+                last.head.pq_key = above.and_then(|(head, ..)| head.pq_key);
+            }
+            self.walker.check_second(&last.head)?;
+            head.pq_key = head.pq_key.filter(|_| !same);
+        }
+        let most = MOST_HEAD_BYTES[usize::from(head.pq_head.is_some())];
+        let (last, _) = self.walker.position();
+        let long = || self.walker.break_at(last, BreakReason::Unreadable);
+        Ok(end_line(serde_json::to_vec(&head), most).ok_or_else(long)?)
     }
 
     /// Adds the events up to the rank `target` of `head`, each page verified
@@ -335,6 +402,25 @@ fn find_line_start(file: &File, birth: u64, mut before: u64) -> io::Result<u64> 
     Ok(birth)
 }
 
+/// The last signed head before `end` that is `wanted`, and where its line
+/// starts and ends, in a copy whose first line is `top`.
+fn find_head(
+    file: &File,
+    top: &[u8],
+    mut end: u64,
+    wanted: impl Fn(&CopiedHead) -> bool,
+) -> io::Result<Option<(CopiedHead, u64, u64)>> {
+    let birth = top.len() as u64;
+    while end > birth {
+        let start = find_line_start(file, birth, end - 1)?;
+        match read_lines(file, top, start, end)?.read_record()? {
+            Some(Record::Head(head)) if wanted(&head) => return Ok(Some((head, start, end))),
+            _ => end = start,
+        }
+    }
+    Ok(None)
+}
+
 type Lines<'f> = CopyReader<Chain<&'f [u8], BufReader<Take<&'f File>>>>;
 
 /// The lines between two places of a copy whose first one is `top`.
@@ -372,9 +458,11 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use saffui_core::audit::{GENESIS_HASH, hash_link};
     use saffui_core::chronicle::head::AUDIT_HEAD_TYPE;
-    use saffui_core::chronicle::record::{CopiedEvent, CopiedHead};
-    use saffui_core::chronicle::walk::read_head_key;
-    use saffui_core::ports::crypto::{SignatureAlgorithm, Signer};
+    use saffui_core::chronicle::record::{CopiedEvent, CopiedHead, CopyReader};
+    use saffui_core::chronicle::walk::{
+        ChronicleVerdict, NamedKeys, read_head_key, read_second_head_key, verify_copy,
+    };
+    use saffui_core::ports::crypto::{HeadAlgorithm, SignatureAlgorithm, Signer};
     use saffui_core::testkit::clock::FixedClock;
     use saffui_core::testkit::crypto::WeakSigner;
     use saffui_core::testkit::digest::WeakDigester;
@@ -415,6 +503,8 @@ mod tests {
     #[derive(Clone)]
     struct Node {
         head: CopiedHead,
+        /// What it answers when it is asked for a head signed twice.
+        twice: Option<CopiedHead>,
         events: Vec<CopiedEvent>,
         most: usize,
         calls: usize,
@@ -433,7 +523,7 @@ mod tests {
             let signer = WeakSigner::default();
             let ask = || signer.generate_key(SignatureAlgorithm::Es256, Box::new(()));
             let [first, other] = [ask(), ask()].map(|made| complete(made).expect("a key"));
-            let named = ["iat", "seq"].contains(&name);
+            let named = ["iat", "seq", "pq_kid"].contains(&name);
             let made = if named { first } else { other };
             let jwk = json!({ "kty": "EC", "crv": "P-256", "x": made.public_jwk["x"], "y": "y" });
             let key = read_head_key(&WeakDigester, &jwk).expect("a key of heads");
@@ -441,6 +531,7 @@ mod tests {
             let head = json!({ "head": head.expect("a head"), "key": jwk });
             Self {
                 head: serde_json::from_value(head).expect("a head"),
+                twice: None,
                 events: events.to_vec(),
                 most: 100,
                 calls: usize::MAX,
@@ -452,6 +543,31 @@ mod tests {
             Self::claim(events, "iat", NOW.into())
         }
 
+        /// The same, that signs twice, under the second key of this rank.
+        fn hold_twice(events: &[CopiedEvent], rank: usize) -> Self {
+            let signer = WeakSigner::default();
+            let heads = signer.heads().expect("heads signed twice");
+            let draw = |_| complete(heads.generate_key(HeadAlgorithm::MlDsa87, Box::new(())));
+            let made = (0..=rank).map(draw).last().expect("a key").expect("a key");
+            let key = read_second_head_key(&WeakDigester, &made.public_jwk).expect("a second key");
+            let mut twice = Self::claim(events, "pq_kid", key.key_id.clone().into()).head;
+            let claims = twice.head.split('.').nth(1).expect("claims");
+            let claims = URL_SAFE_NO_PAD.decode(claims).expect("base64url");
+            let claims: Value = serde_json::from_slice(&claims).expect("claims");
+            let again = sign_compact(&signer, &key, &made.private_key, AUDIT_HEAD_TYPE, &claims);
+            (twice.pq_head, twice.pq_key) = (again.ok(), Some(key.public_jwk));
+            let mut node = Self::hold(events);
+            node.twice = Some(twice);
+            node
+        }
+
+        /// The name of the key it signs a second time with.
+        fn name_second_key(&self) -> String {
+            let key = self.twice.as_ref().and_then(|head| head.pq_key.as_ref());
+            let key = read_second_head_key(&WeakDigester, key.expect("a key"));
+            key.expect("a second key").key_id
+        }
+
         fn count_call(&mut self) -> Result<(), CallFailure> {
             let left = self.calls.checked_sub(1).map(|left| self.calls = left);
             left.ok_or(CallFailure::TooLarge(9))
@@ -459,8 +575,10 @@ mod tests {
     }
 
     impl EventSource for Node {
-        fn ask_head(&mut self) -> Result<CopiedHead, CallFailure> {
-            self.count_call().map(|()| self.head.clone())
+        fn ask_head(&mut self, twice: bool) -> Result<CopiedHead, CallFailure> {
+            self.count_call()?;
+            let head = self.twice.as_ref().filter(|_| twice);
+            Ok(head.unwrap_or(&self.head).clone())
         }
 
         fn read_events(&mut self, after: i64) -> Result<Vec<CopiedEvent>, CallFailure> {
@@ -487,15 +605,27 @@ mod tests {
 
         /// The same, with something done once the file is opened.
         fn export_amid(&self, before: &str, node: &Node, act: fn(&mut KeptCopy)) -> String {
+            self.export_under(before, node, &[], &WeakSigner::default(), act)
+        }
+
+        /// The same, under these second keys and by this library.
+        fn export_under(
+            &self,
+            before: &str,
+            node: &Node,
+            second: &[String],
+            signer: &WeakSigner,
+            act: fn(&mut KeptCopy),
+        ) -> String {
             let path = self.0.write("copy", before.as_bytes(), 0o600);
             if before.is_empty() {
                 fs::remove_file(&path).expect("no file");
             }
-            let (named, clock) = ([KID.to_owned()], FixedClock::default());
-            let signer = WeakSigner::default();
+            let (first, clock) = (&[KID.to_owned()], FixedClock::default());
+            let named = NamedKeys { first, second };
             let mut node = node.clone();
             node.file = path.clone();
-            let copy = KeptCopy::open(&path, &named, &clock, &WeakDigester, &signer);
+            let copy = KeptCopy::open(&path, named, &clock, &WeakDigester, signer);
             let extended = copy.and_then(|mut copy| {
                 act(&mut copy);
                 copy.extend(&mut node)
@@ -518,6 +648,15 @@ mod tests {
             let beside = fs::read_to_string(&path).unwrap_or_default();
             let _ = fs::remove_file(path);
             (copy, beside)
+        }
+
+        /// The copy these nodes make, one after the other.
+        fn export_all(&self, nodes: &[Node]) -> String {
+            nodes.iter().fold(String::new(), |before, node| {
+                let told = self.export(&before, node);
+                assert!(told.ends_with(" added"), "{told}");
+                self.read().0
+            })
         }
 
         /// The copy of the first `events` of the chain, made in two exports.
@@ -658,6 +797,124 @@ mod tests {
         assert_eq!(kept.read().0, "");
     }
 
+    /// The format of a copy, then its heads: `1` or `2` for how many times each
+    /// was signed, and `k` for one signed twice whose second key is written.
+    fn list_heads(copy: &str) -> String {
+        let heads = copy.lines().filter(|line| line.starts_with("{\"head"));
+        let list = |line: &str| match ["\"pq_head\"", "\"pq_key\""].map(|name| line.contains(name))
+        {
+            [true, true] => 'k',
+            [true, false] => '2',
+            [false, _] => '1',
+        };
+        format!("{}: {}", &copy[20..21], heads.map(list).collect::<String>())
+    }
+
+    #[test]
+    fn a_copy_keeps_both_signatures_from_its_first_head_on_and_a_key_when_it_changes() {
+        let kept = Kept(Scratch::make());
+        let truth = link(&TRUTH);
+        let twice = |events: usize, rank: usize| Node::hold_twice(&truth[..events], rank);
+        let once = |events: usize| Node::hold(&truth[..events]);
+        // One node of two does not sign twice, then the key is turned over.
+        let nodes = [
+            twice(1, 0),
+            twice(2, 0),
+            once(3),
+            twice(4, 0),
+            twice(5, 0),
+            twice(5, 1),
+        ];
+        let copy = kept.export_all(&nodes);
+        assert_eq!(list_heads(&copy), "2: k21k2k");
+        let mut read = CopyReader::open(copy.as_bytes()).expect("a copy");
+        let (first, second) = (&[KID.to_owned()], &[nodes[5].name_second_key()]);
+        let named = NamedKeys { first, second };
+        let signer = WeakSigner::default();
+        let read = verify_copy(&mut read, None, named, &WeakDigester, &signer);
+        assert!(
+            matches!(read, Ok((ChronicleVerdict::Holds(_), 0))),
+            "{read:?}"
+        );
+
+        // Stopped anywhere, it goes on to the same copy.
+        let start = kept.export_all(&nodes[..2]);
+        kept.export(&start, &nodes[4]);
+        let (whole, _) = kept.read();
+        for cut in (start.len()..whole.len()).step_by(97) {
+            let told = kept.export(&whole[..cut], &nodes[4]);
+            assert!(
+                kept.read() == (whole.clone(), String::new()),
+                "{cut}: {told}"
+            );
+        }
+        // The first head decides, unless the first line says one or the other.
+        let single = kept.export_all(&[once(1), twice(5, 0)]);
+        assert_eq!(list_heads(&single), "1: 11");
+        for (begun, node, expected) in [
+            (&copy[..20], once(1), "1: 1"),
+            (&copy[..21], once(1), "2: 1"),
+            (&single[..21], twice(1, 0), "1: 1"),
+        ] {
+            kept.export(begun, &node);
+            assert_eq!(list_heads(&kept.read().0), expected);
+        }
+    }
+
+    #[test]
+    fn a_second_signature_that_was_asked_for_or_does_not_hold_stops_an_export() {
+        let kept = Kept(Scratch::make());
+        let truth = link(&TRUTH);
+        let [twice, other] = [0, 1].map(|rank| Node::hold_twice(&truth, rank));
+        let start = kept.export_all(&[1, 3].map(|end| Node::hold_twice(&truth[..end], 0)));
+        let named = [twice.name_second_key()];
+        let export = |before: &str, node: &Node, second: &[String], signer: &WeakSigner| {
+            let told = kept.export_under(before, node, second, signer, |_| ());
+            let left = kept.read() == (before.to_owned(), String::new());
+            assert_eq!(left, !told.ends_with(" added"), "{told}");
+            told
+        };
+        let checking = WeakSigner::default();
+        let ask = |before: &str, node: &Node| export(before, node, &named, &checking);
+        let once = Node::hold(&truth);
+        assert_eq!(ask(&start, &twice), "5 events, 2 added");
+        assert_eq!(ask(&start, &once), "pq_signature_missing at 3 after 3");
+        assert_eq!(ask(&start, &other), "pq_key_not_named at 3 after 3");
+        // Refused as the file is opened: no secret was sent.
+        let single = kept.sign(3);
+        for before in [&single[..], &single[..21]] {
+            let told = kept.export_under(before, &twice, &named, &checking, |_| panic!("opened"));
+            assert_eq!(told, CopyError::KeepsOne.to_string());
+        }
+
+        // Asked for or not, one that is there holds: that of the node, and that
+        // of the last head, under the key above it or the one of the node.
+        let tell = |before: &str, node: &Node| export(before, node, &[], &checking);
+        let at = start.rfind(",\"pq_head\"").expect("a second signature");
+        let removed = start[..at].to_owned() + "}\n";
+        let damaged = start[..at + 21].to_owned() + "A" + &start[at + 22..];
+        for node in [&twice, &other, &once] {
+            assert_eq!(tell(&start, node), "5 events, 2 added");
+            assert_eq!(tell(&removed, node), "pq_signature_missing at 3 after 3");
+            assert_eq!(tell(&damaged, node), "pq_signature at 3 after 3");
+        }
+        let mut changed = other.clone();
+        let head = changed.twice.as_mut().expect("a head");
+        head.pq_key.as_mut().expect("a key")["more"] = "a".repeat(16 * 1024).into();
+        assert_eq!(tell(&start, &changed), "unreadable at 3 after 3");
+        changed.twice.as_mut().expect("a head").pq_key =
+            twice.twice.clone().and_then(|head| head.pq_key);
+        assert_eq!(tell(&start, &changed), "pq_signature at 3 after 3");
+
+        let lacking = WeakSigner::without_heads();
+        let unchecked = CopyError::Unchecked;
+        for (before, node) in [("", &twice), (&start, &twice), (&start, &once)] {
+            assert_eq!(export(before, node, &[], &lacking), unchecked.to_string());
+        }
+        assert_eq!(export(&single, &twice, &[], &lacking), "5 events, 2 added");
+        assert_eq!(unchecked.exit_status(), 6);
+    }
+
     #[test]
     fn a_file_that_is_no_export_is_not_touched() {
         let kept = Kept(Scratch::make());
@@ -667,8 +924,8 @@ mod tests {
             "c2VjcmV0",
             "notes\nmore",
             "\n",
-            &header.replace(":1,", ":2,"),
-            &(header.replace(":1,", ":2,") + "\n"),
+            &header.replace(":1,", ":3,"),
+            &(header.replace(":1,", ":3,") + "\n"),
             &header.replace("\"r\"", "\"s\""),
             &format!("{header}{header}"),
             &format!("{header}{}", " ".repeat(8 * 1024)),

@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use api::{AuditEvents, AuditHead};
 use clap::Args;
 use saffui_core::chronicle::record::{CopiedEvent, CopiedHead, MOST_LINE_BYTES};
-use saffui_core::chronicle::walk::BreakReason;
+use saffui_core::chronicle::walk::NamedKeys;
 use saffui_core::instant::write_instant;
 use saffui_core::ports::clock::Clock;
 use saffui_core::tenancy::RealmName;
 
 use crate::cli::api_client::{ANSWER_LIMIT, AdminSession, CALL_PATIENCE, CallFailure};
-use crate::cli::chronicle::read_key_id;
+use crate::cli::chronicle::{list_second_key, read_key_id};
 use crate::cli::kept_copy::{CopyError, EventSource, ExtendedCopy, KeptCopy};
 use crate::cli::output::neutralize;
 use crate::cli::serve::read_variable;
@@ -40,7 +40,7 @@ const PAGE_PATIENCE: Duration = Duration::from_mins(1);
 #[command(after_help = format!(
     "The client is named by {CLIENT_ID}, and its secret by {CLIENT_SECRET}, a reference: file:///path or env://NAME.\n\
      The secret is sent to whatever listens on that port: run this on a machine no other account uses.\n\
-     Exit codes: 0 the file ends at a head signed now, 1 not known: run it again, 2 an option or a setting written wrong, or a file that is no export of this realm, is held by another command or may be read by others, 3 authentication missing or failed, 4 the chain no longer continues the file (verdict diverged), or refused, 5 a node that has no such routes."
+     Exit codes: 0 the file ends at a head signed now, 1 not known: run it again, 2 an option or a setting written wrong, or a file that is no export of this realm, is held by another command or may be read by others, 3 authentication missing or failed, 4 the chain no longer continues the file (verdict diverged), or refused, 5 a node that has no such routes, 6 a second signature that the library here does not check."
 ))]
 pub(crate) struct ExportOptions {
     /// The name of the realm.
@@ -54,6 +54,11 @@ pub(crate) struct ExportOptions {
     #[arg(long = "key", value_name = "KID", required = true)]
     #[arg(allow_hyphen_values = true, value_parser = read_key_id)]
     keys: Vec<String>,
+    /// The same for a key of the second signature of the head: the node has to
+    /// give one. The answer that made that key says its kid.
+    #[arg(long = "pq-key", value_name = "KID")]
+    #[arg(allow_hyphen_values = true, value_parser = read_key_id)]
+    pq_keys: Vec<String>,
     #[arg(
         long,
         value_name = "URL",
@@ -108,8 +113,12 @@ fn export_chain(options: &ExportOptions) -> Result<ExtendedCopy, ExportError> {
     let credentials = resolve_credentials(read_variable)?;
     let (digester, signer) = wire_verification()?;
     let clock = SystemClock(Instant::now());
+    let named = NamedKeys {
+        first: &options.keys,
+        second: &options.pq_keys,
+    };
     // The copy first: a file that is no export of its own sends no secret.
-    let copy = KeptCopy::open(&options.to, &options.keys, &clock, &digester, &signer)?;
+    let copy = KeptCopy::open(&options.to, named, &clock, &digester, &signer)?;
     let session = AdminSession::sign_in(server, realm, &credentials).map_err(CopyError::from)?;
     let mut source = NodeSource {
         session,
@@ -136,12 +145,15 @@ fn tell_outcome(exported: &Result<ExtendedCopy, ExportError>) -> String {
             tell("added", &copy.added.to_string());
             tell("kid", &copy.head.key_id);
             tell("signed_at", &write_instant(copy.head.signed_at));
+            if let Some((name, key_id)) = list_second_key(&copy.head) {
+                tell(name, key_id);
+            }
         }
         Err(ExportError::Copy(CopyError::Diverged { found, set_aside })) => {
             tell("verdict", "diverged");
             tell("reason", found.reason.name());
-            if let BreakReason::KeyNotNamed { key_id } = &found.reason {
-                tell("kid", key_id);
+            if let Some((name, key_id)) = found.reason.unnamed_key() {
+                tell(name, key_id);
             }
             tell("at_seq", &found.at_seq.to_string());
             tell("signed_to", &found.signed_to.to_string());
@@ -193,11 +205,22 @@ impl NodeSource<'_> {
 }
 
 impl EventSource for NodeSource<'_> {
-    fn ask_head(&mut self) -> Result<CopiedHead, CallFailure> {
-        let answer = self.read("/audit/head", ANSWER_LIMIT, CALL_PATIENCE)?;
-        let read = serde_json::from_str(&answer).map_err(|_| CallFailure::Unreadable);
-        let AuditHead { head, key, .. } = read?;
-        Ok(CopiedHead { head, key })
+    fn ask_head(&mut self, twice: bool) -> Result<CopiedHead, CallFailure> {
+        let asked = if twice { "?pq=1" } else { "" };
+        let path = format!("/audit/head{asked}");
+        let answer = self.read(&path, ANSWER_LIMIT, CALL_PATIENCE)?;
+        let read: AuditHead = serde_json::from_str(&answer).map_err(|_| CallFailure::Unreadable)?;
+        // Both of the second pair or neither, which is all that is asked once.
+        let (has_head, has_key) = (read.pq_head.is_some(), read.pq_key.is_some());
+        if has_head != has_key || has_head && !twice {
+            return Err(CallFailure::Unreadable);
+        }
+        Ok(CopiedHead {
+            head: read.head,
+            key: read.key,
+            pq_head: read.pq_head,
+            pq_key: read.pq_key,
+        })
     }
 
     fn read_events(&mut self, after: i64) -> Result<Vec<CopiedEvent>, CallFailure> {
@@ -232,10 +255,14 @@ mod tests {
 
     const TOKEN: (&str, &str) = ("200 OK", r#"{"access_token":"t0ken"}"#);
     const HEAD: (&str, &str) = ("200 OK", r#"{"head":"h","key":{}}"#);
+    const TWICE: (&str, &str) = (
+        "200 OK",
+        r#"{"head":"h","key":{},"pq_head":"p","pq_key":{}}"#,
+    );
     const EXPIRED: (&str, &str) = ("401 Unauthorized", "");
 
-    /// Asks for a head twice, 100 ms apart, to a node that signs in, then gives
-    /// these answers. Returns the end, each wait, and the calls after the first.
+    /// Asks for a head signed twice then, 100 ms later, once, of a node that
+    /// gives these answers. Returns the end, each wait, and the later calls.
     fn ask(answers: &[(&str, &str)]) -> (String, Vec<u128>, Vec<String>) {
         let answers = [&[TOKEN], answers].concat();
         let answers = answers.iter().map(|(status, body)| {
@@ -260,9 +287,9 @@ mod tests {
             },
             called: None,
         };
-        let told = source.ask_head().and_then(|_| {
+        let told = source.ask_head(true).and_then(|_| {
             clock.advance(Duration::from_millis(100));
-            source.ask_head()
+            source.ask_head(false)
         });
         let refuse = |refused: CallFailure| format!("{} {refused}", refused.exit_status());
         let told = told.map_or_else(refuse, |head| head.head);
@@ -276,7 +303,10 @@ mod tests {
         let (told, waited, calls) = ask(&[HEAD, busy, later, HEAD]);
         assert_eq!((told.as_str(), calls.len()), ("h", 4));
         assert_eq!(waited, [150, 2_000, 0, 30_000, 0]);
-        assert!(calls[0].starts_with("GET /admin/v1/realms/acme/audit/head HTTP/1.1\r\n"));
+        for (call, asked) in [(0, "?pq=1"), (1, "")] {
+            let expected = format!("GET /admin/v1/realms/acme/audit/head{asked} HTTP/1.1\r\n");
+            assert!(calls[call].starts_with(&expected), "{}", calls[call]);
+        }
         assert!(calls[0].contains("Bearer t0ken\r\n"), "{}", calls[0]);
         let (told, waited, calls) = ask(&[later; 11]);
         assert_eq!(told, "1 the node answered 429, and to come back later");
@@ -310,12 +340,18 @@ mod tests {
 
     #[test]
     fn an_answer_that_is_no_head_says_how_the_command_ends() {
+        let unread = "1 the node answered what this command";
         for (status, body, expected) in [
             ("409 Conflict", "", "4 refused: the node finds that its"),
-            ("200 OK", "{}", "1 the node answered what this command"),
+            ("200 OK", "{}", unread),
+            ("200 OK", r#"{"head":"h","key":{},"pq_head":"p"}"#, unread),
+            ("200 OK", r#"{"head":"h","key":{},"pq_key":{}}"#, unread),
         ] {
             let (told, _, calls) = ask(&[(status, body)]);
             assert!(told.starts_with(expected) && calls.len() == 1, "{told}");
         }
+        // The second pair is read where it was asked for, and nowhere else.
+        assert_eq!(ask(&[TWICE, HEAD]).0, "h");
+        assert!(ask(&[TWICE, TWICE]).0.starts_with(unread));
     }
 }

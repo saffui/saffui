@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use pgcore::probe::describe_driver_error;
 use saffui_core::keys::store::KeyStore;
 use saffui_core::keys::{KeyStatus, MAX_SIGNING_KEYS, SealedSigningKey, SigningKey};
-use saffui_core::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
+use saffui_core::ports::crypto::{KeyAlgorithm, SignatureAlgorithm, WrappedDataKey};
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
@@ -77,6 +77,15 @@ const READ_ACTIVE_KEYS: &str = "
     FROM signing_keys
     WHERE tenant_id = $1 AND realm_id = $2 AND status = 'active' AND algorithm = ANY($3)";
 
+/// Constant SQL: the keys [`select_keys`] reads, with the public half of those
+/// that sign tokens alone. The others are answered to be counted.
+const LIST_TOKEN_KEYS: &str = "
+    SELECT signing_key_id, kid, algorithm,
+           CASE WHEN algorithm = ANY($4) THEN public_jwk END, created_at, status
+    FROM signing_keys
+    WHERE tenant_id = $1 AND realm_id = $2
+    ORDER BY signing_key_id LIMIT $3";
+
 const RETIRE_SIGNING_KEY: &str = "
     UPDATE signing_keys SET status = 'retired'
     WHERE tenant_id = $1 AND realm_id = $2 AND signing_key_id = $3 AND status = 'active'";
@@ -94,8 +103,32 @@ fn select_keys(most: &i64) -> Built<'_> {
         .build()
 }
 
+/// How many keys of a realm are read at most: one row past the bound tells a
+/// realm past it.
+fn count_most_read() -> Result<i64, StorageError> {
+    i64::try_from(MAX_SIGNING_KEYS + 1).map_err(|_| StorageError::Failed)
+}
+
+/// Reads the keys `asked` of a list, oldest first, of a realm that holds no
+/// more than it may.
+fn read_public_rows(
+    rows: &[Row],
+    realm: Uuid,
+    asked: impl Fn(&str) -> bool,
+) -> Result<Vec<SigningKey<KeyAlgorithm>>, StorageError> {
+    if rows.len() > MAX_SIGNING_KEYS {
+        tracing::error!(%realm, "a realm holds more signing keys than it may");
+        return Err(StorageError::Failed);
+    }
+    let rows = rows.iter().filter(|row| asked(row.get(2)));
+    let mut keys = rows.map(read_public_row).collect::<Result<Vec<_>, _>>()?;
+    // The identifier breaks the ties of the instant: the order is total.
+    keys.sort_by_key(|key| (key.created_at, key.id));
+    Ok(keys)
+}
+
 /// Reads the public half of a key from the first six columns of a row.
-fn read_public_row(row: &Row) -> Result<SigningKey, StorageError> {
+fn read_public_row(row: &Row) -> Result<SigningKey<KeyAlgorithm>, StorageError> {
     // The schema holds both lists: a name unknown here was not written by
     // this binary.
     let (algorithm, status): (String, String) = (row.get(2), row.get(5));
@@ -107,7 +140,7 @@ fn read_public_row(row: &Row) -> Result<SigningKey, StorageError> {
         id: row.get(0),
         // Of the types of these three, the database holds values no node reads.
         key_id: row.try_get(1).map_err(unreadable)?,
-        algorithm: SignatureAlgorithm::parse(&algorithm).ok_or(StorageError::Failed)?,
+        algorithm: KeyAlgorithm::parse(&algorithm).ok_or(StorageError::Failed)?,
         status: KeyStatus::parse(&status).ok_or(StorageError::Failed)?,
         public_jwk: row.try_get(3).map_err(unreadable)?,
         created_at: row.try_get(4).map_err(unreadable)?,
@@ -213,23 +246,27 @@ impl KeyStore for PgUnitOfWork {
         self.execute(&insert).await.map(|_| ())
     }
 
-    async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey>, StorageError> {
+    async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey<KeyAlgorithm>>, StorageError> {
         let (_, realm) = self.scope_keys();
-        // One row past the bound tells a realm past it.
-        let most = i64::try_from(MAX_SIGNING_KEYS + 1).map_err(|_| StorageError::Failed)?;
-        let rows = self.read_all(&select_keys(&most)).await?;
-        if rows.len() > MAX_SIGNING_KEYS {
-            tracing::error!(%realm, "a realm holds more signing keys than it may");
-            return Err(StorageError::Failed);
-        }
-        let mut keys: Vec<SigningKey> =
-            rows.iter().map(read_public_row).collect::<Result<_, _>>()?;
-        // The identifier breaks the ties of the instant: the order is total.
-        keys.sort_by_key(|key| (key.created_at, key.id));
-        Ok(keys)
+        let rows = self.read_all(&select_keys(&count_most_read()?)).await?;
+        read_public_rows(&rows, realm, |_| true)
     }
 
-    async fn read_signing_key(&mut self, key_id: &str) -> Result<Option<SigningKey>, StorageError> {
+    async fn list_token_keys(&mut self) -> Result<Vec<SigningKey>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let most = count_most_read()?;
+        let names = &SignatureAlgorithm::ALL.map(SignatureAlgorithm::name)[..];
+        let rows = self
+            .read_raw(LIST_TOKEN_KEYS, &[&tenant, &realm, &most, &names])
+            .await?;
+        let keys = read_public_rows(&rows, realm, |name| names.contains(&name))?.into_iter();
+        Ok(keys.filter_map(SigningKey::into_token_key).collect())
+    }
+
+    async fn read_signing_key(
+        &mut self,
+        key_id: &str,
+    ) -> Result<Option<SigningKey<KeyAlgorithm>>, StorageError> {
         let select = Select::from(signing_keys::TABLE, PUBLIC_KEY)
             .filter(Criteria::new().where_equal(signing_keys::KID, &key_id))
             .build();
@@ -252,7 +289,7 @@ impl KeyStore for PgUnitOfWork {
 
     async fn read_active_keys(
         &mut self,
-        algorithms: &[SignatureAlgorithm],
+        algorithms: &[KeyAlgorithm],
     ) -> Result<Vec<SealedSigningKey>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let names: Vec<&str> = algorithms
@@ -303,7 +340,10 @@ mod tests {
     use tokio_postgres::types::ToSql;
     use uuid::Uuid;
 
-    use super::{READ_ACTIVE_KEYS, READ_DATA_KEY_AND_SUBJECT_SECRET, READ_DATA_KEYS, select_keys};
+    use super::{
+        LIST_TOKEN_KEYS, READ_ACTIVE_KEYS, READ_DATA_KEY_AND_SUBJECT_SECRET, READ_DATA_KEYS,
+        select_keys,
+    };
 
     const TENANT: Uuid = Uuid::from_u128(1);
     const REALM: Uuid = Uuid::from_u128(2);
@@ -400,15 +440,26 @@ mod tests {
         let database = TestDatabase::create(EMBEDDED).await;
         let owner = plant_thousands_of_keys(&database).await;
 
-        let most = 21_i64;
-        let values: [&(dyn ToSql + Sync); 3] = [&TENANT, &REALM, &most];
-        let plan = explain(&owner, &select_keys(&most).sql, &values).await;
+        let (most, of_tokens) = (21_i64, vec!["ES256", "ES384", "RS256", "PS256", "EdDSA"]);
+        let values: [&(dyn ToSql + Sync); 4] = [&TENANT, &REALM, &most, &of_tokens];
+        for (statement, values) in [
+            (select_keys(&most).sql.as_str(), &values[..3]),
+            (LIST_TOKEN_KEYS, &values[..]),
+        ] {
+            let plan = explain(&owner, statement, values).await;
+            let shows = |word: &str| plan.iter().any(|line| line.contains(word));
+            assert!(shows("signing_keys_pkey"), "{plan:#?}");
+            assert!(!shows("Sort"), "{plan:#?}");
+        }
 
-        assert!(
-            plan.iter().any(|line| line.contains("signing_keys_pkey")),
-            "{plan:#?}"
-        );
-        assert!(!plan.iter().any(|line| line.contains("Sort")), "{plan:#?}");
+        // One that signs no token is counted, and its public half is not read.
+        let scope = format!("SET saffui.tenant = '{TENANT}'; SET saffui.realm = '{REALM}'");
+        owner.batch_execute(&scope).await.expect("a scope");
+        let read =
+            format!("SELECT count(*), count(d) FROM ({LIST_TOKEN_KEYS}) AS key (a, b, c, d)");
+        let others: [&(dyn ToSql + Sync); 4] = [&TENANT, &REALM, &most, &["ML-DSA-87"].as_slice()];
+        let row = owner.query_one(&read, &others).await.expect("the keys");
+        assert_eq!((row.get(0), row.get(1)), (most, 0_i64));
     }
 
     /// The realm holds the thousand generations of its data key, each written

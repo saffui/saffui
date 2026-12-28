@@ -175,7 +175,7 @@ fn tell_whole_run(data: SocketAddr, ops: SocketAddr, signal: &str) -> [String; 8
         format!("INFO saffui::cli::serve: listening data={data} ops={ops}"),
         // Told nothing, these nodes serve what the registry has on by
         // default: no stable capability is off, so none costs a warning.
-        r#"INFO saffui::cli::serve: features on="authorization,par,webhooks,hybrid-links" off="session-management,email-sign-in""#
+        r#"INFO saffui::cli::serve: features on="authorization,par,webhooks,hybrid-links" off="session-management,email-sign-in,double-signed-heads""#
             .to_owned(),
         links.to_owned(),
         // These nodes are told neither to purge nor to relay, and no relay

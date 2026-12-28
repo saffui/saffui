@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::keys::SigningKey;
-use crate::ports::crypto::{CryptoFailure, SignatureAlgorithm, Signer};
+use crate::ports::crypto::{CryptoFailure, KeyAlgorithm, SignatureAlgorithm, Signer};
 use crate::secret::Secret;
 
 /// Signs `claims` under `key` and returns the three parts joined by dots.
@@ -18,13 +18,20 @@ use crate::secret::Secret;
 /// Returns the failure of the signer, or of claims that cannot be written.
 pub fn sign_compact(
     signer: &dyn Signer,
-    key: &SigningKey,
+    key: &SigningKey<impl Copy + Into<KeyAlgorithm>>,
     private_key: &Secret,
     token_type: &str,
     claims: &impl Serialize,
 ) -> Result<String, CryptoFailure> {
     let signing_input = write_signing_input(key, token_type, claims)?;
-    let signature = signer.sign(key.algorithm, private_key, signing_input.as_bytes())?;
+    let message = signing_input.as_bytes();
+    let signature = match key.algorithm.into() {
+        KeyAlgorithm::Token(algorithm) => signer.sign(algorithm, private_key, message)?,
+        KeyAlgorithm::Head(algorithm) => {
+            let heads = signer.heads().ok_or(CryptoFailure)?;
+            heads.sign(algorithm, private_key, message)?
+        }
+    };
     Ok(join_signature(signing_input, &signature))
 }
 
@@ -36,11 +43,12 @@ pub fn sign_compact(
 ///
 /// Fails for claims that cannot be written.
 pub fn write_signing_input(
-    key: &SigningKey,
+    key: &SigningKey<impl Copy + Into<KeyAlgorithm>>,
     token_type: &str,
     claims: &impl Serialize,
 ) -> Result<String, CryptoFailure> {
-    let header = json!({ "alg": key.algorithm.name(), "kid": key.key_id, "typ": token_type });
+    let algorithm: KeyAlgorithm = key.algorithm.into();
+    let header = json!({ "alg": algorithm.name(), "kid": key.key_id, "typ": token_type });
     let claims = serde_json::to_string(claims).map_err(|_| CryptoFailure)?;
     let mut signing_input = URL_SAFE_NO_PAD.encode(header.to_string());
     signing_input.push('.');
@@ -56,13 +64,8 @@ pub fn join_signature(mut signing_input: String, signature: &[u8]) -> String {
     signing_input
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedToken {
-    pub token_type: Option<String>,
-    pub claims: Value,
-}
-
-/// Verifies a compact token against the keys of a realm.
+/// Verifies a compact token of the type `token_type` against the keys of a
+/// realm, and returns its claims. A token of another type is none of these.
 ///
 /// The key is chosen by the `kid` of the header among the keys of the realm
 /// and nowhere else, and the algorithm is the one stored with that key: the
@@ -73,7 +76,8 @@ pub fn verify_compact(
     signer: &dyn Signer,
     token: &str,
     keys: &[SigningKey],
-) -> Option<VerifiedToken> {
+    token_type: &str,
+) -> Option<Value> {
     let mut parts = token.split('.');
     let (header, claims, signature) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
@@ -83,6 +87,9 @@ pub fn verify_compact(
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).ok()?).ok()
     };
     let read_header = read_json(header)?;
+    if read_header["typ"].as_str() != Some(token_type) {
+        return None;
+    }
     let key = keys
         .iter()
         .find(|key| read_header["kid"].as_str() == Some(key.key_id.as_str()))?;
@@ -100,10 +107,7 @@ pub fn verify_compact(
     {
         return None;
     }
-    Some(VerifiedToken {
-        token_type: read_header["typ"].as_str().map(str::to_owned),
-        claims: read_json(claims)?,
-    })
+    read_json(claims)
 }
 
 #[cfg(test)]
@@ -152,16 +156,19 @@ mod tests {
 
         let token = sign_compact(&signer, &key, &private_key, "at+jwt", &claims).expect("a token");
 
-        let verified =
-            verify_compact(&signer, &token, std::slice::from_ref(&key)).expect("a verified token");
-        assert_eq!(verified.claims, claims);
-        assert_eq!(verified.token_type.as_deref(), Some("at+jwt"));
+        let keys = std::slice::from_ref(&key);
+        let read = verify_compact(&signer, &token, keys, "at+jwt");
+        assert_eq!(read, Some(claims));
+        for other_type in ["JWT", "audit-head+jwt", "AT+JWT", ""] {
+            let read = verify_compact(&signer, &token, keys, other_type);
+            assert_eq!(read, None, "read as {other_type}");
+        }
         assert_eq!(
-            verify_compact(&signer, &token, &[other]),
+            verify_compact(&signer, &token, &[other], "at+jwt"),
             None,
             "the key is not of this realm"
         );
-        assert_eq!(verify_compact(&signer, &token, &[]), None);
+        assert_eq!(verify_compact(&signer, &token, &[], "at+jwt"), None);
     }
 
     #[test]
@@ -173,20 +180,21 @@ mod tests {
         let keys = std::slice::from_ref(&key);
 
         for algorithm in ["none", "HS256", "RS256", "es256"] {
-            let forged = replace_header(&token, &json!({ "alg": algorithm, "kid": key.key_id }));
+            let header = json!({ "alg": algorithm, "kid": key.key_id, "typ": "at+jwt" });
+            let forged = replace_header(&token, &header);
             assert_eq!(
-                verify_compact(&signer, &forged, keys),
+                verify_compact(&signer, &forged, keys, "at+jwt"),
                 None,
                 "alg {algorithm}"
             );
         }
         let unsigned = format!("{}.", token.rsplit_once('.').expect("three parts").0);
-        assert_eq!(verify_compact(&signer, &unsigned, keys), None);
+        assert_eq!(verify_compact(&signer, &unsigned, keys, "at+jwt"), None);
         assert_eq!(
-            verify_compact(&signer, &format!("{token}.extra"), keys),
+            verify_compact(&signer, &format!("{token}.extra"), keys, "at+jwt"),
             None
         );
-        assert_eq!(verify_compact(&signer, "not a token", keys), None);
+        assert_eq!(verify_compact(&signer, "not a token", keys, "at+jwt"), None);
     }
 
     #[test]
@@ -211,12 +219,12 @@ mod tests {
         };
 
         assert!(
-            verify_compact(&signer, &sign_naming("RS256"), keys).is_some(),
+            verify_compact(&signer, &sign_naming("RS256"), keys, "at+jwt").is_some(),
             "the algorithm of the key is read"
         );
         for named in ["PS256", "ES256", "ES384", "EdDSA"] {
             assert_eq!(
-                verify_compact(&signer, &sign_naming(named), keys),
+                verify_compact(&signer, &sign_naming(named), keys, "at+jwt"),
                 None,
                 "an RS256 key is not read for {named}"
             );

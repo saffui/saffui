@@ -11,13 +11,14 @@ use std::marker::PhantomData;
 use api::{
     AttributesView, AuditEvents, AuditHead, ChainReport, ClientSortKey, ClientView, ConsentView,
     CreatedClient, CreatedInitialToken, CreatedWebhook, EventParameters, FeatureView, GrantTerms,
-    GrantView, GroupSortKey, GroupView, HeldRoleView, InitialTokenSortKey, InitialTokenView, Items,
-    KeyView, ListParameters, MapperView, NewAttributes, NewAuthMethod, NewClient, NewGroup,
-    NewInitialToken, NewKey, NewMapper, NewPasswordReset, NewPolicy, NewRealmMail, NewRealmQuotas,
-    NewRealmSettings, NewRelationSchema, NewRole, NewSignInLink, NewSignInPolicy, NewSignalStream,
-    NewUser, NewWebhook, Page, PolicyView, RealmSettingsView, RealmView, RelationSchemaView,
-    RoleSortKey, RoleView, RotatedSecret, SessionView, SignInLinkView, SignInPolicyView, SortKey,
-    UserSortKey, UserView, WebhookPass, WebhookReplay, WebhookView, WrittenRelationSchema,
+    GrantView, GroupSortKey, GroupView, HeadParameters, HeldRoleView, InitialTokenSortKey,
+    InitialTokenView, Items, KeyView, ListParameters, MapperView, NewAttributes, NewAuthMethod,
+    NewClient, NewGroup, NewInitialToken, NewKey, NewMapper, NewPasswordReset, NewPolicy,
+    NewRealmMail, NewRealmQuotas, NewRealmSettings, NewRelationSchema, NewRole, NewSignInLink,
+    NewSignInPolicy, NewSignalStream, NewUser, NewWebhook, Page, PolicyView, RealmSettingsView,
+    RealmView, RelationSchemaView, RoleSortKey, RoleView, RotatedSecret, SessionView,
+    SignInLinkView, SignInPolicyView, SortKey, UserSortKey, UserView, WebhookPass, WebhookReplay,
+    WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -673,6 +674,7 @@ fn verify_audit_chain() {}
     get,
     path = "/admin/v1/realms/{realm}/audit/head",
     security(("admin_token" = ["audit:read"])),
+    params(HeadParameters),
     responses((status = 200, description = "The rank and the hash of the last event of the chain, signed now. It says what the database shows, and nothing of what was rewritten before.", body = AuditHead), Conflict)
 )]
 fn read_audit_head() {}

@@ -157,7 +157,6 @@ fn sign_mechanism(alg: SignAlg) -> Result<(Mechanism<'static>, Option<HashAlg>)>
         // Edwards curves are a token capability rather than a given, and the
         // seam has no way to ask. Refused rather than attempted.
         SignAlg::EdDsa => Err(CryptoError::UnsupportedAlgorithm),
-        #[cfg(feature = "pq-hybrid")]
         SignAlg::MlDsa44 | SignAlg::MlDsa65 | SignAlg::MlDsa87 => {
             Err(CryptoError::UnsupportedAlgorithm)
         }
@@ -235,7 +234,6 @@ impl KeyStoreProvider for Pkcs11KeyStore {
                 ]),
             ),
             SignAlg::EdDsa => return Err(CryptoError::UnsupportedAlgorithm),
-            #[cfg(feature = "pq-hybrid")]
             SignAlg::MlDsa44 | SignAlg::MlDsa65 | SignAlg::MlDsa87 => {
                 return Err(CryptoError::UnsupportedAlgorithm);
             }

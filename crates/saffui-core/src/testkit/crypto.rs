@@ -14,10 +14,11 @@ use uuid::Uuid;
 use super::digest::WeakDigester;
 use super::memory::MemoryStorage;
 use crate::ports::crypto::{
-    CryptoFailure, Digester, EnrolledKey, GeneratedSigningKey, HashingGuard, KeyCeremony,
-    KeyCheckLane, KeyMakingFailure, KeyMakingGuard, KeyProof, KeyRefusal, OneTimeCodes,
-    PasswordHasher, PasswordHashingFailure, SealPlace, Sealer, SecurityKeys, SignatureAlgorithm,
-    SignedSet, Signer, SigningSet, SigningTurn, TotpEnrollmentText, WrappedDataKey,
+    CryptoFailure, Digester, EnrolledKey, GeneratedSigningKey, HashingGuard, HeadAlgorithm,
+    HeadSigner, KeyCeremony, KeyCheckLane, KeyMakingFailure, KeyMakingGuard, KeyProof, KeyRefusal,
+    OneTimeCodes, PasswordHasher, PasswordHashingFailure, SealPlace, Sealer, SecurityKeys,
+    SignatureAlgorithm, SignedSet, Signer, SigningSet, SigningTurn, TotpEnrollmentText,
+    WrappedDataKey,
 };
 use crate::secret::Secret;
 use crate::tenancy::TenantId;
@@ -127,13 +128,15 @@ pub struct WeakSigner {
     generated: AtomicU64,
     /// An algorithm it does not sign in, as a build that refuses one.
     refused: Option<SignatureAlgorithm>,
+    /// Whether it signs no head a second time, as a library without it.
+    lacks_heads: bool,
     /// How many turns it refuses before it signs, and checks of published
     /// keys before it checks: every place is taken, past any patience.
     busy_for: AtomicU32,
     /// A tenant whose turns fail so: those that wait for a place, then those
     /// that ask for one at once.
     refused_tenant: Option<(TenantId, KeyMakingFailure, KeyMakingFailure)>,
-    /// A storage no unit of work of which may be alive while it signs a turn.
+    /// A storage no unit of work of which may be alive while it signs.
     apart_from: Option<Arc<MemoryStorage>>,
     /// Each turn it was asked to sign in, in the order asked.
     turns: Mutex<Vec<SigningTurn>>,
@@ -150,6 +153,15 @@ impl WeakSigner {
     pub fn refusing(algorithm: SignatureAlgorithm) -> Self {
         Self {
             refused: Some(algorithm),
+            ..Self::default()
+        }
+    }
+
+    /// A signer whose library carries no algorithm of the heads.
+    #[must_use]
+    pub fn without_heads() -> Self {
+        Self {
+            lacks_heads: true,
             ..Self::default()
         }
     }
@@ -185,13 +197,22 @@ impl WeakSigner {
         }
     }
 
-    /// A signer that fails each turn asked while a unit of `storage` is alive.
+    /// A signer that signs nothing while a unit of `storage` is alive.
     #[must_use]
     pub fn apart_from(storage: Arc<MemoryStorage>) -> Self {
         Self {
             apart_from: Some(storage),
             ..Self::default()
         }
+    }
+
+    fn sign_apart(&self, private_key: &Secret, message: &[u8]) -> Result<Vec<u8>, CryptoFailure> {
+        let beside = self.apart_from.as_ref();
+        if beside.is_some_and(|storage| storage.count_live_units_of_work() > 0) {
+            return Err(CryptoFailure);
+        }
+        let public = to_hex(&WeakDigester.sha256(private_key.expose()));
+        Ok(sign_weakly(&public, message))
     }
 
     /// How many messages it signed in the turns it was asked for.
@@ -223,6 +244,14 @@ impl WeakSigner {
             .is_ok()
     }
 
+    /// A private key never drawn before, and the public one that goes with it.
+    fn draw_pair(&self) -> (Secret, String) {
+        let serial = self.generated.fetch_add(1, Ordering::Relaxed);
+        let private = format!("weak-private-{serial}").into_bytes();
+        let public = to_hex(&WeakDigester.sha256(&private));
+        (Secret::new(private), public)
+    }
+
     fn admit(&self, algorithm: SignatureAlgorithm) -> Result<(), CryptoFailure> {
         if self.signs_in(algorithm) {
             Ok(())
@@ -248,9 +277,53 @@ fn sign_weakly(public: &str, message: &[u8]) -> Vec<u8> {
 }
 
 #[async_trait]
+impl HeadSigner for WeakSigner {
+    async fn generate_key(
+        &self,
+        algorithm: HeadAlgorithm,
+        _guard: KeyMakingGuard,
+    ) -> Result<GeneratedSigningKey<HeadAlgorithm>, KeyMakingFailure> {
+        let (private_key, public) = self.draw_pair();
+        Ok(GeneratedSigningKey {
+            algorithm,
+            key_id: public[..16].to_owned(),
+            public_jwk: json!({
+                "kty": "AKP", "pub": public, "kid": public[..16], "use": "sig",
+                "alg": algorithm.name(),
+            }),
+            private_key,
+        })
+    }
+
+    fn sign(
+        &self,
+        _algorithm: HeadAlgorithm,
+        private_key: &Secret,
+        message: &[u8],
+    ) -> Result<Vec<u8>, CryptoFailure> {
+        self.sign_apart(private_key, message)
+    }
+
+    fn verify(
+        &self,
+        _algorithm: HeadAlgorithm,
+        public_jwk: &Value,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, CryptoFailure> {
+        let public = public_jwk["pub"].as_str().ok_or(CryptoFailure)?;
+        Ok(sign_weakly(public, message) == signature)
+    }
+}
+
+#[async_trait]
 impl Signer for WeakSigner {
     fn signs_in(&self, algorithm: SignatureAlgorithm) -> bool {
         self.refused != Some(algorithm)
+    }
+
+    fn heads(&self) -> Option<&dyn HeadSigner> {
+        (!self.lacks_heads).then_some(self as &dyn HeadSigner)
     }
 
     async fn generate_key(
@@ -260,9 +333,7 @@ impl Signer for WeakSigner {
     ) -> Result<GeneratedSigningKey, KeyMakingFailure> {
         self.admit(algorithm)
             .map_err(|_| KeyMakingFailure::Failed)?;
-        let serial = self.generated.fetch_add(1, Ordering::Relaxed);
-        let private = format!("weak-private-{serial}").into_bytes();
-        let public = to_hex(&WeakDigester.sha256(&private));
+        let (private_key, public) = self.draw_pair();
         Ok(GeneratedSigningKey {
             algorithm,
             key_id: public[..16].to_owned(),
@@ -276,7 +347,7 @@ impl Signer for WeakSigner {
                 "use": "sig",
                 "alg": algorithm.name(),
             }),
-            private_key: Secret::new(private),
+            private_key,
         })
     }
 
@@ -287,8 +358,7 @@ impl Signer for WeakSigner {
         message: &[u8],
     ) -> Result<Vec<u8>, CryptoFailure> {
         self.admit(algorithm)?;
-        let public = to_hex(&WeakDigester.sha256(private_key.expose()));
-        Ok(sign_weakly(&public, message))
+        self.sign_apart(private_key, message)
     }
 
     async fn sign_all(
@@ -317,7 +387,7 @@ impl Signer for WeakSigner {
         let signed = sets.iter().map(|set| {
             set.messages
                 .iter()
-                .map(|message| self.sign(set.algorithm, set.private_key, message))
+                .map(|message| Signer::sign(self, set.algorithm, set.private_key, message))
                 .collect()
         });
         Ok(signed.collect())

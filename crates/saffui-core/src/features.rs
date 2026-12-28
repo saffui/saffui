@@ -140,6 +140,13 @@ list_features! {
         needs_https: false,
         lost_when_off: "This node signs nobody in by a mailed link, and a session a link alone opened does not answer on it.",
     },
+    6 => DoubleSignedHeads {
+        name: "double-signed-heads",
+        stage: Preview,
+        on_by_default: false,
+        needs_https: false,
+        lost_when_off: "This node signs the head of an audit chain once, in ES256, and makes no key for a second signature.",
+    },
 }
 
 /// Each capability is where the list says, and none is both on by default
@@ -185,7 +192,8 @@ impl Feature {
             | Self::Webhooks
             | Self::HybridLinks
             | Self::SessionManagement
-            | Self::EmailSignIn => Scope::Process,
+            | Self::EmailSignIn
+            | Self::DoubleSignedHeads => Scope::Process,
         }
     }
 }
@@ -435,7 +443,7 @@ mod tests {
             more.name_both_lists(),
             (
                 "par,webhooks,hybrid-links,session-management".to_owned(),
-                "authorization,email-sign-in".to_owned()
+                "authorization,email-sign-in,double-signed-heads".to_owned()
             )
         );
 

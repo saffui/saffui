@@ -268,11 +268,11 @@ impl<'a> Walker<'a> {
         let refuse = |reason| self.break_at(self.seq, reason);
         let key = read_head_key(self.digester, &head.key)
             .ok_or_else(|| refuse(BreakReason::Signature))?;
-        let token = verify_compact(self.signer, &head.head, slice::from_ref(&key))
-            .filter(|token| token.token_type.as_deref() == Some(AUDIT_HEAD_TYPE))
+        let keys = slice::from_ref(&key);
+        let claims = verify_compact(self.signer, &head.head, keys, AUDIT_HEAD_TYPE)
             .ok_or_else(|| refuse(BreakReason::Signature))?;
         let claims: HeadClaims =
-            serde_json::from_value(token.claims).map_err(|_| refuse(BreakReason::Unreadable))?;
+            serde_json::from_value(claims).map_err(|_| refuse(BreakReason::Unreadable))?;
         let signed_at = OffsetDateTime::from_unix_timestamp(claims.iat)
             .map_err(|_| refuse(BreakReason::Unreadable))?;
         let head = NamedHead {
@@ -622,6 +622,13 @@ mod tests {
             lines[7] = key.sign(AUDIT_HEAD_TYPE, &claims);
             assert_eq!(verify(&lines, &[&key]), break_at(reason, 5, 3), "{claim}");
         }
+
+        // One claim more, as a head signed twice makes, is passed over.
+        let mut claims = claim_over(&whole[6]);
+        claims["pq_kid"] = json!("the second key");
+        let mut lines = whole.clone();
+        lines[7] = key.sign(AUDIT_HEAD_TYPE, &claims);
+        assert_eq!(verify(&lines, &[&key]), Holds(key.name_head(5)));
 
         // A head over no event.
         let first = key.sign_over(&write_event(0, &GENESIS_HASH, ""));

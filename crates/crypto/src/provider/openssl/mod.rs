@@ -10,7 +10,6 @@ pub mod legacy_digest;
 pub mod password;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
-#[cfg(feature = "pq-hybrid")]
 pub mod pq;
 pub mod rand;
 pub mod signer;
@@ -30,7 +29,6 @@ use key_store::SoftwareKeyStore;
 use key_transport::OpenSslKeyTransport;
 use legacy_digest::OpenSslLegacyDigest;
 use password::OpenSslPassword;
-#[cfg(feature = "pq-hybrid")]
 use pq::OpenSslMlKem;
 use rand::OpenSslRand;
 use signer::OpenSslSigner;
@@ -55,7 +53,6 @@ pub struct OpenSslProvider {
     key_store: Box<dyn KeyStoreProvider>,
     legacy_digest: OpenSslLegacyDigest,
     digest: OpenSslDigest,
-    #[cfg(feature = "pq-hybrid")]
     pq_kem: OpenSslMlKem,
 }
 
@@ -105,7 +102,6 @@ impl OpenSslProvider {
             key_store: Self::key_store(config)?,
             legacy_digest: OpenSslLegacyDigest,
             digest: OpenSslDigest,
-            #[cfg(feature = "pq-hybrid")]
             pq_kem: OpenSslMlKem,
         })
     }
@@ -190,7 +186,6 @@ impl CryptoProvider for OpenSslProvider {
         &self.digest
     }
 
-    #[cfg(feature = "pq-hybrid")]
     fn pq_kem(&self) -> &dyn crate::provider::PqKemProvider {
         &self.pq_kem
     }

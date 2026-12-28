@@ -534,6 +534,17 @@ pub struct ChainReport {
     pub reason: Option<String>,
 }
 
+/// Whether the head of the audit chain is asked with a second signature.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::IntoParams), into_params(parameter_in = Query))]
+pub struct HeadParameters {
+    /// A whole number from 0 to 255. 1 asks for `pq_head` and `pq_key`, where
+    /// the realm has such a key and the node serves `double-signed-heads`; any
+    /// other asks for `head` alone.
+    #[cfg_attr(feature = "openapi", param(maximum = 255))]
+    pub pq: Option<u8>,
+}
+
 /// The head of the audit chain of a realm, signed when it was asked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -545,6 +556,15 @@ pub struct AuditHead {
     /// The public key that verifies it, a JWK. By itself it proves nothing:
     /// its thumbprint is to be known from elsewhere.
     pub key: serde_json::Value,
+    /// The claims of `head`, signed once more in ML-DSA-87. Both then say
+    /// `pq_kid`, the thumbprint of `pq_key`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub pq_head: Option<String>,
+    /// The key that verifies `pq_head`, there when it is. Alone it proves nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub pq_key: Option<serde_json::Value>,
 }
 
 /// Which events of the audit chain are read. A parameter this version does

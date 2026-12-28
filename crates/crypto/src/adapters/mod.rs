@@ -3,6 +3,7 @@
 //! no cryptography of its own.
 
 pub mod digest;
+mod heads;
 pub mod otp;
 pub mod password;
 pub mod random;

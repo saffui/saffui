@@ -210,14 +210,12 @@ pub enum SignAlg {
     Es512,
     #[serde(rename = "EdDSA")]
     EdDsa,
-    /// The three parameter sets of FIPS 204, named by RFC 9964.
-    #[cfg(feature = "pq-hybrid")]
+    /// The three parameter sets of FIPS 204, named by RFC 9964. A library
+    /// before OpenSSL 3.5 carries none, and says so of each.
     #[serde(rename = "ML-DSA-44")]
     MlDsa44,
-    #[cfg(feature = "pq-hybrid")]
     #[serde(rename = "ML-DSA-65")]
     MlDsa65,
-    #[cfg(feature = "pq-hybrid")]
     #[serde(rename = "ML-DSA-87")]
     MlDsa87,
 }
@@ -231,7 +229,6 @@ impl SignAlg {
             Self::Rs384 | Self::Ps384 | Self::Es384 => Some(HashAlg::Sha384),
             Self::Rs512 | Self::Ps512 | Self::Es512 => Some(HashAlg::Sha512),
             Self::EdDsa => None,
-            #[cfg(feature = "pq-hybrid")]
             Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => None,
         }
     }
@@ -256,12 +253,9 @@ impl SignAlg {
         }
     }
 
-    /// Every algorithm this build can sign with.
-    ///
-    /// The one list. Discovery metadata, a stored catalogue and any database
-    /// constraint all read it, so none of them can advertise an algorithm the
-    /// signer would refuse.
-    pub const ALL: [SignAlg; if cfg!(feature = "pq-hybrid") { 13 } else { 10 }] = [
+    /// Every algorithm this build can ask the library for, which may lack one:
+    /// [`SignerProvider::generate`] tells.
+    pub const ALL: [SignAlg; 13] = [
         Self::Rs256,
         Self::Rs384,
         Self::Rs512,
@@ -272,11 +266,8 @@ impl SignAlg {
         Self::Es384,
         Self::Es512,
         Self::EdDsa,
-        #[cfg(feature = "pq-hybrid")]
         Self::MlDsa44,
-        #[cfg(feature = "pq-hybrid")]
         Self::MlDsa65,
-        #[cfg(feature = "pq-hybrid")]
         Self::MlDsa87,
     ];
 
@@ -294,11 +285,8 @@ impl SignAlg {
             Self::Es384 => "ES384",
             Self::Es512 => "ES512",
             Self::EdDsa => "EdDSA",
-            #[cfg(feature = "pq-hybrid")]
             Self::MlDsa44 => "ML-DSA-44",
-            #[cfg(feature = "pq-hybrid")]
             Self::MlDsa65 => "ML-DSA-65",
-            #[cfg(feature = "pq-hybrid")]
             Self::MlDsa87 => "ML-DSA-87",
         }
     }
@@ -313,7 +301,6 @@ impl SignAlg {
             Self::Rs256 | Self::Rs384 | Self::Rs512 => "RSA",
             Self::Ps256 | Self::Ps384 | Self::Ps512 => "RSA",
             Self::EdDsa => "OKP",
-            #[cfg(feature = "pq-hybrid")]
             Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => "AKP",
         }
     }
@@ -433,7 +420,6 @@ pub enum PublicNumbers<'a> {
     Ed25519 {
         x: Cow<'a, [u8]>,
     },
-    #[cfg(feature = "pq-hybrid")]
     MlDsa {
         public: Cow<'a, [u8]>,
     },
@@ -515,7 +501,6 @@ pub trait CryptoProvider: Send + Sync {
     fn legacy_digest(&self) -> &dyn LegacyDigestProvider;
     fn digest(&self) -> &dyn DigestProvider;
 
-    #[cfg(feature = "pq-hybrid")]
     fn pq_kem(&self) -> &dyn PqKemProvider;
 }
 
@@ -563,7 +548,6 @@ pub enum LegacyDigest {
 }
 
 /// ML-KEM parameter sets (FIPS 203).
-#[cfg(feature = "pq-hybrid")]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum MlKemAlg {
     MlKem512,
@@ -577,13 +561,11 @@ pub enum MlKemAlg {
 /// The two travel together because they are only meaningful together, and
 /// because the secret is the half that must not be logged, and separating them
 /// invites a struct where one field is protected and the other is not.
-#[cfg(feature = "pq-hybrid")]
 pub struct Encapsulation {
     pub ciphertext: Vec<u8>,
     pub shared_secret: SecretBox<Vec<u8>>,
 }
 
-#[cfg(feature = "pq-hybrid")]
 impl std::fmt::Debug for Encapsulation {
     /// Renders the ciphertext's length and never the secret.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -602,7 +584,6 @@ impl std::fmt::Debug for Encapsulation {
 ///
 /// Every operation needs libcrypto 3.5 or newer and reports
 /// [`CryptoError::UnsupportedAlgorithm`] when the algorithm cannot be fetched.
-#[cfg(feature = "pq-hybrid")]
 pub trait PqKemProvider: Send + Sync {
     /// A fresh key pair, private as PKCS#8 DER and public as SPKI DER.
     fn generate(&self, alg: MlKemAlg) -> Result<(PrivateKey, PublicKey)>;
@@ -881,7 +862,6 @@ mod tests {
             (SignAlg::Es384, Some(HashAlg::Sha384)),
             (SignAlg::Es512, Some(HashAlg::Sha512)),
             (SignAlg::EdDsa, None),
-            #[cfg(feature = "pq-hybrid")]
             (SignAlg::MlDsa65, None),
         ] {
             assert_eq!(alg.hash(), hash, "{alg:?}");
@@ -995,7 +975,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), count, "duplicate name in ALL");
-        assert_eq!(count, if cfg!(feature = "pq-hybrid") { 13 } else { 10 });
+        assert_eq!(count, 13);
     }
 
     /// The AEAD key length is what the backend checks a caller's key against,

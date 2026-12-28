@@ -214,7 +214,7 @@ async fn write_opening(
         "webhook_id": id.to_string(),
     });
     if let Some(audience) = opening.audience {
-        let keys = work.list_signing_keys().await?;
+        let keys = work.list_token_keys().await?;
         if !list_active_algorithms(app.signer.as_ref(), &keys).contains(&SIGNAL_ALGORITHM) {
             return Err(Failure::new(ErrorCode::KeyAlgorithmUnavailable));
         }

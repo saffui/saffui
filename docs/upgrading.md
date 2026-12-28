@@ -442,3 +442,19 @@ to that call. It takes `key:write` and may stop a client from being served:
 review who holds that capability. [The signing keys of a
 realm](admin-api.md#the-signing-keys-of-a-realm) says more. There is no
 migration.
+
+## Before a head of the audit chain is signed twice
+
+Two migrations let a realm hold an `ML-DSA-87` key, for [the second signature of
+a head](admin-api.md#the-audit-chain). The first locks `signing_keys` against
+reads and writes, briefly: it checks no row there. The second checks the rows
+under a lock that blocks no read and no write. Stop the nodes, run `migrate`, then
+start the nodes of this version. `double-signed-heads` is off until you name it:
+turn it on once every node runs this version.
+
+No earlier version serves on the migrated schema: going back means restoring the
+copy of the database taken with the nodes stopped, just before the migration. It
+loses all that was written since, the events of the chain and the `ML-DSA-87`
+key among them: once a node of this version has served, go forward instead. If
+you do go back, keep each `pq_head` you hold with its `pq_key`; once you go
+forward again, make another key and note its `kid`.

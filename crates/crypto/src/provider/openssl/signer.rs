@@ -4,7 +4,6 @@ use openssl::bn::{BigNum, BigNumContext};
 use openssl::ec::EcKey;
 use openssl::error::ErrorStack;
 use openssl::nid::Nid;
-#[cfg(feature = "pq-hybrid")]
 use openssl::pkey::KeyType;
 use openssl::pkey::{HasPublic, Id, PKey, PKeyRef, Private, Public};
 use openssl::pkey_ctx::PkeyCtx;
@@ -50,8 +49,8 @@ enum Family {
     },
     Ec(EcCurve),
     Ed25519,
-    #[cfg(feature = "pq-hybrid")]
-    MlDsa(KeyType),
+    /// The name of the set, and the last arc of its identifier.
+    MlDsa(KeyType, u8),
 }
 
 fn find_family(alg: SignAlg) -> Family {
@@ -64,12 +63,9 @@ fn find_family(alg: SignAlg) -> Family {
         SignAlg::Es384 => Family::Ec(EcCurve::P384),
         SignAlg::Es512 => Family::Ec(EcCurve::P521),
         SignAlg::EdDsa => Family::Ed25519,
-        #[cfg(feature = "pq-hybrid")]
-        SignAlg::MlDsa44 => Family::MlDsa(KeyType::ML_DSA_44),
-        #[cfg(feature = "pq-hybrid")]
-        SignAlg::MlDsa65 => Family::MlDsa(KeyType::ML_DSA_65),
-        #[cfg(feature = "pq-hybrid")]
-        SignAlg::MlDsa87 => Family::MlDsa(KeyType::ML_DSA_87),
+        SignAlg::MlDsa44 => Family::MlDsa(KeyType::ML_DSA_44, 17),
+        SignAlg::MlDsa65 => Family::MlDsa(KeyType::ML_DSA_65, 18),
+        SignAlg::MlDsa87 => Family::MlDsa(KeyType::ML_DSA_87, 19),
     }
 }
 
@@ -116,6 +112,51 @@ fn wrap_pss_key(identifier: &[u8], rsa_key: &[u8]) -> Result<PrivateKey> {
     Ok(PrivateKey::from_der(der))
 }
 
+/// The length of an ML-DSA seed, whatever the set (FIPS 204, 5.1).
+const SEED_LEN: usize = 32;
+
+/// What stands before the seed in the PKCS#8 of a seed alone (RFC 9881, 6).
+fn write_seed_head(arc: u8) -> Vec<u8> {
+    let identifier = [0x30, 11, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 3, arc];
+    [&[0x30, 52, 2, 1, 0][..], &identifier, &[4, 34, 0x80, 32]].concat()
+}
+
+/// Whether `der` is the PKCS#8 of the seed alone of a key of the set `arc`.
+fn holds_seed_alone(arc: u8, der: &[u8]) -> bool {
+    let seed = der.strip_prefix(&write_seed_head(arc)[..]);
+    seed.is_some_and(|seed| seed.len() == SEED_LEN)
+}
+
+/// Keeps the seed alone of a key the library wrote: as it is, where its
+/// configuration has it write no more. Moved then, and not copied.
+fn keep_seed(arc: u8, mut written: Zeroizing<Vec<u8>>) -> Option<PrivateKey> {
+    if holds_seed_alone(arc, &written) {
+        return Some(PrivateKey::from_der(std::mem::take(&mut *written)));
+    }
+    cut_to_seed(arc, &written)
+}
+
+/// Keeps the seed alone of a key the library wrote with what it expands into,
+/// which the seed gives back. Any other form is none.
+fn cut_to_seed(arc: u8, der: &[u8]) -> Option<PrivateKey> {
+    let mut short = write_seed_head(arc);
+    // The length written before `at`, of all that follows it.
+    let len = |at| {
+        let left = u16::try_from(der.len().checked_sub(at)?).ok()?;
+        Some(left.to_be_bytes())
+    };
+    let (key, octets, both, expanded) = (len(4)?, len(24)?, len(28)?, len(66)?);
+    let head = [&[0x30, 0x82][..], &key, &short[2..18]].concat();
+    let inner = [&[4, 0x82][..], &octets, &[0x30, 0x82], &both, &[4, 32]].concat();
+    let from_seed = der.strip_prefix(&head[..])?.strip_prefix(&inner[..])?;
+    let (seed, rest) = from_seed.split_at_checked(SEED_LEN)?;
+    rest.strip_prefix(&[4, 0x82])?.strip_prefix(&expanded)?;
+    // Of its size at once, so that no copy of the seed is left behind.
+    short.reserve_exact(SEED_LEN);
+    short.extend_from_slice(seed);
+    Some(PrivateKey::from_der(short))
+}
+
 /// Whether a private key is one that `generate` makes for its family. An RSA
 /// key signs in PSS only if it says so, with the parameters of its algorithm.
 fn is_of_family(family: Family, key: &PKeyRef<Private>, der: &[u8]) -> bool {
@@ -128,8 +169,7 @@ fn is_of_family(family: Family, key: &PKeyRef<Private>, der: &[u8]) -> bool {
             .ec_key()
             .is_ok_and(|key| key.group().curve_name() == Some(find_nid(curve))),
         Family::Ed25519 => key.id() == Id::ED25519,
-        #[cfg(feature = "pq-hybrid")]
-        Family::MlDsa(name) => key.is_a(name),
+        Family::MlDsa(_, arc) => holds_seed_alone(arc, der),
     }
 }
 
@@ -203,8 +243,7 @@ pub(crate) fn write_public_numbers<T: HasPublic>(
         Family::Ed25519 => PublicNumbers::Ed25519 {
             x: Cow::Owned(key.raw_public_key()?),
         },
-        #[cfg(feature = "pq-hybrid")]
-        Family::MlDsa(_) => PublicNumbers::MlDsa {
+        Family::MlDsa(..) => PublicNumbers::MlDsa {
             public: Cow::Owned(key.raw_public_key()?),
         },
     })
@@ -291,8 +330,7 @@ impl SignerProvider for OpenSslSigner {
             (Family::Ed25519, PublicNumbers::Ed25519 { x }) => {
                 PKey::public_key_from_raw_bytes(x, Id::ED25519)
             }
-            #[cfg(feature = "pq-hybrid")]
-            (Family::MlDsa(name), PublicNumbers::MlDsa { public }) => {
+            (Family::MlDsa(name, _), PublicNumbers::MlDsa { public }) => {
                 PKey::public_key_from_raw_bytes_ex(None, name, None, public)
             }
             _ => return Err(CryptoError::UnsupportedAlgorithm),
@@ -312,8 +350,7 @@ impl SignerProvider for OpenSslSigner {
                 context.set_ec_paramgen_curve_nid(find_nid(curve))
             })?,
             Family::Ed25519 => make_key(Id::ED25519, |_| Ok(()))?,
-            #[cfg(feature = "pq-hybrid")]
-            Family::MlDsa(_) => super::pq::generate_named(alg.name())?,
+            Family::MlDsa(..) => super::pq::generate_named(alg.name())?,
         };
         let failed = |_: ErrorStack| CryptoError::OperationFailed;
         let private = match family {
@@ -321,6 +358,10 @@ impl SignerProvider for OpenSslSigner {
             Family::RsaPss { digest, len } => {
                 let rsa_key = Zeroizing::new(key.private_key_to_der().map_err(failed)?);
                 wrap_pss_key(&write_pss_identifier(digest, len), &rsa_key)?
+            }
+            Family::MlDsa(_, arc) => {
+                let written = Zeroizing::new(key.private_key_to_pkcs8().map_err(failed)?);
+                keep_seed(arc, written).ok_or(CryptoError::OperationFailed)?
             }
             // SEC 1, `ECPrivateKey`: the form EC keys are kept in.
             Family::Ec(_) => PrivateKey::from_der(key.private_key_to_der().map_err(failed)?),
@@ -365,6 +406,7 @@ impl OpenedPublic for OpenSslPublic {
 
 #[cfg(test)]
 mod tests {
+    use data_encoding::BASE64URL_NOPAD;
     use openssl::ec::{EcGroup, EcPoint};
 
     use super::*;
@@ -381,10 +423,17 @@ mod tests {
         OpenSslSigner.open_public(alg, key)?.verify(data, signed)
     }
 
-    /// A key of every algorithm, each made for it.
+    /// A key of every algorithm the library carries, each made for it: ML-DSA
+    /// from OpenSSL 3.5 on, which refuses it by its name before.
     fn generate_all() -> Vec<(SignAlg, Pair)> {
-        let make = |alg| (alg, OpenSslSigner.generate(alg).expect("a pair"));
-        SignAlg::ALL.into_iter().map(make).collect()
+        let make = |alg: SignAlg| match OpenSslSigner.generate(alg) {
+            Err(CryptoError::UnsupportedAlgorithm) if alg.key_type() == "AKP" => {
+                assert!(openssl::version::number() < 0x3050_0000, "{alg}");
+                None
+            }
+            made => Some((alg, made.expect("a pair"))),
+        };
+        SignAlg::ALL.into_iter().filter_map(make).collect()
     }
 
     /// Nothing is left in the queue of errors of this thread: the next call to
@@ -514,6 +563,62 @@ mod tests {
                 let read = OpenSslSigner.open_public(alg, public);
                 assert_eq!(read.is_ok(), reads, "{made}, public, for {alg}");
                 assert_no_error_left("a public key");
+            }
+        }
+    }
+
+    /// The keys of a seed of zeros, by the thumbprints of RFC 9964, A.1.
+    #[test]
+    fn an_ml_dsa_key_is_kept_as_its_seed_alone_which_gives_it_back() {
+        let named = [
+            "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o",
+            "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM",
+            "tRn1JNIkgMsABVQBlXeDHxAIcclh-2IX0UdDEzPt5XU",
+        ];
+        let keys = generate_all().into_iter();
+        let of_a_seed = keys.filter(|(alg, _)| alg.key_type() == "AKP");
+        for ((alg, (private, public)), named) in of_a_seed.zip(named) {
+            let der = private.der();
+            assert_eq!(der.len(), 54, "{alg}");
+            let read = PKey::private_key_from_der(der).expect("a key");
+            assert_eq!(write_public_numbers(alg, &read).expect("numbers"), public);
+
+            let zeros = [&der[..22], &[0; 32]].concat();
+            let read = PKey::private_key_from_der(&zeros).expect("a key");
+            let written = read.raw_public_key().expect("a public key");
+            let written = BASE64URL_NOPAD.encode(&written);
+            let hashed = format!(r#"{{"alg":"{alg}","kty":"AKP","pub":"{written}"}}"#);
+            let kid = openssl::sha::sha256(hashed.as_bytes());
+            assert_eq!(BASE64URL_NOPAD.encode(&kid), named);
+
+            // The library reads the key it writes whole, and what a byte follows.
+            let Family::MlDsa(_, arc) = find_family(alg) else {
+                panic!("{alg} is of another family");
+            };
+            let whole = read.private_key_to_pkcs8().expect("a key");
+            for written in [&whole, &zeros] {
+                let kept = keep_seed(arc, Zeroizing::new(written.clone()));
+                assert_eq!(kept.expect("a seed").der(), zeros, "{alg}");
+            }
+            for (other, why) in [(&whole, "whole"), (&[der, &[0]].concat(), "longer")] {
+                assert!(PKey::private_key_from_der(other).is_ok(), "{alg}, {why}");
+                let opened = OpenSslSigner.open_private(alg, &PrivateKey::from_der(&other[..]));
+                assert!(opened.is_err(), "{alg}, {why}");
+                assert_no_error_left(alg.name());
+            }
+            for at in (0..30).chain(62..66) {
+                let mut other = whole.clone();
+                other[at] ^= 1;
+                assert!(
+                    keep_seed(arc, Zeroizing::new(other)).is_none(),
+                    "{alg}, at {at}"
+                );
+            }
+            for other in [&whole[..whole.len() - 1], &[&whole[..], &[0]].concat()] {
+                assert!(
+                    keep_seed(arc, Zeroizing::new(other.to_vec())).is_none(),
+                    "{alg}"
+                );
             }
         }
     }

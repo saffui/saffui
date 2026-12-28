@@ -18,6 +18,7 @@ use saffui_core::instant::write_instant;
 use saffui_core::keys::SigningKey;
 use saffui_core::login::policy::SignInPolicy;
 use saffui_core::login::store::LiveBrowserSession;
+use saffui_core::ports::crypto::KeyAlgorithm;
 use saffui_core::settings::SignInPolicySwitch;
 use saffui_core::tenancy::Realm;
 use saffui_core::tenancy::settings::RealmSettings;
@@ -150,7 +151,7 @@ pub(super) fn show_client(client: &Client) -> ClientView {
 }
 
 /// A key as an administrator sees it: never its private half, sealed or not.
-pub(super) fn show_key(key: &SigningKey) -> KeyView {
+pub(super) fn show_key(key: &SigningKey<KeyAlgorithm>) -> KeyView {
     KeyView {
         kid: key.key_id.clone(),
         alg: key.algorithm.name().to_owned(),

@@ -138,7 +138,7 @@ async fn open_all(
     let proved = authenticate_client(app, scope, None, proof, ISSUER).await;
     (
         whole.map(|keys| keys.len()).map_err(|failure| failure.code),
-        apart.keys.iter().map(|(_, key)| key.is_some()).collect(),
+        apart.keys.iter().map(|(_, key)| key.is_ok()).collect(),
         apart.subject_secret.is_some(),
         proved.map(|_| ()).map_err(|failure| failure.code),
     )

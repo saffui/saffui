@@ -23,7 +23,7 @@ The first line says whose chain it is. By hand, write the two identifiers that
 event and each head is compared with it, and a slip there reads as `foreign`.
 Then comes each item of `GET .../audit/events` as it was answered, from the
 first event of the realm, then the answer of `GET .../audit/head`: ask for it
-before the events, and stop at its `seq`.
+before the events, without `pq`, and stop at its `seq`.
 
 The file may go on with later events and another head. The heads before it
 stay: they date what they cover. An older head under a key you did not name

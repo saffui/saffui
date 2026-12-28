@@ -240,6 +240,9 @@ fn read_served_route(
     let mut query = BTreeMap::new();
     match read_type_after(function, "web::Query<") {
         None | Some("NoParameters") => {}
+        Some("HeadParameters") => {
+            query.insert("pq".to_owned(), None);
+        }
         Some("EventParameters") => {
             for name in ["after", "max"] {
                 query.insert(name.to_owned(), None);

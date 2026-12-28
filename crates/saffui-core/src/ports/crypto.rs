@@ -134,7 +134,7 @@ pub trait Sealer: Send + Sync {
     ) -> Result<Vec<u8>, CryptoFailure>;
 }
 
-/// The signature algorithms of the product. One is listed only once the
+/// The signature algorithms of the tokens. One is listed only once the
 /// adapter generates, signs and verifies with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SignatureAlgorithm {
@@ -175,16 +175,89 @@ impl SignatureAlgorithm {
     }
 }
 
+/// The algorithms that sign the head of an audit chain beside ES256, and
+/// nothing else: no token is signed in one, and no client chooses one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeadAlgorithm {
+    /// ML-DSA-87 (FIPS 204).
+    MlDsa87,
+}
+
+impl HeadAlgorithm {
+    pub const ALL: [Self; 1] = [Self::MlDsa87];
+
+    /// The name of the algorithm in a header and in a key (RFC 9964).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MlDsa87 => "ML-DSA-87",
+        }
+    }
+}
+
+/// The algorithm of a key a realm holds, by what the key signs. What reads
+/// the keys of tokens reads a [`SignatureAlgorithm`], which names no head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyAlgorithm {
+    Token(SignatureAlgorithm),
+    Head(HeadAlgorithm),
+}
+
+impl KeyAlgorithm {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Token(algorithm) => algorithm.name(),
+            Self::Head(algorithm) => algorithm.name(),
+        }
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        let head = HeadAlgorithm::ALL
+            .into_iter()
+            .find(|one| one.name() == name);
+        let token = SignatureAlgorithm::parse(name).map(Self::Token);
+        token.or(head.map(Self::Head))
+    }
+}
+
+impl From<SignatureAlgorithm> for KeyAlgorithm {
+    fn from(algorithm: SignatureAlgorithm) -> Self {
+        Self::Token(algorithm)
+    }
+}
+
+impl From<HeadAlgorithm> for KeyAlgorithm {
+    fn from(algorithm: HeadAlgorithm) -> Self {
+        Self::Head(algorithm)
+    }
+}
+
 /// A key pair just made: the private half in clear, for as long as it takes
 /// to seal it, and the public half as it is published.
-pub struct GeneratedSigningKey {
-    pub algorithm: SignatureAlgorithm,
-    /// The RFC 7638 thumbprint of the public key, in base64url without padding.
+pub struct GeneratedSigningKey<A = SignatureAlgorithm> {
+    pub algorithm: A,
+    /// The thumbprint of the public key (RFC 7638; RFC 9964, 6 for ML-DSA),
+    /// in base64url without padding.
     pub key_id: String,
-    /// The private key in DER: SEC 1 for an EC key, PKCS#8 for any other.
+    /// The private key in DER: SEC 1 for an EC key, PKCS#8 for any other,
+    /// around the seed alone for ML-DSA.
     pub private_key: Secret,
     /// The public key as a JWK carrying `kid`, `use` and `alg`.
     pub public_jwk: serde_json::Value,
+}
+
+impl<A: Into<KeyAlgorithm>> GeneratedSigningKey<A> {
+    /// The same key, whatever it signs.
+    pub(crate) fn into_any(self) -> GeneratedSigningKey<KeyAlgorithm> {
+        GeneratedSigningKey {
+            algorithm: self.algorithm.into(),
+            key_id: self.key_id,
+            private_key: self.private_key,
+            public_jwk: self.public_jwk,
+        }
+    }
 }
 
 /// What the caller of a key holds while it is made or checked, such as the
@@ -263,11 +336,47 @@ pub enum KeyMakingFailure {
     Failed,
 }
 
+/// The second signatures of the heads of audit chains, where the library of
+/// the node carries their algorithms: apart from [`Signer`], which signs tokens.
+#[expect(clippy::missing_errors_doc, reason = "each says whose errors it has")]
+#[async_trait]
+pub trait HeadSigner: Send + Sync {
+    /// As [`Signer::generate_key`].
+    async fn generate_key(
+        &self,
+        algorithm: HeadAlgorithm,
+        guard: KeyMakingGuard,
+    ) -> Result<GeneratedSigningKey<HeadAlgorithm>, KeyMakingFailure>;
+
+    /// As [`Signer::sign`], from the PKCS#8 of a seed alone.
+    fn sign(
+        &self,
+        algorithm: HeadAlgorithm,
+        private_key: &Secret,
+        message: &[u8],
+    ) -> Result<Vec<u8>, CryptoFailure>;
+
+    /// As [`Signer::verify`]: a key that does not name `algorithm` is a failure.
+    fn verify(
+        &self,
+        algorithm: HeadAlgorithm,
+        public_jwk: &serde_json::Value,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, CryptoFailure>;
+}
+
 #[async_trait]
 pub trait Signer: Send + Sync {
     /// Whether this build signs in `algorithm`. One it does not is neither
     /// offered, made, published nor read.
     fn signs_in(&self, algorithm: SignatureAlgorithm) -> bool;
+
+    /// What signs heads a second time, or none where the library of this
+    /// node carries no algorithm of theirs: it was asked as the node started.
+    fn heads(&self) -> Option<&dyn HeadSigner> {
+        None
+    }
 
     /// Generates a key pair for `algorithm`, away from the threads that
     /// serve requests: an RSA key takes a while to find. `guard` is kept
@@ -546,7 +655,20 @@ pub trait PasswordHasher: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{SigningPlaces, cut_signing_places};
+    use super::{
+        HeadAlgorithm, KeyAlgorithm, SignatureAlgorithm, SigningPlaces, cut_signing_places,
+    };
+
+    #[test]
+    fn an_algorithm_of_a_head_is_one_of_a_key_and_none_of_a_token() {
+        let head = HeadAlgorithm::MlDsa87.into();
+        assert_eq!(KeyAlgorithm::parse("ML-DSA-87"), Some(head));
+        assert_eq!(SignatureAlgorithm::parse("ML-DSA-87"), None);
+        for algorithm in SignatureAlgorithm::ALL {
+            let read = KeyAlgorithm::parse(algorithm.name());
+            assert_eq!(read, Some(algorithm.into()));
+        }
+    }
 
     #[test]
     fn a_node_signs_on_two_places_at_least_one_core_left_and_a_quarter_of_its_pool_at_most() {

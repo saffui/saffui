@@ -380,7 +380,6 @@ mod tests {
         fn digest(&self) -> &dyn DigestProvider {
             self.inner.digest()
         }
-        #[cfg(feature = "pq-hybrid")]
         fn pq_kem(&self) -> &dyn crate::provider::PqKemProvider {
             self.inner.pq_kem()
         }

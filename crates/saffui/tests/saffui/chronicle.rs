@@ -17,7 +17,7 @@ use saffui_core::audit::append::record_event;
 use saffui_core::audit::verify::{ChainVerdict, verify_chain};
 use saffui_core::chronicle::head::sign_audit_head;
 use saffui_core::chronicle::page::list_events;
-use saffui_core::ports::crypto::{Digester, SignatureAlgorithm, Signer};
+use saffui_core::ports::crypto::{Digester, HeadAlgorithm, SignatureAlgorithm, Signer};
 use saffui_core::testkit::contract::chronicle::{
     check_event_pages_contract, check_that_an_envelope_that_is_not_text_is_refused,
 };
@@ -267,6 +267,45 @@ pub(crate) fn copy_events(node: &node::Node, token: &str, max: u32) -> Vec<Value
         assert!(read_rank(&items[0]) > after, "a page goes forward");
         copied.extend(items);
     }
+}
+
+#[test]
+fn a_head_is_signed_twice_where_it_is_served_once_an_administrator_made_the_key() {
+    let database = database::create_database(EMBEDDED);
+    let made = bootstrap_realm(&database, "acme");
+    let mut serving = support::saffui_command();
+    serving.env("SAFFUI_FEATURES", "+double-signed-heads");
+    let node = node::Node::start(serving, &database);
+    let token = get_token_of(&node, "acme", &made.secret);
+    let keys = "/admin/v1/realms/acme/keys";
+    let made = call(&node, "POST", keys, &token, r#"{"alg":"ML-DSA-87"}"#);
+    let signer = JoseSigner::new(open_provider().expect("a provider"));
+    let lacking = ["WARN", "does not carry ML-DSA-87"];
+    let Some(heads) = signer.heads() else {
+        let said = node.wait_for_journal_line(&lacking, Duration::from_secs(10));
+        assert!(said.is_some(), "the node says why");
+        assert_eq!(made.status, 400, "the library carries none");
+        return;
+    };
+    assert_eq!(made.status, 201, "{}", made.body);
+    assert_eq!(node.count_journal_lines(&lacking), 0);
+
+    let told = read_audit(&node, &token, "head?pq=1");
+    assert_eq!(told.status, 200, "{}", told.body);
+    let told = read_json(&told.body);
+    assert_eq!(told["pq_key"], read_json(&made.body)["public_jwk"]);
+    let read = |member: &str| told[member].as_str().expect("a head");
+    let claims = |member| read(member).split('.').nth(1).expect("claims");
+    assert_eq!(claims("head"), claims("pq_head"));
+    let named = decode_part(claims("head"));
+    assert_eq!(named["pq_kid"], told["pq_key"]["kid"]);
+    let (second, signature) = read("pq_head").rsplit_once('.').expect("three parts");
+    let signature = URL_SAFE_NO_PAD.decode(signature).expect("base64url");
+    let algorithm = HeadAlgorithm::MlDsa87;
+    let verified = heads.verify(algorithm, &told["pq_key"], second.as_bytes(), &signature);
+    assert_eq!(verified, Ok(true));
+    let published = http::get(node.data, "/realms/acme/oauth2/jwks").expect("an answer");
+    assert!(!published.body.contains("ML-DSA"), "{}", published.body);
 }
 
 #[test]

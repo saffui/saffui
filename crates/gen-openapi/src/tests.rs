@@ -707,7 +707,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         name_all(
             "delete_group delete_guard delete_initial_token delete_policy delete_relation \
              delete_role delete_webhook enable_webhook end_registration end_user_session \
-             list_features list_user_sessions read_audit_head read_client read_realm read_schema \
+             list_features list_user_sessions read_client read_realm read_schema \
              read_settings read_sign_in_link_settings read_sign_in_settings read_user_attributes \
              remove_authenticator remove_group_member remove_key remove_mapper \
              remove_user_security_keys resume_person_codes retire_key revoke_group_role revoke_user_role \

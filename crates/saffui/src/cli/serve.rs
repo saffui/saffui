@@ -334,6 +334,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
             // serves, the next which capabilities it serves.
             say_served_features(wired.app.features);
             say_outbound_links(wired.app.features, wired.offers_hybrid);
+            say_second_signature(wired.app.features, wired.app.signer.heads().is_some());
             say_changed_settings(&wired.app.settings, &library_roots);
             let stopping = Arc::new(AtomicBool::new(false));
             let mail = mail_described.as_deref();
@@ -424,6 +425,16 @@ fn say_outbound_links(features: saffui_core::features::Features, offers_hybrid: 
     } else if features.enabled(saffui_core::features::Feature::HybridLinks) {
         warn!(
             "the TLS links this node opens agree their keys on an elliptic curve alone: the TLS library knows no hybrid group, which OpenSSL has from 3.5 on, or its configuration admits none"
+        );
+    }
+}
+
+/// Says that no head of an audit chain is signed a second time, where the
+/// capability is on and the library makes no key for it.
+fn say_second_signature(features: saffui_core::features::Features, carried: bool) {
+    if features.enabled(saffui_core::features::Feature::DoubleSignedHeads) && !carried {
+        warn!(
+            "double-signed-heads is on and this node signs no head a second time: its cryptographic library does not carry ML-DSA-87, which OpenSSL has from 3.5 on, or its configuration keeps no seed"
         );
     }
 }

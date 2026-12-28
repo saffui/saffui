@@ -156,6 +156,20 @@
       ],
       "get": {
         "operationId": "read_audit_head",
+        "parameters": [
+          {
+            "name": "pq",
+            "in": "query",
+            "description": "A whole number from 0 to 255. 1 asks for `pq_head` and `pq_key`, where\nthe realm has such a key and the node serves `double-signed-heads`; any\nother asks for `head` alone.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 255,
+              "minimum": 0
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "The rank and the hash of the last event of the chain, signed now. It says what the database shows, and nothing of what was rewritten before.",
@@ -166,6 +180,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -4889,6 +4906,13 @@
           },
           "key": {
             "description": "The public key that verifies it, a JWK. By itself it proves nothing:\nits thumbprint is to be known from elsewhere."
+          },
+          "pq_head": {
+            "type": "string",
+            "description": "The claims of `head`, signed once more in ML-DSA-87. Both then say\n`pq_kid`, the thumbprint of `pq_key`."
+          },
+          "pq_key": {
+            "description": "The key that verifies `pq_head`, there when it is. Alone it proves nothing."
           }
         }
       },

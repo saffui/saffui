@@ -16,6 +16,8 @@ pub(crate) struct Answer {
     /// What a cache is told of the answer: `Cache-Control`, then `Pragma`.
     pub(crate) caching: (Option<String>, Option<String>),
     pub(crate) body: Value,
+    /// The body as it was sent.
+    pub(crate) text: String,
 }
 
 pub(crate) async fn call(
@@ -55,6 +57,7 @@ pub(crate) async fn call(
         warning,
         caching,
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        text: String::from_utf8_lossy(&bytes).into_owned(),
     }
 }
 

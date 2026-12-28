@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::{HeldReads, MemoryUnitOfWork, State};
 use crate::keys::store::KeyStore;
 use crate::keys::{KeyStatus, MAX_SIGNING_KEYS, SealedSigningKey, SigningKey};
-use crate::ports::crypto::{SignatureAlgorithm, WrappedDataKey};
+use crate::ports::crypto::{KeyAlgorithm, WrappedDataKey};
 use crate::ports::storage::StorageError;
 
 /// The length of what the database writes `document` as, when it holds
@@ -74,7 +74,7 @@ impl MemoryUnitOfWork {
             .entry(self.scope.realm().as_uuid())
             .or_default();
         // As the schema does: one active key per algorithm.
-        let active = |known: &SigningKey| {
+        let active = |known: &SigningKey<KeyAlgorithm>| {
             key.status == KeyStatus::Active
                 && known.status == KeyStatus::Active
                 && known.algorithm == key.algorithm
@@ -179,7 +179,7 @@ impl KeyStore for MemoryUnitOfWork {
         self.record_refusal(outcome)
     }
 
-    async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey>, StorageError> {
+    async fn list_signing_keys(&mut self) -> Result<Vec<SigningKey<KeyAlgorithm>>, StorageError> {
         self.reads.signing_keys.fetch_add(1, Ordering::Relaxed);
         HeldReads::wait_while(&self.held_reads, |reads| reads.keys).await;
         let panic = super::lock(&self.held_reads).panic;
@@ -191,7 +191,15 @@ impl KeyStore for MemoryUnitOfWork {
         Ok(held.iter().map(|sealed| sealed.key.clone()).collect())
     }
 
-    async fn read_signing_key(&mut self, key_id: &str) -> Result<Option<SigningKey>, StorageError> {
+    async fn list_token_keys(&mut self) -> Result<Vec<SigningKey>, StorageError> {
+        let held = self.list_signing_keys().await?.into_iter();
+        Ok(held.filter_map(SigningKey::into_token_key).collect())
+    }
+
+    async fn read_signing_key(
+        &mut self,
+        key_id: &str,
+    ) -> Result<Option<SigningKey<KeyAlgorithm>>, StorageError> {
         Ok(self
             .held_keys()
             .iter()
@@ -205,7 +213,7 @@ impl KeyStore for MemoryUnitOfWork {
 
     async fn read_active_keys(
         &mut self,
-        algorithms: &[SignatureAlgorithm],
+        algorithms: &[KeyAlgorithm],
     ) -> Result<Vec<SealedSigningKey>, StorageError> {
         let active: Vec<SealedSigningKey> = self
             .held_keys()

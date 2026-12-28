@@ -39,7 +39,7 @@ enum ChronicleAction {
     broken: the file is not what a node signed, is not under a key you named, or lacks an event of KEPT.\n\
     compared: how many events of KEPT are in the file. Under holds, 0 proves nothing.\n\
     pq_key_not_named: the last head is signed twice, and you named no second key.\n\
-    Exit codes: 0 holds, 1 unfinished or not read to its end, 2 an option written wrong, or a file that is absent, held by another command or not a copy of the chain, 4 broken, 6 a second signature that the library here does not check."
+    Exit codes: 0 holds, 1 unfinished, not read to its end, or a cryptographic library that does not serve, 2 an option written wrong, or a file that is absent, held by another command or not a copy of the chain, 4 broken, 6 a second signature that the library here does not check."
 )]
 struct VerifyOptions {
     /// The copy to verify.

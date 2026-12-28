@@ -12,7 +12,7 @@ part of this repository's source.
 The JOSE layer is vendored from josekit. See the entry below. Changes to the rest
 of the `crypto` crate, this repository's own code beside that layer, are listed
 under *Beside the vendored tree*. Nothing else in this tree was copied from
-another project.
+another project, except the signature that entry 26 of that list names.
 
 ---
 
@@ -381,6 +381,20 @@ Code meant for the whole crate goes into a module of its own rather than into
     does not expect. Six functions of `libcrypto` are declared there by hand,
     after its headers. The binary calls it in `run_command_line`, before a
     command starts. No code of the module is here.
+
+26. `adapters::open_provider_of` and `adapters::self_test` (the library a
+    deployment names): `ProviderKind` lists those the crate carries, and a
+    `fips-strict` build opens one only in a process that `open_library`
+    opened. The first opening asks the library for values that FIPS 180-2 and
+    RFC 2202, 4231, 5869, 6979, 7515, 7516 and 8037 publish, for the refusal of a
+    signature and of a ciphertext with a bit changed, for two draws, and for a
+    signature under a new key on P-256 and on Ed25519; `adapters::heads` asks for
+    one in ML-DSA-87 before it signs or checks any. The PS256 signature, its
+    message and its public key are test 3 of
+    `testvectors_v1/rsa_pss_2048_sha256_mgf1_32_test.json` of Project Wycheproof
+    (https://github.com/C2SP/wycheproof, commit
+    `e0df04e0c033f2d25c5051dd06230336c7822358`, 2025-10-07, Apache-2.0), taken
+    on 2026-12-28. The project has no `NOTICE` file at that commit.
 
 ## Before vendoring anything
 

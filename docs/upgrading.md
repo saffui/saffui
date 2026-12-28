@@ -40,6 +40,25 @@ to the database that names no CA file.
 Before you upgrade, check each of these variables wherever a node or a
 command runs.
 
+## What the cryptographic library must serve
+
+No command starts on a library that does not serve each algorithm its build
+signs tokens in, `ES256`, `ES384`, `RS256`, `PS256` and `EdDSA`, whether or not
+a realm has a key of it: it names the first one missing and exits with code 1.
+Before you upgrade, try the new binary on each machine, as the account a node
+runs as there and with its variables:
+
+```sh
+saffui chronicle verify --key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA -- /dev/null
+```
+
+It reads no setting of saffui and writes no file. Code 2 and `is not a copy of an
+audit chain` say that the library serves. Where its FIPS provider does not serve
+`EdDSA`, a `fips-strict` build does not ask for it. That build [serves no token
+in `EdDSA` and no security key](cryptography.md#what-it-does-without): a person
+who holds only a key cannot sign in. Elsewhere, run saffui on an OpenSSL that
+serves `EdDSA`.
+
 ## Who may create objects
 
 `migrate`, and every node when it starts, look at who may create objects where

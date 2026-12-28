@@ -17,7 +17,7 @@ use saffui_core::ports::crypto::SignatureAlgorithm;
 use saffui_core::settings::Settings;
 
 use crate::cli::output::neutralize;
-use crate::cli::serve::read_variable;
+use crate::cli::serve::{describe_setting, read_variable};
 use crate::config::crypto::{ROOT_KEY, RootKeyError, resolve_root_key};
 use crate::config::database::{
     DATABASE_TLS, DATABASE_URL, DatabaseSettingsError, resolve_connection,
@@ -25,8 +25,11 @@ use crate::config::database::{
 };
 use crate::config::hashing::PASSWORD_HASHERS;
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
+use crate::config::provider::{CRYPTO_PROVIDER, CryptoProviderError, resolve_crypto_provider};
 use crate::telemetry;
-use crate::wiring::{Reading, Sealing, StartupRefusal, Wired, WiringError, wire_product};
+use crate::wiring::{
+    Cryptography, Reading, Sealing, StartupRefusal, Wired, WiringError, wire_product,
+};
 
 #[derive(Args)]
 pub(crate) struct OperatorCommand {
@@ -58,6 +61,12 @@ struct DeploymentOptions {
         help = format!("How the database link is protected: disable, require or verify-full [env: {DATABASE_TLS}]")
     )]
     database_tls: Option<String>,
+    #[arg(
+        long,
+        value_name = "LIBRARY",
+        help = describe_setting("Cryptographic library that seals, signs and draws", &CRYPTO_PROVIDER)
+    )]
+    crypto_provider: Option<String>,
 }
 
 #[derive(Args)]
@@ -105,6 +114,8 @@ enum OperatorError {
     #[error(transparent)]
     Database(#[from] DatabaseSettingsError),
     #[error(transparent)]
+    Library(#[from] CryptoProviderError),
+    #[error(transparent)]
     RootKey(#[from] RootKeyError),
     #[error("{0}")]
     Argument(&'static str),
@@ -121,9 +132,11 @@ impl OperatorError {
     /// client the deployment does not have, 4 for what it refuses, 1 else.
     fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Origin(_) | Self::Database(_) | Self::RootKey(_) | Self::Argument(_) => {
-                ExitCode::from(2)
-            }
+            Self::Origin(_)
+            | Self::Database(_)
+            | Self::Library(_)
+            | Self::RootKey(_)
+            | Self::Argument(_) => ExitCode::from(2),
             Self::Failed(failure) => match failure.code.kind() {
                 ErrorKind::Invalid | ErrorKind::TooLarge | ErrorKind::MediaTypeUnsupported => {
                     ExitCode::from(2)
@@ -170,6 +183,7 @@ fn wire_deployment(
     let authorities = resolve_database_authorities(read_variable)?;
     let tls = options.database_tls.as_deref();
     let database = resolve_connection(DATABASE_URL, tls, authorities.as_ref(), read_variable)?;
+    let provider = resolve_crypto_provider(options.crypto_provider.as_deref(), read_variable)?;
     telemetry::start_journal();
     let one_connection = PoolSettings {
         max_size: 1,
@@ -182,7 +196,10 @@ fn wire_deployment(
         one_connection,
         sealing,
         Reading::Refused,
-        PASSWORD_HASHERS.default,
+        Cryptography {
+            provider,
+            password_hashers: PASSWORD_HASHERS.default,
+        },
     )?)
 }
 

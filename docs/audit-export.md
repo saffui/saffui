@@ -62,7 +62,7 @@ realms at once from one machine: they share the pace of its address.
 | Exit code | What it says | What to do |
 |---|---|---|
 | 0 | `verdict extended`: the file ends at a head signed now | |
-| 1 | Not known: the node or the file did not answer, or the end of the file was damaged, maybe with its last head, and is set aside | Run it again, alert when it lasts. Keep what is set aside: nothing compares it any more |
+| 1 | Not known: the node, the file or the cryptographic library here did not answer, or the end of the file was damaged, maybe with its last head, and is set aside | Run it again, alert when it lasts. Keep what is set aside: nothing compares it any more |
 | 2 | An option is wrong, or the file is not an export of this realm, may be read by others or is held by another command | Fix it |
 | 3 | The client, its secret or the realm is not known, or the realm is closed | Fix it. When no secret was changed, look into it |
 | 4 | `verdict diverged`. Without that line, the client lost its right, or the node finds that its chain does not hold | Alert at once |
@@ -116,7 +116,7 @@ code or whole lines: a value taken from the file may say anything.
 | Exit code | What it says | What to do |
 |---|---|---|
 | 0 | `verdict holds`, up to the end of the file | |
-| 1 | `verdict unfinished`: no signed head covers its last events, or its last line was cut. Or the file could not be read | Alert when it lasts |
+| 1 | `verdict unfinished`: no signed head covers its last events, or its last line was cut. Or, as its line `error:` says, the file could not be read or the cryptographic library here does not serve | Alert when it lasts |
 | 2 | An option is wrong, a file is absent, held by another command or no copy of an audit chain, or the kept one is of another realm or holds a line this version does not read | Fix it |
 | 4 | `verdict broken`, with the `reason` and the rank, `at_seq` | Alert at once |
 | 6 | No verdict: a head is signed twice, the library here does not check `ML-DSA-87`, and nothing after that head was read | Run it with OpenSSL 3.5 or later |

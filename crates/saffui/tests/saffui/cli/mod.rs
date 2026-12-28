@@ -2,6 +2,7 @@ mod admin;
 mod chronicle;
 mod files;
 mod migrate;
+mod provider;
 mod serve;
 
 use std::process::Output;

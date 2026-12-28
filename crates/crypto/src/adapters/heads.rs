@@ -12,7 +12,8 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use super::SharedProvider;
-use super::sign::{find_provider_algorithm, is_meant_to_verify, make_key, make_key_apart};
+use super::self_test::check_new_key;
+use super::sign::{find_provider_algorithm, is_meant_to_verify, make_key_apart};
 use crate::jose::jwk::Jwk;
 use crate::provider::{PrivateKey, PublicNumbers};
 
@@ -25,10 +26,14 @@ pub(super) struct JoseHeadSigner {
 
 impl JoseHeadSigner {
     /// A signer of heads that makes its keys under `makers`, or none where the
-    /// library carries no algorithm of theirs: it is asked for a key, dropped.
+    /// library carries no algorithm of theirs, or signs or verifies wrongly under
+    /// a key it makes, dropped.
     pub(super) fn probe(provider: &SharedProvider, makers: &Arc<Semaphore>) -> Option<Self> {
-        let carries = |algorithm: HeadAlgorithm| make_key(provider.as_ref(), algorithm).is_ok();
-        HeadAlgorithm::ALL.into_iter().all(carries).then(|| Self {
+        let serves = |algorithm: HeadAlgorithm| {
+            let algorithm = find_provider_algorithm(algorithm);
+            check_new_key(provider.signer(), algorithm, b"head").unwrap_or(false)
+        };
+        HeadAlgorithm::ALL.into_iter().all(serves).then(|| Self {
             provider: Arc::clone(provider),
             makers: Arc::clone(makers),
         })

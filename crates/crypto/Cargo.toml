@@ -78,6 +78,17 @@ time.workspace = true
 proptest.workspace = true
 crypto = { path = ".", features = ["testkit"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# A witness written apart from the library: it reads what this crate writes, in
+# tests alone.
+aes-gcm.workspace = true
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+ml-dsa.workspace = true
+p256.workspace = true
+p384.workspace = true
+rsa.workspace = true
+sha2.workspace = true
 
 # No `[lints]` table: the crate does not take the lints of the workspace.
 # It reaches OpenSSL through its C API in six modules, so it denies unsafe in

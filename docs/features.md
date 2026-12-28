@@ -220,3 +220,6 @@ Two links are not of this switch:
   hybrid group as `Negotiated TLS1.3 group`, and has no such line otherwise.
 - The TLS of the links that browsers and clients open ends at the proxy in
   front of the node: a hybrid exchange is set there.
+
+A `fips-strict` build offers other groups, on the link to PostgreSQL too: [the
+cryptography of a node](cryptography.md#the-links-a-node-opens) lists them.

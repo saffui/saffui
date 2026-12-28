@@ -58,7 +58,7 @@ impl OpenSslProvider {
     ///
     /// With `fips_required` set, a process whose opening did not take the FIPS
     /// module is refused.
-    pub fn new(config: &CryptoConfig) -> Result<Self> {
+    pub(crate) fn new(config: &CryptoConfig) -> Result<Self> {
         if config.fips_required && !fips::is_module_taken() {
             return Err(CryptoError::FipsUnavailable);
         }

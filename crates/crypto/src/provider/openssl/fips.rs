@@ -263,6 +263,9 @@ mod tests {
         let mut told = cases.into_iter().filter(|(name, ..)| *name == case);
         let (_, module, refusal) = told.next().expect("a case");
         assert_eq!(take(module), Err(refusal));
+        // SAFETY: the method is the library's own, which lives as long as it.
+        let restored = unsafe { RAND_set_rand_method(RAND_OpenSSL().cast()) };
+        assert_eq!(restored, 1);
         assert_the_library_is_given_back();
     }
 

@@ -6,7 +6,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crypto::adapters::digest::ProviderDigester;
-use crypto::adapters::open_provider;
 use crypto::adapters::otp::ProviderOneTimeCodes;
 use crypto::adapters::password::BoundedPasswordHasher;
 use crypto::adapters::random::ProviderRandom;
@@ -15,6 +14,7 @@ use crypto::adapters::sealing_refused::RefusingSealer;
 use crypto::adapters::sign::JoseSigner;
 use crypto::adapters::tls::OpensslTransport;
 use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
+use crypto::adapters::{LibraryRefusal, ProviderKind, open_provider_of};
 use deadpool_postgres::Pool;
 use outbound::document::{DocumentReaders, RefusingDocuments, wire_document_readers};
 use outbound::egress::{Egress, EgressTransports};
@@ -85,6 +85,14 @@ pub(crate) enum Reading<'a> {
     Refused,
 }
 
+/// The library that seals, signs and draws, and how many passwords it hashes
+/// at once.
+#[derive(Clone, Copy)]
+pub(crate) struct Cryptography {
+    pub(crate) provider: ProviderKind,
+    pub(crate) password_hashers: usize,
+}
+
 pub(crate) struct Wired {
     pub(crate) app: App,
     /// Why no security key is served, and who cannot sign in for it, when
@@ -99,8 +107,8 @@ pub(crate) struct Wired {
 pub(crate) enum WiringError {
     #[error("cannot reach the database: {0}")]
     Pool(#[from] BuildPoolError),
-    #[error("the cryptographic library failed its self-test")]
-    Library,
+    #[error(transparent)]
+    Library(#[from] LibraryRefusal),
     #[error("the root key cannot be used")]
     RootKey,
     #[error("the password hasher cannot be set up")]
@@ -136,7 +144,7 @@ pub(crate) enum StartupRefusal {
 /// What verifies a copy of an audit chain: the library alone, with no
 /// database, no setting and no secret.
 pub(crate) fn wire_verification() -> Result<(ProviderDigester, JoseSigner), WiringError> {
-    let provider = open_provider().map_err(|_| WiringError::Library)?;
+    let provider = open_provider_of(ProviderKind::OpenSsl)?;
     Ok((
         ProviderDigester::new(Arc::clone(&provider)),
         JoseSigner::new(provider),
@@ -153,10 +161,10 @@ pub(crate) fn wire_product(
     pool: PoolSettings,
     sealing: Sealing<'_>,
     reading: Reading<'_>,
-    password_hashers: usize,
+    cryptography: Cryptography,
 ) -> Result<Wired, WiringError> {
-    // Before anything draws: a library that fails its own vector draws nothing.
-    let provider = open_provider().map_err(|_| WiringError::Library)?;
+    // Before anything draws: a library that fails its self-test draws nothing.
+    let provider = open_provider_of(cryptography.provider)?;
     let sealer: Arc<dyn Sealer> = match sealing {
         Sealing::UnderRootKey(root_key) => Arc::new(
             EnvelopeSealer::new(Arc::clone(&provider), root_key)
@@ -164,7 +172,8 @@ pub(crate) fn wire_product(
         ),
         Sealing::Refused => Arc::new(RefusingSealer),
     };
-    let hasher = BoundedPasswordHasher::new(Arc::clone(&provider), password_hashers)
+    let hashers = cryptography.password_hashers;
+    let hasher = BoundedPasswordHasher::new(Arc::clone(&provider), hashers)
         .map_err(|_| WiringError::Hasher)?;
     // Cut from the hasher itself: the shares never count other workers than it has.
     let hashing_shares = HashingShares::new(hasher.count_workers());
@@ -411,12 +420,16 @@ mod tests {
     use saffui_core::events::webhooks::turns::Lane;
 
     use super::{
-        Features, OpensslTransport, Reading, RelayPlan, Sealing, TrustRoots,
-        describe_unserved_keys, list_notice_lanes, wire_egress, wire_product, wire_relay,
-        wire_transports,
+        Cryptography, Features, OpensslTransport, ProviderKind, Reading, RelayPlan, Sealing,
+        TrustRoots, describe_unserved_keys, list_notice_lanes, wire_egress, wire_product,
+        wire_relay, wire_transports,
     };
 
     const WHO_CANNOT: &str = "a person who holds only a key cannot sign in";
+    const ONE_HASHER: Cryptography = Cryptography {
+        provider: ProviderKind::OpenSsl,
+        password_hashers: 1,
+    };
 
     /// Three senders of any client share their places, and the quick one
     /// has one of its own.
@@ -464,6 +477,7 @@ mod tests {
     /// Whoever cuts a link to have it tried again without the hybrid exchange
     /// is met once.
     #[tokio::test]
+    #[cfg_attr(feature = "fips-strict", ignore = "this process takes no module")]
     async fn a_document_and_a_webhook_are_asked_for_as_the_capability_says_and_once_when_cut() {
         let known = OpensslTransport::trusting(&[], true).expect("a transport");
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
@@ -509,7 +523,9 @@ mod tests {
             let pool = PoolSettings::default();
             let sealing = Sealing::Refused;
             let settings = settings.clone();
-            let wired = wire_product(settings, features, &plan, pool, sealing, reading, 1);
+            let wired = wire_product(
+                settings, features, &plan, pool, sealing, reading, ONE_HASHER,
+            );
             let wired = wired.expect("a product");
             assert_eq!(wired.offers_hybrid, offered, "{written:?}");
             let checker = ClientChecker::Administrator(scope.tenant());
@@ -578,6 +594,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "fips-strict", ignore = "this process takes no module")]
     fn a_node_wired_with_one_hasher_refuses_a_second_share_to_another_realm() {
         let plan = plan_connection("host=127.0.0.1 user=saffui dbname=saffui", None, None)
             .expect("a loopback plan");
@@ -591,7 +608,7 @@ mod tests {
             PoolSettings::default(),
             Sealing::Refused,
             Reading::Refused,
-            1,
+            ONE_HASHER,
         )
         .expect("a product");
         let app = &wired.app;

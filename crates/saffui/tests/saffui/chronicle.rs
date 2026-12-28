@@ -280,7 +280,7 @@ fn a_head_is_signed_twice_where_it_is_served_once_an_administrator_made_the_key(
     let keys = "/admin/v1/realms/acme/keys";
     let made = call(&node, "POST", keys, &token, r#"{"alg":"ML-DSA-87"}"#);
     let signer = JoseSigner::new(open_provider().expect("a provider"));
-    let lacking = ["WARN", "does not carry ML-DSA-87"];
+    let lacking = ["WARN", "does not serve ML-DSA-87"];
     let Some(heads) = signer.heads() else {
         let said = node.wait_for_journal_line(&lacking, Duration::from_secs(10));
         assert!(said.is_some(), "the node says why");

@@ -58,6 +58,7 @@ jobs:
       # The workspace leaves this feature off: the crates that read it are checked under it too.
       - run: cargo clippy -p crypto --features fips-strict --all-targets --locked -- -D warnings
       - run: cargo clippy -p saffui -p pgcore --features saffui/fips-strict --all-targets --locked -- -D warnings
+      - run: cargo check -p saffui --locked # As it ships: --all-targets turns testkit on.
       # A refusal that no build meets could go unseen: this one meets it, and reads why it stops.
       - run: scripts/check-refused-features.sh
       # GitHub keeps a pull request's entries under its merge ref, which only its own re-runs read: leaving pull requests out only spares the quota.

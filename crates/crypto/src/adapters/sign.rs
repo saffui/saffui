@@ -144,7 +144,7 @@ impl JoseSigner {
 
 /// Whether this build signs tokens in `algorithm`: a `fips-strict` one has
 /// no Ed25519.
-fn admits(algorithm: SignatureAlgorithm) -> bool {
+pub(super) fn admits(algorithm: SignatureAlgorithm) -> bool {
     match algorithm {
         SignatureAlgorithm::EdDsa => !cfg!(feature = "fips-strict"),
         SignatureAlgorithm::Es256
@@ -190,7 +190,7 @@ fn write_public_jwk(numbers: &PublicNumbers<'_>) -> Result<Jwk, CryptoFailure> {
     Ok(jwk)
 }
 
-pub(super) fn make_key<A: Copy + Into<KeyAlgorithm>>(
+fn make_key<A: Copy + Into<KeyAlgorithm>>(
     provider: &dyn CryptoProvider,
     algorithm: A,
 ) -> Result<GeneratedSigningKey<A>, CryptoFailure> {

@@ -33,10 +33,13 @@ const COMMANDS: [&[&str]; 8] = [
     &["chronicle", "verify", "copy.jsonl", "--key", KID],
     &["chronicle", "export", "--realm=a", "--to=b", "--key", KID],
 ];
-const KID: &str = "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU";
+pub(super) const KID: &str = "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU";
 
 /// Runs a command to its end, or kills it after ten seconds.
-fn run_bounded(arguments: &[&str], configure: impl FnOnce(&mut Command)) -> (Option<i32>, String) {
+pub(super) fn run_bounded(
+    arguments: &[&str],
+    configure: impl FnOnce(&mut Command),
+) -> (Option<i32>, String) {
     let mut command = support::saffui_command();
     command
         .args(arguments)
@@ -137,7 +140,7 @@ const REFUSALS: &[(&str, &str)] = if cfg!(feature = "fips-strict") {
 } else {
     &[(
         NO_ALGORITHM,
-        "the cryptographic library failed its self-test\n",
+        "the cryptographic library failed its self-test on SHA-2 digests\n",
     )]
 };
 

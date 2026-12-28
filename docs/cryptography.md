@@ -30,6 +30,64 @@ of it and what is computed elsewhere, then what a `fips-strict` build changes.
 - The TLS of the links that browsers and clients open ends at the proxy in front
   of a node: nothing on this page is about that proxy or its library.
 
+## Which library serves
+
+`SAFFUI_CRYPTO_PROVIDER`, or the option `--crypto-provider`, names the library
+that seals, signs, computes digests and draws random numbers for saffui.
+`openssl` is the default, and the only name this binary carries. `serve`,
+`bootstrap`, `operator grant` and `operator rotate-key` read it, the option
+first. Any other name, an empty one included, ends the command with code 2 and
+the names it could have been: no library is taken in the place of the one you
+named.
+
+It does not choose all of [what goes through the
+library](#what-goes-through-the-library): the links a node opens, that to the
+database included, and the check of what a security key signs are those of
+OpenSSL. Of [what does not](#what-does-not), it chooses only the salt of a
+password and the HMAC under HKDF: not the challenges of a security key, nor the
+driver of PostgreSQL.
+
+`chronicle verify` and `chronicle export` have no such setting: they check
+signatures with OpenSSL.
+
+## What is asked of the library first
+
+Before a command reads its settings, saffui asks the library for answers that
+are known in advance:
+
+- the SHA-256, SHA-384 and SHA-512 of a text, an HMAC with each of them and with
+  SHA-1, which the codes of an authenticator application need, and a key derived
+  by HKDF;
+- a text sealed with AES-256-GCM, opened, then refused once one bit of it has
+  changed;
+- two random draws, which must differ;
+- for each algorithm this build signs tokens in, a published signature,
+  verified, then refused once one bit of it has changed. In ES256 and EdDSA, it
+  also makes a key, signs with it and checks that signature the same way.
+
+A wrong answer, or none, ends the command with code 1:
+
+```text
+error: the cryptographic library failed its self-test on ES384 signatures
+```
+
+The message names what was answered wrongly: `SHA-2 digests`, `HMAC`, `HKDF`,
+`AES-256-GCM`, `random numbers`, or the signatures of one algorithm. Look at the
+library this machine loads and at the file `OPENSSL_CONF` names, then run the
+command again: it read no setting of saffui, and wrote nothing.
+
+`ML-DSA-87`, which signs the heads of audit chains a second time, is asked for
+apart, when a command prepares its signatures: the library makes a key and signs
+with it, and that signature is verified, then refused once one bit of it has
+changed. The answer holds until the command ends. A library that does not serve
+it stops no node. A realm without a key of it has its heads signed once. A realm
+that has one is refused a head asked for with both signatures, and an export
+that keeps both, or begins a file, ends with code 1, until that key is retired
+or `double-signed-heads` is turned off: [leave `--pq-key`
+out](audit-export.md#keeping-both-signatures) then, once whoever did it says so.
+With such a library, `chronicle verify`, or an export that has to check a head
+that is signed twice, gives no verdict and ends with code 6.
+
 ## The links a node opens
 
 [What the links of a node offer](features.md#what-the-links-of-a-node-without-hybrid-links-offer),
@@ -134,8 +192,9 @@ ask nothing of the library.
 | `the FIPS provider of OpenSSL does not give SHA-2, AES, RSA, EC and HMAC` | Have the file name the module you installed as `fips`, and take any `default_properties` out of it. |
 
 Two other lines name no setting, `OpenSSL does not keep to its FIPS provider`
-and `the cryptographic library failed its self-test`: look at the OpenSSL and at
-the module this command loads.
+and `the cryptographic library failed its self-test`, which ends with [what was
+answered wrongly](#what-is-asked-of-the-library-first): look at the OpenSSL and
+at the module this command loads.
 
 When the provider cannot be loaded, check in this order that:
 

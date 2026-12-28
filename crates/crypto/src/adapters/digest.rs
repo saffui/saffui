@@ -71,14 +71,17 @@ mod tests {
     use saffui_core::secret::Secret;
 
     use super::ProviderDigester;
-    use crate::adapters::{DIGEST_OF_ABC, open_provider};
+    use crate::adapters::open_provider;
 
     #[test]
     fn sha256_answers_its_published_vectors() {
         let digester = ProviderDigester::new(open_provider().expect("a provider"));
 
         // FIPS 180-2, appendix B.1 and B.2.
-        assert_eq!(digester.sha256(b"abc"), DIGEST_OF_ABC);
+        assert_eq!(
+            data_encoding::HEXLOWER.encode(&digester.sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         assert_eq!(
             data_encoding::HEXLOWER.encode(
                 &digester.sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")

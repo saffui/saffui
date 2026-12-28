@@ -35,6 +35,7 @@ use crate::config::hashing::{PASSWORD_HASHERS, PasswordHashersError, resolve_pas
 use crate::config::mail::{MailSettingsError, SMTP_URL, describe_service, resolve_mail};
 use crate::config::origin::{PUBLIC_ORIGIN, PublicOriginSettingError, resolve_public_origin};
 use crate::config::parity::{ParitySettingError, REGISTRATION_PARITY, resolve_registration_parity};
+use crate::config::provider::{CRYPTO_PROVIDER, CryptoProviderError, resolve_crypto_provider};
 use crate::config::proxy::resolve_trusted_proxies;
 use crate::config::ranges::RangesError;
 use crate::config::resets::{PASSWORD_RESETS, ResetsSettingError, resolve_password_resets};
@@ -55,7 +56,8 @@ use crate::config::serving::{
 };
 use crate::telemetry;
 use crate::wiring::{
-    Reading, Sealing, StartupRefusal, Wired, WiredRelay, WiringError, wire_product, wire_relay,
+    Cryptography, Reading, Sealing, StartupRefusal, Wired, WiredRelay, WiringError, wire_product,
+    wire_relay,
 };
 
 #[derive(Args)]
@@ -102,9 +104,15 @@ pub(crate) struct ServeOptions {
         help = describe_setting("Passwords this node hashes at once, half of them for one realm at most", &PASSWORD_HASHERS)
     )]
     password_hashers: Option<String>,
+    #[arg(
+        long,
+        value_name = "LIBRARY",
+        help = describe_setting("Cryptographic library that seals, signs and draws", &CRYPTO_PROVIDER)
+    )]
+    crypto_provider: Option<String>,
 }
 
-fn describe_setting<T: fmt::Display>(purpose: &str, setting: &Setting<T>) -> String {
+pub(crate) fn describe_setting<T: fmt::Display>(purpose: &str, setting: &Setting<T>) -> String {
     format!(
         "{purpose} [env: {}] [default: {}]",
         setting.variable, setting.default
@@ -132,6 +140,7 @@ enum ServeError {
     Bounds(BoundError),
     AdminBounds(AdminBoundsError),
     Hashers(PasswordHashersError),
+    Library(CryptoProviderError),
     Database(DatabaseSettingsError),
     Retention(RetentionSettingError),
     Relay(RelaySettingError),
@@ -160,6 +169,7 @@ impl ServeError {
             | Self::Bounds(_)
             | Self::AdminBounds(_)
             | Self::Hashers(_)
+            | Self::Library(_)
             | Self::Database(_)
             | Self::Retention(_)
             | Self::Relay(_)
@@ -188,6 +198,7 @@ impl fmt::Display for ServeError {
             Self::Bounds(error) => error.fmt(formatter),
             Self::AdminBounds(error) => error.fmt(formatter),
             Self::Hashers(error) => error.fmt(formatter),
+            Self::Library(error) => error.fmt(formatter),
             Self::Database(error) => error.fmt(formatter),
             Self::Retention(error) => error.fmt(formatter),
             Self::Relay(error) => error.fmt(formatter),
@@ -251,6 +262,8 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
     let password_hashers =
         resolve_password_hashers(options.password_hashers.as_deref(), read_variable)
             .map_err(ServeError::Hashers)?;
+    let provider = resolve_crypto_provider(options.crypto_provider.as_deref(), read_variable)
+        .map_err(ServeError::Library)?;
     // Mail is served as soon as a relay is named, by whichever node relays.
     let mail = resolve_mail(read_variable).map_err(ServeError::Mail)?;
     let mail_service = describe_service(mail.as_ref());
@@ -296,7 +309,10 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
         pool,
         Sealing::UnderRootKey(&root_key),
         Reading::Egress(&trust_roots),
-        password_hashers,
+        Cryptography {
+            provider,
+            password_hashers,
+        },
     )
     .map_err(ServeError::Wiring)?;
     let relay = wire_relay(relay, mail, &trust_roots, &wired.app).map_err(ServeError::Wiring)?;
@@ -430,11 +446,11 @@ fn say_outbound_links(features: saffui_core::features::Features, offers_hybrid: 
 }
 
 /// Says that no head of an audit chain is signed a second time, where the
-/// capability is on and the library makes no key for it.
-fn say_second_signature(features: saffui_core::features::Features, carried: bool) {
-    if features.enabled(saffui_core::features::Feature::DoubleSignedHeads) && !carried {
+/// capability is on and the library does not serve it.
+fn say_second_signature(features: saffui_core::features::Features, served: bool) {
+    if features.enabled(saffui_core::features::Feature::DoubleSignedHeads) && !served {
         warn!(
-            "double-signed-heads is on and this node signs no head a second time: its cryptographic library does not carry ML-DSA-87, which OpenSSL has from 3.5 on, or its configuration keeps no seed"
+            "double-signed-heads is on and this node signs no head a second time: its cryptographic library does not serve ML-DSA-87. OpenSSL has it from 3.5 on, its configuration has to keep the seed of a key, and what a new key signs has to verify. This node asks again only when it starts"
         );
     }
 }

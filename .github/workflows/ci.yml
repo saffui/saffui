@@ -61,6 +61,8 @@ jobs:
       - run: cargo check -p saffui --locked # As it ships: --all-targets turns testkit on.
       # A refusal that no build meets could go unseen: this one meets it, and reads why it stops.
       - run: scripts/check-refused-features.sh
+      # What only the tests of crypto may take stays out of its served code, and of the binary.
+      - run: scripts/check-witness-stays-out.sh
       # GitHub keeps a pull request's entries under its merge ref, which only its own re-runs read: leaving pull requests out only spares the quota.
       # Anything a push or schedule run executes can write here too: after a bad merge, delete every cache (gh cache delete --all) before trusting a run again.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -370,6 +370,18 @@ Code meant for the whole crate goes into a module of its own rather than into
     its seed alone (RFC 9881, 6): no other form is read. The thumbprint covers
     `alg`, `kty` and `pub` (RFC 9964, 6).
 
+25. `provider::openssl::fips` (the library opened for a whole process): under
+    `fips-strict`, `adapters::open_library` loads the FIPS provider of OpenSSL
+    and `base`, and asks the library to give by default what carries
+    `fips=yes`, through `EVP_default_properties_enable_fips`. It then asks for
+    ChaCha20-Poly1305, for the names of the providers that are loaded, for the
+    method the random numbers come through, and for what serves three digests,
+    three ciphers under the label `provider=fips`, a public key of EC, one of
+    RSA, and the key types RSA-PSS and HMAC. It refuses at the first answer it
+    does not expect. Six functions of `libcrypto` are declared there by hand,
+    after its headers. The binary calls it in `run_command_line`, before a
+    command starts. No code of the module is here.
+
 ## Before vendoring anything
 
 Record the entry **in the same commit that introduces the code**, never

@@ -1,6 +1,7 @@
 pub mod aead;
 pub mod cbc;
 pub mod digest;
+pub(crate) mod fips;
 pub mod hashing;
 pub mod hmac;
 pub mod kdf;
@@ -38,10 +39,6 @@ use signer::OpenSslSigner;
 /// The composition root builds one of these and shares it; nothing else in the
 /// workspace needs to name a sub-module again.
 pub struct OpenSslProvider {
-    fips: bool,
-    // The loaded FIPS and base providers, held for the provider's lifetime.
-    // Dropping the handles unloads them, which is why they are kept and named.
-    _fips_providers: Vec<openssl::provider::Provider>,
     hmac: OpenSslHmac,
     aead: OpenSslAead,
     cbc: OpenSslCbc,
@@ -59,38 +56,14 @@ pub struct OpenSslProvider {
 impl OpenSslProvider {
     /// Build a provider from configuration.
     ///
-    /// With `fips_required` set, OpenSSL's FIPS provider is loaded (with
-    /// `base` beside it for the non-cryptographic algorithms) and a failure to
-    /// load is fatal. The one outcome this constructor must not have is a
-    /// working non-FIPS provider handed to a config that demanded FIPS:
-    /// `is_fips_enabled` feeds compliance claims downstream, and nothing there
-    /// asks twice.
+    /// With `fips_required` set, a process whose opening did not take the FIPS
+    /// module is refused.
     pub fn new(config: &CryptoConfig) -> Result<Self> {
-        let fips_providers = if config.fips_required {
-            match Self::load_fips() {
-                Ok(providers) => providers,
-                Err(error) => {
-                    // A failed explicit load is not free: it has already
-                    // switched the process-global context off implicit
-                    // activation, so every later fetch in this process would
-                    // fail, including a fallback non-FIPS provider built
-                    // after catching this error. Restore the default provider
-                    // before reporting, and leak the handle deliberately: its
-                    // drop would unload again, and process-lifetime is exactly
-                    // how long the implicit default would have lived.
-                    if let Ok(default) = openssl::provider::Provider::load(None, "default") {
-                        std::mem::forget(default);
-                    }
-                    return Err(error);
-                }
-            }
-        } else {
-            Vec::new()
-        };
+        if config.fips_required && !fips::is_module_taken() {
+            return Err(CryptoError::FipsUnavailable);
+        }
 
         Ok(Self {
-            fips: config.fips_required,
-            _fips_providers: fips_providers,
             hmac: OpenSslHmac,
             aead: OpenSslAead,
             cbc: OpenSslCbc,
@@ -129,14 +102,6 @@ impl OpenSslProvider {
 
         Ok(Box::new(SoftwareKeyStore::new()))
     }
-
-    fn load_fips() -> Result<Vec<openssl::provider::Provider>> {
-        let fips = openssl::provider::Provider::load(None, "fips")
-            .map_err(|_| CryptoError::FipsUnavailable)?;
-        let base = openssl::provider::Provider::load(None, "base")
-            .map_err(|_| CryptoError::FipsUnavailable)?;
-        Ok(vec![fips, base])
-    }
 }
 
 impl CryptoProvider for OpenSslProvider {
@@ -149,7 +114,7 @@ impl CryptoProvider for OpenSslProvider {
     }
 
     fn is_fips_enabled(&self) -> bool {
-        self.fips
+        fips::is_module_taken()
     }
 
     fn hmac(&self) -> &dyn HmacProvider {
@@ -198,18 +163,6 @@ mod tests {
     use secrecy::{ExposeSecret, SecretBox};
 
     use crate::provider::{AeadAlg, HashAlg, HmacAlg};
-
-    /// A config demanding FIPS.
-    ///
-    /// Written once: the struct grows a field per backend feature, so a literal
-    /// spelled out at each call site compiles under one feature set and not the
-    /// next.
-    fn fips_required() -> CryptoConfig {
-        CryptoConfig {
-            fips_required: true,
-            pkcs11: None,
-        }
-    }
 
     /// One operation through every accessor, behind the trait object.
     ///
@@ -300,63 +253,5 @@ mod tests {
         };
 
         assert!(OpenSslProvider::new(&config).is_err());
-    }
-
-    /// A config that demands FIPS either gets it or fails with
-    /// `FipsUnavailable`. There is no third answer.
-    ///
-    /// Which branch runs depends on the host's libcrypto, so the test asserts
-    /// the dichotomy rather than one outcome. The forbidden third answer is a
-    /// provider that works while reporting FIPS it does not have: that is the
-    /// silent fallback `is_fips_enabled` exists to preclude, and the reason a
-    /// load failure is fatal in `new`.
-    #[test]
-    fn a_fips_requirement_is_met_or_fatal() {
-        let config = fips_required();
-
-        match OpenSslProvider::new(&config) {
-            Ok(provider) => assert!(
-                provider.is_fips_enabled(),
-                "built for FIPS but does not report it"
-            ),
-            Err(error) => assert!(
-                matches!(error, CryptoError::FipsUnavailable),
-                "a FIPS-required config must fail with FipsUnavailable, got {error:?}"
-            ),
-        }
-    }
-
-    /// A failed FIPS attempt must not take the rest of the process with it.
-    ///
-    /// On OpenSSL 3, an explicit provider load switches the global context off
-    /// implicit activation even when the load fails. Without the recovery in
-    /// `new`, the sequence "require FIPS, catch the error, fall back to a
-    /// non-FIPS provider" leaves a process where every fetch fails: the
-    /// fallback works on a fresh process and dies on this one, which is the
-    /// worst kind of conditional.
-    ///
-    /// On a host that has the FIPS module the first construction succeeds and
-    /// the sequence is trivially fine, so the test is meaningful exactly where
-    /// the failure path runs.
-    #[test]
-    fn a_failed_fips_attempt_leaves_the_process_usable() {
-        let fips = OpenSslProvider::new(&fips_required());
-
-        let fallback = OpenSslProvider::new(&CryptoConfig::default())
-            .expect("a default provider after a FIPS attempt");
-
-        let key = SecretBox::new(Box::new(vec![0x5a; 32]));
-        let tag = fallback
-            .hmac()
-            .hmac(HmacAlg::Hs256, &key, b"data")
-            .expect("crypto still works after a FIPS attempt");
-        assert!(
-            fallback
-                .hmac()
-                .verify(HmacAlg::Hs256, &key, b"data", &tag)
-                .unwrap()
-        );
-
-        drop(fips);
     }
 }

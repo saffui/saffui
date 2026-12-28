@@ -21,7 +21,8 @@ use crate::x509::read_certificate_facts;
 
 /// What a link may be made of: forward secrecy and authenticated encryption
 /// alone. A `fips-strict` build keeps to AES-GCM and to the curves of NIST, and
-/// takes X25519 beside ML-KEM alone.
+/// takes X25519 beside ML-KEM alone. The link to the database then takes the
+/// same suites and groups, copied in `restrict_link` (`pgcore/src/connect.rs`).
 const ADMITTED: Admitted = if cfg!(feature = "fips-strict") {
     Admitted {
         tls12_suites: "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\

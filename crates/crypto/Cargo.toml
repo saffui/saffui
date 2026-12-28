@@ -80,7 +80,7 @@ crypto = { path = ".", features = ["testkit"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 # No `[lints]` table: the crate does not take the lints of the workspace.
-# It reaches OpenSSL through its C API in five modules, so it denies unsafe in
+# It reaches OpenSSL through its C API in six modules, so it denies unsafe in
 # `lib.rs` where the workspace forbids it, and its JOSE layer is kept
 # comparable to its source. The adapters, which are new code, take the
 # pedantic lints back for themselves.

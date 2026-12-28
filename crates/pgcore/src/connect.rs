@@ -7,7 +7,8 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+use openssl::error::ErrorStack;
+use openssl::ssl::{SslConnector, SslContext, SslContextBuilder, SslMethod, SslVerifyMode};
 use openssl::x509::X509;
 use openssl::x509::store::X509StoreBuilder;
 use postgres_openssl::MakeTlsConnector;
@@ -197,6 +198,9 @@ impl ConnectionPlan {
 
         let mut builder =
             SslConnector::builder(SslMethod::tls()).map_err(|_| ConnectionPolicyError::TlsSetup)?;
+        if FIPS_STRICT {
+            restrict_link(&mut builder).map_err(|_| ConnectionPolicyError::TlsSetup)?;
+        }
         if let Some(authorities) = authorities {
             let mut store = X509StoreBuilder::new().map_err(|_| ConnectionPolicyError::TlsSetup)?;
             for der in &*authorities.0 {
@@ -242,6 +246,27 @@ impl ConnectionPlan {
     }
 }
 
+/// Whether this build is `fips-strict`.
+pub const FIPS_STRICT: bool = cfg!(feature = "fips-strict");
+
+/// Sets the suites and the groups a link offers. They are those `crypto` sets
+/// under `fips-strict`, in `ADMITTED` (`crypto/src/adapters/tls.rs`).
+fn restrict_link(link: &mut SslContextBuilder) -> Result<(), ErrorStack> {
+    link.set_cipher_list(
+        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\
+         ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256",
+    )?;
+    link.set_ciphersuites("TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256")?;
+    // A hybrid list sends no key at level 5, and a library before OpenSSL 3.5
+    // refuses it.
+    let policy = SslContext::builder(SslMethod::tls_client())?.build();
+    let hybrid = "*X25519MLKEM768:SecP256r1MLKEM768:*P-256:P-384:P-521";
+    if policy.security_level() < 5 && link.set_groups_list(hybrid).is_ok() {
+        return Ok(());
+    }
+    link.set_groups_list("P-256:P-384:P-521")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DirectConnectionError {
     #[error("the database cannot be reached")]
@@ -250,7 +275,15 @@ pub enum DirectConnectionError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Authorities, ConnectionPolicyError, LinkProtection, TlsMode, plan_connection};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::{self, JoinHandle};
+
+    use openssl::ssl::{SslConnector, SslMethod};
+
+    use super::{
+        Authorities, ConnectionPolicyError, FIPS_STRICT, LinkProtection, TlsMode, plan_connection,
+    };
 
     #[test]
     fn a_loopback_host_without_a_mode_gets_a_clear_link() {
@@ -341,5 +374,133 @@ mod tests {
         assert_eq!("require".parse(), Ok(TlsMode::Require));
         assert_eq!("verify-full".parse(), Ok(TlsMode::VerifyFull));
         assert_eq!("prefer".parse::<TlsMode>(), Err(()));
+    }
+
+    /// What a first message offers: suites, groups, and the groups it sends a
+    /// key in (RFC 8446, sections 4.1.2, 4.2.7 and 4.2.8).
+    type Offer = [Vec<u16>; 3];
+
+    fn read_offer(stream: &mut TcpStream) -> Offer {
+        let mut head = [0; 5];
+        stream.read_exact(&mut head).expect("a record");
+        let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        stream.read_exact(&mut hello).expect("a first message");
+        let read = |at: usize| u16::from_be_bytes([hello[at], hello[at + 1]]);
+        // Past what is of a fixed length, and the session.
+        let mut at = 39 + usize::from(hello[38]);
+        let suites_end = at + 2 + usize::from(read(at));
+        // What says that a link may be renegotiated is no suite (RFC 5746).
+        let suites = (at + 2..suites_end).step_by(2).map(read);
+        let suites = suites.filter(|suite| *suite != 0xff).collect();
+        at = suites_end + 1 + usize::from(hello[suites_end]) + 2;
+        let [mut groups, mut keys] = [Vec::new(), Vec::new()];
+        while at < hello.len() {
+            let (kind, mut inside) = (read(at), at + 6);
+            at += 4 + usize::from(read(at + 2));
+            while inside < at && [10, 51].contains(&kind) {
+                let named = if kind == 10 { &mut groups } else { &mut keys };
+                named.push(read(inside));
+                inside += 2;
+                if kind == 51 {
+                    inside += 2 + usize::from(read(inside));
+                }
+            }
+        }
+        [suites, groups, keys]
+    }
+
+    /// Hears one first message and hangs up, once it accepted TLS as a
+    /// database does when it is asked to.
+    fn hear(as_database: bool) -> (u16, JoinHandle<Offer>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let heard = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a link");
+            if as_database {
+                stream.read_exact(&mut [0; 8]).expect("a request for TLS");
+                stream.write_all(b"S").expect("an answer");
+            }
+            read_offer(&mut stream)
+        });
+        (port, heard)
+    }
+
+    /// What a link says first to a database.
+    async fn offer_in(mode: TlsMode) -> Offer {
+        let (port, heard) = hear(true);
+        let link = format!("host=localhost hostaddr=127.0.0.1 port={port} user=saffui_app");
+        let plan = plan_connection(&link, Some(mode), None).expect("a plan");
+        assert!(plan.connect_directly().await.is_err(), "nothing answers");
+        heard.join().expect("a first message")
+    }
+
+    /// What the library says first when nothing is asked of it.
+    fn offer_unasked() -> Offer {
+        let (port, heard) = hear(false);
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("a link");
+        let unasked = SslConnector::builder(SslMethod::tls()).expect("a connector");
+        let met = unasked.build().connect("localhost", stream);
+        assert!(met.is_err(), "nothing answers");
+        heard.join().expect("a first message")
+    }
+
+    const SUITES: [u16; 6] = [0x1302, 0x1301, 0xc02c, 0xc030, 0xc02b, 0xc02f];
+    const CURVES: [u16; 3] = [0x17, 0x18, 0x19];
+
+    /// Before OpenSSL 3.5, the library knows no hybrid group.
+    fn knows_hybrid() -> bool {
+        openssl::version::number() >= 0x3050_0000
+    }
+
+    #[tokio::test]
+    async fn a_strict_build_names_what_it_offers_a_database_and_another_leaves_it_to_the_library() {
+        let expected = if !FIPS_STRICT {
+            offer_unasked()
+        } else if knows_hybrid() {
+            let groups = [&[0x11ec, 0x11eb][..], &CURVES].concat();
+            [SUITES.to_vec(), groups, vec![0x11ec, CURVES[0]]]
+        } else {
+            [SUITES.to_vec(), CURVES.to_vec(), vec![CURVES[0]]]
+        };
+        for mode in [TlsMode::Require, TlsMode::VerifyFull] {
+            assert_eq!(offer_in(mode).await, expected, "{mode:?}");
+        }
+    }
+
+    /// None is of TLS 1.2, nor of the 256 bits of level 5. The library reads
+    /// the policy of the system once: each is tried in a process of its own.
+    #[cfg(feature = "fips-strict")]
+    #[tokio::test]
+    async fn a_hybrid_group_is_offered_a_database_where_the_policy_of_the_system_admits_one() {
+        const OWN: &str = "connect::tests::a_hybrid_group_is_offered_a_database_where_the_policy_of_the_system_admits_one";
+        const POLICY: &str = "SAFFUI_TEST_POLICY";
+        const LEVEL_4: &str = "CipherString = DEFAULT@SECLEVEL=4";
+        const LEVEL_5: &str = "CipherString = DEFAULT@SECLEVEL=5";
+        let Ok(policy) = std::env::var(POLICY) else {
+            let path = std::env::temp_dir().join(format!("saffui-link-{}", std::process::id()));
+            let closed = ["MaxProtocol = TLSv1.2", "Protocol = ALL,-TLSv1.3"];
+            for policy in [closed[0], closed[1], LEVEL_4, LEVEL_5] {
+                let sections = "openssl_conf = library\n[library]\nssl_conf = links\n[links]\n\
+                                system_default = policy\n[policy]\n";
+                std::fs::write(&path, format!("{sections}{policy}\n")).expect("a policy");
+                let own = std::env::current_exe().expect("this process");
+                let mut again = std::process::Command::new(own);
+                again.args([OWN, "--exact"]).env(POLICY, policy);
+                let ran = again.env("OPENSSL_CONF", &path).output();
+                let told = String::from_utf8_lossy(&ran.expect("this test").stdout).into_owned();
+                assert!(told.contains("1 passed"), "{policy}: {told}");
+            }
+            let _ = std::fs::remove_file(path);
+            return;
+        };
+        let [_, groups, keys] = offer_in(TlsMode::Require).await;
+        // Each policy is read: the groups its level leaves, or no key at all.
+        let expected = match policy.as_str() {
+            LEVEL_4 if knows_hybrid() => [vec![0x11ec, 0x11eb, 0x18, 0x19], vec![0x11ec]],
+            LEVEL_4 => [vec![0x18, 0x19], vec![0x18]],
+            LEVEL_5 => [vec![0x19], vec![0x19]],
+            _ => [CURVES.to_vec(), Vec::new()],
+        };
+        assert_eq!([groups, keys], expected, "{policy}");
     }
 }

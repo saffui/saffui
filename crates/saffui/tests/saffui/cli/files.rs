@@ -1,18 +1,20 @@
 //! Journeys through the real binary: what a variable that names a file must
-//! name before any command starts.
+//! name before any command starts, and what the library must answer.
 
+use std::env::consts::DLL_SUFFIX;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crypto::adapters::soft_server::SoftAuthority;
+use crypto::adapters::{has_library_provider, soft_server::SoftAuthority};
 
 use crate::support;
 
 /// Every command, with what it needs to be parsed.
-const COMMANDS: [&[&str]; 7] = [
+const COMMANDS: [&[&str]; 8] = [
     &["serve"],
     &["migrate"],
     &["bootstrap", "--tenant", "acme", "--realm", "acme"],
@@ -27,6 +29,7 @@ const COMMANDS: [&[&str]; 7] = [
         "--capability",
         "key:write",
     ],
+    &["operator", "rotate-key", "--realm=a", "--alg=ES256"],
     &["chronicle", "verify", "copy.jsonl", "--key", KID],
     &["chronicle", "export", "--realm=a", "--to=b", "--key", KID],
 ];
@@ -108,4 +111,97 @@ fn no_command_starts_when_the_settings_of_the_library_are_no_ordinary_file() {
         assert_eq!((code, told), (Some(2), refused), "{arguments:?}");
     }
     let _ = (fs::remove_file(&pipe), fs::remove_file(&authorities));
+}
+
+/// Settings of the library that activate `base`, which holds no algorithm.
+const NO_ALGORITHM: &str = "openssl_conf = library\n[library]\nproviders = named\n\
+                            [named]\nbase = active\n[active]\nactivate = 1\n";
+/// Settings that name `fips` a module which has no digest. Some systems ship
+/// that module in a package of its own.
+const NO_DIGEST: &str = "openssl_conf = library\n[library]\nproviders = named\n\
+                         [named]\nfips = module\n[module]\nmodule = legacySUFFIX\n";
+
+/// Settings the library refuses to start under, and what is told of each. One
+/// use of it before it opens leaves another reason under the second.
+const REFUSALS: &[(&str, &str)] = if cfg!(feature = "fips-strict") {
+    &[
+        (
+            NO_ALGORITHM,
+            "the FIPS provider of OpenSSL cannot be loaded: ",
+        ),
+        (
+            NO_DIGEST,
+            "the FIPS provider of OpenSSL does not give SHA-2, ",
+        ),
+    ]
+} else {
+    &[(
+        NO_ALGORITHM,
+        "the cryptographic library failed its self-test\n",
+    )]
+};
+
+fn write_library_settings(name: &str, settings: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("saffui-{name}-{}", std::process::id()));
+    fs::write(&path, settings.replace("SUFFIX", DLL_SUFFIX)).expect("a file");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("a mode");
+    path
+}
+
+#[test]
+fn every_command_opens_the_library_before_it_reads_a_setting() {
+    let help = support::saffui_command().arg("--help").output();
+    let help = String::from_utf8(help.expect("the help").stdout).expect("a text");
+    let listed = help.lines().skip_while(|line| *line != "Commands:").skip(1);
+    let listed = listed.take_while(|line| !line.is_empty());
+    let mut listed: Vec<&str> = listed
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    listed.retain(|name| *name != "help");
+    let mut tried: Vec<&str> = COMMANDS.iter().map(|command| command[0]).collect();
+    tried.dedup();
+    assert_eq!(listed, tried, "a command is not tried here");
+    for (settings, told) in REFUSALS {
+        if *settings == NO_DIGEST && !has_library_provider("legacy") {
+            eprintln!("not tried: the order of the opening, without the module `legacy`");
+            continue;
+        }
+        let path = write_library_settings("refused-library", settings);
+        for arguments in COMMANDS {
+            let (code, stderr) = run_bounded(arguments, |command| {
+                command.env("OPENSSL_CONF", &path);
+            });
+            let expected = format!("error: {told}");
+            assert!(stderr.starts_with(&expected), "{arguments:?}: {stderr}");
+            assert_eq!((code, stderr.lines().count()), (Some(1), 1), "{stderr}");
+        }
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn what_the_command_line_answers_by_itself_asks_nothing_of_the_library() {
+    let path = write_library_settings("unasked-library", NO_ALGORITHM);
+    let lines: [(&[&str], i32, &str); 5] = [
+        (&["--help"], 0, "Commands:"),
+        (&["--version"], 0, "saffui "),
+        (&[], 2, "Usage: "),
+        (&["--nope"], 2, "'--nope'"),
+        (&["realm"], 2, "Usage: "),
+    ];
+    for (arguments, code, told) in lines {
+        let run = |settings: Option<&PathBuf>| {
+            let mut command = support::saffui_command();
+            command.args(arguments);
+            command.envs(settings.map(|path| ("OPENSSL_CONF", path)));
+            command.output().expect("the saffui binary starts")
+        };
+        let answered = run(Some(&path));
+        assert_eq!(answered, run(None), "{arguments:?}");
+        let text = [answered.stdout, answered.stderr].concat();
+        let text = String::from_utf8(text).expect("a text");
+        assert_eq!(answered.status.code(), Some(code), "{text}");
+        assert!(text.contains(told), "{text}");
+    }
+    let _ = fs::remove_file(path);
 }

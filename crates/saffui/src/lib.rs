@@ -10,6 +10,12 @@ mod jobs;
 mod telemetry;
 mod wiring;
 
+// `crypto` and `pgcore` are `fips-strict` together, or neither is.
+const _: () = assert!(
+    crypto::adapters::FIPS_STRICT == pgcore::connect::FIPS_STRICT,
+    "fips-strict is set in crypto or in pgcore alone: set it in saffui, which sets both"
+);
+
 #[derive(Parser)]
 #[command(version, about, arg_required_else_help = true)]
 struct Cli {
@@ -44,6 +50,11 @@ pub fn run_command_line(arguments: impl IntoIterator<Item = OsString>) -> ExitCo
             {
                 let _ = writeln!(io::stderr(), "error: {refusal}");
                 return ExitCode::from(2);
+            }
+            // Before any other use of the library, whatever the command.
+            if let Err(refusal) = crypto::adapters::open_library() {
+                let _ = writeln!(io::stderr(), "error: {refusal}");
+                return ExitCode::FAILURE;
             }
             run_parsed_command(parsed.command)
         }

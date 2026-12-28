@@ -14,7 +14,9 @@ and within a size.
 - `SAFFUI_DATABASE_CA_FILE`: among its certificates is the root the server's
   chain ends at: a file that holds no root, a certificate issued by itself, is
   refused. The link to the database trusts the CA file it names, and it alone.
-- `SSL_CERT_FILE`: 1 MiB at most. `OPENSSL_CONF` and `CTLOG_FILE`: 256 KiB.
+- `SSL_CERT_FILE`: 1 MiB at most. `OPENSSL_CONF` and `CTLOG_FILE`: 256 KiB. What
+  a `fips-strict` build reads there is said in [the cryptography of a
+  node](cryptography.md#installing-the-module).
 - `SSL_CERT_DIR`: folders separated by `:`, and no empty name among them.
   `OPENSSL_CONF_INCLUDE`, `OPENSSL_MODULES` and `OPENSSL_ENGINES`: a folder.
   Each entry of these folders, or what it leads to when it is a link, is a

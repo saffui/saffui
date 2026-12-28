@@ -52,7 +52,10 @@ clippy's pedantic lints are enabled across the workspace, except in the
 crypto crate, a fork kept as it is: it reaches the C API of OpenSSL where
 its binding exposes nothing, allows `unsafe` back in the six modules
 that need it, and holds only its adapters to the pedantic lints. CI
-treats every warning as an error.
+treats every warning as an error. Beside the five commands, it lints the
+crates that read the feature `fips-strict` with it set, then runs under it
+the tests of `crypto`, and those of the opening of the library and of the
+link to the database. It also runs `scripts/check-refused-features.sh`.
 
 ## The conformance bench
 

@@ -3,7 +3,7 @@
 //! leaves and several nodes post once.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use pgcore::RELAY_ROLE;
@@ -40,7 +40,7 @@ use store::notice_relay::PgNoticeRelay;
 use time::Duration;
 use uuid::Uuid;
 
-use super::count_waiting;
+use super::{NODES, SharedSends, count_waiting};
 use crate::support;
 
 /// What a round asks of each tenant, as the catch-up asks it.
@@ -206,10 +206,7 @@ async fn a_claim_reads_the_latest_data_key_of_the_realm_of_its_notice() {
     assert_eq!((key.generation, key.wrapped), (7, vec![7]));
 }
 
-/// Answers each call after a while, long enough for nodes to run into each
-/// other, and counts the posts.
-#[derive(Default)]
-struct SlowReceiver(AtomicU32);
+struct SlowReceiver(SharedSends);
 
 #[async_trait]
 impl LogoutCaller for SlowReceiver {
@@ -218,8 +215,7 @@ impl LogoutCaller for SlowReceiver {
     }
 
     async fn post_logout(&self, _request: LogoutRequest) -> Result<u16, CallFailure> {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.send().await;
         Ok(200)
     }
 }
@@ -233,9 +229,9 @@ async fn nodes_that_post_at_once_post_each_notice_once() {
     let (app, database) = support::wire_on_the_clock_of_postgres().await;
     let scope = create_realm(&app, "acme").await;
     enqueue_notices(&app, scope, NOTICES_TO_SHARE).await;
-    let receiver = Arc::new(SlowReceiver::default());
+    let receiver = Arc::new(SlowReceiver(SharedSends::new()));
 
-    let nodes: Vec<_> = (0..4)
+    let nodes: Vec<_> = (0..NODES)
         .map(|_| {
             let (app, receiver) = (app.clone(), Arc::clone(&receiver));
             let relay = support::open_notice_relay(&database, RELAY_ROLE);
@@ -274,11 +270,8 @@ async fn nodes_that_post_at_once_post_each_notice_once() {
     }
 
     assert_eq!(taken.iter().sum::<u32>(), NOTICES_TO_SHARE, "{taken:?}");
-    assert_eq!(receiver.0.load(Ordering::SeqCst), NOTICES_TO_SHARE);
-    assert!(
-        taken.iter().filter(|taken| **taken > 0).count() > 1,
-        "the nodes shared the work, or nothing raced: {taken:?}"
-    );
+    assert_eq!(receiver.0.ended.load(Ordering::SeqCst), NOTICES_TO_SHARE);
+    assert!(taken.iter().all(|taken| *taken > 0), "{taken:?}");
     assert_eq!(count_waiting(&database).await, 0);
 }
 

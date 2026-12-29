@@ -3,7 +3,7 @@
 //! waits on the network while one is sent.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use pgcore::RELAY_ROLE;
@@ -27,6 +27,7 @@ use saffui_core::testkit::delivery::{RecordingMailer, run_unhurried_pass};
 use saffui_core::testkit::fixtures::create_realm;
 use store::relay::PgRelay;
 use time::Duration;
+use tokio::sync::Barrier;
 use tokio_postgres::Client;
 
 use crate::support::{self, connect};
@@ -117,10 +118,40 @@ async fn a_pass_sends_the_messages_of_every_tenant_and_leaves_none() {
     assert_eq!(count_waiting(&database).await, 0);
 }
 
-/// Counts what it is handed, after a while: long enough for two passes to
-/// run into each other.
-#[derive(Default)]
-struct SlowMailer(AtomicU32);
+const NODES: usize = 4;
+
+/// Counts what the nodes send. The first four sends wait for one another: a
+/// node sends one at a time, so each node holds one before any goes on.
+struct SharedSends {
+    begun: AtomicUsize,
+    each_holds_one: Barrier,
+    ended: AtomicU32,
+}
+
+impl SharedSends {
+    fn new() -> Self {
+        Self {
+            begun: AtomicUsize::new(0),
+            each_holds_one: Barrier::new(NODES),
+            ended: AtomicU32::new(0),
+        }
+    }
+
+    /// Sends one, slowly enough for the nodes to go on running into each other.
+    async fn send(&self) {
+        if self.begun.fetch_add(1, Ordering::SeqCst) < NODES {
+            let others = self.each_holds_one.wait();
+            // Less than the ten seconds a notice is given to be posted.
+            tokio::time::timeout(std::time::Duration::from_secs(8), others)
+                .await
+                .expect("each node holds one at once");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        self.ended.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct SlowMailer(SharedSends);
 
 #[async_trait]
 impl Mailer for SlowMailer {
@@ -129,8 +160,7 @@ impl Mailer for SlowMailer {
     }
 
     async fn send_mail(&self, _mail: Mail) -> Result<(), DeliveryFailure> {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.send().await;
         Ok(())
     }
 }
@@ -156,9 +186,9 @@ const MESSAGES_TO_SHARE: u32 = 40;
 
 /// Four nodes pass at once over the messages that wait.
 async fn share_the_messages(app: &App, database: &TestDatabase) {
-    let mailer = Arc::new(SlowMailer::default());
+    let mailer = Arc::new(SlowMailer(SharedSends::new()));
 
-    let nodes: Vec<_> = (0..4)
+    let nodes: Vec<_> = (0..NODES)
         .map(|_| {
             let (app, mailer) = (app.clone(), Arc::clone(&mailer));
             let relay = support::open_relay(database, RELAY_ROLE);
@@ -177,11 +207,8 @@ async fn share_the_messages(app: &App, database: &TestDatabase) {
     }
 
     assert_eq!(sent.iter().sum::<u32>(), MESSAGES_TO_SHARE, "{sent:?}");
-    assert_eq!(mailer.0.load(Ordering::SeqCst), MESSAGES_TO_SHARE);
-    assert!(
-        sent.iter().filter(|sent| **sent > 0).count() > 1,
-        "the nodes shared the work, or nothing raced: {sent:?}"
-    );
+    assert_eq!(mailer.0.ended.load(Ordering::SeqCst), MESSAGES_TO_SHARE);
+    assert!(sent.iter().all(|sent| *sent > 0), "{sent:?}");
     assert_eq!(count_waiting(database).await, 0);
 }
 

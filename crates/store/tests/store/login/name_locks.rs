@@ -8,6 +8,8 @@ use pgcore::APP_ROLE;
 use pgcore::pool::PoolSettings;
 use pgcore::testkit::TestDatabase;
 use saffui_core::app::App;
+use saffui_core::authz::admin::authorize_admin_call;
+use saffui_core::authz::capability::Capability;
 use saffui_core::error::ErrorCode;
 use saffui_core::login::flow::sign_in_with_password;
 use saffui_core::login::throttle::{start_bucket, start_long_bucket};
@@ -15,7 +17,7 @@ use saffui_core::login::unlock::unlock_person;
 use saffui_core::secret::Secret;
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::clock::FixedClock;
-use saffui_core::testkit::fixtures::{create_person, create_realm};
+use saffui_core::testkit::fixtures::{create_administrator, create_person, create_realm};
 use time::OffsetDateTime;
 
 use crate::support::locks::{ON_A_ROW, wait_for_waiter};
@@ -79,8 +81,12 @@ async fn a_failure_and_an_unlock_of_one_name_take_its_day_before_its_window() {
             .map(|_| ())
             .map_err(|failure| failure.code)
     };
+    let writes = Capability::UserWrite;
+    let token = create_administrator(&app, "acme", scope, "operator", &[writes]).await;
+    let caller = authorize_admin_call(&app, "acme", Some(&token), writes).await;
+    let caller = caller.expect("an administrator");
     let unlock = |app: App| async move {
-        unlock_person(&app, scope, "ada", "operator")
+        unlock_person(&app, &caller, "ada")
             .await
             .map_err(|failure| failure.code)
     };

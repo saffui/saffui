@@ -9,7 +9,7 @@ use super::{Mapper, MapperKind, NewMapper};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::capability::check_capabilities_held;
 use crate::authz::roles::describe_actor;
 use crate::clients::{check_client_identifier, read_named_client};
@@ -91,7 +91,7 @@ pub async fn create_mapper(
         "targets": targets,
     });
     record_event(app, work.as_mut(), EventKind::MapperCreated, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(mapper)
 }
 
@@ -138,7 +138,7 @@ pub async fn delete_mapper(
         "mapper_id": id.to_string(),
     });
     record_event(app, work.as_mut(), EventKind::MapperDeleted, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 
@@ -424,8 +424,7 @@ mod tests {
     fn a_mapper_of_the_people_is_written_by_a_caller_that_may_read_them() {
         let scenario = Scenario::start();
         let operator = scenario.name_operator(&[Capability::ClientWrite]);
-        let mut reader = operator.clone();
-        reader.client.capabilities.push(Capability::UserRead);
+        let reader = scenario.give_capability(&operator, Capability::UserRead);
 
         assert_eq!(
             create(&scenario, &operator, department()),
@@ -438,8 +437,7 @@ mod tests {
     fn a_mapper_of_roles_is_written_by_a_caller_that_may_read_them() {
         let scenario = Scenario::start();
         let operator = scenario.name_operator(&[Capability::ClientWrite, Capability::UserRead]);
-        let mut reader = operator.clone();
-        reader.client.capabilities.push(Capability::RoleRead);
+        let reader = scenario.give_capability(&operator, Capability::RoleRead);
         let roles = || make_mapper("roles", MapperKind::RealmRoles, "roles");
 
         assert_eq!(
@@ -453,8 +451,7 @@ mod tests {
     fn a_mapper_of_an_attribute_policies_read_is_written_by_a_caller_that_may_read_policies() {
         let scenario = Scenario::start();
         let operator = scenario.name_operator(&[Capability::ClientWrite, Capability::UserRead]);
-        let mut reader = operator.clone();
-        reader.client.capabilities.push(Capability::PolicyRead);
+        let reader = scenario.give_capability(&operator, Capability::PolicyRead);
         let team = || make_mapper("team", attribute("policy.team"), "team");
 
         assert_eq!(

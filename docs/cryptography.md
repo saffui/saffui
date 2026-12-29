@@ -39,8 +39,9 @@ build, changes.
 `SAFFUI_CRYPTO_PROVIDER`, or the option `--crypto-provider`, names the library
 that seals, signs, computes digests and draws random numbers for saffui:
 `openssl`, the default, or `aws-lc` where [the binary carries
-it](#a-binary-that-carries-aws-lc). `serve`, `bootstrap`, `operator grant` and
-`operator rotate-key` read it, the option first. Any other name, an empty one
+it](#a-binary-that-carries-aws-lc). `serve`, `bootstrap`, `operator grant`,
+`operator rotate-key`, `operator disable-client` and `operator revoke` read it,
+the option first. Any other name, an empty one
 included, ends the command with code 2 and the names it could have been: no
 library is taken in the place of the one you named. What the library you named
 refuses is refused: the other is not asked in its place.

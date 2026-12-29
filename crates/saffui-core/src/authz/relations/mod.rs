@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use self::schema::{
     AllowedSubject, COMPILED_VERSION, CompiledSchema, SchemaFaults, compile_schema,
 };
-use super::admin::AdminCaller;
+use super::admin::{AdminCaller, commit_admin_change};
 use super::roles::describe_actor;
 use crate::app::App;
 use crate::audit::EventKind;
@@ -293,7 +293,9 @@ pub async fn write_relation_schema(
     record_event(app, work.as_mut(), EventKind::RelationSchemaWritten, told)
         .await
         .map_err(SchemaRefusal::Failed)?;
-    work.commit().await?;
+    commit_admin_change(work, caller)
+        .await
+        .map_err(SchemaRefusal::Failed)?;
     Ok((compiled, removed))
 }
 
@@ -368,7 +370,7 @@ pub async fn write_relation(
             if work.insert_relation(tuple, app.now()).await? {
                 let told = json!({ "actor": describe_actor(caller), "relation": describe_relation(tuple) });
                 record_event(app, work.as_mut(), EventKind::RelationWritten, told).await?;
-                work.commit().await?;
+                commit_admin_change(work, caller).await?;
             }
             Ok(())
         }
@@ -409,7 +411,7 @@ pub async fn write_relation_guard(
             "object_type": object_type,
         });
         record_event(app, work.as_mut(), EventKind::RelationGuardWritten, told).await?;
-        work.commit().await?;
+        commit_admin_change(work, caller).await?;
     }
     Ok(())
 }
@@ -435,7 +437,7 @@ pub async fn delete_relation_guard(
         "object_type": object_type,
     });
     record_event(app, work.as_mut(), EventKind::RelationGuardDeleted, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 
@@ -482,7 +484,7 @@ pub async fn delete_relation(
     }
     let told = json!({ "actor": describe_actor(caller), "relation": describe_relation(tuple) });
     record_event(app, work.as_mut(), EventKind::RelationDeleted, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 

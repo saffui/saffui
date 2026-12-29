@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::admin::AdminCaller;
+use super::admin::{AdminCaller, commit_admin_change};
 use super::roles::{describe_actor, is_role_name};
 use crate::app::App;
 use crate::audit::EventKind;
@@ -625,7 +625,7 @@ pub async fn create_policy(
         "resource_type": policy.resource_type,
     });
     record_event(app, work.as_mut(), EventKind::PolicyCreated, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(policy)
 }
 
@@ -667,7 +667,7 @@ pub async fn delete_policy(
         "policy_id": policy.to_string(),
     });
     record_event(app, work.as_mut(), EventKind::PolicyDeleted, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 

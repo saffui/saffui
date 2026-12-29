@@ -31,14 +31,14 @@ use crate::support::receiver::{
 use crate::support::{self, database, http, node, read_json};
 
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
-const JSON: (&str, &str) = ("Content-Type", "application/json");
+pub(super) const JSON: (&str, &str) = ("Content-Type", "application/json");
 const TOKEN: &str = "/realms/acme/oauth2/token";
 const CLIENTS: &str = "/admin/v1/realms/acme/clients";
 const ASSERTION_TYPE: &str = "urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer";
 pub(super) const ISSUER: &str = "http://localhost:8080/realms/acme";
 
 /// Creates the realm `acme` with an administrator `operator`, and returns its secret.
-fn bootstrap_with_administrator(database: &TestDatabase) -> String {
+pub(super) fn bootstrap_with_administrator(database: &TestDatabase) -> String {
     let created = support::saffui_command()
         .args(["bootstrap", "--tenant", "Acme", "--realm", "acme"])
         .args(["--client", "operator", "--admin"])
@@ -60,7 +60,7 @@ fn bootstrap_with_administrator(database: &TestDatabase) -> String {
         .to_owned()
 }
 
-fn ask_in_basic(node: &node::Node, client_id: &str, secret: &str) -> http::Answer {
+pub(super) fn ask_in_basic(node: &node::Node, client_id: &str, secret: &str) -> http::Answer {
     let basic = format!("Basic {}", STANDARD.encode(format!("{client_id}:{secret}")));
     http::send_request(
         node.data,
@@ -73,7 +73,7 @@ fn ask_in_basic(node: &node::Node, client_id: &str, secret: &str) -> http::Answe
 }
 
 /// The bearer of a token of the administrator.
-fn start_administering(node: &node::Node, secret: &str) -> String {
+pub(super) fn start_administering(node: &node::Node, secret: &str) -> String {
     let granted = ask_in_basic(node, "operator", secret);
     assert_eq!(granted.status, 200, "{}", granted.body);
     format!(
@@ -84,7 +84,7 @@ fn start_administering(node: &node::Node, secret: &str) -> String {
     )
 }
 
-fn call(node: &node::Node, bearer: &str, path: &str, body: &str) -> http::Answer {
+pub(super) fn call(node: &node::Node, bearer: &str, path: &str, body: &str) -> http::Answer {
     http::send_request(
         node.data,
         "POST",

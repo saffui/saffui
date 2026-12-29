@@ -4,11 +4,13 @@
 use super::files::{KID, run_bounded};
 
 /// The commands that seal, sign or draw for a deployment.
-const CHOOSING: [&str; 4] = [
+const CHOOSING: [&str; 6] = [
     "serve",
     "bootstrap --tenant=acme --realm=acme",
     "operator grant --realm=acme --client=c --capability=key:write",
     "operator rotate-key --realm=acme --alg=ES256",
+    "operator disable-client --realm=acme --client=c",
+    "operator revoke --realm=acme --client=c --capability=key:write",
 ];
 /// The others, and how each ends past the last setting it reads.
 const OTHERS: [(&str, i32, &str); 4] = [

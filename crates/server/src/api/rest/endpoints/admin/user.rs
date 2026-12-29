@@ -67,7 +67,7 @@ pub async fn create_user(
         password: wanted
             .password
             .map(|password| Secret::new(password.into_bytes())),
-        created_by: Some(&caller.client.client_id),
+        created_by: Some(&caller),
     };
     match create_person(&product, caller.scope, person).await {
         Ok(person) => HttpResponse::Created().json(show_user(&person)),
@@ -87,7 +87,7 @@ pub async fn unlock_user(
     path: web::Path<(String, String)>,
 ) -> HttpResponse {
     let (_realm, username) = path.into_inner();
-    match unlock_person(&product, caller.scope, &username, &caller.client.client_id).await {
+    match unlock_person(&product, &caller, &username).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }

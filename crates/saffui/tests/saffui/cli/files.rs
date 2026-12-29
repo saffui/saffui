@@ -14,7 +14,7 @@ use crypto::adapters::{has_library_provider, soft_server::SoftAuthority};
 use crate::support;
 
 /// Every command, with what it needs to be parsed.
-const COMMANDS: [&[&str]; 8] = [
+const COMMANDS: [&[&str]; 10] = [
     &["serve"],
     &["migrate"],
     &["bootstrap", "--tenant", "acme", "--realm", "acme"],
@@ -30,6 +30,14 @@ const COMMANDS: [&[&str]; 8] = [
         "key:write",
     ],
     &["operator", "rotate-key", "--realm=a", "--alg=ES256"],
+    &["operator", "disable-client", "--realm=a", "--client=c"],
+    &[
+        "operator",
+        "revoke",
+        "--realm=a",
+        "--client=c",
+        "--capability=key:write",
+    ],
     &["chronicle", "verify", "copy.jsonl", "--key", KID],
     &["chronicle", "export", "--realm=a", "--to=b", "--key", KID],
 ];

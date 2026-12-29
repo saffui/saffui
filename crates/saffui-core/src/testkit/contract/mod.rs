@@ -760,6 +760,12 @@ pub async fn check_clients_contract(app: &App) {
         Ok(Some(client.clone())),
         "taken, it reads the same"
     );
+    let bound = std::time::Duration::from_secs(1);
+    assert_eq!(
+        work.read_client_for_update_within("billing", bound).await,
+        Ok(Some(client.clone())),
+        "within a bound too"
+    );
     assert_eq!(work.read_client_for_update("nobody").await, Ok(None));
 
     // An application without a secret is read back as it was written too.
@@ -6484,7 +6490,29 @@ pub async fn check_registration_contract(app: &App) {
         Ok(vec![tied[1]])
     );
     assert_eq!(work.count_initial_access_tokens().await, Ok(3));
-    drop(work);
+
+    // Those a client made that still let another register, the oldest first:
+    // `newer` is spent.
+    let of_portal = InitialAccessToken {
+        id: mint_id(app).expect("an identifier"),
+        created_by: "portal".to_owned(),
+        ..newer.clone()
+    };
+    work.insert_initial_access_token(&of_portal, &[22; 32])
+        .await
+        .expect("a token of another client");
+    for (created_by, at, live) in [
+        ("operator", now, vec![earliest.id, at_once.id]),
+        ("portal", now, vec![of_portal.id]),
+        ("operator", now + Duration::hours(1), Vec::new()),
+    ] {
+        assert_eq!(
+            work.list_live_initial_access_tokens_of(created_by, at)
+                .await,
+            Ok(live)
+        );
+    }
+    work.commit().await.expect("a commit");
 
     // Two clients that registered themselves, the second two days ago, and
     // their registrations. A client an administrator made, `portal`, is
@@ -6771,6 +6799,11 @@ pub async fn check_registration_contract(app: &App) {
     );
     assert_eq!(work.count_initial_access_tokens().await, Ok(0));
     assert_eq!(work.count_live_initial_access_tokens(now).await, Ok(0));
+    assert_eq!(
+        work.list_live_initial_access_tokens_of("operator", now)
+            .await,
+        Ok(Vec::new())
+    );
     assert_eq!(
         work.spend_initial_access_token(&[5; 32], now).await,
         Ok(None)

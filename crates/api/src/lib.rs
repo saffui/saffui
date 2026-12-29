@@ -453,6 +453,21 @@ pub struct NewAuthMethod {
     pub token_endpoint_auth_method: String,
 }
 
+/// A client that is off, and what it opened that stays until it is deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DisabledClient {
+    pub client_id: String,
+    /// Always `false`.
+    pub enabled: bool,
+    /// The webhooks and signal streams it made, by identifier, stopped ones
+    /// included.
+    pub webhooks: Vec<String>,
+    /// The initial access tokens it made, by identifier, that still let a
+    /// client register.
+    pub initial_access_tokens: Vec<String>,
+}
+
 /// The new secret of a client, shown this once.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

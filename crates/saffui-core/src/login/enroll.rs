@@ -20,7 +20,7 @@ use super::store::{PendingTotp, SecurityKey, TotpConfirmation, TotpStanding};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::features::Features;
@@ -268,7 +268,7 @@ pub async fn remove_totp(app: &App, caller: &AdminCaller, person: Uuid) -> Resul
     let mut removed = describe_removal(caller, FactorKind::Application, person, &held, &closed);
     removed["recovery_codes_voided"] = json!(codes_voided);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, removed).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     settle_ended_sessions(app, caller.scope, person, &closed).await;
     Ok(())
 }
@@ -480,7 +480,7 @@ pub async fn remove_security_keys(
     told["keys"] = json!(removed);
     told["recovery_codes_voided"] = json!(codes_voided);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     settle_ended_sessions(app, caller.scope, person, &closed).await;
     Ok(())
 }
@@ -794,7 +794,7 @@ pub async fn resume_codes(app: &App, caller: &AdminCaller, person: Uuid) -> Resu
         "person_id": person.to_string(),
     });
     record_event(app, work.as_mut(), EventKind::CodesResumed, resumed).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 

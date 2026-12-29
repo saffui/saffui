@@ -80,11 +80,20 @@ impl Scenario {
     /// An administrator of `acme`, the client `operator`, granted these
     /// capabilities: the first is the one its call is authorized for.
     pub(crate) fn name_operator(&self, capabilities: &[Capability]) -> AdminCaller {
+        self.name_administrator("operator", capabilities)
+    }
+
+    /// As [`Self::name_operator`], the client `client_id`.
+    pub(crate) fn name_administrator(
+        &self,
+        client_id: &str,
+        capabilities: &[Capability],
+    ) -> AdminCaller {
         let token = complete(create_administrator(
             &self.app,
             "acme",
             self.scope,
-            "operator",
+            client_id,
             capabilities,
         ));
         complete(authorize_admin_call(
@@ -94,6 +103,24 @@ impl Scenario {
             capabilities[0],
         ))
         .expect("an administrator")
+    }
+
+    /// `caller` once its client is given `capability` beside those it holds,
+    /// as the realm keeps it.
+    pub(crate) fn give_capability(
+        &self,
+        caller: &AdminCaller,
+        capability: Capability,
+    ) -> AdminCaller {
+        let mut client = caller.client.clone();
+        self.storage.rewrite_client(&client.client_id, |kept| {
+            kept.capabilities.push(capability);
+        });
+        client.capabilities.push(capability);
+        AdminCaller {
+            client,
+            ..caller.clone()
+        }
     }
 
     /// Signs `ada` in through `webapp`, granted `scope`.

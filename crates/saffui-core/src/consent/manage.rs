@@ -10,7 +10,7 @@ use super::{ListedConsent, MOST_LISTED_CONSENTS};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::clients::store::ListWindow;
 use crate::clients::{check_client_identifier, neutralize_unshowable};
 use crate::error::{ErrorCode, Failure};
@@ -173,7 +173,7 @@ pub async fn withdraw_person_consent(
     let mut work = app.storage.begin(caller.scope).await?;
     let actor = json!({ "client_id": caller.client.client_id });
     withdraw_consent(app, work.as_mut(), person, client_id, actor).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 

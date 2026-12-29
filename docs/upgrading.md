@@ -298,16 +298,26 @@ A client that manages webhooks needs `audit:read`: it now reads what happened
 before them too.
 
 Before you upgrade, look for `audit:read` in the capabilities of the clients
-of each realm, as `GET .../clients` lists them. No route takes a capability
-back from a client: turn over the secret of one that should not read all this
-(`POST .../clients/{client}/secret`), keep the new secret to yourself, and
-create another client with the capabilities it needs. One that proves itself
-with a key has no secret to turn over: have its private key destroyed. A token
-either already holds still answers for up to five minutes: let them pass before
-you upgrade. Have the chain copied by a client of its own that holds
-`audit:read` and nothing else.
+of each realm, as `GET .../clients` lists them. Once `migrate` has applied this
+version, and before a node of it starts, take it back from each one that should
+not read all this:
+`saffui operator revoke --realm acme --client billing --capability audit:read`.
+A token it holds reads the chain no more. The webhooks it made are still sent
+to: the command names them, delete the ones you do not want. Have the chain
+copied by a client of its own that holds `audit:read` and nothing else.
 
 A node of the version before answers 404 on the two routes that read the chain.
+
+## Turning a client off
+
+Turn a client off, by the route or by the command, only once every node runs
+this version. A node of the version before answers 404 to the route. There is
+no migration.
+
+`client:write` turns off any client that holds no capability its holder lacks,
+applications included, unless the client registered itself. Before you upgrade,
+look for it as for `audit:read` above, and take it back the same way from each
+client that should not.
 
 ## How many offline grants a person keeps
 

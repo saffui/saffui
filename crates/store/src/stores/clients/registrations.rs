@@ -52,6 +52,12 @@ const COUNT_LIVE_INITIAL_TOKENS: &str = "
     SELECT count(*) FROM initial_access_tokens
     WHERE tenant_id = $1 AND realm_id = $2 AND uses_left > 0 AND expires_at > $3";
 
+const LIST_LIVE_INITIAL_TOKENS_OF: &str = "
+    SELECT token_id FROM initial_access_tokens
+    WHERE tenant_id = $1 AND realm_id = $2 AND created_by = $3
+      AND uses_left > 0 AND expires_at > $4
+    ORDER BY created_at, token_id";
+
 /// The token of that digest, if it has a use left and has not expired.
 const FIND_LIVE_INITIAL_TOKEN: &str = "
     SELECT token_id FROM initial_access_tokens
@@ -171,6 +177,23 @@ impl RegistrationStore for PgUnitOfWork {
     async fn count_initial_access_tokens(&mut self) -> Result<u64, StorageError> {
         self.read_total(&ListQuery::count(initial_access_tokens::TABLE))
             .await
+    }
+
+    async fn list_live_initial_access_tokens_of(
+        &mut self,
+        created_by: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        Ok(self
+            .read_raw(
+                LIST_LIVE_INITIAL_TOKENS_OF,
+                &[&tenant, &realm, &created_by, &now],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect())
     }
 
     async fn spend_initial_access_token(

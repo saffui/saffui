@@ -2,6 +2,7 @@
 //! through its database, as `bootstrap` does, outside the administration
 //! plane. A client of the plane hands out only what it holds, so what came
 //! after every client of a realm reaches it here: a capability, and a key.
+//! Nor does it stop one that holds more than it: the operator stops any.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -10,6 +11,9 @@ use actix_rt::System;
 use clap::{Args, Subcommand};
 use pgcore::pool::PoolSettings;
 use saffui_core::authz::capability::Capability;
+use saffui_core::clients::disable::{
+    LeftOpen, disable_client_as_operator, revoke_capabilities_as_operator,
+};
 use saffui_core::clients::manage::grant_capabilities_as_operator;
 use saffui_core::error::{ErrorKind, Failure};
 use saffui_core::keys::rotate::rotate_signing_key_as_operator;
@@ -41,6 +45,12 @@ pub(crate) struct OperatorCommand {
 enum OperatorAction {
     /// Give a client of a realm capabilities beside those it holds.
     Grant(GrantOptions),
+    /// Take capabilities back from a client of a realm, the last one too, and
+    /// name what it leaves open.
+    Revoke(RevokeOptions),
+    /// Turn a client of a realm off, whatever it holds, and name what it
+    /// leaves open.
+    DisableClient(DisableClientOptions),
     /// Give a realm a new key of an algorithm: it signs at once, and the key
     /// of that algorithm it replaces is retired.
     RotateKey(RotateKeyOptions),
@@ -84,6 +94,41 @@ struct GrantOptions {
     /// A capability to give, as key:write. Repeat it for each one.
     #[arg(long = "capability", value_name = "CAPABILITY", required = true)]
     capabilities: Vec<String>,
+    #[command(flatten)]
+    deployment: DeploymentOptions,
+}
+
+#[derive(Args)]
+#[command(after_help = format!(
+    "It seals nothing: {ROOT_KEY} is not read.\n\
+     Exit codes: 2 a setting or a capability written wrong, 5 no such realm or client, 1 anything else, even once it is done: run it again."
+))]
+struct RevokeOptions {
+    /// The name of the realm.
+    #[arg(long, value_name = "NAME")]
+    realm: String,
+    /// The identifier of the client.
+    #[arg(long, value_name = "IDENTIFIER")]
+    client: String,
+    /// A capability to take back, as key:write. Repeat it for each one.
+    #[arg(long = "capability", value_name = "CAPABILITY", required = true)]
+    capabilities: Vec<String>,
+    #[command(flatten)]
+    deployment: DeploymentOptions,
+}
+
+#[derive(Args)]
+#[command(after_help = format!(
+    "It seals nothing: {ROOT_KEY} is not read.\n\
+     Exit codes: 2 a setting written wrong, 4 refused, as for a client that registered itself, 5 no such realm or client, 1 anything else, even once it is done: run it again."
+))]
+struct DisableClientOptions {
+    /// The name of the realm.
+    #[arg(long, value_name = "NAME")]
+    realm: String,
+    /// The identifier of the client.
+    #[arg(long, value_name = "IDENTIFIER")]
+    client: String,
     #[command(flatten)]
     deployment: DeploymentOptions,
 }
@@ -157,6 +202,8 @@ impl OperatorError {
 pub(crate) fn run_command(command: &OperatorCommand) -> ExitCode {
     let done = match &command.action {
         OperatorAction::Grant(options) => grant_from_options(options),
+        OperatorAction::Revoke(options) => revoke_from_options(options),
+        OperatorAction::DisableClient(options) => disable_from_options(options),
         OperatorAction::RotateKey(options) => rotate_from_options(options),
     };
     match done {
@@ -203,13 +250,16 @@ fn wire_deployment(
     )?)
 }
 
-fn grant_from_options(options: &GrantOptions) -> Result<String, OperatorError> {
-    let capabilities = options
-        .capabilities
+fn read_capabilities(named: &[String]) -> Result<Vec<Capability>, OperatorError> {
+    named
         .iter()
         .map(|name| Capability::parse(name))
         .collect::<Option<Vec<Capability>>>()
-        .ok_or(OperatorError::Argument("--capability: no such capability"))?;
+        .ok_or(OperatorError::Argument("--capability: no such capability"))
+}
+
+fn grant_from_options(options: &GrantOptions) -> Result<String, OperatorError> {
+    let capabilities = read_capabilities(&options.capabilities)?;
     // A grant seals and opens nothing: it runs without the root key.
     let wired = wire_deployment(&options.deployment, Sealing::Refused)?;
     let client = System::new().block_on(async {
@@ -228,6 +278,42 @@ fn grant_from_options(options: &GrantOptions) -> Result<String, OperatorError> {
         client.client_id,
         held.join(",")
     ))
+}
+
+fn revoke_from_options(options: &RevokeOptions) -> Result<String, OperatorError> {
+    let (realm, client_id) = (&options.realm, &options.client);
+    let capabilities = read_capabilities(&options.capabilities)?;
+    let wired = wire_deployment(&options.deployment, Sealing::Refused)?;
+    let (held, left) = System::new().block_on(async {
+        wired.refuse_unfit_database().await?;
+        revoke_capabilities_as_operator(&wired.app, realm, client_id, &capabilities)
+            .await
+            .map_err(OperatorError::Failed)
+    })?;
+    let held: Vec<&str> = held.iter().map(|capability| capability.name()).collect();
+    let held = format!("capabilities {}", held.join(","));
+    Ok(tell_stopped(client_id, held.trim_end(), &left))
+}
+
+fn disable_from_options(options: &DisableClientOptions) -> Result<String, OperatorError> {
+    let (realm, client_id) = (&options.realm, &options.client);
+    let wired = wire_deployment(&options.deployment, Sealing::Refused)?;
+    let left = System::new().block_on(async {
+        wired.refuse_unfit_database().await?;
+        disable_client_as_operator(&wired.app, realm, client_id)
+            .await
+            .map_err(OperatorError::Failed)
+    })?;
+    Ok(tell_stopped(client_id, "enabled false", &left))
+}
+
+/// A client, how it now stands, and what it leaves open, one value a line.
+fn tell_stopped(client_id: &str, standing: &str, left: &LeftOpen) -> String {
+    let mut lines = vec![format!("client {client_id}"), standing.to_owned()];
+    lines.extend(left.webhooks.iter().map(|id| format!("webhook {id}")));
+    let tokens = left.initial_access_tokens.iter();
+    lines.extend(tokens.map(|id| format!("initial_access_token {id}")));
+    lines.join("\n") + "\n"
 }
 
 fn rotate_from_options(options: &RotateKeyOptions) -> Result<String, OperatorError> {

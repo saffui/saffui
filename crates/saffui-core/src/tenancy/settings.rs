@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::{ADMIN_SCOPE, AdminCaller};
+use crate::authz::admin::{ADMIN_SCOPE, AdminCaller, commit_admin_change};
 use crate::authz::roles::describe_actor;
 use crate::claims::rules::check_scope_capabilities;
 use crate::clients::check_scope_token;
@@ -498,7 +498,7 @@ pub async fn change_realm_settings(
         "registration": wanted.registration.name(),
     });
     record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(settings)
 }
 
@@ -539,7 +539,7 @@ pub async fn change_realm_quotas(
         "max_clients": max_clients,
     });
     record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(settings)
 }
 
@@ -575,7 +575,7 @@ pub async fn change_mail_locale(
         "mail_locale": language.map(MailLanguage::tag),
     });
     record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(settings)
 }
 
@@ -609,7 +609,7 @@ pub async fn change_password_reset(
         "open": wanted.open,
     });
     record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(settings)
 }
 

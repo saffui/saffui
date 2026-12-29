@@ -21,7 +21,7 @@ use super::store::RecoveryCodes;
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::directory::Person;
 use crate::error::{ErrorCode, Failure};
 use crate::oidc::discovery::name_issuer;
@@ -200,7 +200,7 @@ pub async fn void_person_recovery_codes(
     let mut told = describe_removal(caller, FactorKind::RecoveryCodes, person, &held, &closed);
     told["codes_voided"] = json!(voided);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     settle_ended_sessions(app, caller.scope, person, &closed).await;
     Ok(())
 }

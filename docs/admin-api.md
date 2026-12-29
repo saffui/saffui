@@ -254,6 +254,8 @@ of a [signal stream](#signal-streams) as well.
 - `client.initial_token_created`: a token that lets clients register was made.
 - `client.initial_token_deleted`: such a token was taken back.
 - `client.capabilities_granted`: the operator gave a client more capabilities.
+- `client.capabilities_revoked`: the operator took capabilities from a client.
+- `client.disabled`: a client was turned off.
 - `client.secret_rotated`: a client was given another secret.
 - `client.auth_method_changed`: a client proves itself another way.
 - `client.mapper_created`: a client was given a mapper.
@@ -1582,6 +1584,65 @@ an address of this machine, and reads what a client that registered itself
 publishes with the reader of every other client. Closing again serves the
 clients made as they were made, binds each one it changes to a challenge,
 and refuses a change that names what a closed node refuses.
+
+## Turning a client off
+
+`POST /admin/v1/realms/{realm}/clients/{client_id}/disable` turns a client
+off. It takes `client:write` and every capability the client holds. From then
+on the client proves itself nowhere, a node refuses the tokens it holds, and
+no change is made in its name. A service that checks only the signature of an
+access token takes one until it expires, five minutes at most.
+
+The answer names the webhooks and signal streams the client made (`webhooks`),
+stopped ones included: the others are sent to until each is deleted. It names
+its initial access tokens with a use left (`initial_access_tokens`), which still
+let clients register. Delete the ones you do not want: the first take a client
+that holds `egress:write`, the second one that holds `realm:write`. Ask again,
+and the answer says how things stand now. A 503, or a command that ends with 1,
+may come once it is done: ask again then too.
+
+It names nothing else the client made. When what proves a client may have
+leaked, look in [the audit chain](#the-audit-chain) for what it did since as
+`actor`, then for what each client named here did in turn. Turn off each client
+it made (`client.created`) that names an address you do not know, or proves
+itself with a key and has no `jwks_uri`: `GET .../clients/{client_id}` shows
+both. Give a new secret to each other one that has a secret, and to each client
+it gave another (`client.secret_rotated`). If one holds capabilities, first have
+the operator take them all back with `saffui operator revoke`, which names its
+webhooks and initial access tokens too, and give them back with
+`saffui operator grant` five minutes after the new secret. End each client
+registered with one of its initial access tokens, the `actor` of its
+`client.registered` (`client.initial_token_created` says who made it), or while
+it let anyone register. The people, groups, roles, relations, mappers, policies
+and settings it changed stay, and the chain names them: put them right, and take
+every role and group from each person it made that you do not know.
+
+A client does not turn itself off (409, `client.is_caller`), and one that
+registered itself is ended with its registration (409,
+`client.registered_itself`). An application keeps the sessions it opened on
+its own side, and is told of no sign-out while it is off. A client that is off
+still counts against the quota of its realm.
+
+The operator does the same from a machine that reaches the database, whatever
+the client holds and past the paces of the nodes, waiting a minute at most for
+the requests that hold its row, and takes capabilities back from any client, the
+last one too:
+
+```
+saffui operator disable-client --realm acme --client billing
+saffui operator revoke --realm acme --client billing --capability user:write
+```
+
+Both name the webhooks and the initial access tokens that remain. A client left
+with no capability still gets tokens, and every route of this page answers it
+403.
+
+Keep one client that holds every capability, and use it for nothing else: a
+client that lacks one of them cannot turn it off. When no client that is on
+may delete what is left, the operator gives one the capability it lacks with
+`saffui operator grant`.
+
+A client turned off stays off.
 
 ## Sign-in policy
 

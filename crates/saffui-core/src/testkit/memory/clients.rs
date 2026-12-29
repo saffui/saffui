@@ -1,4 +1,5 @@
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -384,6 +385,14 @@ impl ClientStore for MemoryUnitOfWork {
         self.read_client(client_id).await
     }
 
+    async fn read_client_for_update_within(
+        &mut self,
+        client_id: &str,
+        _bound: Duration,
+    ) -> Result<Option<Client>, StorageError> {
+        self.read_client_for_update(client_id).await
+    }
+
     async fn read_client_for_share(
         &mut self,
         client_id: &str,
@@ -587,6 +596,26 @@ impl RegistrationStore for MemoryUnitOfWork {
             .get(&self.scope.realm().as_uuid())
             .map_or(0, Vec::len);
         u64::try_from(tokens).map_err(|_| StorageError::Failed)
+    }
+
+    async fn list_live_initial_access_tokens_of(
+        &mut self,
+        created_by: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let realm = self.scope.realm().as_uuid();
+        let mut live: Vec<&InitialAccessToken> = self
+            .working
+            .initial_tokens
+            .get(&realm)
+            .into_iter()
+            .flatten()
+            .map(|(token, _)| token)
+            .filter(|token| token.created_by == created_by)
+            .filter(|token| token.uses_left > 0 && token.expires_at > now)
+            .collect();
+        live.sort_by_key(|token| (token.created_at, token.id));
+        Ok(live.into_iter().map(|token| token.id).collect())
     }
 
     async fn spend_initial_access_token(

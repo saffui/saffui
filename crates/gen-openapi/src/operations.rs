@@ -10,15 +10,15 @@ use std::marker::PhantomData;
 
 use api::{
     AttributesView, AuditEvents, AuditHead, ChainReport, ClientSortKey, ClientView, ConsentView,
-    CreatedClient, CreatedInitialToken, CreatedWebhook, EventParameters, FeatureView, GrantTerms,
-    GrantView, GroupSortKey, GroupView, HeadParameters, HeldRoleView, InitialTokenSortKey,
-    InitialTokenView, Items, KeyView, ListParameters, MapperView, NewAttributes, NewAuthMethod,
-    NewClient, NewGroup, NewInitialToken, NewKey, NewMapper, NewPasswordReset, NewPolicy,
-    NewRealmMail, NewRealmQuotas, NewRealmSettings, NewRelationSchema, NewRole, NewSignInLink,
-    NewSignInPolicy, NewSignalStream, NewUser, NewWebhook, Page, PolicyView, RealmSettingsView,
-    RealmView, RelationSchemaView, RoleSortKey, RoleView, RotatedSecret, SessionView,
-    SignInLinkView, SignInPolicyView, SortKey, UserSortKey, UserView, WebhookPass, WebhookReplay,
-    WebhookView, WrittenRelationSchema,
+    CreatedClient, CreatedInitialToken, CreatedWebhook, DisabledClient, EventParameters,
+    FeatureView, GrantTerms, GrantView, GroupSortKey, GroupView, HeadParameters, HeldRoleView,
+    InitialTokenSortKey, InitialTokenView, Items, KeyView, ListParameters, MapperView,
+    NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey, NewMapper,
+    NewPasswordReset, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings, NewRelationSchema,
+    NewRole, NewSignInLink, NewSignInPolicy, NewSignalStream, NewUser, NewWebhook, Page,
+    PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView,
+    RotatedSecret, SessionView, SignInLinkView, SignInPolicyView, SortKey, UserSortKey, UserView,
+    WebhookPass, WebhookReplay, WebhookView, WrittenRelationSchema,
 };
 use utoipa::openapi::path::{Parameter, ParameterIn};
 use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Schema, Type};
@@ -164,6 +164,15 @@ fn rotate_client_secret() {}
     responses((status = 200, description = "The client, as it now proves itself.", body = ClientView), NotFound)
 )]
 fn change_client_auth_method() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/clients/{client_id}/disable",
+    description = "Turns a client off, or finds it off already: it proves itself nowhere, a node refuses the tokens it holds, and no change is made in its name. The caller must hold every capability the client holds. The client that asks is refused with 409 and `client.is_caller`, and one that registered itself with 409 and `client.registered_itself`: its registration is ended instead.",
+    security(("admin_token" = ["client:write"])),
+    responses((status = 200, description = "The client is off, and what it opened that stays until it is deleted.", body = DisabledClient), NotFound, Conflict)
+)]
+fn disable_client() {}
 
 #[utoipa::path(
     delete,

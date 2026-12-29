@@ -1,5 +1,7 @@
 mod registrations;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use saffui_core::authz::capability::Capability;
 use saffui_core::clients::store::{ClientOrder, ClientStore, ListWindow};
@@ -108,6 +110,21 @@ const READ_CLIENT_FOR_UPDATE: &str = "
     FROM clients
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
     FOR NO KEY UPDATE";
+
+/// Constant SQL: reads the bounds of a lock and of a statement, then has each
+/// be `$1` milliseconds, until [`RESTORE_BOUNDS`] sets those read again.
+const REPLACE_BOUNDS: &str = "
+    WITH replaced AS MATERIALIZED (
+        SELECT pg_catalog.current_setting('lock_timeout') AS of_a_lock,
+               pg_catalog.current_setting('statement_timeout') AS of_a_statement
+    )
+    SELECT of_a_lock, of_a_statement, pg_catalog.set_config('lock_timeout', $1, true),
+           pg_catalog.set_config('statement_timeout', $1, true)
+    FROM replaced";
+
+const RESTORE_BOUNDS: &str = "
+    SELECT pg_catalog.set_config('lock_timeout', $1, true),
+           pg_catalog.set_config('statement_timeout', $2, true)";
 
 /// Constant SQL: the columns of [`CLIENT`], in its order, and the row stays
 /// shared until the commit: a writer of the client waits, as the reader
@@ -394,6 +411,22 @@ impl ClientStore for PgUnitOfWork {
             .first()
             .map(read_client_row)
             .transpose()
+    }
+
+    async fn read_client_for_update_within(
+        &mut self,
+        client_id: &str,
+        bound: Duration,
+    ) -> Result<Option<Client>, StorageError> {
+        let bound = bound.as_millis().to_string();
+        let replaced = self.read_raw(REPLACE_BOUNDS, &[&bound]).await?;
+        let replaced = replaced.first().ok_or(StorageError::Failed)?;
+        let (of_a_lock, of_a_statement): (&str, &str) = (replaced.get(0), replaced.get(1));
+        // One that waited in vain ends the unit, and its bounds with it.
+        let taken = self.read_client_for_update(client_id).await?;
+        self.read_raw(RESTORE_BOUNDS, &[&of_a_lock, &of_a_statement])
+            .await?;
+        Ok(taken)
     }
 
     async fn read_client_for_share(

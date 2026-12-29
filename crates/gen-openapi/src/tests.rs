@@ -41,6 +41,7 @@ const TYPES: &[(&str, Reread)] = &list_types![
     CreatedClient,
     CreatedInitialToken,
     CreatedWebhook,
+    DisabledClient,
     FeatureView,
     GrantTerms,
     GrantView,
@@ -677,7 +678,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         name_all(
             "add_group_member add_mapper change_client_auth_method create_policy create_role \
              delete_group delete_guard delete_initial_token delete_policy delete_relation \
-             delete_role delete_webhook enable_webhook end_registration end_user_session \
+             delete_role delete_webhook disable_client enable_webhook end_registration end_user_session \
              grant_group_role grant_user_role list_mappers list_policies list_user_consents \
              list_user_roles list_user_sessions pass_webhook read_client read_user_attributes \
              remove_authenticator remove_group_member \
@@ -692,7 +693,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         name_all(
             "add_mapper create_client create_group create_initial_token create_policy \
              create_role create_signal_stream create_user create_webhook delete_group \
-             delete_role list_audit_events list_user_roles pass_webhook read_audit_head \
+             delete_role disable_client list_audit_events list_user_roles pass_webhook read_audit_head \
              read_settings remove_key replay_webhook retire_key rotate_client_secret rotate_key \
              write_mail_settings write_password_reset_settings write_quotas \
              write_registration_settings write_schema"
@@ -706,7 +707,7 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
             .collect::<BTreeSet<_>>(),
         name_all(
             "delete_group delete_guard delete_initial_token delete_policy delete_relation \
-             delete_role delete_webhook enable_webhook end_registration end_user_session \
+             delete_role delete_webhook disable_client enable_webhook end_registration end_user_session \
              list_features list_user_sessions read_client read_realm read_schema \
              read_settings read_sign_in_link_settings read_sign_in_settings read_user_attributes \
              remove_authenticator remove_group_member remove_key remove_mapper \

@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::roles::describe_actor;
 use crate::error::Failure;
 
@@ -47,6 +47,6 @@ pub async fn change_sign_in_link(
         "open": open,
     });
     record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }

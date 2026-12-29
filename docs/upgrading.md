@@ -117,6 +117,13 @@ mode, never in transaction or statement mode: each keeps a lock or its settings
 for the whole session. saffui checks its own link to the pooler, never the
 pooler's link to PostgreSQL: protect that one as you would saffui's own.
 
+A node opens each connection to `SAFFUI_DATABASE_URL` with four settings:
+`idle_in_transaction_session_timeout`, `lock_timeout`, `search_path` and
+`plan_cache_mode`. A pooler may refuse a setting it is not told about: have it
+accept `plan_cache_mode` before you upgrade. One that accepts a setting may
+still drop it: set that one on the role the nodes connect as, for example
+`ALTER ROLE saffui_app SET plan_cache_mode = force_custom_plan`.
+
 ## Pushed requests
 
 Stop the nodes, run `migrate`, then start the nodes of this version: a node of

@@ -518,6 +518,52 @@ async fn a_unit_of_work_abandoned_and_awaited_is_rolled_back_and_in_the_pool_whe
     );
 }
 
+/// A statement given no value is left out: there is one plan of it to make.
+#[tokio::test]
+async fn a_read_served_again_on_one_connection_is_planned_for_its_values_each_time() {
+    let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    provision(&app, "Acme", "acme").await;
+    let one_connection = PoolSettings {
+        max_size: 1,
+        ..PoolSettings::default()
+    };
+    let pool = build_pool(&database.plan(APP_ROLE), one_connection).expect("a pool");
+    app.storage = Arc::new(PgStorage::new(
+        pool.clone(),
+        SchemaWindow::of_exactly(EMBEDDED),
+    ));
+
+    for _ in 0..8 {
+        let (_name, scope) = saffui_core::tenancy::resolve::resolve_realm(&app, "acme")
+            .await
+            .expect("the realm resolves");
+        let events = list_events(&app, scope, None, None).await.expect("a page");
+        assert!(!events.is_empty());
+    }
+
+    let session = pool.get().await.expect("the connection of the reads");
+    let plans = session
+        .query(
+            "SELECT statement, generic_plans, custom_plans FROM pg_prepared_statements
+             WHERE cardinality(parameter_types) > 0",
+            &[],
+        )
+        .await
+        .expect("the statements given values");
+    let plans: Vec<(&str, i64, i64)> = plans
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert!(
+        plans.iter().all(|(_, generic, _)| *generic == 0),
+        "a statement was planned once for any values: {plans:?}"
+    );
+    assert!(
+        plans.iter().any(|(.., custom)| *custom >= 8),
+        "no statement ran eight times on this connection: {plans:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_unit_of_work_abandoned_on_a_dead_link_throws_its_connection_away_before_it_returns() {
     let (mut app, database) = support::wire_on_postgres(PoolSettings::default()).await;

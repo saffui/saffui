@@ -255,12 +255,6 @@ const LIST_SERVED_CLIENTS: &str = concat!(
     ORDER BY session_id, rank"
 );
 
-/// Constant SQL: each statement after it in the unit is planned for the
-/// values it is given. Past five runs on a connection, a plan made once for
-/// any value read every pair of a realm to take a set: some 75 ms a set in a
-/// realm of twenty thousand, measured, against under 1 ms.
-const PLAN_FOR_THE_VALUES: &str = "SET LOCAL plan_cache_mode = force_custom_plan";
-
 /// Constant SQL: removes `$4` pairs at most of the realm that live no longer
 /// than `$3`, those that expire first, by the index of their expiry; and says
 /// how many.
@@ -288,7 +282,8 @@ const DROP_EXPIRED_PAIRS: &str = "
 /// its own is within what `$7` and `$8` allow it, or `$9` and `$10` by its
 /// kind; each row taken says whether one read was left past that. A removal
 /// locks without a right to update: another unit that takes the same pairs
-/// waits for this one, then finds them gone.
+/// waits for this one, then finds them gone. The pool has it planned for the
+/// values given: a plan made once for any values reads every pair of the realm.
 const TAKE_DEFERRED_PAIRS: &str = "
     WITH allowed AS (
         SELECT candidate.*,
@@ -1044,7 +1039,6 @@ impl SessionStore for PgUnitOfWork {
         now: OffsetDateTime,
     ) -> Result<DeferredPairs, StorageError> {
         let (tenant, realm) = self.scope_keys();
-        self.execute_raw(PLAN_FOR_THE_VALUES, &[]).await?;
         let expired = self
             .read_raw(
                 DROP_EXPIRED_PAIRS,

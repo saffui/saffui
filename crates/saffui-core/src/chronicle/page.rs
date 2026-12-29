@@ -9,11 +9,11 @@ use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
 
 /// Events asked of the database at once, at most. A page is cut after its
-/// events were read: the envelope of one can hold 130 KiB.
+/// events were read, so one read may bring more bytes than a page holds.
 const MOST_AT_ONCE: u32 = 32;
 
 /// Envelopes the administration plane answers at once, in bytes, and the
-/// events of its first read: eight of the largest fill a page.
+/// events of its first read: eight of the largest schemas fill a page.
 const MOST_BYTES_ANSWERED: usize = 1024 * 1024;
 const FIRST_READ: u32 = 8;
 

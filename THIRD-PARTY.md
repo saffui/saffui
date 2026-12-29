@@ -407,6 +407,18 @@ upstream.
     `tests/providers_agree.rs` holds the two to each other, and writes down
     where they part. No code of AWS-LC or of its binding is here.
 
+28. `provider::aws_lc` (a second library behind the whole seam): `AwsLcProvider`
+    takes digests, HMAC, AES-GCM, HKDF, PBKDF2 and random numbers from the
+    stable interface of `aws-lc-rs`, and signatures from entry 27.
+    `provider::aws_lc::left` holds the provider of OpenSSL and hands it what AWS-LC
+    leaves, each call written on the line that names it. `provider::openssl::password`
+    hashes for both, its salts drawn from the library it is given.
+    `adapters::open_library` refuses, by its name and its number, a library that
+    stands in for OpenSSL, and `adapters::open_provider_of` tests AWS-LC on its own
+    and refuses another version than the one of `Cargo.lock`. The unit tests of
+    `provider::openssl` ask AWS-LC under the feature. No code of AWS-LC or of its
+    binding is here.
+
 ## Before vendoring anything
 
 Record the entry **in the same commit that introduces the code**, never

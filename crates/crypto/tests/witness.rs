@@ -45,6 +45,8 @@ static WRITTEN: LazyLock<Vec<Written>> =
 fn open_each() -> Vec<SharedProvider> {
     let open = |kind| match kind {
         ProviderKind::OpenSsl => open_provider().expect("a provider"),
+        #[cfg(feature = "aws-lc")]
+        ProviderKind::AwsLc => crypto::adapters::open_provider_of(kind).expect("AWS-LC"),
     };
     ProviderKind::ALL.map(open).into()
 }

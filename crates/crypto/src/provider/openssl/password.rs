@@ -1,7 +1,6 @@
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use secrecy::{ExposeSecret, SecretBox};
 
-use crate::provider::openssl::rand::OpenSslRand;
 use crate::provider::{Argon2Params, CryptoError, PasswordProvider, RandProvider, Result};
 
 /// Bounds on the Argon2 cost parameters, applied when minting and when reading.
@@ -84,9 +83,10 @@ fn verify_argon2(password: &SecretBox<String>, encoded: &str, accepted: &[&str])
         .is_ok())
 }
 
-pub struct OpenSslPassword;
+/// Passwords by the crate `argon2`, their salts drawn from a library.
+pub struct Argon2Passwords(pub &'static dyn RandProvider);
 
-impl PasswordProvider for OpenSslPassword {
+impl PasswordProvider for Argon2Passwords {
     fn hash(&self, password: &SecretBox<String>, params: Argon2Params) -> Result<String> {
         if !within_bounds(params.m_cost, params.t_cost, params.p_cost) {
             return Err(CryptoError::InvalidParams);
@@ -103,7 +103,7 @@ impl PasswordProvider for OpenSslPassword {
         // A fresh salt per hash, from the provider's own generator rather than
         // a second one: two sources of randomness is two things to get right.
         let mut salt_bytes = [0u8; 16];
-        OpenSslRand.fill(&mut salt_bytes)?;
+        self.0.fill(&mut salt_bytes)?;
         Argon2::new(Algorithm::Argon2id, Version::V0x13, configured)
             .hash_password_with_salt(password.expose_secret().as_bytes(), &salt_bytes)
             .map(|hash| hash.to_string())
@@ -135,6 +135,13 @@ impl PasswordProvider for OpenSslPassword {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // With the option, the same tests ask AWS-LC.
+    #[cfg(feature = "aws-lc")]
+    use crate::provider::aws_lc::rand::AwsLcRand as OpenSslRand;
+    #[cfg(not(feature = "aws-lc"))]
+    use crate::provider::openssl::rand::OpenSslRand;
+
+    const PASSWORDS: Argon2Passwords = Argon2Passwords(&OpenSslRand);
 
     fn password(text: &str) -> SecretBox<String> {
         SecretBox::new(Box::new(text.to_string()))
@@ -143,21 +150,21 @@ mod tests {
     /// A hash verifies against the password it was made from and nothing else.
     #[test]
     fn a_hash_verifies_its_own_password_only() {
-        let stored = OpenSslPassword
+        let stored = PASSWORDS
             .hash(&password("correct horse"), Argon2Params::default())
             .unwrap();
 
         assert!(
-            OpenSslPassword
+            PASSWORDS
                 .verify(&password("correct horse"), &stored)
                 .unwrap()
         );
         assert!(
-            !OpenSslPassword
+            !PASSWORDS
                 .verify(&password("correct horsE"), &stored)
                 .unwrap()
         );
-        assert!(!OpenSslPassword.verify(&password(""), &stored).unwrap());
+        assert!(!PASSWORDS.verify(&password(""), &stored).unwrap());
     }
 
     /// The salt is drawn per hash, so the same password stored twice gives two
@@ -167,21 +174,21 @@ mod tests {
     /// table, and one cracked record breaks every account that shared it.
     #[test]
     fn the_same_password_hashes_differently_each_time() {
-        let first = OpenSslPassword
+        let first = PASSWORDS
             .hash(&password("correct horse"), Argon2Params::default())
             .unwrap();
-        let second = OpenSslPassword
+        let second = PASSWORDS
             .hash(&password("correct horse"), Argon2Params::default())
             .unwrap();
 
         assert_ne!(first, second);
         assert!(
-            OpenSslPassword
+            PASSWORDS
                 .verify(&password("correct horse"), &first)
                 .unwrap()
         );
         assert!(
-            OpenSslPassword
+            PASSWORDS
                 .verify(&password("correct horse"), &second)
                 .unwrap()
         );
@@ -197,15 +204,11 @@ mod tests {
             p_cost: 1,
             output_len: 32,
         };
-        let stored = OpenSslPassword.hash(&password("secret"), cheap).unwrap();
+        let stored = PASSWORDS.hash(&password("secret"), cheap).unwrap();
 
         assert!(stored.starts_with("$argon2id$"));
         assert!(stored.contains(&format!("m={}", MIN_M_COST)));
-        assert!(
-            OpenSslPassword
-                .verify(&password("secret"), &stored)
-                .unwrap()
-        );
+        assert!(PASSWORDS.verify(&password("secret"), &stored).unwrap());
     }
 
     /// The window is refused in both directions, and by the same rule.
@@ -232,7 +235,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    OpenSslPassword.hash(&password("secret"), params),
+                    PASSWORDS.hash(&password("secret"), params),
                     Err(CryptoError::InvalidParams)
                 ),
                 "{what} was accepted"
@@ -248,14 +251,14 @@ mod tests {
         let too_much = "$argon2id$v=19$m=4194304,t=2,p=1\
                         $c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG";
         assert!(matches!(
-            OpenSslPassword.verify(&password("secret"), too_much),
+            PASSWORDS.verify(&password("secret"), too_much),
             Err(CryptoError::InvalidParams)
         ));
 
         let too_little = "$argon2id$v=19$m=8,t=1,p=1\
                           $c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG";
         assert!(matches!(
-            OpenSslPassword.verify(&password("secret"), too_little),
+            PASSWORDS.verify(&password("secret"), too_little),
             Err(CryptoError::InvalidParams)
         ));
     }
@@ -271,7 +274,7 @@ mod tests {
             );
             assert!(
                 matches!(
-                    OpenSslPassword.verify(&password("secret"), &record),
+                    PASSWORDS.verify(&password("secret"), &record),
                     Err(CryptoError::InvalidParams)
                 ),
                 "{variant} was accepted"
@@ -303,20 +306,20 @@ mod tests {
             assert!(encoded.starts_with(&format!("${algorithm}$")));
 
             assert!(
-                OpenSslPassword
+                PASSWORDS
                     .verify_legacy_argon2(&password("correct horse"), &encoded)
                     .unwrap(),
                 "{algorithm} did not verify on the legacy path"
             );
             assert!(
-                !OpenSslPassword
+                !PASSWORDS
                     .verify_legacy_argon2(&password("wrong horse"), &encoded)
                     .unwrap(),
                 "{algorithm} accepted the wrong password"
             );
             assert!(
                 matches!(
-                    OpenSslPassword.verify(&password("correct horse"), &encoded),
+                    PASSWORDS.verify(&password("correct horse"), &encoded),
                     Err(CryptoError::InvalidParams)
                 ),
                 "{algorithm} was read by the ordinary path"
@@ -337,7 +340,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    OpenSslPassword.verify_legacy_argon2(&password("secret"), record),
+                    PASSWORDS.verify_legacy_argon2(&password("secret"), record),
                     Err(CryptoError::InvalidParams)
                 ),
                 "{record} was accepted"
@@ -346,7 +349,7 @@ mod tests {
 
         // And nothing outside the Argon2 family gets in through it.
         assert!(
-            OpenSslPassword
+            PASSWORDS
                 .verify_legacy_argon2(&password("secret"), "not a hash")
                 .is_err()
         );
@@ -367,15 +370,11 @@ mod tests {
                       $c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
 
         assert!(
-            OpenSslPassword
-                .verify(&password("password"), stored)
-                .unwrap(),
+            PASSWORDS.verify(&password("password"), stored).unwrap(),
             "a record minted by another build no longer verifies"
         );
         assert!(
-            !OpenSslPassword
-                .verify(&password("sassword"), stored)
-                .unwrap(),
+            !PASSWORDS.verify(&password("sassword"), stored).unwrap(),
             "the wrong password was accepted against a foreign record"
         );
     }
@@ -391,7 +390,7 @@ mod tests {
             "$unknown$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
         ] {
             assert!(
-                OpenSslPassword.verify(&password("secret"), record).is_err(),
+                PASSWORDS.verify(&password("secret"), record).is_err(),
                 "{record:?} was read as a hash"
             );
         }
@@ -405,17 +404,17 @@ mod tests {
         let stored = bcrypt::hash("correct horse", 4).unwrap();
 
         assert!(
-            OpenSslPassword
+            PASSWORDS
                 .verify_bcrypt(&password("correct horse"), &stored)
                 .unwrap()
         );
         assert!(
-            !OpenSslPassword
+            !PASSWORDS
                 .verify_bcrypt(&password("wrong horse"), &stored)
                 .unwrap()
         );
         assert!(
-            OpenSslPassword
+            PASSWORDS
                 .verify_bcrypt(&password("correct horse"), "not a bcrypt hash")
                 .is_err()
         );
@@ -438,7 +437,7 @@ mod tests {
         for cost in [MAX_BCRYPT_COST + 1, 20, 31] {
             let record = format!("$2b${cost:02}${body}");
             let started = std::time::Instant::now();
-            let outcome = OpenSslPassword.verify_bcrypt(&password("correct horse"), &record);
+            let outcome = PASSWORDS.verify_bcrypt(&password("correct horse"), &record);
             let elapsed = started.elapsed();
 
             assert!(
@@ -459,7 +458,7 @@ mod tests {
         for cost in [4u32, 6, 10] {
             let record = bcrypt::hash("correct horse", cost).unwrap();
             assert!(
-                OpenSslPassword
+                PASSWORDS
                     .verify_bcrypt(&password("correct horse"), &record)
                     .unwrap(),
                 "cost {cost} did not verify"

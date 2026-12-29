@@ -347,6 +347,9 @@ mod tests {
         fn is_fips_enabled(&self) -> bool {
             self.inner.is_fips_enabled()
         }
+        fn left_to_openssl(&self) -> &'static [&'static str] {
+            self.inner.left_to_openssl()
+        }
         fn hmac(&self) -> &dyn HmacProvider {
             self.inner.hmac()
         }

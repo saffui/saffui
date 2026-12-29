@@ -52,12 +52,14 @@ runs as there and with its variables:
 saffui chronicle verify --key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA -- /dev/null
 ```
 
-It reads no setting of saffui and writes no file. Code 2 and `is not a copy of an
-audit chain` say that the library serves. Where its FIPS provider does not serve
-`EdDSA`, a `fips-strict` build does not ask for it. That build [serves no token
-in `EdDSA` and no security key](cryptography.md#what-it-does-without): a person
-who holds only a key cannot sign in. Elsewhere, run saffui on an OpenSSL that
-serves `EdDSA`.
+It reads no setting of saffui and writes no file. Code 2 and `is not a copy of
+an audit chain` say that OpenSSL serves. A command told to [use
+AWS-LC](cryptography.md#a-binary-that-carries-aws-lc) tries that one itself, as
+it starts. Where the FIPS provider of OpenSSL does not serve `EdDSA`, a
+`fips-strict` build does not ask for it. That build [serves no token in `EdDSA`
+and no security key](cryptography.md#what-it-does-without): a person who holds
+only a key cannot sign in. Elsewhere, run saffui on an OpenSSL that serves
+`EdDSA`.
 
 ## Who may create objects
 

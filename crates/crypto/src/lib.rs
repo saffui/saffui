@@ -39,6 +39,8 @@ pub mod x509;
 /// registry slugs. Spelled here because only this crate sees its own cfg.
 pub fn compiled_features() -> &'static [&'static str] {
     const CARRIED: &[&str] = &[
+        #[cfg(feature = "aws-lc")]
+        "aws-lc",
         #[cfg(feature = "chacha20")]
         "chacha20",
         #[cfg(feature = "fips-strict")]

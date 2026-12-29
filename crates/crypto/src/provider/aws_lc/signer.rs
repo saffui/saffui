@@ -240,15 +240,19 @@ fn make_pair(
     let make = || {
         let private = make_private(alg)?;
         let public = write_numbers(alg, &read_private(alg, private.der())?)?;
-        let alike = read(alg, &private)? == public
-            && verify_across(alg, (&private, &public), other).unwrap_or(false);
-        alike.then_some((private, public))
+        Some((private, public))
     };
-    // Asked for a key of its own, `other` tells whether it carries the algorithm.
-    make().ok_or_else(|| match other.generate(alg) {
-        Err(why @ CryptoError::UnsupportedAlgorithm) => why,
-        _ => CryptoError::OperationFailed,
-    })
+    let (private, public) = make().ok_or(CryptoError::OperationFailed)?;
+    let there = read(alg, &private);
+    // By its age or by a setting, an OpenSSL may read no key of ML-DSA: it serves none.
+    if there.is_none() && alg.key_type() == "AKP" {
+        return Err(CryptoError::UnsupportedAlgorithm);
+    }
+    let alike = there.as_ref() == Some(&public)
+        && verify_across(alg, (&private, &public), other).unwrap_or(false);
+    alike
+        .then_some((private, public))
+        .ok_or(CryptoError::OperationFailed)
 }
 
 /// Reads the numbers of an RSA key, the zeros in front of them aside: AWS-LC
@@ -402,8 +406,7 @@ mod tests {
         }
     }
 
-    /// OpenSSL, led to another key where one stands here. It makes none, as one that
-    /// does not carry the algorithm.
+    /// OpenSSL, led to another key where one stands here.
     struct LedAstray {
         private: Option<PrivateKey>,
         public: Option<OwnedPublicNumbers>,
@@ -422,8 +425,8 @@ mod tests {
             OpenSslSigner.open_public(alg, self.public.as_ref().unwrap_or(key))
         }
 
-        fn generate(&self, _: SignAlg) -> Result<(PrivateKey, OwnedPublicNumbers)> {
-            Err(CryptoError::UnsupportedAlgorithm)
+        fn generate(&self, alg: SignAlg) -> Result<(PrivateKey, OwnedPublicNumbers)> {
+            OpenSslSigner.generate(alg)
         }
     }
 
@@ -438,10 +441,11 @@ mod tests {
             let (private, public) = OpenSslSigner.generate(alg).expect("a pair");
             let unread = make_pair(alg, |_, _| None, &OpenSslSigner);
             let of_others = make_pair(alg, |_, _| Some(public.clone()), &OpenSslSigner);
-            for (why, made) in [("unread", unread), ("of other numbers", of_others)] {
-                let failed = matches!(made, Err(CryptoError::OperationFailed));
-                assert!(failed, "{alg}, {why}");
-            }
+            let unserved = matches!(unread, Err(CryptoError::UnsupportedAlgorithm));
+            assert_eq!(unserved, alg.key_type() == "AKP", "{alg}, unread");
+            assert!(unserved || matches!(unread, Err(CryptoError::OperationFailed)));
+            let failed = matches!(of_others, Err(CryptoError::OperationFailed));
+            assert!(failed, "{alg}, of other numbers");
 
             let cross =
                 |private, public| make_pair(alg, read_in_openssl, &LedAstray { private, public });
@@ -454,8 +458,8 @@ mod tests {
                 ("opens no private key", cross(Some(no_key), None)),
                 ("opens no public key", cross(None, Some(no_numbers))),
             ] {
-                let told = matches!(made, Err(CryptoError::UnsupportedAlgorithm));
-                assert!(told, "{alg}, {why}");
+                let failed = matches!(made, Err(CryptoError::OperationFailed));
+                assert!(failed, "{alg}, {why}");
             }
             assert!(ErrorStack::get().errors().is_empty(), "{alg}");
         }

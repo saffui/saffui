@@ -12,6 +12,9 @@ publish.workspace = true
 # Asks the library for its FIPS module before any command starts, and sets the
 # suites and the groups of the links, that to the database included.
 fips-strict = ["crypto/fips-strict", "pgcore/fips-strict"]
+# Carries AWS-LC beside OpenSSL, for a deployment to choose. Build with
+# AWS_LC_SYS_USE_SYSTEM=0, as the crate crypto says.
+aws-lc = ["crypto/aws-lc"]
 
 [dependencies]
 actix-rt.workspace = true

@@ -14,7 +14,7 @@ use crypto::adapters::sealing_refused::RefusingSealer;
 use crypto::adapters::sign::JoseSigner;
 use crypto::adapters::tls::OpensslTransport;
 use crypto::adapters::webauthn::{KeyService, WebauthnSecurityKeys};
-use crypto::adapters::{LibraryRefusal, ProviderKind, open_provider_of};
+use crypto::adapters::{LibraryRefusal, ProviderKind, SharedProvider, open_provider_of};
 use deadpool_postgres::Pool;
 use outbound::document::{DocumentReaders, RefusingDocuments, wire_document_readers};
 use outbound::egress::{Egress, EgressTransports};
@@ -95,6 +95,8 @@ pub(crate) struct Cryptography {
 
 pub(crate) struct Wired {
     pub(crate) app: App,
+    /// The cryptographic library that serves, for the journal to name.
+    pub(crate) library: SharedProvider,
     /// Why no security key is served, and who cannot sign in for it, when
     /// none is: what the journal says once the node listens.
     pub(crate) security_keys_refused: Option<&'static str>,
@@ -203,6 +205,7 @@ pub(crate) fn wire_product(
     };
     let admin_brake = Arc::new(AdminBrake::new(settings.admin_bounds));
     Ok(Wired {
+        library: Arc::clone(&provider),
         security_keys_refused,
         offers_hybrid,
         app: App {

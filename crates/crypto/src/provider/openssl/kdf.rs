@@ -161,6 +161,14 @@ impl KdfProvider for OpenSslKdf {
 mod tests {
     use super::*;
 
+    // With the option, the same tests ask AWS-LC.
+    #[cfg(feature = "aws-lc")]
+    #[allow(non_upper_case_globals)]
+    static OpenSslKdf: std::sync::LazyLock<crate::provider::aws_lc::AwsLcProvider> =
+        std::sync::LazyLock::new(|| {
+            crate::provider::aws_lc::AwsLcProvider::new(&Default::default()).expect("a provider")
+        });
+
     fn secret(bytes: &[u8]) -> SecretBox<Vec<u8>> {
         SecretBox::new(Box::new(bytes.to_vec()))
     }

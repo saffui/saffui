@@ -795,7 +795,8 @@ of a policy.
 when left out and refused under it, in their order: `max` of them at most,
 100 when left out, lowered to 500 past it and one at 0, and about 1 MiB of
 them at once, but for a larger one alone. A page shorter than `max` may not be
-the last: read until one is empty, or up to the `seq` of the head.
+the last. To read the chain once, go on until an answer is empty, or up to the
+`seq` of the head; to follow it, [see below](#following-the-chain).
 
 ```json
 { "items": [{ "seq": 1, "hash": "...", "envelope": "{\"id\":\"...\"}" }] }
@@ -864,6 +865,34 @@ The node signs no head its last event does not match: one changed, missing,
 or followed by another. It answers 409 with `realm.audit_chain_broken`, as it
 does for a page that holds an envelope that is not text, and writes an error
 that names the realm in its journal.
+
+### Following the chain
+
+Of every event you take, keep the `seq`, the `hash` and the `id` its envelope
+holds. Each turn, ask after the rank before your last event, or after 0 while
+you hold none: the first event follows 32 zero bytes. The first one answered
+must be the one you hold, and each one after it must carry the next rank and
+the `hash` it gives with the one before. When yours comes alone, ask once more,
+after its own rank: check what comes the same way. An empty answer to that
+second call says that nothing follows yours. Until you get one, you have not
+caught up: begin the next turn.
+
+When an event does not match, or the first call finds nothing where you hold
+one, the chain is not the one you read before. A restoration or a failover does
+that, and so does someone who rewrites it. Keep what you took, and ask who runs
+the database which it was. Then read back to the last event both chains share,
+or to 0: it is your last event now, and you go on from there. An event whose
+`id` you have is checked and becomes your last one as any other, and is not
+counted twice; when its `hash` is not the one you kept, keep both. A 409 does
+not pass with time: ask who runs the database then too.
+
+Space your calls: a turn that finds nothing new takes two. A node takes
+[five a second from one address](#how-often-it-may-be-called), three of them at
+once with a pool of 20 and one with a pool of 10; and ten a second for one
+realm, which all who call its administration share. On a 429 or a 503, wait for
+what `Retry-After` says, or a few seconds when there is none. A token lives five
+minutes, and each one taken is itself an event of the chain. To be told of
+events as they happen, open a [webhook](#webhooks): it does not check the chain.
 
 ## The signing keys of a realm
 

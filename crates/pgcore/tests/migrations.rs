@@ -652,6 +652,31 @@ async fn a_pooled_session_finds_the_objects_of_the_product_in_public_first() {
 }
 
 #[tokio::test]
+async fn a_pooled_session_plans_for_the_values_given_whatever_its_last_borrower_set() {
+    let database = TestDatabase::create(&[]).await;
+    let one_connection = PoolSettings {
+        max_size: 1,
+        ..PoolSettings::default()
+    };
+    let pool = build_pool(&database.plan(APP_ROLE), one_connection).expect("a pool");
+    let read = "SELECT current_setting('plan_cache_mode'), pg_backend_pid()";
+
+    let mut seen: Vec<(String, i32)> = Vec::new();
+    for _ in 0..2 {
+        let session = pool.get().await.expect("a connection");
+        let row = session.query_one(read, &[]).await.expect("the setting");
+        seen.push((row.get(0), row.get(1)));
+        session
+            .batch_execute("SET plan_cache_mode = auto")
+            .await
+            .expect("a setting of the borrower");
+    }
+
+    let kept = ("force_custom_plan".to_owned(), seen[0].1);
+    assert_eq!(seen, [kept.clone(), kept], "one session, borrowed twice");
+}
+
+#[tokio::test]
 async fn the_migrations_go_to_public_whatever_schema_bears_the_name_of_the_runner() {
     let database = TestDatabase::create(&[]).await;
     let owner = database.plan(OWNER);

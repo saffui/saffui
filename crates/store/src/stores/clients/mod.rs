@@ -637,6 +637,7 @@ mod tests {
 
     use pgcore::migrate::EMBEDDED;
     use pgcore::testkit::TestDatabase;
+    use tokio_postgres::Client;
 
     use super::{
         CLIENT, CLIENT_WITH_PROOF, READ_CLIENT_FOR_SHARE, READ_CLIENT_FOR_UPDATE,
@@ -683,8 +684,8 @@ mod tests {
     }
 
     /// Twenty thousand clients of one realm, 32 of them opted in: the frame
-    /// reads these, planned for any realm, by the index that holds them
-    /// alone and in its order, and reads nothing of their addresses.
+    /// reads these, planned for that realm or for any, by the index that holds
+    /// them alone and in its order, and reads nothing of their addresses.
     #[tokio::test]
     async fn the_clients_the_frame_watches_are_read_by_their_index_alone() {
         let database = TestDatabase::create(EMBEDDED).await;
@@ -722,25 +723,30 @@ mod tests {
             .await
             .expect("the clients of a realm");
 
+        let named = format!("'{tenant}', '{realm}'");
+        for mode in ["force_generic_plan", "force_custom_plan"] {
+            assert_watched_read_by_index(&owner, &scoped, &named, mode).await;
+        }
+    }
+
+    async fn assert_watched_read_by_index(owner: &Client, scoped: &str, named: &str, mode: &str) {
         owner
             .batch_execute(&format!(
                 "{scoped}
-                 SET LOCAL plan_cache_mode = force_generic_plan;
+                 SET LOCAL plan_cache_mode = {mode};
                  PREPARE watched (uuid, uuid, bigint) AS {READ_SESSION_CLIENTS}"
             ))
             .await
-            .expect("the clients watched, planned for any realm");
+            .expect("the clients watched, prepared");
         let plan = owner
             .query(
-                &format!(
-                    "EXPLAIN (VERBOSE, COSTS OFF) EXECUTE watched ('{tenant}', '{realm}', 33)"
-                ),
+                &format!("EXPLAIN (VERBOSE, COSTS OFF) EXECUTE watched ({named}, 33)"),
                 &[],
             )
             .await
             .expect("the plan");
         let read = owner
-            .query(&format!("EXECUTE watched ('{tenant}', '{realm}', 33)"), &[])
+            .query(&format!("EXECUTE watched ({named}, 33)"), &[])
             .await
             .expect("the clients watched");
         owner
@@ -753,15 +759,18 @@ mod tests {
         assert!(
             plan.iter()
                 .any(|line| line.contains("using clients_session_management")),
-            "{plan:#?}"
+            "{mode}: {plan:#?}"
         );
         for refused in ["Seq Scan", "redirect_uris"] {
-            assert!(!plan.iter().any(|line| line.contains(refused)), "{plan:#?}");
+            assert!(
+                !plan.iter().any(|line| line.contains(refused)),
+                "{mode}: {plan:#?}"
+            );
         }
         let sorted = plan.iter().any(|line| {
             let node = line.trim_start().trim_start_matches("->  ");
             node.starts_with("Sort") && !node.starts_with("Sort Key")
         });
-        assert!(!sorted, "{plan:#?}");
+        assert!(!sorted, "{mode}: {plan:#?}");
     }
 }

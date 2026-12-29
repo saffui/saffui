@@ -22,8 +22,8 @@ fn write_member(subject: &SubjectRef) -> &str {
 /// Removes the relations of some kinds, $3 to $6 their four columns. The key
 /// is entered once for each type and relation they name, so a relation is
 /// read once whatever the number of its kinds, and `IS TRUE` keeps the kinds
-/// a filter. Planned for any values, `= ANY` on both columns reads the whole
-/// realm: each array counts as ten values, the two as a hundred descents.
+/// a filter. `= ANY` on both columns may read the whole realm, or the whole
+/// table when it is planned for its values.
 const DELETE_RELATIONS_OF_KINDS: &str = "DELETE FROM relation_tuples kept
      USING (SELECT DISTINCT * FROM unnest($3::text[], $4::text[])) AS named (object_type, relation)
      WHERE kept.tenant_id = $1 AND kept.realm_id = $2
@@ -409,19 +409,17 @@ impl RelationStore for PgUnitOfWork {
 mod tests {
     use pgcore::migrate::EMBEDDED;
     use pgcore::testkit::TestDatabase;
+    use tokio_postgres::Client;
 
     use super::DELETE_RELATIONS_OF_KINDS;
 
     /// A hundred realms of three types, each of three kinds, and in the realm
     /// swept tens of thousands of relations of other types, or of other
     /// relations of its types. A sweep of the three kinds of one type and of
-    /// one kind of another, planned for any values, enters the key once for
-    /// each of the three types and relations it names, and reads nothing else.
+    /// one kind of another, planned for its values or for any, enters the key
+    /// once for each of the three types and relations it names, and reads
+    /// nothing else.
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one scenario, read from top to bottom"
-    )]
     async fn a_sweep_reads_the_relations_it_names_once_whatever_the_number_of_their_kinds() {
         let database = TestDatabase::create(EMBEDDED).await;
         let owner = database
@@ -469,17 +467,23 @@ mod tests {
             .await
             .expect("the relations of a hundred realms");
 
+        for mode in ["force_generic_plan", "force_custom_plan"] {
+            assert_sweep_reads_once(&owner, (tenant, realm), mode).await;
+        }
+    }
+
+    async fn assert_sweep_reads_once(owner: &Client, (tenant, realm): (&str, &str), mode: &str) {
         owner
             .batch_execute(&format!(
                 "BEGIN;
                  SELECT set_config('saffui.tenant', '{tenant}', true),
                         set_config('saffui.realm', '{realm}', true);
-                 SET LOCAL plan_cache_mode = force_generic_plan;
+                 SET LOCAL plan_cache_mode = {mode};
                  PREPARE sweep (uuid, uuid, text[], text[], text[], text[]) AS
                      {DELETE_RELATIONS_OF_KINDS}"
             ))
             .await
-            .expect("a sweep, planned for any values");
+            .expect("a sweep, prepared");
         let plan = owner
             .query(
                 &format!(
@@ -494,13 +498,16 @@ mod tests {
             )
             .await
             .expect("the plan of the sweep");
-        owner.batch_execute("ROLLBACK").await.expect("a rollback");
+        owner
+            .batch_execute("ROLLBACK; DEALLOCATE sweep")
+            .await
+            .expect("a rollback");
 
         let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
         assert!(
             plan.iter()
                 .any(|line| read_actual_rows(line) == Some(("100", "1"))),
-            "the hundred relations of the four kinds are found: {plan:#?}"
+            "the hundred relations of the four kinds are found, {mode}: {plan:#?}"
         );
         for line in plan
             .iter()
@@ -508,18 +515,18 @@ mod tests {
         {
             assert!(
                 line.contains("Index Scan") && line.contains(" loops=3)"),
-                "{line}: {plan:#?}"
+                "{line}, {mode}: {plan:#?}"
             );
         }
         assert!(
             plan.iter().any(|line| line.contains("Index Cond:")
                 && line.contains("(object_type = ")
                 && line.contains("(relation = ")),
-            "the key bounds the read to the types and relations named: {plan:#?}"
+            "the key bounds the read to the types and relations named, {mode}: {plan:#?}"
         );
         assert!(
             !plan.iter().any(|line| line.contains("Rows Removed")),
-            "nothing else is read: {plan:#?}"
+            "nothing else is read, {mode}: {plan:#?}"
         );
         // The relation before the object in the key: else the plan reads the
         // same, but each scan walks every object of its type (312 pages, not 28).
@@ -534,10 +541,10 @@ mod tests {
                     .sum()
             })
             .expect("the pages the scan read");
-        assert!(pages < 100, "{pages} pages read: {plan:#?}");
+        assert!(pages < 100, "{pages} pages read, {mode}: {plan:#?}");
         assert!(
             plan.iter().any(|line| line.contains("hashed SubPlan")),
-            "the kinds are a filter, each relation read once: {plan:#?}"
+            "the kinds are a filter, each relation read once, {mode}: {plan:#?}"
         );
     }
 

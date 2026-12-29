@@ -500,3 +500,16 @@ loses all that was written since, the events of the chain and the `ML-DSA-87`
 key among them: once a node of this version has served, go forward instead. If
 you do go back, keep each `pq_head` you hold with its `pq_key`; once you go
 forward again, make another key and note its `kid`.
+
+## The statistics PostgreSQL plans with
+
+Stop the nodes, run `migrate`, run `ANALYZE` as the role that migrates, then
+start the nodes of this version. The migration has PostgreSQL keep, for eight
+tables, statistics on a tenant and its realm together, empty until a table is
+analyzed. It gives up after five seconds behind a VACUUM or an ANALYZE of one of
+these tables, and leaves nothing of itself: run it again.
+
+Keep autovacuum on, and run `ANALYZE` again after you restore a copy of the
+database or move it to another major version of PostgreSQL, and after you bring
+many people into a realm at once: without it, PostgreSQL may read a whole realm
+to find one person.

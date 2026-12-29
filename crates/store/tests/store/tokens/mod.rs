@@ -5,10 +5,11 @@ use pgcore::APP_ROLE;
 use pgcore::pool::PoolSettings;
 use saffui_core::app::App;
 use saffui_core::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+use saffui_core::ports::storage::UnitOfWork;
 use saffui_core::tenancy::RealmScope;
 use saffui_core::testkit::fixtures::{create_person, create_realm};
 use saffui_core::tokens::store::RefreshToken;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::support::locks::{ON_A_ROW, wait_for_waiter};
@@ -137,4 +138,102 @@ async fn several_tokens_or_offline_sessions_are_waited_for_in_one_order_whatever
     }
 
     assert!(left.iter().all(|left| left.2 && left.3 == 7), "{left:#?}");
+}
+
+/// What a unit of work does to the eight grants while another holds one.
+#[derive(Clone, Copy, Debug)]
+enum Racing {
+    Rotation,
+    TokensOfSessions,
+    GrantsOfClient,
+    GrantsOfEveryPerson,
+}
+
+/// Returns, with its unit left open, how many tokens it spent, or how many
+/// tokens or grants it took back.
+async fn race(
+    mut work: Box<dyn UnitOfWork>,
+    racing: Racing,
+    person: Uuid,
+    now: OffsetDateTime,
+) -> (Box<dyn UnitOfWork>, u64) {
+    let counted = match racing {
+        Racing::Rotation => {
+            let mut spent = 0;
+            for digest in [4, 5] {
+                let took = work.spend_refresh_token(&[digest; 32], "webapp", now).await;
+                if let Some(mut next) = took.expect("a spend") {
+                    next.token_digest = vec![digest + 8; 32];
+                    work.insert_refresh_token(&next).await.expect("a token");
+                    spent += 1;
+                }
+            }
+            Ok(spent)
+        }
+        Racing::TokensOfSessions => {
+            let sessions: Vec<Uuid> = (1..=8).map(Uuid::from_u128).collect();
+            work.revoke_refresh_tokens_of_sessions(&sessions, now).await
+        }
+        Racing::GrantsOfClient => {
+            let revoked = work.revoke_refresh_families_of_client(person, "webapp", now, 1);
+            revoked.await.map(|revoked| revoked.families)
+        }
+        Racing::GrantsOfEveryPerson => {
+            let revoked = work.revoke_every_refresh_family_of_client("webapp", now, 1);
+            revoked.await.map(|revoked| revoked.families)
+        }
+    };
+    (work, counted.expect("a count"))
+}
+
+/// The second of two units waits for a token the first holds: the grants end
+/// once, whatever the order. Told last: the tokens out of sight, not written.
+#[tokio::test]
+async fn grants_taken_back_while_another_unit_holds_one_end_once_in_either_order() {
+    use Racing::{GrantsOfClient, GrantsOfEveryPerson, Rotation, TokensOfSessions};
+
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let observer = connect(&database, APP_ROLE).await;
+    let now = app.now();
+    for (one, other, told) in [
+        (Rotation, TokensOfSessions, (2, 9, 2)),
+        (Rotation, GrantsOfClient, (2, 8, 2)),
+        (Rotation, GrantsOfEveryPerson, (2, 8, 2)),
+        (TokensOfSessions, Rotation, (9, 0, 0)),
+        (GrantsOfClient, Rotation, (8, 0, 0)),
+        (GrantsOfEveryPerson, Rotation, (8, 0, 0)),
+        (TokensOfSessions, TokensOfSessions, (9, 0, 0)),
+        (TokensOfSessions, GrantsOfClient, (9, 0, 0)),
+        (TokensOfSessions, GrantsOfEveryPerson, (9, 0, 0)),
+    ] {
+        let name = format!("{one:?}-{other:?}").to_lowercase();
+        let scope = create_realm(&app, &name).await;
+        let ada = create_person(&app, scope, "ada", "correct horse battery").await;
+        write_eight_grants(&app, scope, ada.id).await;
+        let begin = async || app.storage.begin(scope).await.expect("a unit of work");
+        let mut work = begin().await;
+        let fifth = work.read_refresh_token(&[5; 32]).await.expect("a read");
+        let mut later = fifth.expect("the fifth token").token;
+        later.token_digest = vec![10; 32];
+        later.issued_at += Duration::minutes(1);
+        work.insert_refresh_token(&later).await.expect("a token");
+        work.commit().await.expect("a commit");
+        let (first, took) = race(begin().await, one, ada.id, now).await;
+        let second = tokio::spawn(race(begin().await, other, ada.id, now));
+        let waited = wait_for_waiter(&observer, ON_A_ROW, &second).await;
+        first.commit().await.expect("a commit");
+        let (second, found) = second.await.expect("the second unit");
+        second.commit().await.expect("a commit");
+        let owner = begin_as_owner(&database, scope).await;
+        let left = "SELECT count(*) FROM refresh_tokens WHERE revoked_at IS NULL";
+        let left: i64 = owner.query_one(left, &[]).await.expect("a count").get(0);
+        let seen = (waited, (took, found, left));
+        assert_eq!(seen, (true, told), "{one:?}, {other:?}");
+        let mut work = begin().await;
+        for digest in [4, 5, 12, 13] {
+            let read = work.read_refresh_token(&[digest; 32]).await;
+            let live = read.expect("a read").is_some_and(|read| read.is_live(now));
+            assert!(!live, "{one:?}, {other:?}: token {digest}");
+        }
+    }
 }

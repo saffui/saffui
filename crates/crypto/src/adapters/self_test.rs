@@ -4,6 +4,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use data_encoding::HEXLOWER;
+#[cfg(feature = "aws-lc")]
+use saffui_core::ports::crypto::HeadAlgorithm;
 use saffui_core::ports::crypto::SignatureAlgorithm;
 use secrecy::{ExposeSecret, SecretBox};
 
@@ -28,6 +30,9 @@ pub enum Flaw {
     Random,
     #[error("{} signatures", .0.name())]
     Signatures(SignatureAlgorithm),
+    #[cfg(feature = "aws-lc")]
+    #[error("{} signatures", .0.name())]
+    Heads(HeadAlgorithm),
 }
 
 /// Asks `provider` for an answer of each family, and for every algorithm this
@@ -50,6 +55,26 @@ pub(super) fn check_provider(provider: &dyn CryptoProvider) -> Result<(), Flaw> 
         if admits(algorithm) {
             let answered = check_signatures(provider, algorithm);
             require(Flaw::Signatures(algorithm), answered)?;
+        }
+    }
+    Ok(())
+}
+
+/// Asks AWS-LC as [`check_provider`] does, then to sign in each algorithm of the
+/// heads, which it always carries. An OpenSSL that reads no key of them, by its age
+/// or by a setting, is no flaw.
+///
+/// # Errors
+///
+/// Names the first family it answers wrongly.
+#[cfg(feature = "aws-lc")]
+pub(super) fn check_aws_lc(provider: &dyn CryptoProvider) -> Result<(), Flaw> {
+    check_provider(provider)?;
+    let signer = provider.signer();
+    for algorithm in HeadAlgorithm::ALL {
+        match check_new_key(signer, find_provider_algorithm(algorithm), b"head") {
+            Ok(true) | Err(CryptoError::UnsupportedAlgorithm) => {}
+            Ok(false) | Err(_) => return Err(Flaw::Heads(algorithm)),
         }
     }
     Ok(())
@@ -417,6 +442,23 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "aws-lc")]
+    #[test]
+    fn aws_lc_that_signs_or_verifies_heads_wrongly_is_refused() {
+        let hear = |lie| {
+            let inner = open_provider().expect("a provider");
+            check_aws_lc(&Liar { inner, lie })
+        };
+        let carried = openssl::version::number() >= 0x3050_0000;
+        assert_eq!(hear(Lie::Draws), Err(Flaw::Random));
+        let unserved = |_| Err(CryptoError::UnsupportedAlgorithm);
+        assert_eq!(hear(Lie::Verifies(SignAlg::MlDsa87, unserved)), Ok(()));
+        for lie in list_lies(SignAlg::MlDsa87) {
+            let refused = carried.then_some(Flaw::Heads(HeadAlgorithm::MlDsa87));
+            assert_eq!(hear(lie).err(), refused, "{lie:?}");
+        }
+    }
+
     #[test]
     fn what_the_self_test_has_refused_leaves_no_error_to_what_follows() {
         let provider = open_provider().expect("a provider");
@@ -605,6 +647,9 @@ mod tests {
         }
         fn is_fips_enabled(&self) -> bool {
             self.inner.is_fips_enabled()
+        }
+        fn left_to_openssl(&self) -> &'static [&'static str] {
+            self.inner.left_to_openssl()
         }
         fn hmac(&self) -> &dyn HmacProvider {
             self

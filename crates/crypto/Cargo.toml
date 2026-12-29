@@ -12,7 +12,7 @@ publish.workspace = true
 #   - never reinvent a primitive; write only the glue,
 #   - one library per layer,
 #   - OpenSSL 3.x is THE backend (signatures, AEAD, HMAC, PBKDF2, RNG, PEM/DER);
-#     under `aws-lc`, AWS-LC stands beside it for keys and signatures,
+#     under `aws-lc`, a deployment may choose AWS-LC, which leaves it a few,
 #   - every FFI call stays behind the CryptoProvider trait, so the rest of the
 #     server depends on the trait object and never on a library directly.
 
@@ -23,7 +23,7 @@ default = []
 # Off by default so a FIPS build cannot select a non-validated cipher.
 chacha20 = []
 
-# A second library for keys and signatures, AWS-LC, linked into the binary.
+# A second library that a deployment may choose, AWS-LC, linked into the binary.
 # Build with AWS_LC_SYS_USE_SYSTEM=0: unless told so, its build script takes a
 # library found on the machine over the one Cargo.lock names.
 aws-lc = ["dep:aws-lc-rs"]

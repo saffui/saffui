@@ -73,8 +73,8 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    # The tests take most of ten minutes already: a slower runner, or a build without a cache, runs past it.
-    timeout-minutes: 15
+    # The tests take up to thirteen minutes: a slower runner, or a build without a cache, runs past it.
+    timeout-minutes: 25
     env:
       # The cluster scripts/dev-postgres.sh starts. A database test without it fails.
       SAFFUI_TEST_PG: host=127.0.0.1 port=55460 user=saffui_owner dbname=postgres
@@ -129,10 +129,12 @@ jobs:
 
   aws-lc:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       # Its build script would take a library found on the runner over the one of Cargo.lock.
       AWS_LC_SYS_USE_SYSTEM: "0"
+      # The cluster scripts/dev-postgres.sh starts. A database test without it fails.
+      SAFFUI_TEST_PG: host=127.0.0.1 port=55460 user=saffui_owner dbname=postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,8 +145,13 @@ jobs:
           path: ${{ env.CACHED_PATHS }}
           key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
           lookup-only: ${{ github.event_name == 'schedule' }}
-      - run: cargo clippy -p crypto --features aws-lc --all-targets --locked -- -D warnings
+      - name: Start a throwaway PostgreSQL cluster
+        run: |
+          bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)"
+          SAFFUI_DEV_PG_BIN="${bin}" scripts/dev-postgres.sh start
+      - run: cargo clippy -p crypto -p saffui --features saffui/aws-lc --all-targets --locked -- -D warnings
       - run: cargo test -p crypto --features aws-lc --locked
+      - run: "cargo test -p saffui --test saffui --features aws-lc --locked -- two_libraries cli::"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'schedule')
         with:

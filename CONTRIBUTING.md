@@ -55,8 +55,10 @@ that need it, and holds only its adapters to the pedantic lints. CI
 treats every warning as an error. Beside the five commands, it lints the
 crates that read the feature `fips-strict` with it set, then runs under it
 the tests of `crypto`, and those of the opening of the library and of the
-link to the database. It lints and tests `crypto` once more under its
-feature `aws-lc`, and runs `scripts/check-refused-features.sh` and
+link to the database. Under the feature `aws-lc`, it lints `crypto` and
+`saffui` once more, then runs the tests of `crypto`, those of the commands
+and those of two nodes that each library serves. It also runs
+`scripts/check-refused-features.sh` and
 `scripts/check-witness-stays-out.sh`.
 
 ## The conformance bench

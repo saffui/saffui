@@ -492,6 +492,9 @@ pub trait CryptoProvider: Send + Sync {
     fn version(&self) -> &str;
     fn is_fips_enabled(&self) -> bool;
 
+    /// What this library has OpenSSL answer, by the names a node tells.
+    fn left_to_openssl(&self) -> &'static [&'static str];
+
     fn hmac(&self) -> &dyn HmacProvider;
     fn aead(&self) -> &dyn AeadProvider;
     fn cbc(&self) -> &dyn CbcProvider;

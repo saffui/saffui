@@ -29,7 +29,7 @@ use kdf::OpenSslKdf;
 use key_store::SoftwareKeyStore;
 use key_transport::OpenSslKeyTransport;
 use legacy_digest::OpenSslLegacyDigest;
-use password::OpenSslPassword;
+use password::Argon2Passwords;
 use pq::OpenSslMlKem;
 use rand::OpenSslRand;
 use signer::OpenSslSigner;
@@ -46,7 +46,7 @@ pub struct OpenSslProvider {
     signer: OpenSslSigner,
     kdf: OpenSslKdf,
     rand: OpenSslRand,
-    password: OpenSslPassword,
+    password: Argon2Passwords,
     key_store: Box<dyn KeyStoreProvider>,
     legacy_digest: OpenSslLegacyDigest,
     digest: OpenSslDigest,
@@ -71,7 +71,7 @@ impl OpenSslProvider {
             signer: OpenSslSigner,
             kdf: OpenSslKdf,
             rand: OpenSslRand,
-            password: OpenSslPassword,
+            password: Argon2Passwords(&OpenSslRand),
             key_store: Self::key_store(config)?,
             legacy_digest: OpenSslLegacyDigest,
             digest: OpenSslDigest,
@@ -110,11 +110,15 @@ impl CryptoProvider for OpenSslProvider {
     }
 
     fn version(&self) -> &str {
-        "3.x"
+        openssl::version::version()
     }
 
     fn is_fips_enabled(&self) -> bool {
         fips::is_module_taken()
+    }
+
+    fn left_to_openssl(&self) -> &'static [&'static str] {
+        &[]
     }
 
     fn hmac(&self) -> &dyn HmacProvider {

@@ -7,16 +7,19 @@ use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crypto::adapters::{ProviderKind, SharedProvider, open_provider_of};
+use crypto::envelope::{Envelope, MacPurpose, SecretScope};
 use crypto::jose::jwk::KeyPair;
 use crypto::jose::jwk::alg::ec::{EcCurve as LayerCurve, EcKeyPair};
 use crypto::jose::jwk::alg::ed::EdKeyPair;
 use crypto::jose::jwk::alg::rsa::RsaKeyPair;
 use crypto::jose::jws::alg::rsassa_pss::RsassaPssJwsAlgorithm;
-use crypto::provider::CryptoError::{InvalidKey, UnsupportedAlgorithm};
+use crypto::provider::CryptoError::{InvalidKey, OperationFailed, UnsupportedAlgorithm};
 use crypto::provider::aws_lc::signer::AwsLcSigner;
 use crypto::provider::openssl::signer::OpenSslSigner;
 use crypto::provider::{
-    EcCurve, OpenedPrivate, OwnedPublicNumbers, PrivateKey, PublicNumbers, SignAlg, SignerProvider,
+    AeadAlg, Argon2Params, CryptoProvider, EcCurve, HashAlg, HmacAlg, OpenedPrivate,
+    OwnedPublicNumbers, PrivateKey, PublicNumbers, SignAlg, SignerProvider,
 };
 use openssl::bn::BigNum;
 use openssl::error::ErrorStack;
@@ -24,6 +27,7 @@ use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
 use openssl::rsa::{Padding, Rsa};
 use openssl::sign::{RsaPssSaltlen, Signer};
+use secrecy::{ExposeSecret, SecretBox};
 use serde_json::json;
 
 mod measure;
@@ -415,12 +419,188 @@ fn a_point_of_small_order_is_read_in_its_one_encoding_by_aws_lc() {
     }
 }
 
+/// Each library whole, as a node opens it, in the order of [`SIDES`].
+static LIBRARIES: LazyLock<[SharedProvider; 2]> =
+    LazyLock::new(|| ProviderKind::ALL.map(|kind| open_provider_of(kind).expect("a library")));
+
+const HASHES: [HashAlg; 7] = [
+    HashAlg::Sha1,
+    HashAlg::Sha256,
+    HashAlg::Sha384,
+    HashAlg::Sha512,
+    HashAlg::Sha3_256,
+    HashAlg::Sha3_384,
+    HashAlg::Sha3_512,
+];
+
+fn ask_libraries<T>(ask: impl Fn(&dyn CryptoProvider) -> T) -> [T; 2] {
+    LIBRARIES.each_ref().map(|library| ask(&**library))
+}
+
+fn keep(bytes: &[u8]) -> SecretBox<Vec<u8>> {
+    SecretBox::new(Box::new(bytes.to_vec()))
+}
+
+/// The lengths stand on both sides of a block of each digest.
+#[test]
+fn both_digest_authenticate_and_derive_alike_and_aws_lc_keys_no_sha_3() {
+    let long = [0x5b; 300];
+    let passphrase = SecretBox::new(Box::new("a passphrase".to_owned()));
+    for alg in HASHES {
+        let keyed = !matches!(
+            alg,
+            HashAlg::Sha3_256 | HashAlg::Sha3_384 | HashAlg::Sha3_512
+        );
+        for len in [0, 1, 55, 64, 111, 128, 136, 144, 300] {
+            let (data, case) = (&long[..len], format!("{alg:?}, {len} bytes"));
+            let [first, second] = ask_libraries(|side| side.digest().hash(alg, data).ok());
+            assert!(first.is_some() && first == second, "{case}");
+            // OpenSSL takes no empty key, and AWS-LC would.
+            let key = keep(&long[..len.max(1)]);
+            let expose = |key: SecretBox<Vec<u8>>| key.expose_secret().clone();
+            let [first, second] = ask_libraries(|side| {
+                let (kdf, salt) = (side.kdf(), (len > 0).then_some(data));
+                let hkdf = kdf.hkdf(alg, &key, salt, data, 100);
+                let pbkdf2 = kdf.pbkdf2_hmac(alg, &passphrase, data, 3, 100);
+                let tag = side.hmac().hmac_with_hash(alg, &key, data);
+                [tag, hkdf.map(expose), pbkdf2.map(expose)]
+            });
+            for (first, second) in first.into_iter().zip(second) {
+                let first = first.expect(&case);
+                match second {
+                    Ok(second) => assert!(keyed && first == second, "{case}"),
+                    Err(error) => assert!(!keyed && matches!(error, UnsupportedAlgorithm)),
+                }
+            }
+        }
+    }
+    let empty = ask_libraries(|side| side.hmac().hmac(HmacAlg::Hs256, &keep(b""), b""));
+    assert!(matches!(empty, [Err(InvalidKey), Err(InvalidKey)]));
+}
+
+#[test]
+fn each_verifies_the_tag_of_the_other_and_no_part_of_it() {
+    let key = keep(b"a key");
+    for tag in ask_libraries(|side| side.hmac().hmac(HmacAlg::Hs256, &key, DATA)) {
+        let tag = tag.expect("a tag");
+        let longer = [&tag[..], &[0]].concat();
+        for (told, verifies) in [
+            (&tag[..], true),
+            (&tag[..31], false),
+            (&longer, false),
+            (b"", false),
+        ] {
+            let read = |side: &dyn CryptoProvider| {
+                let read = side.hmac().verify(HmacAlg::Hs256, &key, DATA, told);
+                read.expect("an answer")
+            };
+            assert_eq!(ask_libraries(read), [verifies; 2]);
+        }
+    }
+}
+
+#[test]
+fn each_opens_what_the_other_seals_with_the_tag_at_the_end() {
+    for alg in [AeadAlg::A128Gcm, AeadAlg::A192Gcm, AeadAlg::A256Gcm] {
+        let key = keep(&vec![7; alg.key_len()]);
+        for len in [0, 1, 16, 1000] {
+            let (text, case) = (vec![3; len], format!("{alg:?}, {len} bytes"));
+            let seal = |side: &dyn CryptoProvider| {
+                let sealed = side.aead().encrypt(alg, &key, &[1; 12], DATA, &text);
+                sealed.expect("sealed")
+            };
+            let [first, second] = ask_libraries(seal);
+            assert_eq!(first, second, "{case}");
+            let open = |side: &dyn CryptoProvider, sealed: &[u8]| {
+                side.aead().decrypt(alg, &key, &[1; 12], DATA, sealed)
+            };
+            let changed = replace_byte(&first, len, first[len] ^ 1);
+            for library in LIBRARIES.iter() {
+                assert_eq!(open(&**library, &first).expect(&case), text);
+                let refused = open(&**library, &changed);
+                assert!(matches!(refused, Err(OperationFailed)), "{case}");
+            }
+        }
+    }
+}
+
+/// A database that nodes of both share: the key of a realm, a value under it, the
+/// name of the root key, the keys of its digests, and a password.
+#[test]
+fn each_reads_what_the_other_keeps_under_the_same_root_key() {
+    const SCOPE: SecretScope<'_> = SecretScope {
+        tenant: "acme",
+        realm_id: "main",
+        purpose: "signing-key",
+        id: "1",
+    };
+    let [openssl, aws_lc] = LIBRARIES.each_ref().map(|library| {
+        let root_key = "a root key of a deployment";
+        let envelope = Envelope::new(SharedProvider::clone(library), root_key);
+        (library.password(), envelope.expect("an envelope"))
+    });
+    let password = SecretBox::new(Box::new("password".to_owned()));
+    for ((hashes, writes), (verifies, reads)) in [(&openssl, &aws_lc), (&aws_lc, &openssl)] {
+        let key = writes.generate_dek(1).expect("a key");
+        let wrapped = writes.wrap_dek(&SCOPE, &key).expect("wrapped");
+        let sealed = writes.seal(&key, &SCOPE, DATA).expect("sealed");
+        let unwrapped = reads.unwrap_dek(&SCOPE, 1, &wrapped).expect("the key");
+        assert!(unwrapped.key.expose() == key.key.expose());
+        let opened = reads.open(&unwrapped, &SCOPE, &sealed).expect("a value");
+        assert!(opened.expose_secret() == DATA);
+        assert_eq!(writes.kek_id().ok(), reads.kek_id().ok());
+        for purpose in [MacPurpose::TypedNames, MacPurpose::EmailProofs] {
+            let derive = |side: &Envelope| side.derive_mac_key(purpose).expect("a key");
+            assert!(derive(writes).expose() == derive(reads).expose());
+        }
+        let kept = hashes.hash(&password, Argon2Params::default());
+        let kept = kept.expect("a hash");
+        assert!(verifies.verify(&password, &kept).expect("an answer"));
+        let other = SecretBox::new(Box::new("another".to_owned()));
+        assert!(!verifies.verify(&other, &kept).expect("an answer"));
+    }
+}
+
 /// `cargo test -p crypto --features aws-lc --release --test providers_agree --
 /// --ignored --nocapture`: three minutes, and four lines for each algorithm.
 #[test]
 #[ignore = "a measure, run by hand in release"]
 fn what_each_library_costs_is_printed() {
     println!("{:<28}{:>13}{:>14}", "", "OpenSSL", "AWS-LC");
+    let [first, second] = LIBRARIES.each_ref().map(|library| &**library);
+    let compare = |what: &str, run: &dyn Fn(&dyn CryptoProvider)| {
+        measure::compare(what, || run(first), || run(second));
+    };
+    for len in [64, 4096] {
+        let (key, data) = (keep(&[7; 32]), vec![3; len]);
+        compare(&format!("SHA-256, {len} bytes"), &|side| {
+            drop(
+                side.digest()
+                    .hash(HashAlg::Sha256, &data)
+                    .expect("a digest"),
+            );
+        });
+        compare(&format!("HMAC-SHA-256, {len} bytes"), &|side| {
+            drop(
+                side.hmac()
+                    .hmac(HmacAlg::Hs256, &key, &data)
+                    .expect("a tag"),
+            );
+        });
+    }
+    compare("seal and open 1 KB", &|side| {
+        let (alg, key, nonce) = (AeadAlg::A256Gcm, keep(&[7; 32]), [1; 12]);
+        let sealed = side.aead().encrypt(alg, &key, &nonce, DATA, &[3; 1024]);
+        let sealed = sealed.expect("sealed");
+        drop(
+            side.aead()
+                .decrypt(alg, &key, &nonce, DATA, &sealed)
+                .expect("opened"),
+        );
+    });
+    compare("draw 32 bytes", &|side| {
+        side.rand().fill(&mut [0; 32]).expect("a draw");
+    });
     for key in KEYS.iter().filter(|key| key.maker == "AWS-LC") {
         let alg = key.alg;
         let open = |side: &dyn SignerProvider| side.open_private(alg, &key.private).expect("a key");

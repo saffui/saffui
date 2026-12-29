@@ -212,6 +212,8 @@ mod tests {
     use crate::provider::{CryptoConfig, CryptoError};
 
     const CASE: &str = "SAFFUI_TEST_MODULE";
+    /// A `RAND_METHOD` is six functions, and this one has none.
+    static NO_RANDOM: [usize; 6] = [0; 6];
 
     unsafe extern "C" {
         fn RAND_set_rand_method(method: *const c_void) -> c_int;
@@ -239,8 +241,6 @@ mod tests {
     #[test]
     fn a_module_that_does_not_give_the_digest_and_the_random_numbers_is_refused_by_its_reason() {
         const OWN: &str = "a_module_that_does_not_give_the_digest_and_the_random_numbers_is_refused_by_its_reason";
-        // A `RAND_METHOD` is six functions, and this one has none.
-        static NO_RANDOM: [usize; 6] = [0; 6];
         let cases = [
             ("absent", "saffui-no-module", ModuleRefusal::Unloaded),
             ("used first", "base", ModuleRefusal::AnotherProvider),
@@ -333,5 +333,136 @@ mod tests {
         let refused = OpenSslProvider::new(&required).err();
         let refused = matches!(refused, Some(CryptoError::FipsUnavailable));
         assert_ne!(refused, provider.is_fips_enabled());
+    }
+
+    #[cfg(feature = "aws-lc")]
+    mod aws_lc {
+        use ::openssl::rsa::Padding;
+        use HashAlg::{Sha1, Sha3_256, Sha256, Sha384, Sha512};
+        use SignAlg::{EdDsa, Es256, Es384, Rs256};
+        use saffui_core::ports::crypto::SignatureAlgorithm;
+        use secrecy::SecretBox;
+
+        use super::*;
+        use crate::adapters::{Flaw, ProviderKind, open_provider_of};
+        use crate::provider::aws_lc::AwsLcProvider;
+        use crate::provider::*;
+
+        /// Asks for each family once, as it has to be answered, and names those that
+        /// are refused. The first key is one of RSA, which `wrapped` is wrapped for.
+        async fn list_refused(
+            library: &AwsLcProvider,
+            keys: &[(SignAlg, PrivateKey, OwnedPublicNumbers)],
+            wrapped: &[u8],
+        ) -> Vec<&'static str> {
+            let secret = |len| SecretBox::new(Box::new(vec![7; len]));
+            let password = SecretBox::new(Box::new("password".to_owned()));
+            let (key, nonce, zeros) = (secret(16), [1; 12], [0; 16]);
+            let info = ConcatKdfInfo {
+                alg_id: b"",
+                party_u: b"",
+                party_v: b"",
+                supp_pub: b"",
+            };
+            let made = KeyGenSpec {
+                alg: SignAlg::Es256,
+                label: String::new(),
+                extractable: false,
+            };
+            let (digest, hmac, aead) = (library.digest(), library.hmac(), library.aead());
+            let (kdf, signer) = (library.kdf(), library.signer());
+            let (passwords, inherited) = (library.password(), library.legacy_digest());
+            let (cbc, transport) = (library.cbc(), library.key_transport());
+            let digests = [Sha1, Sha256, Sha384, Sha512];
+            let hashed = digests.map(|alg| digest.hash(alg, b"").is_ok());
+            let macs = digests.map(|alg| hmac.hmac_with_hash(alg, &key, b"").is_ok());
+            let sealed = [AeadAlg::A128Gcm, AeadAlg::A192Gcm, AeadAlg::A256Gcm].map(|alg| {
+                let key = secret(alg.key_len());
+                let sealed = aead.encrypt(alg, &key, &nonce, b"", b"text");
+                sealed.and_then(|sealed| aead.decrypt(alg, &key, &nonce, b"", &sealed))
+            });
+            let signed = keys.iter().all(|(alg, private, public)| {
+                let signature = signer.open_private(*alg, private);
+                let signature = signature.and_then(|key| key.sign(b"text"));
+                let opened = signer.open_public(*alg, public);
+                let verified = opened.and_then(|key| key.verify(b"text", &signature?));
+                verified.is_ok_and(|verified| verified)
+            });
+            let derived = kdf.pbkdf2_hmac(Sha256, &password, b"salt", 1, 32);
+            let kept = passwords.hash(&password, Argon2Params::default());
+            let decrypted = cbc.decrypt_without_padding(CbcAlg::A128Cbc, &key, &zeros, &zeros);
+            let unwrapped = transport.unwrap_rsa_oaep(&keys[0].1, Sha1, Sha1, wrapped);
+            let encapsulates = library.pq_kem().generate(MlKemAlg::MlKem768);
+            let agreed = kdf.concat_kdf(Sha256, &key, info, 32);
+            let inherited = inherited.digest(LegacyDigest::Sha256, b"");
+            let stored = library.key_store().create_key(made).await;
+            let answered = [
+                ("SHA-2", hashed == [true; 4]),
+                ("SHA-3", digest.hash(Sha3_256, b"").is_ok()),
+                ("HMAC", macs == [true; 4]),
+                ("AES-GCM", sealed.iter().all(Result::is_ok)),
+                ("HKDF", kdf.hkdf(Sha256, &key, None, b"", 32).is_ok()),
+                ("PBKDF2", derived.is_ok()),
+                ("passwords", kept.is_ok()),
+                ("random numbers", library.rand().fill(&mut [0; 32]).is_ok()),
+                ("signatures", signed),
+                ("AES-CBC", decrypted.is_ok()),
+                ("RSA-OAEP", unwrapped.is_ok()),
+                ("ML-KEM", encapsulates.is_ok()),
+                ("SHAKE", digest.xof(XofAlg::Shake128, b"", 32).is_ok()),
+                ("the concatenation KDF", agreed.is_ok()),
+                ("the digests of imported passwords", inherited.is_ok()),
+                ("the key store", stored.is_ok()),
+            ];
+            let refused = answered.into_iter().filter(|(_, answered)| !answered);
+            refused.map(|(name, _)| name).collect()
+        }
+
+        /// Held to a module it did not load, and without random numbers, OpenSSL serves
+        /// no algorithm: what is refused then, and answered otherwise, was asked of it.
+        #[tokio::test]
+        async fn openssl_is_asked_what_aws_lc_names_and_each_is_tested_on_its_own() {
+            const OWN: &str =
+                "aws_lc::openssl_is_asked_what_aws_lc_names_and_each_is_tested_on_its_own";
+            let Ok(case) = env::var(CASE) else {
+                let cases = ["answering", "held"].into_iter();
+                return cases.for_each(|case| run_again(OWN, case));
+            };
+            let library = AwsLcProvider::new(&CryptoConfig::default()).expect("a provider");
+            let carried = ::openssl::version::number() >= 0x3050_0000;
+            let keys = [Rs256, Es256, Es384, EdDsa]
+                .into_iter()
+                .chain(carried.then_some(SignAlg::MlDsa87))
+                .map(|alg| {
+                    let (private, public) = library.signer().generate(alg).expect("a key");
+                    (alg, private, public)
+                });
+            let keys: Vec<_> = keys.collect();
+            let mut wrapped = [0; 384];
+            PKey::private_key_from_der(keys[0].1.der())
+                .and_then(|key| key.rsa())
+                .and_then(|key| key.public_encrypt(b"key", &mut wrapped, Padding::PKCS1_OAEP))
+                .expect("a wrapped key");
+            if case == "answering" {
+                let refused = list_refused(&library, &keys, &wrapped).await;
+                let missing: &[&str] = if carried { &[] } else { &["ML-KEM"] };
+                return assert_eq!(refused, missing);
+            }
+
+            keep_to_module(true).expect("a default");
+            // SAFETY: the method lives as long as the process.
+            let replaced = unsafe { RAND_set_rand_method(NO_RANDOM.as_ptr().cast()) };
+            assert_eq!(replaced, 1);
+            let refused = list_refused(&library, &keys, &wrapped).await;
+            assert_eq!(refused, library.left_to_openssl());
+
+            // It reads each key AWS-LC makes, which the self-test of AWS-LC asks for.
+            let refused = |kind| open_provider_of(kind).err();
+            let of_aws_lc = Flaw::Signatures(SignatureAlgorithm::Es256);
+            let of_aws_lc = LibraryRefusal::AwsLcUnfit(of_aws_lc);
+            assert_eq!(refused(ProviderKind::AwsLc), Some(of_aws_lc));
+            let of_openssl = LibraryRefusal::Unfit(Flaw::Digests);
+            assert_eq!(refused(ProviderKind::OpenSsl), Some(of_openssl));
+        }
     }
 }

@@ -165,18 +165,22 @@ fn read_journal_lines(journal: &str) -> Vec<&str> {
 }
 
 /// What a whole run stopped by `signal` writes: these lines and no other.
-fn tell_whole_run(data: SocketAddr, ops: SocketAddr, signal: &str) -> [String; 8] {
+fn tell_whole_run(data: SocketAddr, ops: SocketAddr, signal: &str) -> [String; 9] {
     let links = if offers_hybrid() {
         "INFO saffui::cli::serve: the TLS links this node opens to webhooks, signal streams, clients and its mail relay offer a hybrid key exchange first, X25519MLKEM768"
     } else {
         "WARN saffui::cli::serve: the TLS links this node opens agree their keys on an elliptic curve alone: the TLS library knows no hybrid group, which OpenSSL has from 3.5 on, or its configuration admits none"
     };
+    let library = crypto::adapters::name_link_library();
     [
         format!("INFO saffui::cli::serve: listening data={data} ops={ops}"),
         // Told nothing, these nodes serve what the registry has on by
         // default: no stable capability is off, so none costs a warning.
         r#"INFO saffui::cli::serve: features on="authorization,par,webhooks,hybrid-links" off="session-management,email-sign-in,double-signed-heads""#
             .to_owned(),
+        format!(
+            "INFO saffui::cli::serve: cryptography library=\"openssl\" version={library:?} links={library:?} left_to_openssl=[]"
+        ),
         links.to_owned(),
         // These nodes are told neither to purge nor to relay, and no relay
         // of mail is named to them: they say what that costs.

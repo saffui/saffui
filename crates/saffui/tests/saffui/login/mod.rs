@@ -32,6 +32,8 @@ mod policy;
 mod recovery;
 mod reset;
 mod signals;
+#[cfg(feature = "aws-lc")]
+mod two_libraries;
 
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
 const JSON: (&str, &str) = ("Content-Type", "application/json");

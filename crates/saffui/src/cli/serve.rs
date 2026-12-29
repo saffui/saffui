@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use actix_rt::System;
 use actix_rt::signal::unix::{SignalKind, signal};
 use clap::Args;
+use crypto::adapters::{SharedProvider, name_link_library};
 use pgcore::connect::{Authorities, ConnectionPlan};
 use saffui_core::events::webhooks::deliver::Courier;
 use saffui_core::settings::{MailService, PasswordResets, RegistrationParity, Settings};
@@ -349,6 +350,7 @@ fn serve_until_signal(options: &ServeOptions) -> Result<(), ServeError> {
             // After the node said it listens: its first line is where it
             // serves, the next which capabilities it serves.
             say_served_features(wired.app.features);
+            say_cryptographic_library(&wired.library);
             say_outbound_links(wired.app.features, wired.offers_hybrid);
             say_second_signature(wired.app.features, wired.app.signer.heads().is_some());
             say_changed_settings(&wired.app.settings, &library_roots);
@@ -431,6 +433,18 @@ fn say_served_features(features: saffui_core::features::Features) {
     }
 }
 
+/// Says which library serves the keys, the tokens and the sealing, which one the
+/// links, and what the first leaves to it.
+fn say_cryptographic_library(library: &SharedProvider) {
+    info!(
+        library = library.name(),
+        version = library.version(),
+        links = name_link_library(),
+        left_to_openssl = ?library.left_to_openssl(),
+        "cryptography"
+    );
+}
+
 /// Says what the links this node opens offer first, unless it was told to
 /// offer no hybrid key exchange: the line of the capability says that one.
 fn say_outbound_links(features: saffui_core::features::Features, offers_hybrid: bool) {
@@ -450,7 +464,7 @@ fn say_outbound_links(features: saffui_core::features::Features, offers_hybrid: 
 fn say_second_signature(features: saffui_core::features::Features, served: bool) {
     if features.enabled(saffui_core::features::Feature::DoubleSignedHeads) && !served {
         warn!(
-            "double-signed-heads is on and this node signs no head a second time: its cryptographic library does not serve ML-DSA-87. OpenSSL has it from 3.5 on, its configuration has to keep the seed of a key, and what a new key signs has to verify. This node asks again only when it starts"
+            "double-signed-heads is on and this node signs no head a second time: its cryptographic library does not serve ML-DSA-87. This takes OpenSSL 3.5 or later, whose configuration reads a key from its seed and, where OpenSSL serves, keeps that seed, and what a new key signs has to verify. This node asks again only when it starts"
         );
     }
 }

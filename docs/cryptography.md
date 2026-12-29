@@ -1,7 +1,10 @@
 # The cryptography of a node
 
-The cryptographic library of saffui is OpenSSL. This page says what saffui asks
-of it and what is computed elsewhere, then what a `fips-strict` build changes.
+saffui runs on OpenSSL. A binary built with the feature `aws-lc` carries a
+second library, AWS-LC, and a deployment chooses which of the two serves its
+keys, its tokens and its sealing. This page says what saffui asks of a library
+and what is computed elsewhere, then what each choice, and a `fips-strict`
+build, changes.
 
 ## What goes through the library
 
@@ -20,8 +23,9 @@ of it and what is computed elsewhere, then what a `fips-strict` build changes.
 
 - A password is hashed in Argon2id by the crate `argon2`, with a salt from the
   library.
-- The keys saffui derives from the root key come out of HKDF, whose steps are
-  written in saffui over the HMAC of the library.
+- The keys saffui derives from the root key come out of HKDF. Over OpenSSL, its
+  steps are written in saffui, on the HMAC of the library. AWS-LC does the whole
+  of it.
 - The driver of PostgreSQL proves the password of a role by itself, with the
   crates `sha2`, `hmac`, `md-5` and `rand`.
 - The challenges of a security key come from the crate `rand`.
@@ -33,27 +37,72 @@ of it and what is computed elsewhere, then what a `fips-strict` build changes.
 ## Which library serves
 
 `SAFFUI_CRYPTO_PROVIDER`, or the option `--crypto-provider`, names the library
-that seals, signs, computes digests and draws random numbers for saffui.
-`openssl` is the default, and the only name this binary carries. `serve`,
-`bootstrap`, `operator grant` and `operator rotate-key` read it, the option
-first. Any other name, an empty one included, ends the command with code 2 and
-the names it could have been: no library is taken in the place of the one you
-named.
+that seals, signs, computes digests and draws random numbers for saffui:
+`openssl`, the default, or `aws-lc` where [the binary carries
+it](#a-binary-that-carries-aws-lc). `serve`, `bootstrap`, `operator grant` and
+`operator rotate-key` read it, the option first. Any other name, an empty one
+included, ends the command with code 2 and the names it could have been: no
+library is taken in the place of the one you named. What the library you named
+refuses is refused: the other is not asked in its place.
 
 It does not choose all of [what goes through the
 library](#what-goes-through-the-library): the links a node opens, that to the
 database included, and the check of what a security key signs are those of
 OpenSSL. Of [what does not](#what-does-not), it chooses only the salt of a
-password and the HMAC under HKDF: not the challenges of a security key, nor the
-driver of PostgreSQL.
+password and HKDF: not the challenges of a security key, nor the driver of
+PostgreSQL.
 
 `chronicle verify` and `chronicle export` have no such setting: they check
 signatures with OpenSSL.
 
+As it starts, after the line that says where it listens, a node names the
+library that serves, that of its links, and what the first leaves to OpenSSL:
+
+```text
+cryptography library="aws-lc" version="5.16.0" links="OpenSSL 3.5.4 30 Sep 2025" left_to_openssl=["AES-CBC", "RSA-OAEP", "ML-KEM", "SHAKE", "the concatenation KDF", "the digests of imported passwords", "the key store"]
+```
+
+Outside of its links, whose hybrid key exchange takes ML-KEM from OpenSSL,
+nothing a node does asks for what this list names. Beside it, OpenSSL reads each
+key that AWS-LC makes and tries it before it is given out, and it checks the
+modulus of the RSA key of a client.
+
+## A binary that carries AWS-LC
+
+```sh
+AWS_LC_SYS_USE_SYSTEM=0 cargo build --release --locked -p saffui --features aws-lc
+```
+
+The variable has the build take the AWS-LC that `Cargo.lock` names over one
+found on the machine. AWS-LC is linked without its FIPS module: a build that has
+`fips-strict` beside the feature stops with an error. Whoever you hand the
+binary to is owed the licence of AWS-LC, which its sources hold in the file
+`LICENSE`.
+
+Both libraries keep a key, a sealed value and a password in the same form, so
+nodes of either serve one database together. To change, install a binary that
+carries AWS-LC on every node, then set `SAFFUI_CRYPTO_PROVIDER` on one node at a
+time. To go back, name `openssl` the same way. Nothing stored is written again.
+
+What it changes for whoever runs it:
+
+- AWS-LC is in the binary. A flaw in it is corrected by building saffui again
+  and installing it, not by an update of your distribution, which corrects
+  OpenSSL.
+- Each command told to use AWS-LC takes some 30 ms more to start, nearly all of
+  it for the first random numbers. A node draws them before it listens.
+- Where AWS-LC finds no random numbers, it stops the process at once, and a node
+  drops the requests it was answering.
+- A key in RSA takes longer to make: some 0.3 s, where OpenSSL takes 0.2 s on
+  the same machine. A node makes fewer of them each second, and answers sooner
+  that it is busy when many are asked for at once.
+
 ## What is asked of the library first
 
-Before a command reads its settings, saffui asks the library for answers that
-are known in advance:
+Before a command reads its settings, saffui asks OpenSSL for its name and its
+version: another library that stands in for it, or an OpenSSL older than 3.0,
+ends the command with code 1. Then it asks for answers that are known in
+advance:
 
 - the SHA-256, SHA-384 and SHA-512 of a text, an HMAC with each of them and with
   SHA-1, which the codes of an authenticator application need, and a key derived
@@ -76,14 +125,27 @@ The message names what was answered wrongly: `SHA-2 digests`, `HMAC`, `HKDF`,
 library this machine loads and at the file `OPENSSL_CONF` names, then run the
 command again: it read no setting of saffui, and wrote nothing.
 
+A command told to use AWS-LC then asks the same of it, before it reaches the
+database. An answer that is wrong ends the command with code 1, and so does a
+version other than the one saffui was written for, which a build without
+`AWS_LC_SYS_USE_SYSTEM=0` may link. Build the binary again then.
+
+```text
+error: AWS-LC failed its self-test on ES384 signatures
+error: this binary was written for AWS-LC 5.16.0, and carries "5.15.0"
+```
+
 `ML-DSA-87`, which signs the heads of audit chains a second time, is asked for
 apart, when a command prepares its signatures: the library makes a key and signs
 with it, and that signature is verified, then refused once one bit of it has
 changed. The answer holds until the command ends. A library that does not serve
-it stops no node. A realm without a key of it has its heads signed once. A realm
-that has one is refused a head asked for with both signatures, and an export
-that keeps both, or begins a file, ends with code 1, until that key is retired
-or `double-signed-heads` is turned off: [leave `--pq-key`
+it stops no node. AWS-LC serves it beside an OpenSSL that reads the keys it
+makes. One older than 3.5 reads none, nor does one whose configuration refuses a
+key written as its seed: neither stops a node. An AWS-LC that answers wrongly
+ends the command as above. A realm without a key of it has its heads signed
+once. A realm that has one is refused a head asked for with both signatures, and
+an export that keeps both, or begins a file, ends with code 1, until that key is
+retired or `double-signed-heads` is turned off: [leave `--pq-key`
 out](audit-export.md#keeping-both-signatures) then, once whoever did it says so.
 With such a library, `chronicle verify`, or an export that has to check a head
 that is signed twice, gives no verdict and ends with code 6.
@@ -186,6 +248,7 @@ ask nothing of the library.
 
 | What the line says after `error:` | What to do |
 |---|---|
+| `saffui runs on OpenSSL 3.0 or later, and this process loaded`, then what it loaded | Have the binary load an OpenSSL from 3.0 on. |
 | `the FIPS provider of OpenSSL cannot be loaded` | Go through the list below. |
 | `another provider of OpenSSL is loaded beside the FIPS one` | Take every provider but `fips` and `base` out of the file. |
 | `OpenSSL takes a digest, a cipher, a key or its random numbers from something other than a provider` | Take the engines out of the file. |

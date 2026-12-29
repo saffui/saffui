@@ -28,6 +28,11 @@ const OTHERS: [(&str, i32, &str); 4] = [
 const DATABASE: &str = "host=127.0.0.1 port=1 user=saffui";
 const VARIABLE: &str = "SAFFUI_CRYPTO_PROVIDER";
 const OPTION: &str = "--crypto-provider";
+const CARRIED: &str = if cfg!(feature = "aws-lc") {
+    "openssl or aws-lc"
+} else {
+    "openssl"
+};
 
 /// Runs a command whose other settings can be read, on a database and a node
 /// that are not there: its exit code, and the error it ends with.
@@ -56,13 +61,13 @@ fn run(command: &str, variable: Option<&str>, option: Option<&str>) -> (Option<i
 #[test]
 fn a_library_this_binary_does_not_carry_is_refused_with_code_2_and_those_it_carries_named() {
     for command in CHOOSING {
-        for unknown in ["", "OpenSSL", "none"] {
+        for unknown in ["", "OpenSSL", "AWS-LC", "none"] {
             for (setting, refused) in [
                 (VARIABLE, run(command, Some(unknown), None)),
                 (OPTION, run(command, Some("openssl"), Some(unknown))),
             ] {
                 let told = format!(
-                    "error: {setting}: {unknown:?} is no cryptographic library this binary carries: expected openssl"
+                    "error: {setting}: {unknown:?} is no cryptographic library this binary carries: expected {CARRIED}"
                 );
                 assert_eq!(refused, (Some(2), told), "{command}");
             }
@@ -71,13 +76,16 @@ fn a_library_this_binary_does_not_carry_is_refused_with_code_2_and_those_it_carr
 }
 
 #[test]
-fn openssl_is_the_library_of_a_deployment_that_says_so_or_says_nothing() {
+fn a_deployment_that_says_nothing_has_openssl_and_opens_either_it_names() {
     for command in CHOOSING {
         let unsaid = run(command, None, None);
         assert_eq!(unsaid.0, Some(1), "{command}: {}", unsaid.1);
         assert!(unsaid.1.contains("database"), "{command}: {}", unsaid.1);
 
         assert_eq!(run(command, Some("openssl"), None), unsaid, "{command}");
+        let aws_lc = run(command, Some("aws-lc"), None);
+        let carried = cfg!(feature = "aws-lc");
+        assert_eq!(aws_lc == unsaid, carried, "{command}: {}", aws_lc.1);
         let written = run(command, Some("none"), Some("openssl"));
         assert_eq!(written, unsaid, "{command}: the option is read first");
     }

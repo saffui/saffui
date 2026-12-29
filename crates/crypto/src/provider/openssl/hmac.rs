@@ -50,6 +50,9 @@ impl HmacProvider for OpenSslHmac {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // With the option, the same tests ask AWS-LC.
+    #[cfg(feature = "aws-lc")]
+    use crate::provider::aws_lc::hmac::AwsLcHmac as OpenSslHmac;
 
     fn secret(bytes: &[u8]) -> SecretBox<Vec<u8>> {
         SecretBox::new(Box::new(bytes.to_vec()))

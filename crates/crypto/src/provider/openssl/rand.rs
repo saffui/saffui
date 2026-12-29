@@ -14,6 +14,9 @@ impl RandProvider for OpenSslRand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // With the option, the same tests ask AWS-LC.
+    #[cfg(feature = "aws-lc")]
+    use crate::provider::aws_lc::rand::AwsLcRand as OpenSslRand;
 
     /// What a test can honestly assert about a generator is narrow: that it
     /// writes, that it does not repeat itself, and that its output is not

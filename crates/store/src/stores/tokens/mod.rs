@@ -122,60 +122,60 @@ const END_OFFLINE_SESSIONS_OF_CLIENT: &str = "
 /// each by an index, and each family of the client is revoked as
 /// `REVOKE_FAMILY` revokes one, in the same statement, which answers one row
 /// however many families end. A family a revoked token refuses already is
-/// left as it was.
+/// left as it was: a family keeps its session, so its tokens are all read here.
+/// `(IN (SELECT unnest(ARRAY(...)))) IS TRUE` looks a token up in a hash of the
+/// list, however many rows Postgres expects of it.
 const REVOKE_FAMILIES_OF_CLIENT: &str = "
-    WITH latest AS (
-        SELECT DISTINCT ON (family_id) token_digest
+    WITH held AS (
+        SELECT session_id FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3),
+    tokens AS (
+        SELECT token_digest, family_id, used_at,
+               row_number() OVER (PARTITION BY family_id ORDER BY issued_at DESC) AS place,
+               bool_or(revoked_at IS NOT NULL) OVER (PARTITION BY family_id) AS refused
         FROM refresh_tokens
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND client_id = $4
-          AND revoked_at IS NULL
-          AND session_id = ANY (ARRAY(
-              SELECT session_id FROM sessions
-              WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3))
-        ORDER BY family_id, issued_at DESC),
+          AND session_id = ANY (ARRAY(SELECT session_id FROM held))),
+    chosen AS (
+        SELECT token_digest FROM tokens WHERE (used_at IS NULL OR place = 1) AND NOT refused),
     taken AS (
-        SELECT token_digest FROM refresh_tokens AS token
+        SELECT token_digest FROM refresh_tokens
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND client_id = $4
-          AND revoked_at IS NULL
-          AND session_id = ANY (ARRAY(
-              SELECT session_id FROM sessions
-              WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3))
-          AND (used_at IS NULL OR token_digest IN (SELECT token_digest FROM latest))
-          AND NOT EXISTS (
-              SELECT 1 FROM refresh_tokens AS kin
-              WHERE kin.tenant_id = $1 AND kin.realm_id = $2
-                AND kin.family_id = token.family_id AND kin.revoked_at IS NOT NULL)
+          AND revoked_at IS NULL AND session_id = ANY (ARRAY(SELECT session_id FROM held))
+          AND (token_digest IN (SELECT unnest(ARRAY(SELECT token_digest FROM chosen)))) IS TRUE
         ORDER BY token_digest
         FOR NO KEY UPDATE),
     revoked AS (
         UPDATE refresh_tokens SET revoked_at = $5
-        WHERE tenant_id = $1 AND realm_id = $2
-          AND token_digest = ANY (ARRAY(SELECT token_digest FROM taken))
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND client_id = $4
+          AND revoked_at IS NULL AND session_id = ANY (ARRAY(SELECT session_id FROM held))
+          AND (token_digest IN (SELECT unnest(ARRAY(SELECT token_digest FROM taken)))) IS TRUE
         RETURNING family_id),
     ended AS (SELECT DISTINCT family_id FROM revoked)
     SELECT (SELECT count(*) FROM ended),
-           (SELECT count(*) FROM refresh_tokens
-            WHERE tenant_id = $1 AND realm_id = $2 AND revoked_at IS NULL
-              AND family_id IN (SELECT family_id FROM ended)),
+           (SELECT count(*) FROM tokens
+            WHERE (family_id IN (SELECT unnest(ARRAY(SELECT family_id FROM ended)))) IS TRUE),
            ARRAY(SELECT family_id FROM ended ORDER BY family_id LIMIT $6)";
 
 /// Constant SQL: the offline sessions a client holds a live token in, for
 /// whoever they are, found by the index of its live tokens. They end before
 /// their tokens are revoked. It answers one row: how many ended, and the
-/// first `$7` of them, however many there were.
+/// first `$7` of them, however many there were. A session is looked up in a
+/// hash of the list, as `REVOKE_FAMILIES_OF_CLIENT` looks a token up.
 const END_OFFLINE_SESSIONS_OF_EVERY_PERSON: &str = "
     WITH taken AS (
         SELECT session_id FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND kind = $5 AND state = $6
-          AND session_id = ANY (ARRAY(
+          AND (session_id IN (SELECT unnest(ARRAY(
               SELECT session_id FROM refresh_tokens
-              WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND revoked_at IS NULL))
+              WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
+                AND revoked_at IS NULL)))) IS TRUE
         ORDER BY session_id
         FOR NO KEY UPDATE),
     ended AS (
         UPDATE sessions SET state = $4
         WHERE tenant_id = $1 AND realm_id = $2
-          AND session_id = ANY (ARRAY(SELECT session_id FROM taken))
+          AND (session_id IN (SELECT unnest(ARRAY(SELECT session_id FROM taken)))) IS TRUE
         RETURNING session_id)
     SELECT (SELECT count(*) FROM ended),
            ARRAY(SELECT session_id FROM ended ORDER BY session_id LIMIT $7)";
@@ -183,33 +183,37 @@ const END_OFFLINE_SESSIONS_OF_EVERY_PERSON: &str = "
 /// Constant SQL: every family of a client is revoked as `REVOKE_FAMILY`
 /// revokes one, its live tokens found by their index, in one statement that
 /// answers one row however many families end. A family a revoked token
-/// refuses already is left as it was.
+/// refuses already is left as it was, found by a range and its order: `=` lets
+/// a plan read the realm whole for each.
 const REVOKE_FAMILIES_OF_EVERY_PERSON: &str = "
-    WITH latest AS (
-        SELECT DISTINCT ON (family_id) token_digest
+    WITH live AS (
+        SELECT token_digest, family_id, used_at,
+               row_number() OVER (PARTITION BY family_id ORDER BY issued_at DESC) AS place
         FROM refresh_tokens
-        WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND revoked_at IS NULL
-        ORDER BY family_id, issued_at DESC),
+        WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND revoked_at IS NULL),
+    chosen AS (
+        SELECT token_digest FROM live
+        WHERE (used_at IS NULL OR place = 1)
+          AND (SELECT kin.family_id FROM refresh_tokens AS kin
+               WHERE kin.tenant_id = $1 AND kin.realm_id = $2 AND kin.revoked_at IS NOT NULL
+                 AND kin.family_id BETWEEN live.family_id AND live.family_id
+               ORDER BY kin.family_id
+               LIMIT 1) IS NULL),
     taken AS (
-        SELECT token_digest FROM refresh_tokens AS token
+        SELECT token_digest FROM refresh_tokens
         WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND revoked_at IS NULL
-          AND (used_at IS NULL OR token_digest IN (SELECT token_digest FROM latest))
-          AND NOT EXISTS (
-              SELECT 1 FROM refresh_tokens AS kin
-              WHERE kin.tenant_id = $1 AND kin.realm_id = $2
-                AND kin.family_id = token.family_id AND kin.revoked_at IS NOT NULL)
+          AND (token_digest IN (SELECT unnest(ARRAY(SELECT token_digest FROM chosen)))) IS TRUE
         ORDER BY token_digest
         FOR NO KEY UPDATE),
     revoked AS (
         UPDATE refresh_tokens SET revoked_at = $4
-        WHERE tenant_id = $1 AND realm_id = $2
-          AND token_digest = ANY (ARRAY(SELECT token_digest FROM taken))
+        WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND revoked_at IS NULL
+          AND (token_digest IN (SELECT unnest(ARRAY(SELECT token_digest FROM taken)))) IS TRUE
         RETURNING family_id),
     ended AS (SELECT DISTINCT family_id FROM revoked)
     SELECT (SELECT count(*) FROM ended),
-           (SELECT count(*) FROM refresh_tokens
-            WHERE tenant_id = $1 AND realm_id = $2 AND revoked_at IS NULL
-              AND family_id IN (SELECT family_id FROM ended)),
+           (SELECT count(*) FROM live
+            WHERE (family_id IN (SELECT unnest(ARRAY(SELECT family_id FROM ended)))) IS TRUE),
            ARRAY(SELECT family_id FROM ended ORDER BY family_id LIMIT $5)";
 
 /// Constant SQL: each family of these sessions is revoked as `REVOKE_FAMILY`
@@ -217,29 +221,27 @@ const REVOKE_FAMILIES_OF_EVERY_PERSON: &str = "
 /// It answers how many tokens the families it ended still held, read as the
 /// table stood before it ran.
 const REVOKE_FAMILIES_OF_SESSIONS: &str = "
-    WITH latest AS (
-        SELECT DISTINCT ON (family_id) token_digest
+    WITH tokens AS (
+        SELECT token_digest, family_id, used_at,
+               row_number() OVER (PARTITION BY family_id ORDER BY issued_at DESC) AS place,
+               bool_or(revoked_at IS NOT NULL) OVER (PARTITION BY family_id) AS refused
         FROM refresh_tokens
-        WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($4) AND revoked_at IS NULL
-        ORDER BY family_id, issued_at DESC),
+        WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($4)),
+    chosen AS (
+        SELECT token_digest FROM tokens WHERE (used_at IS NULL OR place = 1) AND NOT refused),
     taken AS (
-        SELECT token_digest FROM refresh_tokens AS token
+        SELECT token_digest FROM refresh_tokens
         WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($4) AND revoked_at IS NULL
-          AND (used_at IS NULL OR token_digest IN (SELECT token_digest FROM latest))
-          AND NOT EXISTS (
-              SELECT 1 FROM refresh_tokens AS kin
-              WHERE kin.tenant_id = $1 AND kin.realm_id = $2
-                AND kin.family_id = token.family_id AND kin.revoked_at IS NOT NULL)
+          AND (token_digest IN (SELECT unnest(ARRAY(SELECT token_digest FROM chosen)))) IS TRUE
         ORDER BY token_digest
         FOR NO KEY UPDATE),
     revoked AS (
         UPDATE refresh_tokens SET revoked_at = $3
-        WHERE tenant_id = $1 AND realm_id = $2
-          AND token_digest = ANY (ARRAY(SELECT token_digest FROM taken))
+        WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($4) AND revoked_at IS NULL
+          AND (token_digest IN (SELECT unnest(ARRAY(SELECT token_digest FROM taken)))) IS TRUE
         RETURNING family_id)
-    SELECT count(*) FROM refresh_tokens
-    WHERE tenant_id = $1 AND realm_id = $2 AND revoked_at IS NULL
-      AND family_id IN (SELECT family_id FROM revoked)";
+    SELECT count(*) FROM tokens
+    WHERE (family_id IN (SELECT unnest(ARRAY(SELECT family_id FROM revoked)))) IS TRUE";
 
 /// Constant SQL: a lock of the transaction on a key hashed from its use, the
 /// scope and the person, which nothing else takes.
@@ -597,7 +599,7 @@ mod tests {
         ] {
             let words: Vec<&str> = statement.split_whitespace().collect();
             let taken = format!("ORDER BY {key} FOR NO KEY UPDATE)");
-            let written = format!("= ANY (ARRAY(SELECT {key} FROM taken))");
+            let written = format!("(ARRAY(SELECT {key} FROM taken))");
             for part in [taken, written] {
                 assert!(words.join(" ").contains(&part), "{part} in {statement}");
             }
@@ -668,6 +670,104 @@ mod tests {
                 }
             }
             assert_eq!((looked, read), (12.0, 0.0), "{mode}: {plan}");
+        }
+    }
+
+    /// Three thousand families of three tokens and eight thousand offline sessions,
+    /// beside a thousand families refused and a session whose token was: each is
+    /// read a few times, in no list, whether Postgres last counted one token or all.
+    /// Told that two sessions hold them, it expects many tokens of one person.
+    #[tokio::test]
+    async fn a_revocation_of_many_families_reads_each_token_a_few_times() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let owner = database.plan("saffui_owner").connect_directly().await;
+        let owner = owner.expect("a connection");
+        let (tenant, realm) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let scoped = format!(
+            "BEGIN; SELECT set_config('saffui.tenant', '{tenant}', true),
+                           set_config('saffui.realm', '{realm}', true),
+                           set_config('work_mem', '64kB', true);"
+        );
+        let tokens = format!(
+            "INSERT INTO refresh_tokens
+                 SELECT '{tenant}', '{realm}', sha256(int4send(n)),
+                        lpad(CASE WHEN n > 9000 THEN 3000 + n % 1000 ELSE n % 3000 END::text,
+                             32, '0')::uuid,
+                        'webapp', '{realm}', '{realm}', '{{openid}}', to_timestamp(n), 'infinity',
+                        CASE WHEN n <= 3000 OR n % 4 = 1 OR (n <= 6000 AND n % 4 > 0) THEN now() END,
+                        CASE WHEN n > 11000 THEN to_timestamp(0) END
+                 FROM generate_series"
+        );
+        let planted = format!(
+            "{scoped}
+             INSERT INTO tenants VALUES ('{tenant}', 'acme', now());
+             INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, now());
+             INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified,
+                                  enabled, created_at)
+                 VALUES ('{tenant}', '{realm}', '{realm}', 'ada', false, true, now()),
+                        ('{tenant}', '{realm}', '{tenant}', 'bob', false, true, now());
+             INSERT INTO sessions VALUES ('{tenant}', '{realm}', '{realm}', '{realm}', '\\x00',
+                                          'active', now(), 'infinity', '{{pwd}}', 'browser');
+             ALTER TABLE refresh_tokens ALTER session_id SET (n_distinct = 2);
+             {tokens} (1, 1) AS n; ANALYZE sessions, refresh_tokens;
+             INSERT INTO sessions
+                 SELECT '{tenant}', '{realm}', md5(n::text)::uuid, '{tenant}', '', 'active', now(),
+                        'infinity', '{{pwd}}', 'offline' FROM generate_series(0, 8000) AS n;
+             {tokens} (2, 12000) AS n;
+             INSERT INTO refresh_tokens
+                 SELECT tenant_id, realm_id, uuid_send(session_id), session_id, 'other', person_id,
+                        session_id, '{{openid}}', now(), expires_at, now(),
+                        CASE session_id WHEN md5('0')::uuid THEN to_timestamp(0) END
+                 FROM sessions WHERE kind = 'offline'; COMMIT"
+        );
+        let planted = owner.batch_execute(&planted).await;
+        planted.expect("the families of a client");
+        let written = "SELECT count(*), count(*) FILTER (WHERE issued_at > to_timestamp(6000)),
+                              (SELECT count(*) FROM sessions WHERE state = 'ended')
+                       FROM refresh_tokens WHERE revoked_at > to_timestamp(0)";
+        let offline = "'other', 'ended', 'offline', 'active', 9";
+        let token = ("token_digest = ANY (", [3_750, 3_000, 0]);
+        let session = ("session_id = ANY (", [0, 0, 8_000]);
+        let app = database.plan(APP_ROLE).connect_directly().await;
+        let app = app.expect("a connection");
+        for known in ["", "ANALYZE sessions, refresh_tokens"] {
+            owner.batch_execute(known).await.expect("what is known");
+            for (statement, (list, ended), values) in [
+                (REVOKE_FAMILIES_OF_EVERY_PERSON, token, "'webapp', now(), 9"),
+                (REVOKE_FAMILIES_OF_CLIENT, token, "ada, 'webapp', now(), 9"),
+                (REVOKE_FAMILIES_OF_SESSIONS, token, "now(), ARRAY[ada]"),
+                (END_OFFLINE_SESSIONS_OF_EVERY_PERSON, session, offline),
+            ] {
+                let values = values.replace("ada", &format!("'{realm}'::uuid"));
+                for mode in ["force_generic_plan", "force_custom_plan"] {
+                    let begun = format!(
+                        "DEALLOCATE ALL; PREPARE revoking AS {statement};
+                         {scoped} SET LOCAL plan_cache_mode = {mode}"
+                    );
+                    app.batch_execute(&begun).await.expect("a scope");
+                    let explained = format!(
+                        "EXPLAIN (ANALYZE, FORMAT JSON)
+                         EXECUTE revoking ('{tenant}', '{realm}', {values})"
+                    );
+                    let rows = app.query(&explained, &[]).await.expect("a plan");
+                    let plan: Value = rows[0].get(0);
+                    let written = app.query_one(written, &[]).await.expect("a count");
+                    assert_eq!([0, 1, 2].map(|at| written.get::<_, i64>(at)), ended);
+                    app.batch_execute("ROLLBACK").await.expect("a rollback");
+                    let (mut nodes, mut read) = (vec![&plan[0]["Plan"]], 0.0);
+                    while let Some(node) = nodes.pop() {
+                        nodes.extend(node["Plans"].as_array().into_iter().flatten());
+                        let count = |name: &str| node[name].as_f64().unwrap_or_default();
+                        let removed =
+                            count("Rows Removed by Filter") + count("Rows Removed by Join Filter");
+                        read += (count("Actual Rows") + removed) * count("Actual Loops");
+                        let filter = node["Filter"].as_str().unwrap_or_default();
+                        assert!(!filter.contains(list), "{mode}: {plan}");
+                    }
+                    let told = format!("{known:?}, {mode}: {read} rows, {statement} {plan}");
+                    assert!(read < 12e3 * 50.0, "{told}");
+                }
+            }
         }
     }
 

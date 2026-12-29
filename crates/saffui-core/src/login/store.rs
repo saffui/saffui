@@ -378,8 +378,7 @@ pub trait SessionStore {
     /// kind of the clients `allowed` lets have any, none that registered
     /// themselves when `most_self_registered` is none, and of each no more
     /// than it lets. A unit that does not commit gives them back; another that
-    /// takes them meanwhile waits for it, and finds them gone. The statements
-    /// the unit runs after it are planned for their values, as its own are.
+    /// takes them meanwhile waits for it, and finds them gone.
     async fn take_deferred_pairs(
         &mut self,
         most: u32,

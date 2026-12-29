@@ -1875,8 +1875,7 @@ mod tests {
             }
         }
         // So does each statement of the role that serves on one webhook,
-        // planned for its values, as a cached statement is for its first five
-        // calls: no generic plan is checked here.
+        // planned for its values, as the pool has it at every call.
         let webhook = "SELECT webhook_id FROM webhooks WHERE place = 2";
         let webhook = &run_kept_nowhere(&database, "saffui_app", webhook).await[0];
         let values = format!("{}, {}, '{webhook}', 5", keys[0], keys[1]);

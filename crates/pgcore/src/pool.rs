@@ -55,7 +55,10 @@ pub fn build_pool(plan: &ConnectionPlan, settings: PoolSettings) -> Result<Pool,
         )
         // The objects of the product live in public. A schema named after the
         // role would come first by default, and a temporary table last here.
-        .with_session_setting("search_path", "public,pg_temp");
+        .with_session_setting("search_path", "public,pg_temp")
+        // A prepared statement is planned for the values it is given: a plan
+        // made once for any values knows nothing of the size of the realm.
+        .with_session_setting("plan_cache_mode", "force_custom_plan");
     // A unit of work rolls back when it is abandoned. This is the net under
     // it: a session never reaches its next borrower inside a transaction or
     // with a setting of the previous one.

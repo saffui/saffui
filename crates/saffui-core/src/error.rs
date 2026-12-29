@@ -127,6 +127,8 @@ pub enum ErrorCode {
     ClientDocumentsBusy = 334,
     SessionFrameLimitReached = 335,
     PushesTooFrequent = 336,
+    ClientIsCaller = 337,
+    ClientRegisteredItself = 338,
     AdminAuthenticationFailed = 400,
     CapabilityMissing = 401,
     SignInFailed = 402,
@@ -183,7 +185,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 145] = [
+    pub const ALL: [Self; 147] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -329,6 +331,8 @@ impl ErrorCode {
         Self::PasswordReplaced,
         Self::FeatureOff,
         Self::KeyNeedsSuccessor,
+        Self::ClientIsCaller,
+        Self::ClientRegisteredItself,
     ];
 
     #[must_use]
@@ -391,7 +395,9 @@ impl ErrorCode {
             | Self::SessionIsCurrent
             | Self::RecoveryCodesNeedFactor
             | Self::SignInLinksSpent
-            | Self::ClientHasNoSecret => ErrorKind::Conflict,
+            | Self::ClientHasNoSecret
+            | Self::ClientIsCaller
+            | Self::ClientRegisteredItself => ErrorKind::Conflict,
             Self::RealmNotFound
             | Self::RouteUnknown
             | Self::ClientNotFound
@@ -570,6 +576,8 @@ impl ErrorCode {
             Self::ClientDocumentsBusy => "client.documents_busy",
             Self::SessionFrameLimitReached => "client.session_frame_limit_reached",
             Self::PushesTooFrequent => "client.pushes_too_frequent",
+            Self::ClientIsCaller => "client.is_caller",
+            Self::ClientRegisteredItself => "client.registered_itself",
             Self::TokenInvalid => "token.invalid",
             Self::GrantInvalid => "token.grant_invalid",
             Self::TokenScopeInsufficient => "token.scope_insufficient",
@@ -879,6 +887,8 @@ impl ErrorCode {
             Self::SessionFrameLimitReached => {
                 "The session frame of a realm answers at most 32 clients, 64 pairs of a client and an origin, and 3 KiB of origins, disabled clients counted."
             }
+            Self::ClientIsCaller => "A client does not turn itself off.",
+            Self::ClientRegisteredItself => "This client registered itself: end its registration.",
             Self::ClaimsTooLarge => "The mappers of this client write more than a token can carry.",
             Self::EmailMissing => "This account has no email address.",
             Self::EmailCodeTooSoon => {
@@ -1177,6 +1187,8 @@ mod tests {
         PasswordReplaced => 142,
         FeatureOff => 143,
         KeyNeedsSuccessor => 144,
+        ClientIsCaller => 145,
+        ClientRegisteredItself => 146,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

@@ -17,7 +17,7 @@ use super::response::ResponseType;
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::roles::describe_actor;
 use crate::clients::authenticate::is_current_secret;
 use crate::clients::metadata::{
@@ -903,7 +903,7 @@ pub async fn end_registration_as_administrator(
         told,
     )
     .await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 

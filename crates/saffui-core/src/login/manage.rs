@@ -6,7 +6,7 @@
 
 use std::net::IpAddr;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 use super::device::DeviceMark;
@@ -19,7 +19,7 @@ use super::store::LiveBrowserSession;
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::roles::describe_actor;
 use crate::clients::neutralize_unshowable;
 use crate::directory::Person;
@@ -213,33 +213,33 @@ pub async fn end_person_session(
         scope: caller.scope,
         person,
         session,
-        asker: Asker::Client(describe_actor(caller)),
+        asker: Asker::Client(caller),
     };
     let issuer = name_issuer(&app.settings, &caller.realm);
     end_session_from_elsewhere(app, asked, &issuer).await
 }
 
 /// Who asks for the end of a session.
-enum Asker {
+enum Asker<'a> {
     /// Another session of the person.
     Session(Uuid),
-    /// The client of an administrator, as the chain says it.
-    Client(Value),
+    /// An administrator, judged again before the mark commits.
+    Client(&'a AdminCaller),
 }
 
 /// A browser session of a person asked to end, and who asks.
-struct AskedEnd {
+struct AskedEnd<'a> {
     scope: RealmScope,
     person: Uuid,
     session: Uuid,
-    asker: Asker,
+    asker: Asker<'a>,
 }
 
 /// Marks the session and writes its event, in a unit that commits; then ends
 /// its row and tells its clients, and revokes its refresh tokens last.
 async fn end_session_from_elsewhere(
     app: &App,
-    asked: AskedEnd,
+    asked: AskedEnd<'_>,
     issuer: &str,
 ) -> Result<(), Failure> {
     let (asking, actor) = match &asked.asker {
@@ -250,7 +250,7 @@ async fn end_session_from_elsewhere(
                 "session_id": asking.to_string(),
             }),
         ),
-        Asker::Client(actor) => (None, actor.clone()),
+        Asker::Client(caller) => (None, describe_actor(caller)),
     };
     let mut work = app.storage.begin(asked.scope).await?;
     let now = app.now();
@@ -267,7 +267,10 @@ async fn end_session_from_elsewhere(
         "session_id": asked.session.to_string(),
     });
     record_event(app, work.as_mut(), EventKind::SessionEnded, ended).await?;
-    work.commit().await?;
+    match &asked.asker {
+        Asker::Session(_) => work.commit().await?,
+        Asker::Client(caller) => commit_admin_change(work, caller).await?,
+    }
     end_marked_session(app, &asked, issuer).await;
     revoke_tokens_of_ended_sessions(app, asked.scope, &[asked.session]).await;
     Ok(())
@@ -307,7 +310,7 @@ impl From<Failure> for Unended {
 /// clients; tried once more, at once, when its end gave up waiting. A
 /// failure is said unless the node stops first: the session answers nothing
 /// all the same, and a later sign-in of its person ends it.
-async fn end_marked_session(app: &App, asked: &AskedEnd, issuer: &str) {
+async fn end_marked_session(app: &App, asked: &AskedEnd<'_>, issuer: &str) {
     let mut tried = try_ending_marked_session(app, asked, issuer).await;
     if matches!(tried, Err(Unended::Waited(_))) {
         tried = try_ending_marked_session(app, asked, issuer).await;
@@ -324,7 +327,7 @@ async fn end_marked_session(app: &App, asked: &AskedEnd, issuer: &str) {
 
 async fn try_ending_marked_session(
     app: &App,
-    asked: &AskedEnd,
+    asked: &AskedEnd<'_>,
     issuer: &str,
 ) -> Result<(), Unended> {
     let mut work = app.storage.begin(asked.scope).await?;

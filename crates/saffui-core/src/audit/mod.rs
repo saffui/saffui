@@ -67,6 +67,8 @@ pub enum EventKind {
     WebhookReplayed,
     WebhookPassed,
     PersonPasswordReset,
+    ClientDisabled,
+    ClientCapabilitiesRevoked,
 }
 
 impl EventKind {
@@ -126,6 +128,8 @@ impl EventKind {
             Self::WebhookReplayed => "webhook.replayed",
             Self::WebhookPassed => "webhook.passed",
             Self::PersonPasswordReset => "person.password_reset",
+            Self::ClientDisabled => "client.disabled",
+            Self::ClientCapabilitiesRevoked => "client.capabilities_revoked",
         }
     }
 }

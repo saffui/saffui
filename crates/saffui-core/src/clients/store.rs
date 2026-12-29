@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -103,6 +105,14 @@ pub trait ClientStore {
     async fn read_client_for_update(
         &mut self,
         client_id: &str,
+    ) -> Result<Option<Client>, StorageError>;
+
+    /// As `read_client_for_update`, the whole wait for the row within
+    /// `bound`, whether one holds it or many share it one after the other.
+    async fn read_client_for_update_within(
+        &mut self,
+        client_id: &str,
+        bound: Duration,
     ) -> Result<Option<Client>, StorageError>;
 
     /// As `read_client`, and the row stays shared until the commit: a
@@ -230,6 +240,14 @@ pub trait RegistrationStore {
     /// How many initial access tokens the realm has, spent and expired ones
     /// included. Nothing is taken.
     async fn count_initial_access_tokens(&mut self) -> Result<u64, StorageError>;
+
+    /// The tokens the client `created_by` made that have a use left and have
+    /// not expired at `now`, the oldest first. Nothing is taken.
+    async fn list_live_initial_access_tokens_of(
+        &mut self,
+        created_by: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Uuid>, StorageError>;
 
     /// Spends one use of the token of that digest, if it has one left and
     /// has not expired at `now`, in one statement: of two uses of its last

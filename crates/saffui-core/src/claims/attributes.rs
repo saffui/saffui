@@ -10,7 +10,7 @@ use super::rules::{AttributeReach, check_attributes, merge_attributes};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::roles::describe_actor;
 use crate::error::{ErrorCode, Failure};
 
@@ -63,7 +63,7 @@ pub async fn write_attributes(
     check_attributes(&merged)?;
     work.write_person_attributes(person, &merged).await?;
     record_event(app, work.as_mut(), EventKind::PersonAttributesWritten, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 
@@ -122,8 +122,7 @@ mod tests {
         );
         assert_eq!(read_back(), Ok(Map::new()), "nothing was kept");
 
-        let mut both = clerk.clone();
-        both.client.capabilities.push(Capability::PolicyWrite);
+        let both = scenario.give_capability(&clerk, Capability::PolicyWrite);
         let given = json!({ "department": "audit", "policy.clearance": "secret" });
         assert_eq!(write_attributes_as(&both, given.clone()), Ok(()));
         assert_eq!(read_back().map(Value::Object), Ok(given));
@@ -222,8 +221,7 @@ mod tests {
         let scenario = Scenario::start();
         let ada = scenario.find_ada();
         let clerk = scenario.name_operator(&[Capability::UserWrite]);
-        let mut both = clerk.clone();
-        both.client.capabilities.push(Capability::PolicyWrite);
+        let both = scenario.give_capability(&clerk, Capability::PolicyWrite);
         let named = |prefix: &str, count: usize| -> Map<String, Value> {
             (0..count)
                 .map(|index| (format!("{prefix}{index:02}"), json!("x")))
@@ -295,10 +293,8 @@ mod tests {
         let scenario = Scenario::start();
         let ada = scenario.find_ada();
         let clerk = scenario.name_operator(&[Capability::UserWrite]);
-        let mut both = clerk.clone();
-        both.client
-            .capabilities
-            .extend([Capability::PolicyRead, Capability::PolicyWrite]);
+        let reader = scenario.give_capability(&clerk, Capability::PolicyRead);
+        let both = scenario.give_capability(&reader, Capability::PolicyWrite);
         let write_attributes_as = |caller, attributes: Value| {
             complete(write_attributes(
                 &scenario.app,

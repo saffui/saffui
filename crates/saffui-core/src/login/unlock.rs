@@ -7,10 +7,11 @@ use serde_json::json;
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
+use crate::authz::roles::describe_actor;
 use crate::directory::normalize_username;
 use crate::error::{ErrorCode, Failure};
 use crate::login::throttle::digest_name_locks;
-use crate::tenancy::RealmScope;
 
 /// Forgets what the name of a person failed, in the window and in the day.
 /// What one address failed for the name stays: that address is the one
@@ -20,30 +21,25 @@ use crate::tenancy::RealmScope;
 ///
 /// Returns [`ErrorCode::PersonNotFound`] for a name nobody has, or the
 /// failure of the sealer or of the storage.
-pub async fn unlock_person(
-    app: &App,
-    scope: RealmScope,
-    username: &str,
-    unlocked_by: &str,
-) -> Result<(), Failure> {
+pub async fn unlock_person(app: &App, caller: &AdminCaller, username: &str) -> Result<(), Failure> {
     let not_found = || Failure::new(ErrorCode::PersonNotFound);
     let username = normalize_username(username).map_err(|_| not_found())?;
-    let mut work = app.storage.begin(scope).await?;
+    let mut work = app.storage.begin(caller.scope).await?;
     let person = work
         .read_person_by_username(&username)
         .await?
         .ok_or_else(not_found)?;
     // The brake counts what was typed, trimmed and in lower case: the name
     // of the person is written so already.
-    for counter in digest_name_locks(app, scope, &person.username)? {
+    for counter in digest_name_locks(app, caller.scope, &person.username)? {
         work.forget_login_failures(&counter).await?;
     }
     let told = json!({
         "person_id": person.id.to_string(),
-        "actor": { "client_id": unlocked_by },
+        "actor": describe_actor(caller),
     });
     record_event(app, work.as_mut(), EventKind::PersonUnlocked, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 
@@ -53,15 +49,13 @@ mod tests {
 
     use super::unlock_person;
     use crate::app::App;
+    use crate::authz::capability::Capability;
     use crate::error::ErrorCode;
     use crate::login::flow::sign_in_with_password;
+    use crate::oidc::scenario::{PASSWORD, Scenario};
     use crate::secret::Secret;
     use crate::tenancy::RealmScope;
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::{create_person, create_realm};
-    use crate::testkit::memory::MemoryStorage;
-
-    const PASSWORD: &str = "correct horse battery";
 
     fn attempt_from(
         app: &App,
@@ -83,9 +77,8 @@ mod tests {
 
     #[test]
     fn an_administrator_gives_back_a_name_the_day_locked_and_the_chain_says_who() {
-        let (app, storage, clock) = MemoryStorage::wire_with_clock();
-        let scope = complete(create_realm(&app, "acme"));
-        complete(create_person(&app, scope, "ada", PASSWORD));
+        let scenario = Scenario::start();
+        let (app, clock, scope) = (&scenario.app, &scenario.clock, scenario.scope);
         // A hundred guesses from addresses that each stay under their own
         // bound, over a day of windows: the name is locked until the day ends.
         for round in 0..100_u32 {
@@ -94,21 +87,23 @@ mod tests {
             }
             let address = format!("198.51.{}.{}", round / 4, round % 4 + 1);
             assert_eq!(
-                attempt_from(&app, scope, &address, "a guess"),
+                attempt_from(app, scope, &address, "a guess"),
                 Err(ErrorCode::SignInFailed)
             );
         }
         clock.advance(Duration::from_mins(11));
         assert_eq!(
-            attempt_from(&app, scope, "203.0.113.7", PASSWORD),
+            attempt_from(app, scope, "203.0.113.7", PASSWORD),
             Err(ErrorCode::SignInFailed),
             "the day locks the name, the right password included"
         );
 
-        complete(unlock_person(&app, scope, " Ada ", "operator")).expect("an unlock");
+        let caller = scenario.name_operator(&[Capability::UserWrite]);
+        complete(unlock_person(app, &caller, " Ada ")).expect("an unlock");
 
-        assert_eq!(attempt_from(&app, scope, "203.0.113.7", PASSWORD), Ok(()));
-        let unlocked = storage
+        assert_eq!(attempt_from(app, scope, "203.0.113.7", PASSWORD), Ok(()));
+        let unlocked = scenario
+            .storage
             .read_audit_envelopes(scope.realm())
             .into_iter()
             .find(|event| event["kind"] == "person.unlocked")
@@ -118,12 +113,12 @@ mod tests {
 
     #[test]
     fn a_name_nobody_has_is_not_found() {
-        let (app, _storage) = MemoryStorage::wire();
-        let scope = complete(create_realm(&app, "acme"));
+        let scenario = Scenario::start();
+        let caller = scenario.name_operator(&[Capability::UserWrite]);
 
         for name in ["nobody", "not a name!"] {
             assert_eq!(
-                complete(unlock_person(&app, scope, name, "operator"))
+                complete(unlock_person(&scenario.app, &caller, name))
                     .map_err(|failure| failure.code),
                 Err(ErrorCode::PersonNotFound),
                 "{name}"

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::admin::AdminCaller;
+use super::admin::{AdminCaller, commit_admin_change};
 use super::store::{GroupOrder, RoleOrder};
 use crate::app::App;
 use crate::audit::EventKind;
@@ -119,7 +119,7 @@ pub async fn create_role(
         "role_id": role.id.to_string(),
     });
     record_event(app, work.as_mut(), EventKind::RoleCreated, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(role)
 }
 
@@ -173,7 +173,7 @@ pub async fn delete_role(app: &App, caller: &AdminCaller, role: Uuid) -> Result<
     }
     let told = json!({ "actor": describe_actor(caller), "role_id": role.to_string() });
     record_event(app, work.as_mut(), EventKind::RoleDeleted, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 
@@ -212,7 +212,7 @@ pub async fn create_group(
         "name": group.name,
     });
     record_event(app, work.as_mut(), EventKind::GroupCreated, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(group)
 }
 
@@ -263,7 +263,7 @@ pub async fn delete_group(app: &App, caller: &AdminCaller, group: Uuid) -> Resul
     }
     let told = json!({ "actor": describe_actor(caller), "group_id": group.to_string() });
     record_event(app, work.as_mut(), EventKind::GroupDeleted, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 

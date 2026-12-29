@@ -1,15 +1,16 @@
 //! From the types of the core to what the administration API says.
 
 use api::{
-    ClientView, ConsentView, FeatureView, GrantView, GroupView, HeldRoleView, InitialTokenView,
-    KeyView, MapperView, PasswordResetView, PolicyView, RealmSettingsView, RealmView, RoleView,
-    SessionView, SignInPolicyView, UserView, WebhookProgress, WebhookView,
+    ClientView, ConsentView, DisabledClient, FeatureView, GrantView, GroupView, HeldRoleView,
+    InitialTokenView, KeyView, MapperView, PasswordResetView, PolicyView, RealmSettingsView,
+    RealmView, RoleView, SessionView, SignInPolicyView, UserView, WebhookProgress, WebhookView,
 };
 use saffui_core::authz::grants::{Grant, HeldRole};
 use saffui_core::authz::policy::Policy;
 use saffui_core::authz::roles::{Group, Role};
 use saffui_core::claims::Mapper;
 use saffui_core::clients::Client;
+use saffui_core::clients::disable::LeftOpen;
 use saffui_core::clients::registration::InitialAccessToken;
 use saffui_core::consent::ListedConsent;
 use saffui_core::directory::Person;
@@ -22,6 +23,7 @@ use saffui_core::ports::crypto::KeyAlgorithm;
 use saffui_core::settings::SignInPolicySwitch;
 use saffui_core::tenancy::Realm;
 use saffui_core::tenancy::settings::RealmSettings;
+use uuid::Uuid;
 
 pub(super) fn show_realm(realm: &Realm, issuer: String) -> RealmView {
     RealmView {
@@ -263,6 +265,17 @@ pub(super) fn show_mapper(mapper: &Mapper) -> MapperView {
             .collect(),
         scope: mapper.scope.clone(),
         created_at: write_instant(mapper.created_at),
+    }
+}
+
+/// Identifiers alone: the host of a webhook is shown under `egress:write`.
+pub(super) fn show_disabled_client(client_id: String, left: &LeftOpen) -> DisabledClient {
+    let name = |ids: &[Uuid]| ids.iter().map(Uuid::to_string).collect();
+    DisabledClient {
+        client_id,
+        enabled: false,
+        webhooks: name(&left.webhooks),
+        initial_access_tokens: name(&left.initial_access_tokens),
     }
 }
 

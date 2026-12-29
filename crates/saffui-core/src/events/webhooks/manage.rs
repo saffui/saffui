@@ -16,7 +16,7 @@ use super::{
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::capability::{Capability, check_capabilities_held};
 use crate::authz::roles::describe_actor;
 use crate::egress::admits_host;
@@ -235,7 +235,7 @@ async fn write_opening(
     // the realm waits for it.
     record_event(app, work.as_mut(), EventKind::WebhookCreated, told).await?;
     let started = work.start_webhook_delivery(id).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     let reach = ProgressReach::read_by(&caller.client.capabilities);
     Ok(Webhook {
         id,
@@ -288,7 +288,7 @@ pub async fn delete_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
     if work.delete_webhook(webhook).await?.is_none() {
         return Err(Failure::new(ErrorCode::WebhookNotFound));
     }
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 
@@ -331,7 +331,7 @@ pub async fn enable_webhook(app: &App, caller: &AdminCaller, webhook: Uuid) -> R
     match found {
         RequestFound {
             written: Some(_), ..
-        } => work.commit().await?,
+        } => commit_admin_change(work, caller).await?,
         RequestFound { present: false, .. } => {
             return Err(Failure::new(ErrorCode::WebhookNotFound));
         }
@@ -401,7 +401,7 @@ pub async fn replay_webhook(
             present: true,
             covered: true,
             ..
-        } => work.commit().await?,
+        } => commit_admin_change(work, caller).await?,
         RequestFound { present: false, .. } => {
             return Err(Failure::new(ErrorCode::WebhookNotFound));
         }
@@ -468,7 +468,7 @@ pub async fn pass_webhook(
     match work.request_pass(webhook, rank).await? {
         PassFound {
             written: Some(_), ..
-        } => work.commit().await?,
+        } => commit_admin_change(work, caller).await?,
         PassFound { present: false, .. } => {
             return Err(Failure::new(ErrorCode::WebhookNotFound));
         }
@@ -704,6 +704,7 @@ mod tests {
         assert!(list(&scenario, &blind).is_empty());
         assert!(read_events(&scenario).is_empty());
 
+        scenario.give_capability(&blind, Capability::AuditRead);
         let reader = AdminCaller {
             client: crate::clients::Client {
                 capabilities: vec![Capability::EgressWrite, Capability::AuditRead],

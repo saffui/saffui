@@ -11,10 +11,11 @@ use super::{KeyStatus, MAX_SIGNING_KEYS, SigningKey, is_served};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::roles::{describe_actor, describe_operator};
 use crate::error::{ErrorCode, Failure};
 use crate::ports::crypto::{KeyAlgorithm, SignatureAlgorithm, Signer};
+use crate::ports::storage::UnitOfWork;
 use crate::tenancy::RealmScope;
 use crate::tenancy::resolve::resolve_realm;
 
@@ -34,7 +35,10 @@ pub async fn rotate_signing_key(
     caller: &AdminCaller,
     algorithm: impl Into<KeyAlgorithm>,
 ) -> Result<SigningKey<KeyAlgorithm>, Failure> {
-    turn_key_over(app, caller.scope, algorithm.into(), describe_actor(caller)).await
+    let actor = describe_actor(caller);
+    let (work, key) = turn_key_over(app, caller.scope, algorithm.into(), actor).await?;
+    commit_admin_change(work, caller).await?;
+    Ok(key)
 }
 
 /// As [`rotate_signing_key`], asked by the operator for the realm of that
@@ -49,15 +53,18 @@ pub async fn rotate_signing_key_as_operator(
     algorithm: SignatureAlgorithm,
 ) -> Result<SigningKey<KeyAlgorithm>, Failure> {
     let (_name, scope) = resolve_realm(app, realm).await?;
-    turn_key_over(app, scope, algorithm.into(), describe_operator()).await
+    let (work, key) = turn_key_over(app, scope, algorithm.into(), describe_operator()).await?;
+    work.commit().await?;
+    Ok(key)
 }
 
+/// Turns the key over, and leaves the commit to whoever asked.
 async fn turn_key_over(
     app: &App,
     scope: RealmScope,
     algorithm: KeyAlgorithm,
     actor: Value,
-) -> Result<SigningKey<KeyAlgorithm>, Failure> {
+) -> Result<(Box<dyn UnitOfWork>, SigningKey<KeyAlgorithm>), Failure> {
     if !is_served(app, algorithm) {
         return Err(Failure::new(ErrorCode::AlgorithmUnknown));
     }
@@ -116,8 +123,7 @@ async fn turn_key_over(
         });
         record_event(app, work.as_mut(), EventKind::SigningKeyRetired, told).await?;
     }
-    work.commit().await?;
-    Ok(key)
+    Ok((work, key))
 }
 
 /// Retires the key of that `kid`, whether or not this node signs in its
@@ -155,7 +161,7 @@ pub async fn retire_active_key(
         "kid": key.key_id,
     });
     record_event(app, work.as_mut(), EventKind::SigningKeyRetired, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 
@@ -189,7 +195,7 @@ pub async fn remove_retired_key(
         "kid": key.key_id,
     });
     record_event(app, work.as_mut(), EventKind::SigningKeyDeleted, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 

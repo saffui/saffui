@@ -71,6 +71,8 @@ list_kinds! {
     50 => WebhookReplayed,
     51 => WebhookPassed,
     52 => PersonPasswordReset,
+    53 => ClientDisabled,
+    54 => ClientCapabilitiesRevoked,
 }
 
 /// Each kind is where the list says.

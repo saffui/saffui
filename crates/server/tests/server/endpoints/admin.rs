@@ -898,6 +898,78 @@ async fn an_administrator_turns_a_secret_over_and_the_old_one_proves_nothing_fro
 }
 
 #[actix_web::test]
+async fn a_client_is_turned_off_by_its_name_and_the_answer_names_what_it_left_open() {
+    let (product, storage) = MemoryStorage::wire();
+    let scope = create_realm(&product, "acme").await;
+    let mut tokens = Vec::new();
+    for (client_id, capabilities) in [
+        ("operator", Capability::ALL.as_slice()),
+        ("clerk", &[Capability::ClientWrite]),
+        ("portal", &Capability::ALL),
+        ("registered", &[]),
+    ] {
+        let token = create_administrator(&product, "acme", scope, client_id, capabilities).await;
+        tokens.push(token);
+    }
+    let [operator, clerk, portal, _registered] = &tokens[..] else {
+        panic!("four clients");
+    };
+    storage.rewrite_client("registered", |client| client.self_registered = true);
+    let realm = "/admin/v1/realms/acme";
+    let open = async |path: &str, body: Value| {
+        let (path, body) = (format!("{realm}/{path}"), body.to_string());
+        let opened = call(&product, Method::POST, &path, Some(portal), Some(&body)).await;
+        assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+        opened.body["id"].clone()
+    };
+    let url = "https://hooks.saffui.github.io/in";
+    let webhook = open(
+        "webhooks",
+        json!({ "url": url, "kinds": ["person.created"] }),
+    )
+    .await;
+    let token = open(
+        "initial-access-tokens",
+        json!({ "uses": 1, "expires_in": 60 }),
+    )
+    .await;
+    let disable = async |token: &str, client_id: &str| {
+        let path = format!("{realm}/clients/{client_id}/disable");
+        call(&product, Method::POST, &path, Some(token), None).await
+    };
+
+    for (token, client_id, status, code) in [
+        (operator, "operator", 409, "client.is_caller"),
+        (operator, "registered", 409, "client.registered_itself"),
+        (operator, "nobody", 404, "client.not_found"),
+        (clerk, "portal", 403, "auth.capability_missing"),
+    ] {
+        let refused = disable(token, client_id).await;
+        assert_eq!(refused.status.as_u16(), status, "{client_id}");
+        assert_eq!(refused.body["code"], code, "{client_id}");
+    }
+    for _ in 0..2 {
+        let answer = disable(operator, "portal").await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        assert_eq!(
+            answer.body,
+            json!({
+                "client_id": "portal",
+                "enabled": false,
+                "webhooks": [webhook],
+                "initial_access_tokens": [token],
+            }),
+            "the same again, and no host"
+        );
+    }
+    assert_eq!(
+        disable(portal, "operator").await.status,
+        StatusCode::UNAUTHORIZED,
+        "the token it held"
+    );
+}
+
+#[actix_web::test]
 async fn a_client_of_a_key_gives_it_inline_and_names_its_method_and_algorithm_by_name() {
     use saffui_core::ports::crypto::SignatureAlgorithm;
 

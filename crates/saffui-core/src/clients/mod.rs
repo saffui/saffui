@@ -3,6 +3,7 @@
 
 pub mod assertion;
 pub mod authenticate;
+pub mod disable;
 pub mod manage;
 pub mod metadata;
 pub mod published;

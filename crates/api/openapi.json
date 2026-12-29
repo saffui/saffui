@@ -567,6 +567,72 @@
         ]
       }
     },
+    "/admin/v1/realms/{realm}/clients/{client_id}/disable": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "client_id",
+          "in": "path",
+          "description": "The `client_id` of a client of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "description": "Turns a client off, or finds it off already: it proves itself nowhere, a node refuses the tokens it holds, and no change is made in its name. The caller must hold every capability the client holds. The client that asks is refused with 409 and `client.is_caller`, and one that registered itself with 409 and `client.registered_itself`: its registration is ended instead.",
+        "operationId": "disable_client",
+        "responses": {
+          "200": {
+            "description": "The client is off, and what it opened that stays until it is deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DisabledClient"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "client:write"
+            ]
+          }
+        ]
+      }
+    },
     "/admin/v1/realms/{realm}/clients/{client_id}/registration": {
       "parameters": [
         {
@@ -5195,6 +5261,39 @@
           }
         ],
         "description": "A webhook that was just created, with the one showing of its secret."
+      },
+      "DisabledClient": {
+        "type": "object",
+        "description": "A client that is off, and what it opened that stays until it is deleted.",
+        "required": [
+          "client_id",
+          "enabled",
+          "webhooks",
+          "initial_access_tokens"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Always `false`."
+          },
+          "initial_access_tokens": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The initial access tokens it made, by identifier, that still let a\nclient register."
+          },
+          "webhooks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The webhooks and signal streams it made, by identifier, stopped ones\nincluded."
+          }
+        }
       },
       "FeatureView": {
         "type": "object",

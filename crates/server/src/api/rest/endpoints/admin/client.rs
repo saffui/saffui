@@ -3,6 +3,7 @@ use actix_web::{HttpResponse, delete, get, post, put, web};
 use api::{CreatedClient, ListParameters, NewAuthMethod, NewClient, RotatedSecret};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
+use saffui_core::clients::disable;
 use saffui_core::clients::manage::{self, SessionManagement};
 use saffui_core::clients::register::NewClient as WantedClient;
 use saffui_core::clients::subject::read_wanted_subject;
@@ -13,7 +14,7 @@ use saffui_core::oidc::response::ResponseType;
 use saffui_core::ports::crypto::SignatureAlgorithm;
 
 use super::listing::{answer_page, bound_window, is_counted, read_order, translate_client_order};
-use super::views::show_client;
+use super::views::{show_client, show_disabled_client};
 use crate::error::render_failure;
 use crate::extract::admin::Caller;
 use crate::middleware::admin_guard::RequireCapability;
@@ -202,6 +203,22 @@ pub async fn change_client_auth_method(
     .await;
     match changed {
         Ok(client) => HttpResponse::Ok().json(show_client(&client)),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+#[post(
+    "/admin/v1/realms/{realm}/clients/{client_id}/disable",
+    wrap = "RequireCapability(Capability::ClientWrite)"
+)]
+pub async fn disable_client(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let (_realm, client_id) = path.into_inner();
+    match disable::disable_client(&product, &caller, &client_id).await {
+        Ok(left) => HttpResponse::Ok().json(show_disabled_client(client_id, &left)),
         Err(failure) => render_failure(&failure),
     }
 }

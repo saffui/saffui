@@ -1,5 +1,7 @@
 //! What an administrator does with the clients of a realm.
 
+use std::time::Duration;
+
 use serde_json::json;
 
 use super::register::{
@@ -11,7 +13,7 @@ use super::{Client, ClientAuthMethod};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::capability::{Capability, check_capabilities_held};
 use crate::authz::roles::{describe_actor, describe_operator};
 use crate::claims::rules::check_scope_capabilities;
@@ -133,25 +135,39 @@ pub async fn create_client_with_session_management(
     let checked = read_sector_document(app, caller.scope, checked, None).await?;
     let mut work = app.storage.begin(caller.scope).await?;
     let created = register_client(app, work.as_mut(), checked).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(created)
+}
+
+/// How long a route waits for the row of a client, whoever holds it.
+const ROUTE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Takes the row of a client until the commit, waiting for it `patience` at
+/// most, and reads it.
+pub(super) async fn take_client(
+    work: &mut dyn UnitOfWork,
+    client_id: &str,
+    patience: Duration,
+) -> Result<Client, Failure> {
+    let taken = if super::check_client_identifier(client_id).is_ok() {
+        work.read_client_for_update_within(client_id, patience)
+            .await?
+    } else {
+        None
+    };
+    taken.ok_or_else(|| Failure::new(ErrorCode::ClientNotFound))
 }
 
 /// Takes the row of a client until the commit, and reads it for a caller
 /// who holds every capability of it: whoever changes how a client proves
 /// itself may act as it. An operator who grants the client more meanwhile
 /// waits, and what is weighed is what is kept.
-async fn lock_client_in_reach(
+pub(super) async fn lock_client_in_reach(
     work: &mut dyn UnitOfWork,
     caller: &AdminCaller,
     client_id: &str,
 ) -> Result<Client, Failure> {
-    let locked = if super::check_client_identifier(client_id).is_ok() {
-        work.read_client_for_update(client_id).await?
-    } else {
-        None
-    };
-    let locked = locked.ok_or_else(|| Failure::new(ErrorCode::ClientNotFound))?;
+    let locked = take_client(work, client_id, ROUTE_PATIENCE).await?;
     check_capabilities_held(&caller.client.capabilities, &locked.capabilities)?;
     Ok(locked)
 }
@@ -193,7 +209,7 @@ pub async fn rotate_client_secret(
         "client_id": client_id,
     });
     record_event(app, work.as_mut(), EventKind::ClientSecretRotated, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(secret)
 }
 
@@ -242,9 +258,17 @@ pub async fn change_client_auth_method(
         "to": method.name(),
     });
     record_event(app, work.as_mut(), EventKind::ClientAuthMethodChanged, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     client.auth_method = method;
     Ok(client)
+}
+
+/// Capabilities as the chain names them.
+pub(super) fn name_capabilities(capabilities: &[Capability]) -> Vec<&'static str> {
+    capabilities
+        .iter()
+        .map(|capability| capability.name())
+        .collect()
 }
 
 /// Gives a client of the realm of that name the capabilities it lacks among
@@ -298,17 +322,11 @@ pub async fn grant_capabilities_as_operator(
     {
         return Err(not_found());
     }
-    let names = |capabilities: &[Capability]| -> Vec<&'static str> {
-        capabilities
-            .iter()
-            .map(|capability| capability.name())
-            .collect()
-    };
     let told = json!({
         "actor": describe_operator(),
-        "capabilities": names(&client.capabilities),
+        "capabilities": name_capabilities(&client.capabilities),
         "client_id": client.client_id,
-        "granted": names(&added),
+        "granted": name_capabilities(&added),
     });
     record_event(
         app,

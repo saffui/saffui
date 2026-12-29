@@ -7,7 +7,7 @@ use time::{Duration, OffsetDateTime};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::roles::describe_actor;
 use crate::error::{ErrorCode, Failure};
 use crate::login::session::SESSION_LIFETIME;
@@ -121,7 +121,7 @@ pub async fn change_sign_in_policy(
         "max_authentication_age": wanted.max_authentication_age.map(Duration::whole_seconds),
     });
     record_event(app, work.as_mut(), EventKind::RealmSettingsChanged, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(wanted)
 }
 

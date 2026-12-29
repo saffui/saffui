@@ -7,7 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use time::OffsetDateTime;
 
 use super::admin_brake::AdminHold;
-use super::capability::Capability;
+use super::capability::{Capability, check_capabilities_held};
 use crate::app::App;
 use crate::clients::Client;
 use crate::error::{ErrorCode, Failure};
@@ -167,17 +167,44 @@ async fn check_admin_client(
     Ok(client)
 }
 
+/// Judges the client that asked for a change again, once its event is
+/// written, then commits. The event holds the head of the chain, as does the
+/// one of whoever stops that client: what is read here stands until the commit.
+pub(crate) async fn commit_admin_change(
+    mut work: Box<dyn UnitOfWork>,
+    caller: &AdminCaller,
+) -> Result<(), Failure> {
+    let known = &caller.client;
+    let client = work
+        .read_client(&known.client_id)
+        .await?
+        .filter(|client| client.enabled && client.id == known.id)
+        .ok_or_else(|| Failure::new(ErrorCode::AdminAuthenticationFailed))?;
+    check_capabilities_held(&client.capabilities, &known.capabilities)?;
+    Ok(work.commit().await?)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
-    use super::{authorize_admin_call, screen_admin_token};
+    use uuid::Uuid;
+
+    use super::{AdminCaller, authorize_admin_call, screen_admin_token};
     use crate::app::App;
     use crate::authz::capability::Capability;
+    use crate::authz::roles::{NewRole, create_role};
     use crate::clients::authenticate::PresentedSecret;
     use crate::clients::register::{NewServiceClient, register_service_client};
+    use crate::directory::create::{NewPerson, create_person};
     use crate::error::ErrorCode;
+    use crate::keys::rotate::rotate_signing_key;
+    use crate::login::manage::end_person_session;
+    use crate::login::unlock::unlock_person;
+    use crate::oidc::scenario::Scenario;
     use crate::oidc::token::{TokenRequest, grant_token};
+    use crate::ports::crypto::SignatureAlgorithm;
     use crate::secret::Secret;
     use crate::tenancy::RealmScope;
     use crate::testkit::drive::complete;
@@ -587,5 +614,235 @@ mod tests {
             Err(ErrorCode::AdminAuthenticationFailed),
             "a name no realm can have"
         );
+    }
+
+    /// A change of each shape a use case commits in, all asked by `caller`.
+    fn ask_changes(
+        scenario: &Scenario,
+        caller: &AdminCaller,
+        session: Uuid,
+    ) -> [Result<(), ErrorCode>; 5] {
+        let app = &scenario.app;
+        let role = NewRole {
+            name: "auditor",
+            client_id: None,
+            description: None,
+        };
+        let person = NewPerson {
+            username: "grace",
+            email: None,
+            display_name: None,
+            password: None,
+            created_by: Some(caller),
+        };
+        let ada = scenario.find_ada();
+        [
+            complete(create_role(app, caller, role)).map(drop),
+            complete(rotate_signing_key(app, caller, SignatureAlgorithm::Es256)).map(drop),
+            complete(end_person_session(app, caller, ada, session)),
+            complete(create_person(app, caller.scope, person)).map(drop),
+            complete(unlock_person(app, caller, "ada")),
+        ]
+        .map(|asked| asked.map_err(|failure| failure.code))
+    }
+
+    #[test]
+    fn a_change_asked_by_a_client_turned_off_since_the_guard_is_refused_and_leaves_nothing() {
+        let scenario = Scenario::start();
+        let session = scenario.sign_in("openid").ticket.session;
+        let caller = scenario.name_operator(&[Capability::ClientWrite]);
+        let read_chain = || {
+            scenario
+                .storage
+                .read_audit_envelopes(scenario.scope.realm())
+        };
+        let chain = read_chain();
+        let refused = [Err(ErrorCode::AdminAuthenticationFailed); 5];
+
+        scenario.storage.disable_client("operator");
+        assert_eq!(ask_changes(&scenario, &caller, session), refused);
+        scenario.storage.rewrite_client("operator", |client| {
+            client.enabled = true;
+            client.id = Uuid::nil();
+        });
+        assert_eq!(
+            ask_changes(&scenario, &caller, session),
+            refused,
+            "another client of that name"
+        );
+        assert_eq!(read_chain(), chain);
+
+        let id = caller.client.id;
+        let come_back = |client: &mut crate::clients::Client| client.id = id;
+        scenario.storage.rewrite_client("operator", come_back);
+        assert_eq!(
+            ask_changes(&scenario, &caller, session),
+            [Ok(()); 5],
+            "nothing was kept of what was refused"
+        );
+    }
+
+    #[test]
+    fn a_change_asked_by_a_client_that_lost_any_capability_since_the_guard_is_refused() {
+        let scenario = Scenario::start();
+        let session = scenario.sign_in("openid").ticket.session;
+        let caller = scenario.name_operator(&[Capability::ClientWrite, Capability::AuditRead]);
+        let read_chain = || {
+            scenario
+                .storage
+                .read_audit_envelopes(scenario.scope.realm())
+        };
+        let chain = read_chain();
+
+        // None of these changes asks for it: what the guard saw is what stands.
+        scenario.storage.rewrite_client("operator", |client| {
+            client.capabilities = vec![Capability::ClientWrite];
+        });
+
+        assert_eq!(
+            ask_changes(&scenario, &caller, session),
+            [Err(ErrorCode::CapabilityMissing); 5]
+        );
+        assert_eq!(read_chain(), chain);
+        scenario.give_capability(&caller, Capability::UserWrite);
+        scenario.give_capability(&caller, Capability::AuditRead);
+        assert_eq!(
+            ask_changes(&scenario, &caller, session),
+            [Ok(()); 5],
+            "one given more since is let through"
+        );
+    }
+
+    /// A function of the source: its name, and its text from its signature on.
+    struct Function {
+        name: String,
+        text: String,
+    }
+
+    impl Function {
+        fn is_handed_its_caller(&self) -> bool {
+            let signature = self.text.split('{').next().unwrap_or_default();
+            signature.contains("AdminCaller")
+        }
+
+        /// Where it first calls the function `name` by its name.
+        fn find_call(&self, name: &str) -> Option<usize> {
+            let is_named = |before: char| before.is_alphanumeric() || "_.".contains(before);
+            self.text
+                .match_indices(&format!("{name}("))
+                .map(|(at, _)| at)
+                .find(|at| !self.text[..*at].ends_with(is_named))
+        }
+    }
+
+    /// The functions served from `directory`, as the formatter writes them:
+    /// one ends at a brace as far in as it starts, or has no body.
+    fn collect_functions(directory: &Path, found: &mut Vec<Function>) {
+        const BEFORE_FN: [&str; 6] = ["", "pub", "pub(crate)", "pub(super)", "async", "const"];
+        for entry in std::fs::read_dir(directory).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() && !path.ends_with("testkit") {
+                collect_functions(&path, found);
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source");
+            // The tests of a file are left out, and a file of tests.
+            let mut lines = text.lines().take_while(|line| *line != "#![cfg(test)]");
+            while let Some(line) = lines.next() {
+                if line == "#[cfg(test)]" && lines.next().is_some_and(|next| next.ends_with('{')) {
+                    lines.by_ref().find(|line| *line == "}");
+                }
+                let written = line.trim_start();
+                let Some((before, after)) = written.split_once("fn ") else {
+                    continue;
+                };
+                let within = before.strip_prefix("pub(in ");
+                let within = within.and_then(|path| path.split_once(' '));
+                let before = within.map_or(before, |(_path, rest)| rest);
+                if !before.split(' ').all(|word| BEFORE_FN.contains(&word)) {
+                    continue;
+                }
+                let name = after.split(['(', '<']).next().unwrap_or_default();
+                let end = format!("{}}}", &line[..line.len() - written.len()]);
+                let mut text = line.to_owned();
+                // An empty body, and not an empty arm in one.
+                while !(text.ends_with("{}") && text.matches('{').count() == 1)
+                    && (text.contains('{') || !text.ends_with(';'))
+                {
+                    let Some(next) = lines.next() else { break };
+                    text = text + "\n" + next;
+                    if next == end {
+                        break;
+                    }
+                }
+                let name = name.to_owned();
+                found.push(Function { name, text });
+            }
+        }
+    }
+
+    /// Whoever asks for a change is judged again as it commits. A use case
+    /// that commits alone, or through a function that is not handed who asks,
+    /// is refused here.
+    #[test]
+    fn every_change_of_an_administrator_commits_through_what_judges_them_again() {
+        const JUDGES: &str = "commit_admin_change";
+        // What writes the event of a use case in its place.
+        const RECORDS: [&str; 5] = [
+            "record_event",
+            "register_client",
+            "turn_client_off",
+            "turn_key_over",
+            "withdraw_consent",
+        ];
+        let mut functions = Vec::new();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        collect_functions(&source, &mut functions);
+        functions.retain(|function| function.name != JUDGES);
+        let (handed, others): (Vec<_>, Vec<_>) = functions
+            .iter()
+            .partition(|function| function.is_handed_its_caller());
+        let commits = |function: &&&Function| function.text.contains(".commit()");
+        let name = |function: &&Function| function.name.clone();
+
+        let alone: Vec<String> = handed.iter().filter(commits).map(name).collect();
+        assert_eq!(alone, Vec::<String>::new(), "commit without judging");
+        let mut through = Vec::new();
+        for function in &handed {
+            for called in others.iter().filter(commits) {
+                if function.find_call(&called.name).is_some() {
+                    through.push((function.name.as_str(), called.name.as_str()));
+                }
+            }
+        }
+        through.sort_unstable();
+        assert_eq!(
+            through,
+            [
+                // Writes nothing: it reads the settings of the realm.
+                (
+                    "create_client_with_session_management",
+                    "read_sector_document"
+                ),
+                // Judges the administrator its `Asker` carries.
+                ("end_person_session", "end_session_from_elsewhere"),
+            ]
+        );
+        let mut seen = 0;
+        for function in &functions {
+            let Some(judged) = function.find_call(JUDGES) else {
+                continue;
+            };
+            seen += 1;
+            let mut recorded = RECORDS.iter().filter_map(|one| function.find_call(one));
+            assert!(
+                recorded.any(|recorded| recorded < judged),
+                "{} is judged before its event holds the chain",
+                function.name
+            );
+        }
+        assert_eq!(seen, 47, "the use cases of an administrator");
     }
 }

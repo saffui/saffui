@@ -99,6 +99,36 @@ fn every_handler_that_opens_shows_or_closes_a_channel_out_of_a_realm_requires_eg
     );
 }
 
+/// A use case judges whoever asks for a change again before it commits: a
+/// route that changes something hands them over, and not their realm alone.
+#[test]
+fn every_route_that_changes_something_hands_over_who_asks() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/rest/endpoints/admin");
+    let mut seen = 0;
+    for entry in fs::read_dir(&folder).expect("the admin endpoints exist") {
+        let source = fs::read_to_string(entry.expect("a readable entry").path());
+        let source = source.expect("a readable source");
+        for (name, written) in collect_handlers(&source) {
+            if written.starts_with("#[get(") {
+                continue;
+            }
+            seen += 1;
+            let body = source
+                .split(&format!("fn {name}("))
+                .nth(1)
+                .and_then(|after| after.split("\n}\n").next())
+                .expect("its body");
+            let hands_over = body.contains("(*caller).clone()")
+                || body
+                    .split("&caller")
+                    .skip(1)
+                    .any(|after| !after.starts_with('.'));
+            assert!(hands_over, "{name} hands over no caller");
+        }
+    }
+    assert!(seen >= 48, "{seen} routes that change something seen");
+}
+
 /// The path a verb macro mounts its handler at: its first string.
 pub(super) fn read_mounted_path(written: &str) -> Option<&str> {
     let (_, after) = written.split_once('"')?;

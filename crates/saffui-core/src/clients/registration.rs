@@ -12,7 +12,7 @@ use super::store::{InitialTokenOrder, ListWindow};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
-use crate::authz::admin::AdminCaller;
+use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::roles::describe_actor;
 use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
@@ -111,7 +111,7 @@ pub async fn create_initial_access_token(
         "uses": uses,
     });
     record_event(app, work.as_mut(), EventKind::InitialTokenCreated, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok((made, token))
 }
 
@@ -159,7 +159,7 @@ pub async fn delete_initial_access_token(
     }
     let told = json!({ "actor": describe_actor(caller), "token_id": token_id.to_string() });
     record_event(app, work.as_mut(), EventKind::InitialTokenDeleted, told).await?;
-    work.commit().await?;
+    commit_admin_change(work, caller).await?;
     Ok(())
 }
 

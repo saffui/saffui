@@ -68,6 +68,7 @@ the repository.";
         operations::read_client,
         operations::rotate_client_secret,
         operations::change_client_auth_method,
+        operations::disable_client,
         operations::end_registration,
         operations::list_users,
         operations::create_user,

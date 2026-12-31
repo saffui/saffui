@@ -819,9 +819,7 @@ mod tests {
 
     #[test]
     fn a_relay_that_hangs_up_or_that_is_not_there_fails_the_link() {
-        let gone = TcpListener::bind("127.0.0.1:0").expect("a port");
-        let nobody = gone.local_addr().expect("an address");
-        drop(gone);
+        let nobody = "127.0.0.1:1".parse().expect("an address");
         assert_eq!(
             submit(nobody, PATIENT),
             Err(DeliveryFailure::Link {

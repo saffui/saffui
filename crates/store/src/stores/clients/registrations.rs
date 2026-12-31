@@ -359,8 +359,9 @@ mod tests {
     use crate::schema::initial_access_tokens;
 
     /// Twenty thousand tokens of one realm, spent and kept: a page of them,
-    /// in either order and planned for any realm, is read through the index
-    /// of their making, in its order, never by a scan and a sort of the table.
+    /// in either order and planned for that realm or for any, is read through
+    /// the index of their making, in its order, never by a scan and a sort of
+    /// the table.
     #[tokio::test]
     async fn a_page_of_initial_tokens_is_read_in_the_order_of_their_making_by_its_index() {
         let database = TestDatabase::create(EMBEDDED).await;
@@ -393,7 +394,12 @@ mod tests {
             .await
             .expect("the tokens of a realm");
 
-        for direction in [ListDirection::Descending, ListDirection::Ascending] {
+        for (direction, mode) in [
+            (ListDirection::Descending, "force_generic_plan"),
+            (ListDirection::Descending, "force_custom_plan"),
+            (ListDirection::Ascending, "force_generic_plan"),
+            (ListDirection::Ascending, "force_custom_plan"),
+        ] {
             let ordered = order_initial_tokens(
                 ListWindow { first: 0, max: 100 },
                 InitialTokenOrder::CreatedAt(direction),
@@ -402,12 +408,12 @@ mod tests {
             owner
                 .batch_execute(&format!(
                     "{scoped}
-                     SET LOCAL plan_cache_mode = force_generic_plan;
+                     SET LOCAL plan_cache_mode = {mode};
                      PREPARE page (uuid, uuid, bigint, bigint) AS {}",
                     page.sql
                 ))
                 .await
-                .expect("a page, planned for any realm");
+                .expect("a page, prepared");
             let plan = owner
                 .query(
                     &format!("EXPLAIN (COSTS OFF) EXECUTE page ('{tenant}', '{realm}', 100, 0)"),
@@ -425,11 +431,11 @@ mod tests {
             assert!(
                 plan.iter()
                     .any(|line| line.contains("using initial_access_tokens_by_creation")),
-                "{direction:?}: {plan:#?}"
+                "{direction:?}, {mode}: {plan:#?}"
             );
             assert!(
                 !plan.iter().any(|line| line.contains("Seq Scan")),
-                "{direction:?}: {plan:#?}"
+                "{direction:?}, {mode}: {plan:#?}"
             );
             // In the order of the index: at most the tokens of one instant
             // are sorted again by identifier, never the whole realm.
@@ -437,7 +443,7 @@ mod tests {
                 let node = line.trim_start().trim_start_matches("->  ");
                 node.starts_with("Sort") && !node.starts_with("Sort Key")
             });
-            assert!(!sorted_whole, "{direction:?}: {plan:#?}");
+            assert!(!sorted_whole, "{direction:?}, {mode}: {plan:#?}");
         }
     }
 }

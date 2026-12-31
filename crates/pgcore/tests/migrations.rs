@@ -2094,3 +2094,109 @@ async fn no_role_may_run_the_function_that_removes_requests_whatever_is_granted_
         assert!(!granted, "{role}");
     }
 }
+
+/// Two hundred realms of 10 rows in each table and one of 250, each of its own
+/// tenant: once the tables are analyzed, the planner expects the rows a realm
+/// holds, under the role that serves and row security, and of a realm that came
+/// since, as many as most hold. Taking the two columns for independent, it
+/// expects 29 rows of the 250, 1 of the 10, and 1 of the realm that came since.
+#[tokio::test]
+async fn the_planner_expects_the_rows_a_realm_holds() {
+    let database = TestDatabase::create(EMBEDDED).await;
+    let superuser = database
+        .plan("postgres")
+        .connect_directly()
+        .await
+        .expect("a connection");
+    let tables = "persons, sessions, session_clients, refresh_tokens, person_roles, consents, clients, roles";
+    let plant = |first: u8, last: u8| {
+        format!(
+            "CREATE TEMPORARY TABLE planted AS
+             SELECT md5('tenant' || n)::uuid AS tenant, md5('realm' || n)::uuid AS realm,
+                    gen_random_uuid() AS id, now() AS at, now() + interval '1 day' AS later
+             FROM generate_series({first}, {last}) n,
+                  generate_series(1, CASE n WHEN 1 THEN 250 WHEN 202 THEN 110 ELSE 10 END);
+             INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified,
+                 enabled, created_at)
+             SELECT tenant, realm, id, id, false, true, at FROM planted;
+             INSERT INTO sessions (tenant_id, realm_id, session_id, person_id, secret_digest,
+                 state, authenticated_at, expires_at, methods, kind)
+             SELECT tenant, realm, id, id, sha256(id::text::bytea), 'active', at, later,
+                    '{{pwd}}', 'browser'
+             FROM planted;
+             INSERT INTO session_clients (tenant_id, realm_id, session_id, client_id,
+                 first_served_at, expires_at)
+             SELECT tenant, realm, id, 'app', at, later FROM planted;
+             INSERT INTO refresh_tokens (tenant_id, realm_id, token_digest, family_id, client_id,
+                 person_id, session_id, scopes, issued_at, expires_at)
+             SELECT tenant, realm, sha256(id::text::bytea), id, 'app', id, id, '{{openid}}', at,
+                    later
+             FROM planted;
+             INSERT INTO person_roles (tenant_id, realm_id, person_id, role_id, valid_from,
+                 granted_by, granted_at)
+             SELECT tenant, realm, id, id, at, 'operator', at FROM planted;
+             INSERT INTO consents (tenant_id, realm_id, person_id, client_id, scopes, claims,
+                 granted_at)
+             SELECT tenant, realm, id, 'app', '{{openid}}', '{{}}', at FROM planted;
+             INSERT INTO clients (tenant_id, realm_id, client_row_id, client_id, name,
+                 allows_client_credentials, scopes, enabled, created_at,
+                 allows_authorization_code, redirect_uris, post_logout_redirect_uris,
+                 requires_consent, auth_method, self_registered)
+             SELECT tenant, realm, id, id, 'App', false, '{{}}', true, at, false, '{{}}', '{{}}',
+                    false, 'none', false
+             FROM planted;
+             INSERT INTO roles (tenant_id, realm_id, role_id, name, created_at)
+             SELECT tenant, realm, id, id, at FROM planted;
+             DROP TABLE planted;"
+        )
+    };
+    let (known, late) = (plant(1, 201), plant(202, 202));
+    // As a replica, so that no foreign key is checked.
+    superuser
+        .batch_execute(&format!(
+            "SET session_replication_role = replica; {known} ANALYZE {tables}; {late}"
+        ))
+        .await
+        .expect("the rows of the realms");
+    drop(superuser);
+    let app = database
+        .plan(APP_ROLE)
+        .connect_directly()
+        .await
+        .expect("a connection");
+
+    // ANALYZE lists a hundred realms one by one. Of the late one, 10 rows are
+    // expected, as of those it left out, or its 110 if an autovacuum came by: 1
+    // or 5 without the statistics.
+    for (n, held, close) in [(1, 250, 125..=500), (2, 10, 5..=20), (202, 110, 8..=220)] {
+        app.batch_execute(&format!(
+            "SELECT set_config('saffui.tenant', md5('tenant{n}')::uuid::text, false),
+                    set_config('saffui.realm', md5('realm{n}')::uuid::text, false)"
+        ))
+        .await
+        .expect("a scope");
+        for table in tables.split(", ") {
+            let plan = app
+                .query(
+                    &format!(
+                        "EXPLAIN (ANALYZE, TIMING OFF) SELECT FROM {table}
+                         WHERE tenant_id = md5('tenant{n}')::uuid
+                           AND realm_id = md5('realm{n}')::uuid"
+                    ),
+                    &[],
+                )
+                .await
+                .expect("the plan of a read");
+            let whole: &str = plan[0].get(0);
+            // Expected, then read, which Postgres 18 writes with two decimals.
+            let rows: Vec<i64> = whole
+                .split("rows=")
+                .skip(1)
+                .filter_map(|count| count.split([' ', '.']).next()?.parse().ok())
+                .collect();
+            assert_eq!(rows.get(1), Some(&held), "{table}: {whole}");
+            assert!(close.contains(&rows[0]), "{table}: {whole}");
+        }
+    }
+    wait_for_superuser_sessions_to_end(&database).await;
+}

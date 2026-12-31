@@ -26,20 +26,26 @@ macro_rules! held_since {
 
 /// Constant SQL: the date of a factor `$person` sets up at `$now`. A session
 /// opened before `$now` moves nothing and is passed over: the date is past
-/// every session of hers the realm keeps, whatever its state.
+/// every session of `$person` the realm keeps, whatever its state. They are
+/// read in the order of their index by their person, each twice, as
+/// `END_BROWSER_SESSIONS_PAST` reads them by their kind.
 macro_rules! factor_date {
     ($now:literal, $person:literal) => {
         concat!(
             "greatest(",
             $now,
             "::timestamptz,
-                      (SELECT s.authenticated_at + interval '1 microsecond' FROM sessions AS s
-                       WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.person_id = ",
+                      (SELECT max(late.opened_at) + interval '1 microsecond' FROM (
+                           SELECT s.authenticated_at AS opened_at
+                           FROM sessions AS s, (VALUES (1), (2)) AS twice
+                           WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.person_id BETWEEN ",
+            $person,
+            " AND ",
             $person,
             " AND s.authenticated_at >= ",
             $now,
             "::timestamptz
-                       ORDER BY s.authenticated_at DESC LIMIT 1))"
+                           ORDER BY s.person_id FETCH FIRST ROW WITH TIES) AS late))"
         )
     };
 }

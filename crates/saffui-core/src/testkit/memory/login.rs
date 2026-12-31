@@ -617,14 +617,20 @@ impl SessionStore for MemoryUnitOfWork {
         }))
     }
 
-    async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError> {
+    async fn end_sessions(
+        &mut self,
+        person: Uuid,
+        sessions: &[Uuid],
+    ) -> Result<Vec<Uuid>, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
         self.wait_for_the_sessions().await?;
         let mut ended = Vec::new();
         if let Some(kept) = self.working.sessions.get_mut(&self.scope.realm().as_uuid()) {
             for session in kept.iter_mut().filter(|session| {
-                sessions.contains(&session.id) && session.state == SessionState::Active
+                sessions.contains(&session.id)
+                    && session.person == person
+                    && session.state == SessionState::Active
             }) {
                 session.state = SessionState::Ended;
                 ended.push(session.id);
@@ -1010,6 +1016,7 @@ impl SessionStore for MemoryUnitOfWork {
 
     async fn end_marked_sessions(
         &mut self,
+        person: Uuid,
         sessions: &[Uuid],
         now: OffsetDateTime,
     ) -> Result<Vec<Uuid>, StorageError> {
@@ -1027,6 +1034,7 @@ impl SessionStore for MemoryUnitOfWork {
         if let Some(kept) = self.working.sessions.get_mut(&realm) {
             for session in kept.iter_mut().filter(|session| {
                 sessions.contains(&session.id)
+                    && session.person == person
                     && marks.contains(&session.id)
                     && session.state == SessionState::Active
                     && session.expires_at > now

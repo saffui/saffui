@@ -1741,7 +1741,7 @@ async fn offline_exchanges_of_one_person_take_turns_whichever_clients_they_are_o
 
     let mut ending = app.storage.begin(scope).await.expect("a unit of work");
     let gone = [Uuid::from_u128(1), browser.session];
-    let ended = ending.end_sessions(&gone).await.expect("an ending");
+    let ended = ending.end_sessions(ada.id, &gone).await.expect("an ending");
     assert_eq!(ended.len(), 2, "the oldest grant and the browser");
     let first = exchange("partner", first);
     assert!(wait_for_waiters(&observer, &first, 1).await, "on a row");

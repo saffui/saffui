@@ -54,7 +54,7 @@ mod authenticators;
 mod browsers;
 pub(super) mod links;
 mod recovery_codes;
-mod resets;
+pub(super) mod resets;
 mod security_keys;
 mod sessions;
 mod throttle;

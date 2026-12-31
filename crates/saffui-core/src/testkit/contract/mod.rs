@@ -926,7 +926,11 @@ pub async fn check_clients_contract(app: &App) {
 
     // What a client may do is replaced whole, for a client that acts as
     // itself only: an application holds no capability.
-    let held = [Capability::KeyRead, Capability::KeyWrite];
+    let held = [
+        Capability::KeyRead,
+        Capability::KeyWrite,
+        Capability::PasswordWrite,
+    ];
     assert_eq!(
         work.write_client_capabilities("nobody", &held).await,
         Ok(false)

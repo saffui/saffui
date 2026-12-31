@@ -30,7 +30,7 @@ use crate::tenancy::{RealmName, RealmScope};
 
 /// How long the mail that tells of a new password waits to be sent: as long
 /// as any may.
-const NOTICE_LIFETIME: Duration = Duration::HOUR;
+pub(crate) const NOTICE_LIFETIME: Duration = Duration::HOUR;
 
 /// A new password a live link was given with, and the share it is hashed
 /// under. Neither copied nor shown: it is finished once.

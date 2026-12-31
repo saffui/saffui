@@ -21,10 +21,12 @@ pub enum Capability {
     /// Opens or closes a channel that sends what a realm knows out of the
     /// deployment, to whoever an administrator names.
     EgressWrite,
+    /// Gives a person another password as their account reopens.
+    PasswordWrite,
 }
 
 impl Capability {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::RealmRead,
         Self::ClientRead,
         Self::ClientWrite,
@@ -39,6 +41,7 @@ impl Capability {
         Self::KeyWrite,
         Self::RealmWrite,
         Self::EgressWrite,
+        Self::PasswordWrite,
     ];
 
     #[must_use]
@@ -58,7 +61,15 @@ impl Capability {
             Self::KeyWrite => "key:write",
             Self::RealmWrite => "realm:write",
             Self::EgressWrite => "egress:write",
+            Self::PasswordWrite => "password:write",
         }
+    }
+
+    /// Whether a client gets it from a command of the operator and no other
+    /// way: neither as it is created, whoever asks, nor from an administrator.
+    #[must_use]
+    pub fn is_given_by_operator_alone(self) -> bool {
+        self == Self::PasswordWrite
     }
 
     #[must_use]

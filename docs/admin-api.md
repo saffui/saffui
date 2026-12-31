@@ -25,7 +25,9 @@ pass a webhook, or to create a signal stream, takes `audit:read` beside
 them as the roles of the route's security requirement. An administrator who
 creates a client with a [back-channel logout address](#back-channel-logout),
 or with [addresses of keys or requests](#keys-and-requests-a-client-publishes),
-takes `egress:write` beside `client:write`, which the route requires. A test reads each
+takes `egress:write` beside `client:write`, which the route requires. An
+administrator who reopens an account with [another password](#closing-an-account)
+takes `password:write` beside `user:write`, which the route requires. A test reads each
 verb macro it finds in the server, fails while one of the plane declares no
 capability, and refuses the other ways of mounting a route that it knows.
 
@@ -272,7 +274,9 @@ of a [signal stream](#signal-streams) as well.
   every session of theirs ended.
 - `person.disabled`: an administrator closed the account of a person, and every
   session of theirs ended.
-- `person.enabled`: an administrator reopened it.
+- `person.enabled`: an administrator reopened it. `password_replaced` says
+  whether they set another password, and `notice_queued` whether a mail tells
+  the person of it.
 - `authenticator.enrolled`: a person was given a second factor, or recovery
   codes. Codes left without a factor go as the person sets a factor up:
   `recovery_codes_voided` counts them.
@@ -578,7 +582,7 @@ It asks for these kinds of what happens in the realm, and for no other:
 | `authenticator.key_copy_suspected` | `credential-compromise` |
 | `person.password_reset` | `credential-change`, `update`, then `session-revoked` for each session named that it ended or that a request held then |
 | `person.disabled` | `account-disabled`, then `session-revoked` for each session named that it ended or that a request held then |
-| `person.enabled` | `session-revoked` for each session named that it ended, then `account-enabled` |
+| `person.enabled` | `credential-change`, `update`, when another password was set, then `session-revoked` for each session named that it ended, then `account-enabled` |
 
 Those of the stream itself are added: `webhook.created`, `webhook.enabled`,
 `webhook.replayed` and `webhook.passed`. `audience` is a text of 1 to 512
@@ -666,8 +670,8 @@ an attempt to the next and in a replay, and so does all the rest as long as the
 public origin of the deployment did not change. `txn` is the event of the audit
 chain it says. `initiating_entity` is `admin` or `user` when the end was
 asked by an administrator, or by the person from another session, `policy` when
-another sign-in, a new factor or password ended it, and is left out otherwise. A
-session that ends twice in the chain is said ended twice.
+another sign-in, a new factor or a password set by a link ended it, and is left
+out otherwise. A session that ends twice in the chain is said ended twice.
 
 The signals of a factor have the person alone as their subject, the `iss_sub`
 above. `credential-change` (CAEP) says `change_type`, and `credential-compromise`
@@ -679,7 +683,9 @@ key, or the first set. Each draw of recovery codes is a `create`. Codes that go
 with the last factor are told by the `revoke` of that factor alone.
 `initiating_entity` is `admin` on a `revoke`, which an administrator asks for,
 and is left out of the two others. A new password is told alike, by an `update`:
-`credential_type` is `password`, and `initiating_entity` is `user`.
+`credential_type` is `password`, and `initiating_entity` is `user` when the
+person set it by a link, `admin` when an administrator set it as the account
+reopened.
 
 `account-disabled` and `account-enabled` (RISC 1.0) have the person alone as
 their subject too, and carry no member.
@@ -1531,15 +1537,92 @@ counts against the quota of the realm.
 reopens it. It takes `user:write` and answers 204. It first ends what remained
 of the sessions. When a request holds one for more than five seconds, it answers
 503 and the account stays closed: ask again. The person signs in with the
-password and the second factors they had: leave closed an account someone else
-used. A password tried meanwhile counts as a wrong one, even the right one: the
-name, or a browser, may still be [locked](password-reset.md#what-it-leaves). A
-link mailed before works again if it has not expired: one that sets a password
-even if it was tried meanwhile, one that signs in only if it was not.
+password and the second factors they had. A password tried meanwhile counts as a
+wrong one, even the right one: the name, or a browser, may still be
+[locked](password-reset.md#what-it-leaves). A link mailed before works again if
+it has not expired: one that sets a password even if it was tried meanwhile, one
+that signs in only if it was not.
+
+With `{"password": "..."}` it also sets another password, by the rules of a new
+person. No link mailed before works then, nor a sign-in begun with the password
+they had. This takes `password:write` too, which only the operator gives:
+
+```
+saffui operator grant --realm acme --client support --capability password:write
+```
+
+Whoever drives such a client, or made it and saw its secret, can enter every
+account of its realm: give it to a client that does nothing else. The person is
+told by mail when their address is verified and the node sends mail, and
+`notice_queued` says so. An open account is refused (409,
+`user.already_enabled`). For one closed because someone else used it, follow
+[these steps](#an-account-someone-else-used).
 
 Ask to close a closed account when you want it closed too: this ends what
 remained and writes `person.disabled` in your name. To reopen an open one
 answers 204 and writes nothing. After a 503, ask again.
+
+### An account someone else used
+
+Take these steps in this order. They take `audit:read`, `user:read`,
+`user:write` and `password:write`, and `client:write` to turn a client off.
+
+1. [Close](#closing-an-account) the account, even when it is closed already.
+   When an application keeps a session of its own, end it in that application.
+2. Read in [the audit chain](#the-audit-chain) what clients did to the person:
+   the events whose `actor` has a `client_id`, and that name the person by
+   `person_id`, in `holder` for a role, or in `subject` or `object` for a
+   relation. For each one that nobody you know asked for,
+   [turn off](#turning-a-client-off) that client, even one of yours, then close
+   the account again. Leave the other events to the next steps.
+3. Make sure that whoever asks for the account is the person. Ask for something
+   that whoever used it cannot have: not its mailbox, not its telephone number,
+   not what the account shows. Until you are sure, stop here: leave it closed.
+4. Take away its authenticator application, its security keys and its recovery
+   codes, those the person set up included: `DELETE` on
+   `/admin/v1/realms/{realm}/users/{person}/authenticator`, `.../security-keys`
+   and `.../recovery-codes`. A 404 says that there is none.
+5. Show the person the consents of the account (`GET .../consents`). Withdraw
+   each one they do not recognize (`DELETE .../consents/{client_id}`).
+6. Read with the person the address of the account: `email` in
+   `GET /admin/v1/realms/{realm}/users`. Note `email_verified` for step 8.
+   - If it is not theirs alone, or its mailbox is lost, leave the account closed
+     and stop here. Make them another one, with another username and another
+     address: no route changes the address of a person.
+   - If someone else may read its mailbox, on a lost or stolen device too, wait
+     until the person alone reads it. A `person.password_reset`, or a
+     `session.opened` whose `methods` is `["email"]`, that the person did not do
+     says that someone else reads it.
+7. [Reopen](#closing-an-account) the account with another password, drawn at
+   random: `{"password": "..."}`. Give it to the person neither by mail, nor
+   through their telephone number, nor on a device that was lost or stolen. A
+   409 says that the account is open already: start again at step 1.
+8. Have the person do this at once, in one browser, on a device that they alone
+   hold:
+   - sign in to an application of the realm;
+   - set a second factor up, at `/realms/{realm}/account/authenticator` or
+     `/realms/{realm}/account/security-key`;
+   - sign out of that application, then sign in to it again, with that factor;
+   - choose a password, where the account has an address and the realm
+     [mails a link](password-reset.md) to it. If `email_verified` was false,
+     prove that address first, at `/realms/{realm}/account/email`. Elsewhere no
+     page changes the password: whoever gave it to them knows it.
+
+Then read the chain again, from the last time you closed the account. Start
+again at step 1 when it shows one of these:
+
+- a sign-in (`session.opened`) that the person did not do;
+- a change that nobody asked for;
+- a `person.enabled` that is not yours, or without `"password_replaced": true`.
+
+The roles, groups, relations and attributes of the person stay as they are: put
+right what step 2 showed. What was done in each application stays too.
+
+`POST .../users/{username}/unlock` gives back a name that too many wrong
+passwords locked, and `DELETE .../code-attempts` gives back suspended codes. The
+first leaves locked a browser that signed in before,
+[up to a day](password-reset.md#what-it-leaves), and an address for ten minutes
+at most: the person signs in from another browser, or waits.
 
 ## Pairwise subjects
 
@@ -1696,17 +1779,14 @@ says who made it), or while they let anyone register. The people, groups, roles,
 relations, mappers, policies and settings they changed stay, and the chain names
 them: put them right.
 
-Close the account of each person they made, closed already or not, unless
-somebody you know made it through them. For each other account they closed or
-reopened, read the first `person.disabled` or `person.enabled` of the account
+An account they made, reopened with a password (`"password_replaced": true`),
+gave tries back to (`person.unlocked`, `authenticator.codes_resumed`) or took a
+second factor from is one [someone else used](#an-account-someone-else-used),
+unless somebody you know did it through them. For each other account they closed
+or reopened, read the first `person.disabled` or `person.enabled` of the account
 since the leak, whoever asked for it. [Reopen](#closing-an-account) it if
 `was_open` is true there, unless another client or somebody you know had it
-closed since the leak, or they took its second factor away. Otherwise leave it
-closed, or close it again. A person whose second factor they took away
-(`authenticator.removed`) may have lost their account. If it is open, have them
-set [a new password](password-reset.md) at once, or close it. If it is closed,
-leave it so and tell them: no link is mailed to it. Then take away each factor
-the person did not set up.
+closed since the leak. Otherwise leave it closed, or close it again.
 
 Last, have the operator turn on again, as below, each client that is off and
 that you keep. One that signs with a key is given keys its owner just made.
@@ -1732,8 +1812,9 @@ with no capability still gets tokens, and every route of this page answers it
 403. `disable-client` also names each other client of the realm that is on and
 holds a capability, with what it holds (`other_client`).
 
-Keep one client that holds every capability, and use it for nothing else: a
-client that lacks one of them cannot turn it off. When one you use lacks a
+Keep one client that holds every capability but `password:write`, and use it for
+nothing else: a client that lacks one of them cannot turn it off. The operator
+turns off one that holds `password:write`. When one you use lacks a
 capability, `saffui operator grant` gives it. When you can use none that the
 command names, have the operator turn them off until it names none, turn on the
 one whose proof leaked, then delete what is left and read the chain with it.

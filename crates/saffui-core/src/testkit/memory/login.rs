@@ -247,6 +247,22 @@ impl MemoryUnitOfWork {
         self.working.passwords.insert(person, stored);
         Ok(())
     }
+
+    /// Puts another password in place of the one `person` has, if any, dated
+    /// past it, every session of theirs and every link to sign in sent to them.
+    fn put_password(&mut self, person: Uuid, phc: &str, now: OffsetDateTime) -> OffsetDateTime {
+        let stored = self.working.passwords.get(&person);
+        let links = self.working.sign_in_links.values();
+        let sent = links.filter(|link| link.person == Some(person));
+        let before = sent.map(|link| link.sent_at);
+        let last = before.chain(stored.map(|stored| stored.changed_at)).max();
+        let last = last.map_or(now, |last| last + Duration::MICROSECOND);
+        let changed_at = last.max(self.date_factor(person, now));
+        let phc = phc.to_owned();
+        let stored = StoredPassword { phc, changed_at };
+        self.working.passwords.insert(person, stored);
+        changed_at
+    }
 }
 
 #[async_trait]
@@ -344,6 +360,20 @@ impl PersonStore for MemoryUnitOfWork {
     ) -> Result<(), StorageError> {
         let outcome = self.keep_password(person, phc, changed_at);
         self.record_refusal(outcome)
+    }
+
+    async fn write_password(
+        &mut self,
+        person: Uuid,
+        phc: &str,
+        now: OffsetDateTime,
+    ) -> Result<OffsetDateTime, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        // As the foreign key demands.
+        let known = self.read_person(person).await?;
+        known.ok_or(StorageError::Failed)?;
+        Ok(self.put_password(person, phc, now))
     }
 
     async fn read_password(
@@ -2027,17 +2057,7 @@ impl AuthenticatorStore for MemoryUnitOfWork {
         if whose.is_none_or(|whose| whose.id != person) {
             return Ok(None);
         }
-        let stored = self.working.passwords.get(&person);
-        let links = self.working.sign_in_links.values();
-        let sent = links.filter(|link| link.person == Some(person));
-        let before = sent.map(|link| link.sent_at);
-        let last = before.chain(stored.map(|stored| stored.changed_at)).max();
-        let changed_at = last.map(|last| last + Duration::MICROSECOND);
-        let changed_at = changed_at.max(Some(self.date_factor(person, now)));
-        let phc = phc.to_owned();
-        let stored = changed_at.map(|changed_at| (person, StoredPassword { phc, changed_at }));
-        self.working.passwords.extend(stored);
-        Ok(changed_at)
+        Ok(Some(self.put_password(person, phc, now)))
     }
 }
 

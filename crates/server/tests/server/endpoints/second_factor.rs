@@ -9,7 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use saffui_core::authz::capability::Capability;
 use saffui_core::login::session::SessionTicket;
 use saffui_core::testkit::clock::FixedClock;
-use saffui_core::testkit::crypto::{PredictableCodes, TrustingKeys, UnservedKeys};
+use saffui_core::testkit::crypto::{HoldingHasher, PredictableCodes, TrustingKeys, UnservedKeys};
 use saffui_core::testkit::fixtures::{
     CodeFlow, create_administrator, create_application, create_person, create_realm, run_code_flow,
 };
@@ -1022,15 +1022,20 @@ async fn an_administrator_takes_the_security_keys_away_and_the_password_is_enoug
 
 /// A session is held by another request as the factor that proved it is taken
 /// away, or as the account closes, and the call is cut while its end waits: it
-/// ends all the same.
+/// ends all the same. So does one left when the account reopens, whose call is
+/// cut while the password is hashed.
 #[actix_web::test]
-async fn a_removal_or_a_closing_whose_call_is_cut_still_ends_the_sessions_held() {
-    for (method, path) in [
-        (Method::DELETE, "authenticator"),
-        (Method::DELETE, "security-keys"),
-        (Method::POST, "disable"),
+async fn a_change_whose_call_is_cut_still_ends_the_sessions_held() {
+    let next = r#"{"password": "a horse with another battery"}"#;
+    for (method, path, body) in [
+        (Method::DELETE, "authenticator", None),
+        (Method::DELETE, "security-keys", None),
+        (Method::POST, "disable", None),
+        (Method::POST, "enable", Some(next)),
     ] {
-        let started = start().await;
+        let mut started = start().await;
+        let hasher = Arc::new(HoldingHasher::default());
+        started.product.hasher = hasher.clone();
         let cookie = match path {
             "authenticator" => {
                 let secret = enroll(&started).await;
@@ -1051,18 +1056,24 @@ async fn a_removal_or_a_closing_whose_call_is_cut_still_ends_the_sessions_held()
         let read = work.read_session(held).await.expect("a read");
         let person = read.expect("the session").session.person;
         drop(work);
-        let capabilities = [Capability::UserWrite];
+        let capabilities = [Capability::UserWrite, Capability::PasswordWrite];
         let operator =
             create_administrator(product, "acme", started.scope, "operator", &capabilities).await;
-        storage.hold_session(held);
-        storage.hold_marked_endings();
+        if body.is_some() {
+            storage.disable_person("ada");
+            hasher.hold_next();
+        } else {
+            storage.hold_session(held);
+            storage.hold_marked_endings();
+        }
 
         let path = format!("/admin/v1/realms/acme/users/{person}/{path}");
-        let asked = call(product, method, &path, Some(&operator), None);
-        cut_once_held(asked, || storage.is_reached()).await;
+        let asked = call(product, method, &path, Some(&operator), body);
+        cut_once_held(asked, || storage.is_reached() || hasher.is_reached()).await;
         assert_eq!(storage.count_active_sessions(person), 1, "{path}: held");
 
         storage.let_reads_go();
+        hasher.resume_held();
         timeout(Duration::from_secs(10), async {
             while storage.count_active_sessions(person) != 0 {
                 sleep(Duration::from_millis(5)).await;

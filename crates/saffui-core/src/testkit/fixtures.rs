@@ -135,6 +135,30 @@ pub async fn create_service_client(
     secret
 }
 
+/// Registers a service client that holds what `wanted` asks, given as the
+/// operator does for what no registration gives, and returns its secret.
+///
+/// # Panics
+///
+/// Panics when the client cannot be registered.
+pub async fn register_holder(app: &App, scope: RealmScope, wanted: NewServiceClient<'_>) -> Secret {
+    let (client_id, held) = (wanted.client_id, wanted.capabilities);
+    let mut registered = held.to_vec();
+    registered.retain(|capability| !capability.is_given_by_operator_alone());
+    let capabilities = registered.as_slice();
+    let wanted = NewServiceClient {
+        capabilities,
+        ..wanted
+    };
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let made = register_service_client(app, work.as_mut(), wanted).await;
+    let (_client, secret) = made.expect("a client");
+    let given = work.write_client_capabilities(client_id, held).await;
+    assert_eq!(given, Ok(true));
+    work.commit().await.expect("a commit");
+    secret
+}
+
 /// Registers a client that may call the administration plane with these
 /// capabilities, and returns a token it was just given.
 ///
@@ -151,17 +175,13 @@ pub async fn create_administrator(
     use crate::oidc::token::{TokenRequest, grant_token};
 
     let scopes = [crate::authz::admin::ADMIN_SCOPE.to_owned()];
-    let mut work = app.storage.begin(scope).await.expect("a unit of work");
     let wanted = NewServiceClient {
         client_id,
         name: "An administrator under test",
         scopes: &scopes,
         capabilities,
     };
-    let (_client, secret) = register_service_client(app, work.as_mut(), wanted)
-        .await
-        .expect("a client");
-    work.commit().await.expect("a commit");
+    let secret = register_holder(app, scope, wanted).await;
     let request = TokenRequest {
         grant_type: Some("client_credentials"),
         scope: None,

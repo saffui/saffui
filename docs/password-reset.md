@@ -10,7 +10,7 @@ another. It does not sign anybody in. The page that reads it needs JavaScript:
 the link carries its secret after the `#`, which no browser sends to these
 servers. A mail service that rewrites links may read it. No link is mailed for a
 request made once the account is closed. One mailed before works again if the
-account reopens before it expires.
+account reopens, with the password it had, before it expires.
 
 ## What a new password ends
 

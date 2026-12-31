@@ -561,11 +561,13 @@ fn an_instant_and_a_secret_are_told_by_their_format() {
         told >= 18 && hidden >= 4,
         "{told} instants, {hidden} secrets"
     );
-    assert_eq!(
-        schemas["NewUser"]["properties"]["password"]["writeOnly"],
-        json!(true),
-        "a password is never read back"
-    );
+    for name in ["NewUser", "Reopening"] {
+        assert_eq!(
+            schemas[name]["properties"]["password"]["writeOnly"],
+            json!(true),
+            "a password is never read back: {name}"
+        );
+    }
 }
 
 /// A refusal is a problem, whatever its status: the media type and the
@@ -695,7 +697,8 @@ fn the_operations_that_refuse_a_value_a_resource_or_a_contradiction_are_these() 
         name_all(
             "add_mapper create_client create_group create_initial_token create_policy \
              create_role create_signal_stream create_user create_webhook delete_group \
-             delete_role disable_client list_audit_events list_user_roles pass_webhook read_audit_head \
+             delete_role disable_client enable_user list_audit_events list_user_roles \
+             pass_webhook read_audit_head \
              read_settings remove_key replay_webhook retire_key rotate_client_secret rotate_key \
              write_mail_settings write_password_reset_settings write_quotas \
              write_registration_settings write_schema"

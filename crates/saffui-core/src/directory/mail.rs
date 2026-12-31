@@ -154,6 +154,40 @@ pub(crate) fn render_password_replaced(
     render_mail(language, subject, paragraphs)
 }
 
+/// Renders the mail that tells a person an administrator set another password
+/// for them at `changed_at`, in the language `locales` choose.
+pub(super) fn render_password_given(
+    locales: &MailLocales,
+    origin: &PublicOrigin,
+    changed_at: OffsetDateTime,
+) -> RenderedMail {
+    let language = choose_mail_language(locales);
+    let (date, hour) = write_day_and_hour(changed_at);
+    let (subject, paragraphs) = match language {
+        MailLanguage::En => (
+            "Your password was changed",
+            [
+                format!(
+                    "An administrator set a new password for your account on {origin} on {date} at {hour}."
+                ),
+                "No session opened before works any more. The administrator gives you the new password in another way than by mail.".to_owned(),
+                "If you did not expect this, tell your administrator.".to_owned(),
+            ],
+        ),
+        MailLanguage::Fr => (
+            "Votre mot de passe a \u{e9}t\u{e9} chang\u{e9}",
+            [
+                format!(
+                    "Un administrateur a choisi un nouveau mot de passe pour votre compte sur {origin} le {date} \u{e0} {hour}."
+                ),
+                "Aucune session ouverte avant ne marche plus. L'administrateur vous donne le nouveau mot de passe autrement que par courrier.".to_owned(),
+                "Si vous ne vous y attendiez pas, pr\u{e9}venez votre administrateur.".to_owned(),
+            ],
+        ),
+    };
+    render_mail(language, subject, paragraphs)
+}
+
 /// The language a mail to a person is written in: hers when the catalog
 /// has it, else the one the realm prefers, else English. A value the catalog
 /// does not know is passed over, as one that is not written.

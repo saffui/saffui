@@ -308,6 +308,13 @@ async fn nobody_grants_a_capability_they_do_not_hold_and_an_unknown_one_does_not
     .await;
     assert_eq!(held.status, StatusCode::CREATED, "{}", held.body);
 
+    let given = [Capability::ClientWrite, Capability::PasswordWrite];
+    let (other, holder) = start(&given).await;
+    let wanted = ask("password:write");
+    let operators = call(&other, Method::POST, path, Some(&holder), Some(&wanted)).await;
+    assert_eq!(operators.status, StatusCode::FORBIDDEN);
+    assert_eq!(operators.body["code"], "client.capability_from_operator");
+
     let extra_field = json!({ "client_id": "other", "is_admin": true }).to_string();
     let refused = call(
         &product,
@@ -568,11 +575,16 @@ async fn an_administrator_unlocks_a_person_by_name_and_a_reader_may_not() {
 /// The body is required at the reopening, so that what this version cannot
 /// do is refused, and never passed over by an account reopened without it.
 #[actix_web::test]
-async fn an_administrator_closes_an_account_and_reopens_it_with_an_empty_object_alone() {
+async fn an_administrator_closes_an_account_and_reopens_it_with_a_body_it_can_read_alone() {
     let (product, storage) = MemoryStorage::wire();
     let scope = create_realm(&product, "acme").await;
-    let writes = [Capability::UserRead, Capability::UserWrite];
-    let writer = create_administrator(&product, "acme", scope, "writer", &writes).await;
+    let writes = [
+        Capability::UserRead,
+        Capability::UserWrite,
+        Capability::PasswordWrite,
+    ];
+    let support = create_administrator(&product, "acme", scope, "support", &writes).await;
+    let writer = create_administrator(&product, "acme", scope, "writer", &writes[..2]).await;
     let reader = create_administrator(&product, "acme", scope, "reader", &writes[..1]).await;
     let ada = create_person(&product, scope, "ada", "correct horse battery").await;
     let (ada, nobody) = (ada.id.to_string(), uuid::Uuid::nil().to_string());
@@ -605,26 +617,40 @@ async fn an_administrator_closes_an_account_and_reopens_it_with_an_empty_object_
         assert_eq!(told["kind"], "person.disabled");
         assert_eq!(told["payload"]["was_open"], was_open);
     }
-    for (body, status, code) in [
-        (None, 415, "platform.media_type_unsupported"),
-        (Some(""), 400, "platform.request_invalid"),
-        (Some("[]"), 400, "platform.request_invalid"),
-        (Some("null"), 400, "platform.request_invalid"),
+    let next = r#"{"password": "a horse with another battery"}"#;
+    let refused = ask(&writer, &ada, "enable", Some(next)).await;
+    assert_eq!(refused, (403, json!("auth.capability_missing")));
+    let unread = (400, "platform.request_invalid");
+    for (body, (status, code)) in [
+        (None, (415, "platform.media_type_unsupported")),
+        (Some(""), unread),
+        (Some("[]"), unread),
+        (Some("null"), unread),
+        (Some(r#"{"password": null}"#), unread),
+        (Some(r#"{"password": 12345678}"#), unread),
+        (Some(r#"{"passwords": "12345678"}"#), unread),
+        (Some(&next.replace('}', r#", "notify": true}"#)), unread),
         (
-            Some(r#"{"password": "x"}"#),
-            400,
-            "platform.request_invalid",
+            Some(r#"{"password": "12345678", "password": "12345678"}"#),
+            unread,
+        ),
+        (
+            Some(r#"{"password": "short"}"#),
+            (400, "user.password_unacceptable"),
         ),
     ] {
-        let refused = ask(&writer, &ada, "enable", body).await;
+        let refused = ask(&support, &ada, "enable", body).await;
         assert_eq!(refused, (status, json!(code)), "{body:?}");
         assert!(!is_open().await, "{body:?} reopens nothing");
     }
-    for _ in 0..2 {
-        let reopened = ask(&writer, &ada, "enable", Some("{}")).await;
-        assert_eq!(reopened, (204, Value::Null));
+    let (done, open) = ((204, Value::Null), (409, json!("user.already_enabled")));
+    for (body, answer) in [("{}", &done), ("{}", &done), (next, &open)] {
+        assert_eq!(&ask(&support, &ada, "enable", Some(body)).await, answer);
         assert!(is_open().await);
     }
+    assert_eq!(ask(&support, &ada, "disable", None).await, done);
+    assert_eq!(ask(&support, &ada, "enable", Some(next)).await, done);
+    assert!(is_open().await);
 }
 
 #[actix_web::test]

@@ -19,6 +19,7 @@ use crate::query::list_query::ListQuery;
 use crate::query::select::Select;
 use crate::query::update::Update;
 use crate::schema::{password_credentials, persons};
+use crate::stores::login::resets;
 use crate::stores::translate_direction;
 use crate::work::PgUnitOfWork;
 
@@ -299,6 +300,15 @@ impl PersonStore for PgUnitOfWork {
         )
         .build();
         self.execute(&insert).await.map(|_| ())
+    }
+
+    async fn write_password(
+        &mut self,
+        person: Uuid,
+        phc: &str,
+        now: OffsetDateTime,
+    ) -> Result<OffsetDateTime, StorageError> {
+        resets::write_password(self, person, phc, now).await
     }
 
     async fn read_password(

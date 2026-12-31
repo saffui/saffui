@@ -1,5 +1,6 @@
 //! The links mailed to set a password, in constant SQL: one statement keeps a
 //! link and mails it, one reads whose it is, one replaces the password by it.
+//! Beside them, the one that writes a password without a link.
 
 use saffui_core::claims::store::MailLocales;
 use saffui_core::login::store::{NewResetLink, ResetKept, ResetRecipient};
@@ -77,21 +78,38 @@ const READ_RESET_LINK: &str = "
     WHERE link.tenant_id = $1 AND link.realm_id = $2 AND link.token_digest = $3
       AND link.expires_at > $4";
 
+/// Constant SQL: the date of a password `$person` is given at `$now`: past
+/// every session of theirs the realm keeps, and every link to sign in sent to
+/// them, spent or not, whichever node dated it. No index leads from a person
+/// to their links: each one the deployment keeps may be read, the person held.
+macro_rules! password_date {
+    ($now:literal, $person:literal) => {
+        concat!(
+            "greatest(",
+            factor_date!($now, $person),
+            ",
+                              (SELECT max(sent.sent_at) + interval '1 microsecond'
+                               FROM sign_in_links AS sent
+                               WHERE sent.tenant_id = $1 AND sent.realm_id = $2
+                                 AND sent.person_id = ",
+            $person,
+            " AND sent.sent_at >= ",
+            $now,
+            "))"
+        )
+    };
+}
+
 /// Constant SQL: replaces the password of the person `$4` by the hash `$5`,
 /// under the terms of `READ_RESET_LINK` for the link `$3` at `$6`, and answers
-/// its date: past every session of theirs the realm keeps, and every link to
-/// sign in sent to them, spent or not, whichever node dated it.
+/// its date, past that of the one before too.
 const REPLACE_PASSWORD: &str = concat!(
     "
     UPDATE password_credentials AS credential
     SET phc = $5::text,
         changed_at = greatest(",
-    factor_date!("$6", "$4"),
+    password_date!("$6", "$4"),
     ",
-                              (SELECT max(sent.sent_at) + interval '1 microsecond'
-                               FROM sign_in_links AS sent
-                               WHERE sent.tenant_id = $1 AND sent.realm_id = $2
-                                 AND sent.person_id = $4 AND sent.sent_at >= $6),
                               credential.changed_at + interval '1 microsecond')
     FROM password_resets AS link, persons AS person
     WHERE link.tenant_id = $1::uuid AND link.realm_id = $2::uuid
@@ -101,6 +119,23 @@ const REPLACE_PASSWORD: &str = concat!(
       AND credential.tenant_id = $1 AND credential.realm_id = $2 AND credential.person_id = $4
       AND person.tenant_id = $1 AND person.realm_id = $2 AND person.person_id = $4
       AND person.enabled AND person.email_verified
+    RETURNING credential.changed_at"
+);
+
+/// Constant SQL: gives the person `$3` the password whose hash is `$4`, at
+/// `$5`, whether they have one or none, and answers its date, past that of the
+/// one before too.
+const WRITE_PASSWORD: &str = concat!(
+    "
+    INSERT INTO password_credentials AS credential
+        (tenant_id, realm_id, person_id, phc, changed_at)
+    VALUES ($1::uuid, $2::uuid, $3::uuid, $4::text, ",
+    password_date!("$5", "$3"),
+    ")
+    ON CONFLICT (tenant_id, realm_id, person_id) DO UPDATE
+        SET phc = EXCLUDED.phc,
+            changed_at = greatest(EXCLUDED.changed_at,
+                                  credential.changed_at + interval '1 microsecond')
     RETURNING credential.changed_at"
 );
 
@@ -177,4 +212,18 @@ pub(super) async fn replace_password(
         )
         .await?;
     Ok(replaced.first().map(|row| row.get(0)))
+}
+
+pub(in crate::stores) async fn write_password(
+    work: &mut PgUnitOfWork,
+    person: Uuid,
+    phc: &str,
+    now: OffsetDateTime,
+) -> Result<OffsetDateTime, StorageError> {
+    let (tenant, realm) = work.scope_keys();
+    let written = work
+        .read_raw(WRITE_PASSWORD, &[&tenant, &realm, &person, &phc, &now])
+        .await?;
+    let written = written.first().ok_or(StorageError::Failed)?;
+    Ok(written.get(0))
 }

@@ -196,7 +196,7 @@ mod tests {
     use crate::authz::capability::Capability;
     use crate::authz::roles::{NewRole, create_role};
     use crate::clients::authenticate::PresentedSecret;
-    use crate::clients::register::{NewServiceClient, register_service_client};
+    use crate::clients::register::NewServiceClient;
     use crate::directory::create::{NewPerson, create_person};
     use crate::error::ErrorCode;
     use crate::keys::rotate::rotate_signing_key;
@@ -208,7 +208,7 @@ mod tests {
     use crate::secret::Secret;
     use crate::tenancy::RealmScope;
     use crate::testkit::drive::complete;
-    use crate::testkit::fixtures::create_realm;
+    use crate::testkit::fixtures::{create_realm, register_holder};
     use crate::testkit::memory::MemoryStorage;
 
     fn register(
@@ -219,17 +219,13 @@ mod tests {
         capabilities: &[Capability],
     ) -> Secret {
         let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
-        let mut work = complete(app.storage.begin(scope)).expect("a unit of work");
         let wanted = NewServiceClient {
             client_id,
             name: "An operator",
             scopes: &scopes,
             capabilities,
         };
-        let (_client, secret) =
-            complete(register_service_client(app, work.as_mut(), wanted)).expect("a client");
-        complete(work.commit()).expect("a commit");
-        secret
+        complete(register_holder(app, scope, wanted))
     }
 
     fn get_token(app: &App, realm: &str, client_id: &str, secret: &Secret) -> String {
@@ -844,5 +840,51 @@ mod tests {
             );
         }
         assert_eq!(seen, 49, "the use cases of an administrator");
+    }
+
+    /// One function refuses what the operator alone gives: each way a client
+    /// comes to hold a capability, in any crate, is named here.
+    #[test]
+    fn a_capability_is_written_where_it_is_judged_and_nowhere_else() {
+        const DOORS: [&str; 4] = [
+            "insert_checked_client",
+            "insert_client",
+            "insert_new_client",
+            "write_client_capabilities",
+        ];
+        let mut functions = Vec::new();
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for member in std::fs::read_dir(crates).expect("the crates") {
+            let source = member.expect("a crate").path().join("src");
+            if source.is_dir() {
+                collect_functions(&source, &mut functions);
+            }
+        }
+        let mut callers = Vec::new();
+        for door in DOORS {
+            for function in functions.iter().filter(|function| function.name != door) {
+                let calls = function.text.matches(&format!("{door}(")).count();
+                let caller = (door, function.name.as_str());
+                callers.extend(std::iter::repeat_n(caller, calls));
+            }
+        }
+        callers.sort_unstable();
+        assert_eq!(
+            callers,
+            [
+                ("insert_checked_client", "register_client"),
+                ("insert_checked_client", "register_dynamic_client"),
+                ("insert_client", "insert_new_client"),
+                ("insert_new_client", "insert_checked_client"),
+                (
+                    "write_client_capabilities",
+                    "grant_capabilities_as_operator"
+                ),
+                (
+                    "write_client_capabilities",
+                    "revoke_capabilities_as_operator"
+                ),
+            ]
+        );
     }
 }

@@ -3,7 +3,9 @@ use saffui_core::claims::store::MailLocales;
 use saffui_core::clients::store::ListWindow;
 use saffui_core::directory::Person;
 use saffui_core::directory::email::{EmailChallenge, EmailProof};
-use saffui_core::directory::store::{LinkRecipient, PersonOrder, PersonStore, StoredPassword};
+use saffui_core::directory::store::{
+    LinkRecipient, PersonOrder, PersonStore, PersonToTell, StoredPassword,
+};
 use saffui_core::login::session::SessionState;
 use saffui_core::ports::crypto::WrappedDataKey;
 use saffui_core::ports::storage::StorageError;
@@ -135,6 +137,27 @@ const READ_RESET_RECIPIENT: &str = recipient_read!(
            pg_catalog.set_config('statement_timeout', '250', true)"
 );
 
+/// Constant SQL: whom a notice goes to, with the languages a person reads and
+/// their realm prefers, the name of the realm and its latest data key. The
+/// person is found as `SPEND_TOKEN` finds a token: by their key alone, in a
+/// realm no statistics tell of too.
+const READ_PERSON_TO_TELL: &str = "
+    SELECT person.email, person.email_verified, person.enabled, person.attributes -> 'locale',
+           (SELECT settings -> 'mail_locale' FROM realm_settings
+            WHERE tenant_id = $1 AND realm_id = $2),
+           (SELECT name FROM realms WHERE tenant_id = $1 AND realm_id = $2),
+           data_key.generation, data_key.wrapped
+    FROM (
+        SELECT email, email_verified, enabled, attributes
+        FROM persons, (VALUES (1), (2)) AS twice
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id BETWEEN $3 AND $3
+        ORDER BY person_id
+        LIMIT 1) AS person
+    LEFT JOIN LATERAL (
+        SELECT generation, wrapped FROM realm_data_keys
+        WHERE tenant_id = $1 AND realm_id = $2
+        ORDER BY generation DESC LIMIT 1) AS data_key ON true";
+
 /// The latest data key of a realm, read from two columns, the first at `at`.
 pub(in crate::stores) fn read_data_key_columns(
     row: &Row,
@@ -215,6 +238,26 @@ impl PersonStore for PgUnitOfWork {
 
     async fn read_reset_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError> {
         read_recipient(self, READ_RESET_RECIPIENT, address).await
+    }
+
+    async fn read_person_to_tell(&mut self, person: Uuid) -> Result<PersonToTell, StorageError> {
+        let failed = |_| StorageError::Failed;
+        let (tenant, realm) = self.scope_keys();
+        let rows = self
+            .read_raw(READ_PERSON_TO_TELL, &[&tenant, &realm, &person])
+            .await?;
+        let row = rows.first().ok_or(StorageError::Failed)?;
+        Ok(PersonToTell {
+            address: row.get(0),
+            verified: row.get(1),
+            enabled: row.get(2),
+            locales: MailLocales {
+                locale: row.try_get(3).map_err(failed)?,
+                mail_locale: row.try_get(4).map_err(failed)?,
+            },
+            realm: row.get(5),
+            data_key: read_data_key_columns(row, 6)?,
+        })
     }
 
     async fn read_person_by_username(
@@ -433,5 +476,80 @@ impl PersonStore for PgUnitOfWork {
         .build()
         .map_err(|_| StorageError::Failed)?;
         Ok(self.execute(&update).await? == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgcore::APP_ROLE;
+    use pgcore::migrate::EMBEDDED;
+    use pgcore::testkit::TestDatabase;
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    use super::READ_PERSON_TO_TELL;
+
+    /// Of sixty thousand people Postgres has not counted, beside a realm of
+    /// thirty it has: planned for any values or for these.
+    #[tokio::test]
+    async fn whom_a_notice_goes_to_is_read_without_another_person_of_a_realm_just_filled() {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let owner = database.plan("saffui_owner").connect_directly().await;
+        let owner = owner.expect("a connection");
+        let [known, tenant, realm] = [1, 2, 3].map(Uuid::from_u128);
+        let scope = |realm: Uuid| {
+            format!(
+                "BEGIN; SELECT set_config('saffui.tenant', '{tenant}', true),
+                               set_config('saffui.realm', '{realm}', true);"
+            )
+        };
+        let fill = |realm: Uuid, people: u32| {
+            format!(
+                "{}
+                 INSERT INTO realms VALUES ('{tenant}', '{realm}', 'r{people}', true, now());
+                 INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified,
+                                      enabled, created_at)
+                     SELECT '{tenant}', '{realm}', md5(n::text)::uuid, n, false, true, now()
+                     FROM generate_series(1, {people}) AS n;
+                 COMMIT;",
+                scope(realm)
+            )
+        };
+        let planted = format!(
+            "ALTER TABLE persons SET (autovacuum_enabled = off);
+             {} INSERT INTO tenants VALUES ('{tenant}', 'acme', now()); COMMIT;
+             {} ANALYZE persons; {}",
+            scope(known),
+            fill(known, 30),
+            fill(realm, 60_000)
+        );
+        let planted = owner.batch_execute(&planted).await;
+        planted.expect("the people of two realms");
+        let app = database.plan(APP_ROLE).connect_directly().await;
+        let app = app.expect("a connection");
+        let prepared = format!("PREPARE telling AS {READ_PERSON_TO_TELL}");
+        let prepared = app.batch_execute(&prepared).await;
+        prepared.expect("the statement, prepared");
+        for mode in ["force_generic_plan", "force_custom_plan"] {
+            let begun = format!("{} SET LOCAL plan_cache_mode = {mode}", scope(realm));
+            app.batch_execute(&begun).await.expect("a scope");
+            let explained = format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON)
+                 EXECUTE telling ('{tenant}', '{realm}', md5('30000')::uuid)"
+            );
+            let rows = app.query(&explained, &[]).await.expect("a plan");
+            app.batch_execute("ROLLBACK").await.expect("a rollback");
+            let plan: Value = rows[0].get(0);
+            let (mut nodes, mut read) = (vec![&plan[0]["Plan"]], 0.0);
+            while let Some(node) = nodes.pop() {
+                nodes.extend(node["Plans"].as_array().into_iter().flatten());
+                if node["Relation Name"] == "persons" {
+                    let count = |name: &str| node[name].as_f64().unwrap_or_default();
+                    let rows = count("Actual Rows") + count("Rows Removed by Filter");
+                    read += rows * count("Actual Loops");
+                }
+            }
+            assert!(read > 0.0 && read < 2.0, "{mode}: {plan}");
+        }
     }
 }

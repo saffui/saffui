@@ -275,20 +275,26 @@ of a [signal stream](#signal-streams) as well.
 - `person.disabled`: an administrator closed the account of a person, and every
   session of theirs ended.
 - `person.enabled`: an administrator reopened it. `password_replaced` says
-  whether they set another password, and `notice_queued` whether a mail tells
-  the person of it.
+  whether they set another password, and `notice_queued` whether a mail
+  [tells the person](security-notices.md) of it.
 - `authenticator.enrolled`: a person was given a second factor, or recovery
   codes. Codes left without a factor go as the person sets a factor up:
-  `recovery_codes_voided` counts them.
+  `recovery_codes_voided` counts them. The person [is told by
+  mail](security-notices.md): `notice_queued` says whether.
 - `authenticator.removed`: a person lost a second factor or their recovery
   codes, and with either every session it proved, and with their last factor
   their recovery codes and every session the password or a link alone opened.
-  `factors_left` names the kinds they still hold, recovery codes left out.
-- `authenticator.codes_suspended`: the codes of a person are no longer read.
+  `factors_left` names the kinds they still hold, recovery codes left out. The
+  person [is told by mail](security-notices.md): `notice_queued` says whether.
+- `authenticator.codes_suspended`: the codes of a person are no longer read. The
+  person [is told by mail](security-notices.md): `notice_queued` says whether.
 - `authenticator.codes_resumed`: the codes of a person are read again.
 - `authenticator.key_copy_suspected`: a security key answered as a copy would.
+  The person [is told by mail](security-notices.md): `notice_queued` says whether.
 - `session.opened`: a person signed in, and the oldest of their sessions ended
-  past the most a realm keeps open for one person.
+  past the most a realm keeps open for one person. The person [is told by
+  mail](security-notices.md) of a sign-in by a recovery code: `notice_queued`
+  says whether.
 - `session.ended`: the session of a person ended.
 - `token.issued`: a client was given a token, or several at once.
 - `token.revoked`: the refresh tokens of one sign-in were revoked.
@@ -1509,9 +1515,9 @@ code or drawing a new set stops no session.
 
 Voiding the codes takes nothing else back: a security key or an application set
 up from such a session, and the consents given in it, stay until they are taken
-away in turn. Nothing is mailed to the person: `authenticator.enrolled` and
-`authenticator.removed` of kind `recovery_codes`, and `session.opened` with its
-methods, tell a webhook.
+away in turn. The person [is told by mail](security-notices.md) when codes are
+drawn, used or voided. `authenticator.enrolled` and `authenticator.removed` of
+kind `recovery_codes`, and `session.opened` with its methods, tell a webhook.
 
 ## Closing an account
 

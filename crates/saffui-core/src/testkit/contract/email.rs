@@ -4,8 +4,10 @@ use uuid::Uuid;
 use crate::app::App;
 use crate::claims::store::MailLocales;
 use crate::directory::email::{EmailChallenge, EmailProof};
+use crate::directory::store::PersonToTell;
 use crate::ids::mint_id;
 use crate::login::session::{AuthenticationMethod, Session, SessionKind, SessionState};
+use crate::ports::crypto::WrappedDataKey;
 use crate::ports::storage::{StorageError, UnitOfWork};
 use crate::tenancy::RealmScope;
 use crate::testkit::fixtures::{create_person, create_realm};
@@ -161,6 +163,7 @@ pub async fn check_email_contract(app: &App) {
     check_that_a_challenge_is_of_its_session(app, scope, ada).await;
     check_that_an_address_is_verified_once(app, scope, ada).await;
     check_that_the_locales_of_a_mail_are_read_as_written(app, scope, other, ada).await;
+    check_that_whom_a_notice_goes_to_is_read_whole(app, scope, other, ada).await;
 }
 
 /// Neither counted at, read, replaced nor removed from another realm.
@@ -382,4 +385,44 @@ async fn check_that_the_locales_of_a_mail_are_read_as_written(
         Ok(&nothing),
         "none of another realm"
     );
+}
+
+/// Once their address was proved and their locales written, with the later of
+/// two data keys, then once their account closed.
+async fn check_that_whom_a_notice_goes_to_is_read_whole(
+    app: &App,
+    scope: RealmScope,
+    other: RealmScope,
+    person: Uuid,
+) {
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let latest = WrappedDataKey {
+        generation: 2,
+        wrapped: b"another key".to_vec(),
+    };
+    work.insert_data_key(&latest).await.expect("a data key");
+    let mut known = PersonToTell {
+        address: Some("ada@example.org".to_owned()),
+        verified: true,
+        enabled: true,
+        locales: work.read_mail_locales(person).await.expect("locales"),
+        realm: "contract-email".to_owned(),
+        data_key: Some(latest),
+    };
+    let read = work.read_person_to_tell(person).await;
+    assert_eq!(read.as_ref(), Ok(&known));
+    let closed = work.set_person_enabled(person, false).await;
+    assert_eq!(closed, Ok(Some(true)));
+    known.enabled = false;
+    assert_eq!(work.read_person_to_tell(person).await, Ok(known));
+    let unknown = work.read_person_to_tell(Uuid::from_u128(9)).await;
+    assert_eq!(unknown, Err(StorageError::Failed));
+    drop(work);
+    let bob = create_person(app, other, "bob", "another battery").await.id;
+    let mut work = app.storage.begin(other).await.expect("a unit of work");
+    let elsewhere = work.read_person_to_tell(person).await;
+    assert_eq!(elsewhere, Err(StorageError::Failed));
+    let theirs = work.read_person_to_tell(bob).await.expect("a person");
+    let read = (theirs.verified, theirs.enabled, theirs.realm.as_str());
+    assert_eq!(read, (false, true, "contract-email-other"));
 }

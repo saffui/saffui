@@ -226,6 +226,9 @@ pub(crate) enum DigestKind {
     RealmPasswordResets = 29,
     // 30 is kept for a browser the realm knows, which asks for a password.
     SignInLinkSpend = 31,
+    KeyCopyNotices = 32,
+    /// Of codes drawn and codes used, together.
+    RecoveryCodeNotices = 33,
 }
 
 /// Digests what the brake counts under. Each kind starts with a byte of its
@@ -261,7 +264,7 @@ async fn count_one_more(
 }
 
 /// As [`count_one_more`], in buckets of an hour over a day.
-async fn count_one_more_in_day(
+pub(crate) async fn count_one_more_in_day(
     work: &mut dyn UnitOfWork,
     counter: &[u8],
     now: OffsetDateTime,
@@ -755,6 +758,20 @@ pub(crate) async fn admit_email_code(
     }
 }
 
+/// The counter of the notices of one `kind` a person is mailed.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::CryptoUnavailable`] when the sealer cannot digest.
+pub(crate) fn digest_notice_counter(
+    app: &App,
+    scope: RealmScope,
+    kind: DigestKind,
+    person: Uuid,
+) -> Result<Vec<u8>, Failure> {
+    digest_counter(app, scope, kind, &[person.as_bytes()])
+}
+
 /// The counter of the pushes of `client_id`, of a kind of its own.
 fn digest_client_push_counter(
     app: &App,
@@ -1023,7 +1040,7 @@ mod tests {
     use super::{
         Brake, DigestKind, digest_client_change_counter, digest_client_push_counter,
         digest_email_code_counter, digest_link_caller_counters, digest_link_spend_counter,
-        digest_pending_sign_in_counter, digest_realm_email_code_counter,
+        digest_notice_counter, digest_pending_sign_in_counter, digest_realm_email_code_counter,
         digest_realm_reset_counter, digest_registration_changes_counter,
         digest_registration_counters, digest_sector_read_counter,
         digest_session_email_code_counter, is_locked, list_link_counters, list_reset_counters,
@@ -1093,6 +1110,9 @@ mod tests {
             panic!("the address, then its /48");
         };
         let realm_resets = digest_realm_reset_counter(app, scope).expect("a counter");
+        let notices = [DigestKind::KeyCopyNotices, DigestKind::RecoveryCodeNotices]
+            .map(|kind| digest_notice_counter(app, scope, kind, person).expect("a counter"));
+        let [key_copies, of_codes] = notices;
 
         let digest = |byte: u8, rest: &[u8]| {
             let (tenant, realm) = (scope.tenant().as_uuid(), scope.realm().as_uuid());
@@ -1129,6 +1149,8 @@ mod tests {
             PasswordResetAddress: 28, b"ada@example.org\0", Some(&reset_of);
             RealmPasswordResets: 29, b"", Some(&realm_resets);
             SignInLinkSpend: 31, b"2001:db8:1:2::/64\0", Some(&spends);
+            KeyCopyNotices: 32, b"person--16-bytes\0", Some(&key_copies);
+            RecoveryCodeNotices: 33, b"person--16-bytes\0", Some(&of_codes);
         };
         for (kind, byte, rest, counter) in forms {
             assert_eq!(counter, Some(&digest(byte, rest)[..]), "{kind:?}");

@@ -1,6 +1,11 @@
+use std::sync::Arc;
+
 use actix_web::http::header::{AUTHORIZATION, COOKIE, ORIGIN};
 use actix_web::http::{Method, StatusCode};
 use saffui_core::authz::capability::Capability;
+use saffui_core::events::OUTBOX_MESSAGE_PURPOSE;
+use saffui_core::settings::MailService;
+use saffui_core::testkit::crypto::{FaultySealer, SealerCall};
 use saffui_core::testkit::fixtures::create_administrator;
 
 use super::login::{Answer, Sent, get, post, send};
@@ -137,6 +142,32 @@ async fn a_page_sent_again_draws_nothing_and_says_so() {
     )
     .await;
     assert_eq!(voided.status, StatusCode::UNAUTHORIZED, "a new draw voids");
+}
+
+#[actix_web::test]
+async fn no_code_is_drawn_while_the_mail_that_says_so_cannot_be_sealed() {
+    let (mut started, _, session) = start_with_application().await;
+    let ada = find_ada(&started).await.parse().expect("an identifier");
+    let begun = started.product.storage.begin(started.scope).await;
+    let mut work = begun.expect("a unit of work");
+    let verified = work.mark_email_verified(ada, "ada@example.org").await;
+    assert!(verified.expect("a write"));
+    work.commit().await.expect("a commit");
+    started.product.settings.mail = MailService::Served;
+    let sealing = |call: &SealerCall<'_>| matches!(call, SealerCall::Seal(OUTBOX_MESSAGE_PURPOSE));
+    started.product.sealer = Arc::new(FaultySealer(sealing));
+    let read_events = || started.storage.read_audit_envelopes(started.scope.realm());
+    let before = read_events();
+
+    let cookie = [(COOKIE.as_str(), session.as_str())];
+    let form = format!("{DRAW}&drawn=none");
+    let refused = post(&started.product, RECOVERY_CODES, &cookie, &form).await;
+
+    assert_eq!(refused.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(read_codes(&refused).is_empty(), "{}", refused.body);
+    assert_eq!(read_events(), before);
+    let page = get(&started.product, RECOVERY_CODES, &cookie).await;
+    assert_eq!(read_drawn(&page), "none", "no set is kept");
 }
 
 #[actix_web::test]

@@ -23,6 +23,7 @@ use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::directory::Person;
+use crate::directory::notice::{Change, tell_person};
 use crate::error::{ErrorCode, Failure};
 use crate::oidc::discovery::name_issuer;
 use crate::ports::storage::UnitOfWork;
@@ -99,8 +100,9 @@ pub async fn describe_my_recovery_codes(
 /// # Errors
 ///
 /// As [`describe_my_recovery_codes`], [`ErrorCode::SignInFailed`] or
-/// [`ErrorCode::HashingBusy`] as a sign-in does, and [`ErrorCode::Conflict`]
-/// when the set is no longer the one shown: nothing is drawn.
+/// [`ErrorCode::HashingBusy`] as a sign-in does, [`ErrorCode::Conflict`] when
+/// the set is not the one shown, and [`ErrorCode::CryptoUnavailable`] while the
+/// mail that tells them cannot be sealed: nothing is drawn.
 pub async fn draw_my_recovery_codes(
     app: &App,
     realm: &str,
@@ -155,7 +157,7 @@ async fn replace_codes_of(
     }
     work.replace_recovery_codes(person, digests, app.now())
         .await?;
-    let drawn = json!({
+    let mut drawn = json!({
         "kind": FactorKind::RecoveryCodes.name(),
         "person_id": person.to_string(),
         "session_id": session.id.to_string(),
@@ -163,6 +165,8 @@ async fn replace_codes_of(
         // Exact: a code is spent for good only by who takes the person.
         "codes_voided": replaced.map_or(0, |set| set.left),
     });
+    let notice = tell_person(app, work.as_mut(), person, Change::CodesDrawn).await?;
+    notice.describe_in(&mut drawn);
     record_event(app, work.as_mut(), EventKind::AuthenticatorEnrolled, drawn).await?;
     work.commit().await?;
     Ok(())
@@ -199,6 +203,8 @@ pub async fn void_person_recovery_codes(
         close_sessions_of_factor_change(app, work.as_mut(), &issuer, person, reach).await?;
     let mut told = describe_removal(caller, FactorKind::RecoveryCodes, person, &held, &closed);
     told["codes_voided"] = json!(voided);
+    let notice = tell_person(app, work.as_mut(), person, Change::CodesVoided).await?;
+    notice.describe_in(&mut told);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, told).await?;
     commit_admin_change(work, caller).await?;
     settle_ended_sessions(app, caller.scope, person, &closed).await;
@@ -369,6 +375,8 @@ mod tests {
             "session_id": by_code.ticket.session,
             "codes": 10,
             "codes_voided": 9,
+            "notice_queued": false,
+            "notice_withheld": "mail_off",
         });
         assert_eq!(told["payload"], expected);
         assert_eq!(second.len(), 10);

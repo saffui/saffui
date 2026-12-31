@@ -3,8 +3,6 @@
 
 use std::net::IpAddr;
 
-use time::Duration;
-
 use super::rules::{
     check_new_password, digest_reset_token, require_offering_realm, require_resets,
 };
@@ -14,6 +12,7 @@ use crate::audit::append::record_event;
 use crate::directory::create::translate_hashing_failure;
 use crate::directory::email::find_mailbox;
 use crate::directory::mail::render_password_replaced;
+use crate::directory::notice::{NOTICE_LIFETIME, Notice};
 use crate::error::{ErrorCode, Failure};
 use crate::events::MailPurpose;
 use crate::events::outbox::seal_rendered_mail;
@@ -28,10 +27,6 @@ use crate::ports::delivery::MailAddress;
 use crate::secret::Secret;
 use crate::tenancy::resolve::resolve_realm;
 use crate::tenancy::{RealmName, RealmScope};
-
-/// How long the mail that tells of a new password waits to be sent: as long
-/// as any may.
-pub(crate) const NOTICE_LIFETIME: Duration = Duration::DAY;
 
 /// A new password a live link was given with, and the share it is hashed
 /// under. Neither copied nor shown: it is finished once.
@@ -137,7 +132,8 @@ pub async fn finish_password_reset(app: &App, admitted: AdmittedReset) -> Result
     let closed =
         close_sessions_of_factor_change(app, work.as_mut(), &issuer, person, reach).await?;
     work.insert_outbox_message(&notice).await?;
-    let told = closed.describe_ends(person);
+    let mut told = closed.describe_ends(person);
+    Notice::digest_queued(app, notice.id).describe_in(&mut told);
     record_event(app, work.as_mut(), EventKind::PersonPasswordReset, told).await?;
     work.commit().await?;
     settle_ended_sessions(app, scope, person, &closed).await;

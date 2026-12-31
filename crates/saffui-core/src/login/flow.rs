@@ -10,8 +10,8 @@ use uuid::Uuid;
 use super::assurance::Assurance;
 use super::device::{DeviceMark, MOST_BROWSERS_PER_PERSON, issue_device_mark};
 use super::session::{
-    EndedPast, MOST_NAMED_ENDED_SESSIONS, PasswordProof, ServedFactor, Session, SessionTicket,
-    open_session, open_session_from_mail, revoke_tokens_of_ended_sessions,
+    AuthenticationMethod, EndedPast, MOST_NAMED_ENDED_SESSIONS, PasswordProof, ServedFactor,
+    Session, SessionTicket, open_session, open_session_from_mail, revoke_tokens_of_ended_sessions,
 };
 use super::steps::password::{ProvenPassword, verify_password};
 use super::steps::recovery::{SpentCode, verify_recovery_code};
@@ -23,6 +23,7 @@ use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::directory::Person;
+use crate::directory::notice::{Change, tell_person};
 use crate::error::{ErrorCode, Failure};
 use crate::oidc::code::FirstFactor;
 use crate::ports::crypto::KeyCeremony;
@@ -150,7 +151,8 @@ pub(crate) async fn sign_in_by_link(
 }
 
 /// Writes in the chain the session just opened for `person`, with what it
-/// ended past the most sessions of a person.
+/// ended past the most sessions of a person. They are told of one a recovery
+/// code opened.
 async fn record_opened_session(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -172,6 +174,13 @@ async fn record_opened_session(
         opened["ended_session_ids"] = json!(ended);
         opened["backchannel_clients_untold"] = json!(past.announced.untold);
         opened["backchannel_notices_deferred"] = json!(past.announced.deferred);
+    }
+    if session
+        .methods
+        .contains(&AuthenticationMethod::RecoveryCode)
+    {
+        let notice = tell_person(app, work, person.id, Change::CodeSpent).await?;
+        notice.describe_in(&mut opened);
     }
     record_event(app, work, EventKind::SessionOpened, opened).await?;
     let signed_in = SignedIn {
@@ -351,14 +360,13 @@ mod tests {
     };
     use crate::login::steps::webauthn::{KeyProofStart, start_key_proof, verify_key};
     use crate::oidc::scenario::{PASSWORD, Scenario};
-    use crate::ports::crypto::{
-        CryptoFailure, KeyCeremony, OneTimeCodes, SealPlace, Sealer, TotpEnrollmentText,
-        WrappedDataKey,
-    };
+    use crate::ports::crypto::{CryptoFailure, KeyCeremony, OneTimeCodes, TotpEnrollmentText};
     use crate::ports::storage::{Storage, StorageError};
     use crate::secret::Secret;
     use crate::tenancy::RealmScope;
-    use crate::testkit::crypto::{PredictableCodes, TransparentSealer, TrustingKeys, UnservedKeys};
+    use crate::testkit::crypto::{
+        FaultySealer, PredictableCodes, SealerCall, TrustingKeys, UnservedKeys,
+    };
     use crate::testkit::drive::complete;
     use crate::testkit::fixtures::{hold_data_key, prove_password_of};
     use crate::testkit::memory::MemoryStorage;
@@ -972,65 +980,13 @@ mod tests {
         assert_eq!(committed, (1..=10).collect::<Vec<u32>>());
     }
 
-    /// A sealer that opens nothing, as a node given another root key.
-    struct ShutSealer;
-
-    impl Sealer for ShutSealer {
-        fn make_data_key(
-            &self,
-            tenant: Uuid,
-            realm: Uuid,
-            generation: u32,
-        ) -> Result<WrappedDataKey, CryptoFailure> {
-            TransparentSealer.make_data_key(tenant, realm, generation)
-        }
-
-        fn seal(
-            &self,
-            _data_key: &WrappedDataKey,
-            _place: &SealPlace,
-            _plaintext: &Secret,
-        ) -> Result<Vec<u8>, CryptoFailure> {
-            Err(CryptoFailure)
-        }
-
-        fn open(
-            &self,
-            _data_key: &WrappedDataKey,
-            _place: &SealPlace,
-            _sealed: &[u8],
-        ) -> Result<Secret, CryptoFailure> {
-            Err(CryptoFailure)
-        }
-
-        fn read_generation(&self, sealed: &[u8]) -> Option<u32> {
-            TransparentSealer.read_generation(sealed)
-        }
-
-        fn digest_typed_name(
-            &self,
-            tenant: Uuid,
-            realm: Uuid,
-            typed: &[u8],
-        ) -> Result<Vec<u8>, CryptoFailure> {
-            TransparentSealer.digest_typed_name(tenant, realm, typed)
-        }
-
-        fn digest_email_proof(
-            &self,
-            tenant: Uuid,
-            realm: Uuid,
-            written: &[u8],
-        ) -> Result<Vec<u8>, CryptoFailure> {
-            TransparentSealer.digest_email_proof(tenant, realm, written)
-        }
-    }
-
     #[test]
     fn a_node_that_opens_no_secret_counts_no_code_and_suspends_nobody() {
         let (mut scenario, secret) = start_enrolled();
         let person = owe_a_code(&scenario, &[]);
-        let sealer = std::mem::replace(&mut scenario.app.sealer, Arc::new(ShutSealer));
+        // As a node given another root key.
+        let shut = FaultySealer(|call| !matches!(call, SealerCall::DigestName(_)));
+        let sealer = std::mem::replace(&mut scenario.app.sealer, Arc::new(shut));
         for _ in 0..12 {
             assert_eq!(
                 give_code(&scenario, person, "000000", &[]).map(|_| ()),

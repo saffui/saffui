@@ -16,7 +16,9 @@ use crate::clients::store::ListWindow;
 use crate::clients::subject::SubjectType;
 use crate::directory::Person;
 use crate::directory::email::{EmailChallenge, EmailProof};
-use crate::directory::store::{LinkRecipient, PersonOrder, PersonStore, StoredPassword};
+use crate::directory::store::{
+    LinkRecipient, PersonOrder, PersonStore, PersonToTell, StoredPassword,
+};
 use crate::events::store::OutboxStore;
 use crate::login::policy::{SignInPolicy, check_sign_in_policy};
 use crate::login::session::{
@@ -35,6 +37,7 @@ use crate::oidc::code::{
     NewLink, PendingAuthorization, PendingKeyProof, PushedRequest, ReplayedCode, SpentLink,
 };
 use crate::ports::storage::{StorageError, StorageUnavailable};
+use crate::tenancy::store::RealmStore;
 
 impl MemoryUnitOfWork {
     /// Gives `person` the key a test armed for her lock, committed as
@@ -299,6 +302,20 @@ impl PersonStore for MemoryUnitOfWork {
 
     async fn read_reset_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError> {
         self.read_link_recipient(address).await
+    }
+
+    async fn read_person_to_tell(&mut self, person: Uuid) -> Result<PersonToTell, StorageError> {
+        let known = self.read_person(person).await?;
+        let known = known.ok_or(StorageError::Failed)?;
+        let realm = self.read_realm().await?.ok_or(StorageError::Failed)?;
+        Ok(PersonToTell {
+            address: known.email,
+            verified: known.email_verified,
+            enabled: known.enabled,
+            locales: self.read_mail_locales(person).await?,
+            realm: realm.name.to_string(),
+            data_key: self.working.find_latest_data_key(realm.id.as_uuid()),
+        })
     }
 
     async fn read_person_by_username(

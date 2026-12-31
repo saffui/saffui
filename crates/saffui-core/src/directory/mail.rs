@@ -129,12 +129,13 @@ pub(crate) fn render_password_replaced(
 ) -> RenderedMail {
     let language = choose_mail_language(locales);
     let (date, hour) = write_day_and_hour(changed_at);
+    let host = origin.authority();
     let (subject, paragraphs) = match language {
         MailLanguage::En => (
             "Your password was changed",
             [
                 format!(
-                    "The password of your account on {origin} was changed on {date} at {hour}, from a link sent to this address."
+                    "The password of your account on {host} was changed on {date} at {hour}, from a link sent to this address."
                 ),
                 "No session opened before works any more. Sign in again with the new password.".to_owned(),
                 "If it was not you, someone else can read your mail: change the password of your mailbox first, then tell your administrator.".to_owned(),
@@ -144,7 +145,7 @@ pub(crate) fn render_password_replaced(
             "Votre mot de passe a \u{e9}t\u{e9} chang\u{e9}",
             [
                 format!(
-                    "Le mot de passe de votre compte sur {origin} a \u{e9}t\u{e9} chang\u{e9} le {date} \u{e0} {hour}, depuis un lien envoy\u{e9} \u{e0} cette adresse."
+                    "Le mot de passe de votre compte sur {host} a \u{e9}t\u{e9} chang\u{e9} le {date} \u{e0} {hour}, depuis un lien envoy\u{e9} \u{e0} cette adresse."
                 ),
                 "Aucune session ouverte avant ne marche plus. Reconnectez-vous avec le nouveau mot de passe.".to_owned(),
                 "Si ce n'\u{e9}tait pas vous, quelqu'un d'autre peut lire votre courrier : changez d'abord le mot de passe de votre bo\u{ee}te, puis pr\u{e9}venez votre administrateur.".to_owned(),
@@ -163,12 +164,13 @@ pub(super) fn render_password_given(
 ) -> RenderedMail {
     let language = choose_mail_language(locales);
     let (date, hour) = write_day_and_hour(changed_at);
+    let host = origin.authority();
     let (subject, paragraphs) = match language {
         MailLanguage::En => (
             "Your password was changed",
             [
                 format!(
-                    "An administrator set a new password for your account on {origin} on {date} at {hour}."
+                    "An administrator set a new password for your account on {host} on {date} at {hour}."
                 ),
                 "No session opened before works any more. The administrator gives you the new password in another way than by mail.".to_owned(),
                 "If you did not expect this, tell your administrator.".to_owned(),
@@ -178,7 +180,7 @@ pub(super) fn render_password_given(
             "Votre mot de passe a \u{e9}t\u{e9} chang\u{e9}",
             [
                 format!(
-                    "Un administrateur a choisi un nouveau mot de passe pour votre compte sur {origin} le {date} \u{e0} {hour}."
+                    "Un administrateur a choisi un nouveau mot de passe pour votre compte sur {host} le {date} \u{e0} {hour}."
                 ),
                 "Aucune session ouverte avant ne marche plus. L'administrateur vous donne le nouveau mot de passe autrement que par courrier.".to_owned(),
                 "Si vous ne vous y attendiez pas, pr\u{e9}venez votre administrateur.".to_owned(),

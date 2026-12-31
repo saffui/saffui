@@ -11,6 +11,7 @@ use super::replace::{AdmittedReset, admit_password_reset, finish_password_reset}
 use crate::authz::admin::AdminCaller;
 use crate::authz::capability::Capability;
 use crate::directory::Person;
+use crate::directory::notice::tests::digest_mail;
 use crate::directory::store::StoredPassword;
 use crate::error::ErrorCode::{
     self, HashingBusy, PasswordMismatch, PasswordResetLinkDead, PasswordResetNotOffered,
@@ -125,8 +126,10 @@ impl Scene {
         self.mailer.read_handed().split_off(known)
     }
 
-    /// The secret of a link mailed to `ada` at the ask of anybody.
+    /// The secret of a link mailed to `ada` at the ask of anybody, once what
+    /// told them of their factors left.
     fn receive_link(&self) -> String {
+        self.relay();
         self.ask(ADA).expect("a link asked for");
         let mails = self.relay();
         assert_eq!(mails.len(), 1, "{mails:?}");
@@ -511,6 +514,7 @@ fn a_new_password_ends_every_session_of_its_person_and_tells_their_clients() {
     let mut ended = named("ended_session_ids");
     ended.sort_unstable();
     assert_eq!(ended, expected);
+    let waiting = scenario.storage.list_outbox(Channel::Email);
     let said = json!({
         "person_id": ada.to_string(),
         "ended_session_ids": payload["ended_session_ids"],
@@ -520,6 +524,8 @@ fn a_new_password_ends_every_session_of_its_person_and_tells_their_clients() {
         "backchannel_notices_queued": 1,
         "backchannel_clients_untold": 0,
         "backchannel_notices_deferred": 0,
+        "notice_queued": true,
+        "notice_digest": digest_mail(waiting[0].0.id),
     });
     assert_eq!(payload, &said, "no count of tokens, revoked after this");
     assert_eq!(scenario.read_notices().len(), 1);
@@ -543,14 +549,14 @@ fn both_mails_are_plain_text_in_the_language_of_their_person() {
         "Someone asked on 2026-01-01 at 12:00:00 UTC to set a new password on https://id.example.test ",
         "tell your administrator.",
         "Your password was changed",
-        "The password of your account on https://id.example.test was changed on 2026-01-01 at 12:00:00 UTC,",
+        "The password of your account on id.example.test was changed on 2026-01-01 at 12:00:00 UTC,",
     ];
     let fr = [
         "Choisir un nouveau mot de passe",
         "Quelqu'un a demand\u{e9} le 2026-01-01 \u{e0} 12:00:00 UTC un nouveau mot de passe sur ",
         "pr\u{e9}venez votre administrateur.",
         "Votre mot de passe a \u{e9}t\u{e9} chang\u{e9}",
-        "Le mot de passe de votre compte sur https://id.example.test a \u{e9}t\u{e9} chang\u{e9} le ",
+        "Le mot de passe de votre compte sur id.example.test a \u{e9}t\u{e9} chang\u{e9} le ",
     ];
     for (locale, [subject, first, last, told, happened]) in [("en", en), ("fr", fr)] {
         let scene = Scene::start();

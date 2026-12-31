@@ -8,6 +8,7 @@ use actix_web::http::header::{COOKIE, ORIGIN};
 use actix_web::http::{Method, StatusCode};
 use actix_web::rt::time::{sleep, timeout};
 use saffui_core::authz::capability::Capability;
+use saffui_core::login::reset::RESET_LABEL;
 use saffui_core::settings::{MailService, PasswordResets};
 use saffui_core::testkit::crypto::HoldingHasher;
 use saffui_core::testkit::fixtures::{create_administrator, prove_password_of};
@@ -175,7 +176,7 @@ async fn a_node_or_a_realm_that_is_closed_refuses_and_the_node_alone_says_so_bef
         let page = format!("{LOGIN}?request={}", asked.request);
         let cookie = [(COOKIE.as_str(), asked.cookie.as_str())];
         let page = get(&node.product, &page, &cookie).await;
-        page.body.contains(FORGOT)
+        page.body.contains(&format!("{FORGOT}\">{RESET_LABEL}</a>"))
     };
     let refuses = |page: &Answer| {
         assert_eq!(page.status, StatusCode::BAD_REQUEST, "{}", page.body);

@@ -35,7 +35,8 @@ at once.
 The person is written to at the address the link went to, with what to do if it
 was not them. That message waits a day at most: if mail does not go out
 meanwhile, it is lost, and the event says what happened. It names no contact: a
-realm keeps none.
+realm keeps none. [What a person is told by mail](security-notices.md) says of
+what else they are written to, and what an event tells of each mail.
 
 ## What it leaves
 

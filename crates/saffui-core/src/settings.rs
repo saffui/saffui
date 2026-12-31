@@ -70,6 +70,15 @@ impl PublicOrigin {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The host, and the port when there is one, as a text names the service
+    /// without giving a link to it.
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        self.0
+            .split_once("://")
+            .map_or("", |(_, authority)| authority)
+    }
 }
 
 impl fmt::Display for PublicOrigin {

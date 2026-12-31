@@ -178,6 +178,10 @@ pub struct EndedOrHeld {
 /// The key of a link takes them in `FOR KEY SHARE`, which none of these waits
 /// for.
 ///
+/// A sign-in by a recovery code counts the notice of it once its session is
+/// open, past its place: what takes that counter holds the person, whose own
+/// it is, so that nothing waits for it.
+///
 /// A unit a session reaches with nothing more, no secret and no brake,
 /// never takes the person: while it held her, each sign-in of hers would
 /// be refused as busy.

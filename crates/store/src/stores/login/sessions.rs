@@ -1850,7 +1850,9 @@ mod tests {
         let analyzed = "VACUUM (ANALYZE) sessions, session_endings, session_clients";
         let taller = "ALTER INDEX sessions_open_of_person SET (fillfactor = 10);
                       REINDEX INDEX sessions_open_of_person";
-        let first = [fill(realm), analyzed.to_owned()];
+        // A count of Postgres's own that meets the rebuild may deadlock with it.
+        let uncounted = "ALTER TABLE sessions SET (autovacuum_enabled = off)";
+        let first = [uncounted.to_owned(), fill(realm), analyzed.to_owned()];
         let second = after.map(|realm| [fill(realm), taller.to_owned()]);
         for batch in first.iter().chain(second.iter().flatten()) {
             owner.batch_execute(batch).await.expect("a realm filled");

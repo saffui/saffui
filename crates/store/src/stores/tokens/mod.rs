@@ -760,6 +760,8 @@ mod tests {
                         ('{tenant}', '{realm}', '{tenant}', 'bob', false, true, now());
              INSERT INTO sessions VALUES ('{tenant}', '{realm}', '{realm}', '{realm}', '\\x00',
                                           'active', now(), 'infinity', '{{pwd}}', 'browser');
+             ALTER TABLE sessions SET (autovacuum_enabled = off);
+             ALTER TABLE refresh_tokens SET (autovacuum_enabled = off);
              ALTER TABLE refresh_tokens ALTER session_id SET (n_distinct = 2);
              {tokens} (1, 1) AS n; ANALYZE sessions, refresh_tokens;
              INSERT INTO sessions
@@ -788,6 +790,8 @@ mod tests {
         let none = ("session_id = ANY (", [0; 3], 20_050.0);
         let app = database.plan(APP_ROLE).connect_directly().await;
         let app = app.expect("a connection");
+        // Postgres counts neither table on its own: a count of its own that
+        // meets this rebuild may deadlock with it.
         let taller = "ALTER INDEX refresh_tokens_pkey SET (fillfactor = 10);
                       ALTER INDEX refresh_tokens_revoked_family SET (fillfactor = 10);
                       REINDEX TABLE refresh_tokens";

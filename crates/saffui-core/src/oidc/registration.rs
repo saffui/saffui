@@ -566,7 +566,7 @@ async fn withdraw_client_consents(
 /// Revokes every refresh token a client holds, for whoever it is, and ends
 /// the offline sessions they lived in. Returns what the event says of it,
 /// bounded however many there were.
-async fn revoke_client_grants(
+pub(crate) async fn revoke_client_grants(
     app: &App,
     work: &mut dyn UnitOfWork,
     client_id: &str,

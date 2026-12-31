@@ -365,7 +365,7 @@ pub async fn authenticate_client_with_proof(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::{Value, json};
@@ -389,13 +389,16 @@ mod tests {
     const ISSUER: &str = "https://id.example.test/realms/acme";
     const TOKEN_ENDPOINT: &str = "https://id.example.test/realms/acme/oauth2/token";
 
-    fn make_key(scenario: &Scenario, algorithm: SignatureAlgorithm) -> GeneratedSigningKey {
+    pub(crate) fn make_key(
+        scenario: &Scenario,
+        algorithm: SignatureAlgorithm,
+    ) -> GeneratedSigningKey {
         complete(scenario.app.signer.generate_key(algorithm, Box::new(()))).expect("a key")
     }
 
     /// Registers a service that proves itself by `method`, with `keys` when
     /// it holds some, and returns the secret it was shown, if any.
-    fn register(
+    pub(crate) fn register(
         scenario: &Scenario,
         client_id: &str,
         method: ClientAuthMethod,
@@ -443,7 +446,7 @@ mod tests {
     }
 
     /// The claims of an assertion of `client_id`, living `lifetime` seconds.
-    fn claims(
+    pub(crate) fn claims(
         scenario: &Scenario,
         client_id: &str,
         jti: &str,
@@ -467,7 +470,7 @@ mod tests {
         )
     }
 
-    fn sign_with_secret(scenario: &Scenario, secret: &Secret, claims: &Value) -> String {
+    pub(crate) fn sign_with_secret(scenario: &Scenario, secret: &Secret, claims: &Value) -> String {
         let input = write_input(&json!({ "alg": "HS256" }), claims);
         let mac = scenario
             .app
@@ -477,7 +480,11 @@ mod tests {
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(mac))
     }
 
-    fn sign_with_key(scenario: &Scenario, key: &GeneratedSigningKey, claims: &Value) -> String {
+    pub(crate) fn sign_with_key(
+        scenario: &Scenario,
+        key: &GeneratedSigningKey,
+        claims: &Value,
+    ) -> String {
         let header = json!({ "alg": key.algorithm.name(), "kid": key.key_id });
         let input = write_input(&header, claims);
         let signature = scenario
@@ -488,7 +495,7 @@ mod tests {
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
     }
 
-    fn ask_as_service(
+    pub(crate) fn ask_as_service(
         scenario: &Scenario,
         client_id: Option<&str>,
         secret: Option<PresentedSecret>,
@@ -509,7 +516,7 @@ mod tests {
             .map_err(|failure| failure.error)
     }
 
-    fn present(scenario: &Scenario, assertion: &str) -> Result<String, OAuthError> {
+    pub(crate) fn present(scenario: &Scenario, assertion: &str) -> Result<String, OAuthError> {
         ask_as_service(scenario, None, None, Some(assertion), None)
     }
 

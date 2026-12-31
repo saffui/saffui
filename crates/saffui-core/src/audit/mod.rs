@@ -69,6 +69,7 @@ pub enum EventKind {
     PersonPasswordReset,
     ClientDisabled,
     ClientCapabilitiesRevoked,
+    ClientEnabled,
 }
 
 impl EventKind {
@@ -130,6 +131,7 @@ impl EventKind {
             Self::PersonPasswordReset => "person.password_reset",
             Self::ClientDisabled => "client.disabled",
             Self::ClientCapabilitiesRevoked => "client.capabilities_revoked",
+            Self::ClientEnabled => "client.enabled",
         }
     }
 }

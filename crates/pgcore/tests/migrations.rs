@@ -1326,6 +1326,46 @@ async fn a_client_made_before_its_codes_could_be_let_off_binds_them_to_a_verifie
     );
 }
 
+/// The owner is bound by row security as any role: the migration lifts it for
+/// its one statement, and puts it back.
+#[tokio::test]
+async fn a_client_turned_off_before_its_closing_was_dated_is_off_since_the_migration() {
+    let before = EMBEDDED.partition_point(|migration| migration.version < 137);
+    let database = TestDatabase::create(&EMBEDDED[..before]).await;
+    let owner = database.plan(OWNER);
+    let client = owner.connect_directly().await.expect("a connection");
+    let tenant = "00000000-0000-0000-0000-000000000001";
+    let realm = "00000000-0000-0000-0000-000000000101";
+    let made = format!(
+        "SELECT set_config('saffui.tenant', '{tenant}', false),
+                set_config('saffui.realm', '{realm}', false);
+         INSERT INTO tenants VALUES ('{tenant}', 'Tenant', now());
+         INSERT INTO realms VALUES ('{tenant}', '{realm}', 'realm', true, now());
+         INSERT INTO clients (tenant_id, realm_id, client_row_id, client_id, name, auth_method,
+                              allows_client_credentials, scopes, enabled, created_at,
+                              allows_authorization_code, redirect_uris,
+                              post_logout_redirect_uris, requires_consent, self_registered)
+             SELECT '{tenant}', '{realm}', gen_random_uuid(), named, named, 'none', false,
+                    '{{openid}}', named = 'on', now(), false, '{{}}', '{{}}', false, false
+             FROM unnest(ARRAY['on', 'off']) AS named"
+    );
+    client.batch_execute(&made).await.expect("two clients");
+
+    let applied = apply_pending(&owner, EMBEDDED).await;
+    applied.expect("the migrations that follow");
+
+    let read = "SELECT client_id, disabled_at > created_at AND disabled_at <= clock_timestamp(),
+                       relforcerowsecurity
+                FROM clients, pg_class WHERE pg_class.oid = 'public.clients'::regclass
+                ORDER BY client_id";
+    let read = client.query(read, &[]).await.expect("the clients");
+    let read: Vec<(&str, Option<bool>, bool)> = read
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(read, [("off", Some(true), true), ("on", None, true)]);
+}
+
 /// The sessions and the sign-in policy written before mailed links stay as
 /// they were, their realm closed to links; a session a link opened is then
 /// kept, and one proven by anything unknown is not.

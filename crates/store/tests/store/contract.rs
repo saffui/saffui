@@ -13,6 +13,7 @@ use saffui_core::testkit::contract::notices::check_notices_contract;
 use saffui_core::testkit::contract::outbox::check_outbox_contract;
 use saffui_core::testkit::contract::password_resets::check_password_resets_contract;
 use saffui_core::testkit::contract::recovery_codes::check_recovery_codes_contract;
+use saffui_core::testkit::contract::reopenings::check_reopenings_contract;
 use saffui_core::testkit::contract::sign_in_links::check_sign_in_links_contract;
 use saffui_core::testkit::contract::webhooks::check_webhooks_contract;
 use saffui_core::testkit::contract::{
@@ -102,6 +103,13 @@ async fn postgres_passes_the_webhooks_contract() {
     let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
 
     check_webhooks_contract(&app, &support::AgedWebhooks(&database)).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_the_reopenings_contract() {
+    let (app, database) = support::wire_on_postgres(PoolSettings::default()).await;
+
+    check_reopenings_contract(&app, &support::AgedClosings(&database)).await;
 }
 
 #[tokio::test]

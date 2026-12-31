@@ -179,6 +179,27 @@ impl Passage for AgedWebhooks<'_> {
     }
 }
 
+/// Every client is turned off earlier, as [`AgedOutbox`] moves what waits.
+pub struct AgedClosings<'a>(pub &'a TestDatabase);
+
+#[async_trait::async_trait]
+impl Passage for AgedClosings<'_> {
+    async fn let_pass(&self, time: time::Duration) {
+        connect(self.0, "saffui_owner")
+            .await
+            .batch_execute(&format!(
+                "BEGIN;
+                 ALTER TABLE clients NO FORCE ROW LEVEL SECURITY;
+                 UPDATE clients SET disabled_at = disabled_at - make_interval(secs => {});
+                 ALTER TABLE clients FORCE ROW LEVEL SECURITY;
+                 COMMIT;",
+                time.as_seconds_f64()
+            ))
+            .await
+            .expect("clients turned off before");
+    }
+}
+
 /// Every delivery is moved back, as [`AgedOutbox`] moves what waits.
 pub struct AgedDeliveries<'a>(pub &'a TestDatabase);
 
@@ -366,8 +387,13 @@ pub async fn connect(database: &TestDatabase, role: &str) -> Client {
 
 /// A transaction of the owner in the realm of `scope`, left open.
 pub async fn begin_as_owner(database: &TestDatabase, scope: RealmScope) -> Client {
-    let owner = connect(database, "saffui_owner").await;
-    owner
+    begin_as(database, "saffui_owner", scope).await
+}
+
+/// As [`begin_as_owner`], of the role `role`.
+pub async fn begin_as(database: &TestDatabase, role: &str, scope: RealmScope) -> Client {
+    let session = connect(database, role).await;
+    session
         .batch_execute(&format!(
             "BEGIN; SELECT set_config('saffui.tenant', '{}', true), \
              set_config('saffui.realm', '{}', true)",
@@ -376,5 +402,5 @@ pub async fn begin_as_owner(database: &TestDatabase, scope: RealmScope) -> Clien
         ))
         .await
         .expect("a scoped transaction");
-    owner
+    session
 }

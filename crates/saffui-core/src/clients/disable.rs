@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::Client;
 use super::manage::{lock_client_in_reach, name_capabilities, take_client};
+use super::store::CapabilityHolder;
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
@@ -17,13 +18,12 @@ use crate::authz::capability::Capability;
 use crate::authz::roles::{describe_actor, describe_operator};
 use crate::error::{ErrorCode, Failure};
 use crate::ports::storage::UnitOfWork;
-use crate::tenancy::RealmScope;
 use crate::tenancy::resolve::resolve_realm;
 
 /// How long a command waits for the row of a client, whoever holds it: nobody
 /// waits for its answer as for one of a route. It waits for nothing else that
 /// long: the head of the chain is waited for as by any change.
-const COMMAND_PATIENCE: Duration = Duration::from_mins(1);
+pub(super) const COMMAND_PATIENCE: Duration = Duration::from_mins(1);
 
 /// What a client that was stopped leaves open.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,11 +60,13 @@ pub async fn disable_client(
     } else {
         work.abandon().await;
     }
-    read_what_is_left_open(app, caller.scope, client_id).await
+    let mut work = app.storage.begin_snapshot(caller.scope).await?;
+    read_what_is_left_open(app, work.as_mut(), client_id).await
 }
 
 /// As [`disable_client`], asked by the operator for a client of the realm of
-/// that name, whatever it holds.
+/// that name, whatever it holds. Also returns the other clients of the realm
+/// that are on and hold a capability, as things stand once it is off.
 ///
 /// # Errors
 ///
@@ -74,7 +76,7 @@ pub async fn disable_client_as_operator(
     app: &App,
     realm: &str,
     client_id: &str,
-) -> Result<LeftOpen, Failure> {
+) -> Result<(LeftOpen, Vec<CapabilityHolder>), Failure> {
     let (_name, scope) = resolve_realm(app, realm).await?;
     let mut work = app.storage.begin(scope).await?;
     let client = take_client(work.as_mut(), client_id, COMMAND_PATIENCE).await?;
@@ -83,7 +85,9 @@ pub async fn disable_client_as_operator(
     } else {
         work.abandon().await;
     }
-    read_what_is_left_open(app, scope, client_id).await
+    let mut work = app.storage.begin_snapshot(scope).await?;
+    let left = read_what_is_left_open(app, work.as_mut(), client_id).await?;
+    Ok((left, work.list_capability_holders().await?))
 }
 
 /// Turns off a client whose row is taken, and writes its event. Answers
@@ -143,7 +147,8 @@ pub async fn revoke_capabilities_as_operator(
         record_event(app, work.as_mut(), kind, told).await?;
         work.commit().await?;
     }
-    let left = read_what_is_left_open(app, scope, client_id).await?;
+    let mut work = app.storage.begin_snapshot(scope).await?;
+    let left = read_what_is_left_open(app, work.as_mut(), client_id).await?;
     Ok((held, left))
 }
 
@@ -151,10 +156,9 @@ pub async fn revoke_capabilities_as_operator(
 /// meanwhile is there, or was refused.
 async fn read_what_is_left_open(
     app: &App,
-    scope: RealmScope,
+    work: &mut dyn UnitOfWork,
     client_id: &str,
 ) -> Result<LeftOpen, Failure> {
-    let mut work = app.storage.begin_snapshot(scope).await?;
     let webhooks = work.list_webhooks().await?.into_iter();
     let made = webhooks.filter(|listed| listed.webhook.created_by == client_id);
     Ok(LeftOpen {
@@ -172,7 +176,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        LeftOpen, disable_client, disable_client_as_operator, revoke_capabilities_as_operator,
+        CapabilityHolder, LeftOpen, disable_client, disable_client_as_operator,
+        revoke_capabilities_as_operator,
     };
     use crate::audit::EventKind;
     use crate::authz::admin::AdminCaller;
@@ -269,6 +274,17 @@ mod tests {
         scenario.name_operator(&Capability::ALL);
         let register = |client: &mut Client| client.self_registered = true;
         scenario.storage.rewrite_client("billing", register);
+        scenario.name_administrator("clerk", &[Capability::UserRead]);
+        let storage = Arc::clone(&scenario.storage);
+        let given = |clerk: &mut Client| clerk.capabilities = OPENING.to_vec();
+        let give = Box::new(move || storage.rewrite_client("clerk", given));
+        let kind = EventKind::ClientDisabled;
+        scenario.storage.run_after_commit_recording(kind, give);
+        let clerk = CapabilityHolder {
+            client_id: "clerk".to_owned(),
+            capabilities: OPENING.to_vec(),
+        };
+        let told = (LeftOpen::default(), vec![clerk]);
         let disable = |realm, client_id| {
             complete(disable_client_as_operator(&scenario.app, realm, client_id))
                 .map_err(|failure| failure.code)
@@ -281,8 +297,8 @@ mod tests {
         ] {
             assert_eq!(disable(realm, client_id), Err(refused));
         }
-        assert_eq!(disable("acme", "operator"), Ok(LeftOpen::default()));
-        assert_eq!(disable("acme", "operator"), Ok(LeftOpen::default()));
+        assert_eq!(disable("acme", "operator"), Ok(told.clone()));
+        assert_eq!(disable("acme", "operator"), Ok(told), "asked again");
         assert!(!read_client(&scenario, "operator").enabled);
         assert_eq!(
             read_told(&scenario, "client.disabled"),

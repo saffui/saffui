@@ -22,28 +22,46 @@ use crate::work::PgUnitOfWork;
 /// one token, the second waits for the first, then matches no row. A token of
 /// a family revoked while it was being written was never seen by the
 /// revocation: the revoked tokens of its family refuse it.
+/// The order of the key keeps a plan on its index: `BETWEEN`, where `=` would
+/// leave nothing to order, and `VALUES` doubles the list, so that sorting it
+/// costs more than its first row. What refuses a token is asked beside `ctid`,
+/// never in the lookup: Postgres before 15.15, 16.11 and 17.7 does not check
+/// `ctid` again after a wait. Later ones refuse a token written meanwhile,
+/// which only a use or a revocation does.
 const SPEND_TOKEN: &str = "
     UPDATE refresh_tokens AS token SET used_at = $5
-    WHERE tenant_id = $1 AND realm_id = $2 AND token_digest = $3 AND client_id = $4
-      AND used_at IS NULL AND revoked_at IS NULL AND expires_at > $5
-      AND NOT EXISTS (
-          SELECT 1 FROM refresh_tokens AS kin
-          WHERE kin.tenant_id = $1 AND kin.realm_id = $2
-            AND kin.family_id = token.family_id AND kin.revoked_at IS NOT NULL)
+    WHERE ctid = (
+          SELECT ctid FROM refresh_tokens, (VALUES (1), (2)) AS twice
+          WHERE tenant_id = $1 AND realm_id = $2 AND token_digest BETWEEN $3 AND $3
+          ORDER BY token_digest
+          LIMIT 1)
+      AND client_id = $4 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > $5
+      AND (SELECT kin.family_id FROM refresh_tokens AS kin, (VALUES (1), (2)) AS again
+           WHERE kin.tenant_id = $1 AND kin.realm_id = $2 AND kin.revoked_at IS NOT NULL
+             AND kin.family_id BETWEEN token.family_id AND token.family_id
+           ORDER BY kin.family_id
+           LIMIT 1) IS NULL
     RETURNING token_digest, family_id, client_id, person_id, session_id, scopes,
               issued_at, expires_at, claims";
 
-/// Constant SQL: a token reads as revoked from the first revocation in its
-/// family, so that one written while it ran reads as it is spent.
+/// Constant SQL: a token without a revocation of its own reads as revoked from
+/// the first one of its family, so that one written while it ran reads as it is
+/// spent. Both are found as a spend finds them, and `WITH TIES` keeps every row
+/// of the family.
 const READ_TOKEN: &str = "
     SELECT token_digest, family_id, client_id, person_id, session_id, scopes,
            issued_at, expires_at, claims, used_at,
            coalesce(revoked_at, (
-               SELECT min(kin.revoked_at) FROM refresh_tokens AS kin
-               WHERE kin.tenant_id = $1 AND kin.realm_id = $2
-                 AND kin.family_id = token.family_id AND kin.revoked_at IS NOT NULL))
-    FROM refresh_tokens AS token
-    WHERE tenant_id = $1 AND realm_id = $2 AND token_digest = $3";
+               SELECT min(revoked.revoked_at) FROM (
+                   SELECT kin.revoked_at FROM refresh_tokens AS kin, (VALUES (1), (2)) AS again
+                   WHERE kin.tenant_id = $1 AND kin.realm_id = $2 AND kin.revoked_at IS NOT NULL
+                     AND kin.family_id BETWEEN token.family_id AND token.family_id
+                   ORDER BY kin.family_id
+                   FETCH FIRST ROW WITH TIES) AS revoked))
+    FROM refresh_tokens AS token, (VALUES (1), (2)) AS twice
+    WHERE tenant_id = $1 AND realm_id = $2 AND token_digest BETWEEN $3 AND $3
+    ORDER BY token_digest
+    LIMIT 1";
 
 /// Constant SQL: each token of a family keeps what its grant named. One of
 /// them is found by the index of live families, and the family is refused
@@ -161,20 +179,22 @@ const REVOKE_FAMILIES_OF_CLIENT: &str = "
 /// whoever they are, found by the index of its live tokens. They end before
 /// their tokens are revoked. It answers one row: how many ended, and the
 /// first `$7` of them, however many there were. A session is looked up in a
-/// hash of the list, as `REVOKE_FAMILIES_OF_CLIENT` looks a token up.
+/// hash of the list, as `REVOKE_FAMILIES_OF_CLIENT` looks a token up, and
+/// `EXISTS` leaves the sessions of the realm unread for an empty list.
 const END_OFFLINE_SESSIONS_OF_EVERY_PERSON: &str = "
-    WITH taken AS (
+    WITH held AS (
+        SELECT session_id FROM refresh_tokens
+        WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND revoked_at IS NULL),
+    taken AS (
         SELECT session_id FROM sessions
         WHERE tenant_id = $1 AND realm_id = $2 AND kind = $5 AND state = $6
-          AND (session_id IN (SELECT unnest(ARRAY(
-              SELECT session_id FROM refresh_tokens
-              WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3
-                AND revoked_at IS NULL)))) IS TRUE
+          AND EXISTS (SELECT 1 FROM held)
+          AND (session_id IN (SELECT unnest(ARRAY(SELECT session_id FROM held)))) IS TRUE
         ORDER BY session_id
         FOR NO KEY UPDATE),
     ended AS (
         UPDATE sessions SET state = $4
-        WHERE tenant_id = $1 AND realm_id = $2
+        WHERE tenant_id = $1 AND realm_id = $2 AND EXISTS (SELECT 1 FROM taken)
           AND (session_id IN (SELECT unnest(ARRAY(SELECT session_id FROM taken)))) IS TRUE
         RETURNING session_id)
     SELECT (SELECT count(*) FROM ended),
@@ -183,8 +203,7 @@ const END_OFFLINE_SESSIONS_OF_EVERY_PERSON: &str = "
 /// Constant SQL: every family of a client is revoked as `REVOKE_FAMILY`
 /// revokes one, its live tokens found by their index, in one statement that
 /// answers one row however many families end. A family a revoked token
-/// refuses already is left as it was, found by a range and its order: `=` lets
-/// a plan read the realm whole for each.
+/// refuses already is left as it was, found as a spend finds it.
 const REVOKE_FAMILIES_OF_EVERY_PERSON: &str = "
     WITH live AS (
         SELECT token_digest, family_id, used_at,
@@ -194,7 +213,7 @@ const REVOKE_FAMILIES_OF_EVERY_PERSON: &str = "
     chosen AS (
         SELECT token_digest FROM live
         WHERE (used_at IS NULL OR place = 1)
-          AND (SELECT kin.family_id FROM refresh_tokens AS kin
+          AND (SELECT kin.family_id FROM refresh_tokens AS kin, (VALUES (1), (2)) AS again
                WHERE kin.tenant_id = $1 AND kin.realm_id = $2 AND kin.revoked_at IS NOT NULL
                  AND kin.family_id BETWEEN live.family_id AND live.family_id
                ORDER BY kin.family_id
@@ -606,6 +625,17 @@ mod tests {
         }
     }
 
+    /// A lookup that asked one of these would let a used or a revoked token be
+    /// spent, where Postgres does not check `ctid` again after a wait.
+    #[test]
+    fn what_refuses_a_token_is_asked_of_the_row_a_spend_writes() {
+        let words: Vec<&str> = SPEND_TOKEN.split_whitespace().collect();
+        let asked = "token_digest BETWEEN $3 AND $3 ORDER BY token_digest LIMIT 1) \
+                     AND client_id = $4 AND used_at IS NULL AND revoked_at IS NULL \
+                     AND expires_at > $5 AND";
+        assert!(words.join(" ").contains(asked), "{SPEND_TOKEN}");
+    }
+
     /// Twelve offline sessions no client holds a token in, between two of
     /// another person that hold a thousand: each is looked up once and reads
     /// none, planned for any values or for these.
@@ -673,12 +703,34 @@ mod tests {
         }
     }
 
+    /// The rows the nodes of a plan read, and those of them that are sessions. No
+    /// node may filter by `list`, which it would go through for each row.
+    fn count_rows_read(plan: &Value, list: &str) -> (f64, f64) {
+        let (mut nodes, mut read, mut sessions) = (vec![&plan[0]["Plan"]], 0.0, 0.0);
+        while let Some(node) = nodes.pop() {
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+            let count = |name: &str| node[name].as_f64().unwrap_or_default();
+            let removed = count("Rows Removed by Filter") + count("Rows Removed by Join Filter");
+            let rows = (count("Actual Rows") + removed) * count("Actual Loops");
+            read += rows;
+            if node["Relation Name"] == "sessions" {
+                sessions += rows;
+            }
+            let filter = node["Filter"].as_str().unwrap_or_default();
+            assert!(!filter.contains(list), "{plan}");
+        }
+        (read, sessions)
+    }
+
     /// Three thousand families of three tokens and eight thousand offline sessions,
-    /// beside a thousand families refused and a session whose token was: each is
-    /// read a few times, in no list, whether Postgres last counted one token or all.
-    /// Told that two sessions hold them, it expects many tokens of one person.
+    /// beside 1,500 families refused and a session whose token was: each is
+    /// read a few times, in no list, once Postgres has counted one token, then where
+    /// pages are cheap and the indexes of digests and of revoked families are made
+    /// the tallest, then once it has counted all. Told that two sessions hold them,
+    /// it expects many tokens of one person. A spend and a read find their token
+    /// alone. No session is read for a client without a live token.
     #[tokio::test]
-    async fn a_revocation_of_many_families_reads_each_token_a_few_times() {
+    async fn what_revokes_spends_or_reads_tokens_reads_each_a_few_times() {
         let database = TestDatabase::create(EMBEDDED).await;
         let owner = database.plan("saffui_owner").connect_directly().await;
         let owner = owner.expect("a connection");
@@ -691,11 +743,11 @@ mod tests {
         let tokens = format!(
             "INSERT INTO refresh_tokens
                  SELECT '{tenant}', '{realm}', sha256(int4send(n)),
-                        lpad(CASE WHEN n > 9000 THEN 3000 + n % 1000 ELSE n % 3000 END::text,
+                        lpad(CASE WHEN n > 9000 THEN 3000 + n % 1500 ELSE n % 3000 END::text,
                              32, '0')::uuid,
                         'webapp', '{realm}', '{realm}', '{{openid}}', to_timestamp(n), 'infinity',
                         CASE WHEN n <= 3000 OR n % 4 = 1 OR (n <= 6000 AND n % 4 > 0) THEN now() END,
-                        CASE WHEN n > 11000 THEN to_timestamp(0) END
+                        CASE WHEN n > 10500 THEN to_timestamp(0) END
                  FROM generate_series"
         );
         let planted = format!(
@@ -711,8 +763,9 @@ mod tests {
              ALTER TABLE refresh_tokens ALTER session_id SET (n_distinct = 2);
              {tokens} (1, 1) AS n; ANALYZE sessions, refresh_tokens;
              INSERT INTO sessions
-                 SELECT '{tenant}', '{realm}', md5(n::text)::uuid, '{tenant}', '', 'active', now(),
-                        'infinity', '{{pwd}}', 'offline' FROM generate_series(0, 8000) AS n;
+                 SELECT '{tenant}', '{realm}', md5(n::text)::uuid, '{tenant}', '',
+                        CASE n WHEN 1 THEN 'ended' ELSE 'active' END, now(), 'infinity', '{{pwd}}',
+                        'offline' FROM generate_series(0, 8001) AS n;
              {tokens} (2, 12000) AS n;
              INSERT INTO refresh_tokens
                  SELECT tenant_id, realm_id, uuid_send(session_id), session_id, 'other', person_id,
@@ -723,26 +776,40 @@ mod tests {
         let planted = owner.batch_execute(&planted).await;
         planted.expect("the families of a client");
         let written = "SELECT count(*), count(*) FILTER (WHERE issued_at > to_timestamp(6000)),
-                              (SELECT count(*) FROM sessions WHERE state = 'ended')
-                       FROM refresh_tokens WHERE revoked_at > to_timestamp(0)";
+                              (SELECT count(*) FROM sessions WHERE xmin = pg_current_xact_id()::xid)
+                       FROM refresh_tokens WHERE xmin = pg_current_xact_id()::xid";
         let offline = "'other', 'ended', 'offline', 'active', 9";
-        let token = ("token_digest = ANY (", [3_750, 3_000, 0]);
-        let session = ("session_id = ANY (", [0, 0, 8_000]);
+        let nobody = offline.replace("other", "none");
+        let spent = "sha256(int4send(9000)), 'webapp', now()";
+        let token = ("token_digest = ANY (", [3_750, 3_000, 0], 12e3 * 50.0);
+        let session = ("session_id = ANY (", [0, 0, 8_000], 12e3 * 50.0);
+        let alone = ("token_digest = ANY (", [1, 1, 0], 30.0);
+        let read_alone = ("token_digest = ANY (", [0; 3], 30.0);
+        let none = ("session_id = ANY (", [0; 3], 20_050.0);
         let app = database.plan(APP_ROLE).connect_directly().await;
         let app = app.expect("a connection");
-        for known in ["", "ANALYZE sessions, refresh_tokens"] {
+        let taller = "ALTER INDEX refresh_tokens_pkey SET (fillfactor = 10);
+                      ALTER INDEX refresh_tokens_revoked_family SET (fillfactor = 10);
+                      REINDEX TABLE refresh_tokens";
+        let counted = "ANALYZE sessions, refresh_tokens";
+        for (known, page) in [("", 4.0), (taller, 1.1), (counted, 4.0)] {
             owner.batch_execute(known).await.expect("what is known");
-            for (statement, (list, ended), values) in [
+            for (statement, (list, ended, most), values) in [
                 (REVOKE_FAMILIES_OF_EVERY_PERSON, token, "'webapp', now(), 9"),
                 (REVOKE_FAMILIES_OF_CLIENT, token, "ada, 'webapp', now(), 9"),
                 (REVOKE_FAMILIES_OF_SESSIONS, token, "now(), ARRAY[ada]"),
                 (END_OFFLINE_SESSIONS_OF_EVERY_PERSON, session, offline),
+                (END_OFFLINE_SESSIONS_OF_EVERY_PERSON, none, &nobody),
+                (SPEND_TOKEN, alone, spent),
+                (READ_TOKEN, read_alone, "sha256(int4send(9001))"),
+                (READ_TOKEN, read_alone, "sha256('none')"),
             ] {
                 let values = values.replace("ada", &format!("'{realm}'::uuid"));
                 for mode in ["force_generic_plan", "force_custom_plan"] {
                     let begun = format!(
                         "DEALLOCATE ALL; PREPARE revoking AS {statement};
-                         {scoped} SET LOCAL plan_cache_mode = {mode}"
+                         {scoped} SET LOCAL plan_cache_mode = {mode};
+                         SET LOCAL random_page_cost = {page}"
                     );
                     app.batch_execute(&begun).await.expect("a scope");
                     let explained = format!(
@@ -754,18 +821,10 @@ mod tests {
                     let written = app.query_one(written, &[]).await.expect("a count");
                     assert_eq!([0, 1, 2].map(|at| written.get::<_, i64>(at)), ended);
                     app.batch_execute("ROLLBACK").await.expect("a rollback");
-                    let (mut nodes, mut read) = (vec![&plan[0]["Plan"]], 0.0);
-                    while let Some(node) = nodes.pop() {
-                        nodes.extend(node["Plans"].as_array().into_iter().flatten());
-                        let count = |name: &str| node[name].as_f64().unwrap_or_default();
-                        let removed =
-                            count("Rows Removed by Filter") + count("Rows Removed by Join Filter");
-                        read += (count("Actual Rows") + removed) * count("Actual Loops");
-                        let filter = node["Filter"].as_str().unwrap_or_default();
-                        assert!(!filter.contains(list), "{mode}: {plan}");
-                    }
+                    let (read, sessions) = count_rows_read(&plan, list);
                     let told = format!("{known:?}, {mode}: {read} rows, {statement} {plan}");
-                    assert!(read < 12e3 * 50.0, "{told}");
+                    assert!(read < most, "{told}");
+                    assert!(ended != [0; 3] || sessions == 0.0, "{sessions}, {told}");
                 }
             }
         }
@@ -774,7 +833,8 @@ mod tests {
     /// A realm whose families were revoked by the hundred, and one family
     /// that grew a thousand tokens long and never was: whether it was is read
     /// from the revoked tokens alone, not from the length of the family, and
-    /// a revocation reads the live tokens alone.
+    /// a revocation reads the live tokens alone. Of the times a family was
+    /// revoked, its other tokens read the first.
     #[tokio::test]
     async fn whether_a_family_was_revoked_is_read_from_its_revoked_tokens_alone() {
         let database = TestDatabase::create(EMBEDDED).await;
@@ -800,7 +860,8 @@ mod tests {
                  INSERT INTO refresh_tokens
                      SELECT '{tenant}', '{realm}', int4send(n), uuid_in(md5((n % 1000)::text)::cstring),
                             'webapp', '{realm}', '{realm}', '{{openid}}', now(),
-                            now() + interval '1 hour', now(), now()
+                            now() + interval '1 hour', now(),
+                            CASE WHEN n > 1000 THEN to_timestamp(5000 - n) END
                      FROM generate_series(1, 5000) AS n;
                  INSERT INTO refresh_tokens
                      SELECT '{tenant}', '{realm}', int8send(n::bigint), '{tenant}', 'webapp', '{realm}',
@@ -854,5 +915,15 @@ mod tests {
                 "{statement} reads {index}: {plan:#?}"
             );
         }
+
+        let scoped = format!(
+            "SELECT set_config('saffui.tenant', '{tenant}', false),
+                    set_config('saffui.realm', '{realm}', false)"
+        );
+        owner.batch_execute(&scoped).await.expect("a scope");
+        let kin = 1_i32.to_be_bytes().to_vec();
+        let read = owner.query_one(READ_TOKEN, &[&tenant, &realm, &kin]).await;
+        let first: OffsetDateTime = read.expect("a token of a revoked family").get(10);
+        assert_eq!(first.unix_timestamp(), 5000 - 4001);
     }
 }

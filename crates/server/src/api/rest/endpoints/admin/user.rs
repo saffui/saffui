@@ -1,10 +1,11 @@
 use actix_web::{HttpResponse, delete, get, post, put, web};
-use api::{AttributesView, ListParameters, NewAttributes, NewUser, NoParameters};
+use api::{AttributesView, ListParameters, NewAttributes, NewUser, NoParameters, Reopening};
 use saffui_core::app::App as Product;
 use saffui_core::authz::capability::Capability;
 use saffui_core::authz::grants::{self, RoleHolder};
 use saffui_core::claims::attributes::{read_attributes, write_attributes};
 use saffui_core::consent::manage::{list_person_consents, withdraw_person_consent};
+use saffui_core::directory::close::{disable_person, enable_person};
 use saffui_core::directory::create::{NewPerson, create_person};
 use saffui_core::directory::list::list_persons;
 use saffui_core::error::{ErrorCode, Failure};
@@ -88,6 +89,52 @@ pub async fn unlock_user(
 ) -> HttpResponse {
     let (_realm, username) = path.into_inner();
     match unlock_person(&product, &caller, &username).await {
+        Ok(()) => HttpResponse::NoContent().finish(),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+/// Closes the account of a person, and ends every session of theirs.
+#[post(
+    "/admin/v1/realms/{realm}/users/{person}/disable",
+    wrap = "RequireCapability(Capability::UserWrite)"
+)]
+pub async fn disable_user(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String)>,
+) -> HttpResponse {
+    let (_realm, person) = path.into_inner();
+    // What is not written as an identifier names nobody.
+    let Ok(person) = uuid::Uuid::parse_str(&person) else {
+        return render_failure(&Failure::new(ErrorCode::PersonNotFound));
+    };
+    let (app, caller) = (web::Data::clone(&product), (*caller).clone());
+    match run_in_a_task(async move { disable_person(&app, &caller, person).await }).await {
+        Ok(()) => HttpResponse::NoContent().finish(),
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+/// Reopens the account of a person. The body is required, so that a member
+/// this version does not know is refused and never passed over.
+#[post(
+    "/admin/v1/realms/{realm}/users/{person}/enable",
+    wrap = "RequireCapability(Capability::UserWrite)"
+)]
+pub async fn enable_user(
+    caller: Caller,
+    product: web::Data<Product>,
+    path: web::Path<(String, String)>,
+    _wanted: web::Json<Reopening>,
+) -> HttpResponse {
+    let (_realm, person) = path.into_inner();
+    // What is not written as an identifier names nobody.
+    let Ok(person) = uuid::Uuid::parse_str(&person) else {
+        return render_failure(&Failure::new(ErrorCode::PersonNotFound));
+    };
+    let (app, caller) = (web::Data::clone(&product), (*caller).clone());
+    match run_in_a_task(async move { enable_person(&app, &caller, person).await }).await {
         Ok(()) => HttpResponse::NoContent().finish(),
         Err(failure) => render_failure(&failure),
     }

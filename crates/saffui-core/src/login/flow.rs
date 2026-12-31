@@ -347,7 +347,7 @@ mod tests {
     use crate::login::device::DeviceMark;
     use crate::login::session::{
         AuthenticationMethod, ReadSession, SESSION_LIFETIME, ServedFactor, answers_for_its_person,
-        open_session,
+        open_session, open_session_from_mail,
     };
     use crate::login::steps::webauthn::{KeyProofStart, start_key_proof, verify_key};
     use crate::oidc::scenario::{PASSWORD, Scenario};
@@ -571,9 +571,13 @@ mod tests {
         ServedFactor::SecurityKey { credential_id }
     }
 
-    /// Opens the session of `ada` that `served` proved, and tells how it
-    /// reads, or why none is opened: her active sessions are then the same.
-    fn open_by(scenario: &Scenario, served: ServedFactor) -> Result<ReadSession, ErrorCode> {
+    /// Opens the session of `ada` that `served` proved, or the password alone,
+    /// and tells how it reads, or why none is opened: their active sessions are
+    /// then the same.
+    fn open_by(
+        scenario: &Scenario,
+        served: impl Into<Option<ServedFactor>>,
+    ) -> Result<ReadSession, ErrorCode> {
         let ada = scenario.find_ada();
         let before = scenario.storage.count_active_sessions(ada);
         let opened = complete(async {
@@ -581,7 +585,7 @@ mod tests {
             let mut work = app.storage.begin(scenario.scope).await?;
             let password = prove_password_of(app, work.as_mut(), ada).await;
             let (session, _, _) =
-                open_session(app, work.as_mut(), ada, password, Some(served)).await?;
+                open_session(app, work.as_mut(), ada, password, served.into()).await?;
             let read = work.read_session(session.id).await?;
             work.commit().await?;
             Ok::<_, Failure>(read.expect("the session"))
@@ -636,6 +640,46 @@ mod tests {
             assert_eq!(refused(), expected, "{name} held");
             complete(remove_security_keys(app, &caller, ada)).expect("removed");
         }
+    }
+
+    /// Each was proved while the account was open, and opens a session as long
+    /// as it is: closed since, each is refused as a wrong proof of its kind.
+    #[test]
+    fn an_account_closed_since_a_proof_opens_no_session_whatever_proved_it() {
+        let scenario = Scenario::start();
+        let (app, ada) = (&scenario.app, scenario.find_ada());
+        let judge = |prove: &dyn Fn() -> Result<(), ErrorCode>, refusal: ErrorCode| {
+            for (open, expected) in [(true, Ok(())), (false, Err(refusal)), (true, Ok(()))] {
+                scenario.storage.touch_state(|state| {
+                    let mut persons = state.persons.values_mut().flatten();
+                    let known = persons.find(|known| known.id == ada);
+                    known.expect("ada").enabled = open;
+                });
+                assert_eq!(prove(), expected, "{refusal:?}, open: {open}");
+            }
+        };
+        let by_link = || {
+            let opened = complete(async {
+                let mut work = app.storage.begin(scenario.scope).await?;
+                let now = app.now();
+                open_session_from_mail(app, work.as_mut(), ada, now, now).await
+            });
+            opened.map(|_| ()).map_err(|failure| failure.code)
+        };
+        let by = |served: Option<ServedFactor>| open_by(&scenario, served).map(|_| ());
+
+        judge(&by_link, ErrorCode::SignInLinkInvalid);
+        judge(&|| by(None), ErrorCode::SignInFailed);
+        let owner = scenario.sign_in("openid").ticket;
+        let secret = scenario.enroll_authenticator(&owner);
+        let proven = scenario.sign_in_with_code(&secret);
+        scenario.draw_recovery_codes(&proven);
+        scenario.enroll_security_key(&proven, "k1");
+        let application = || by(Some(name_application(&scenario)));
+        judge(&application, ErrorCode::CodeRejected);
+        judge(&|| by(Some(name_key("k1"))), ErrorCode::KeyRejected);
+        let recovery = || by(Some(ServedFactor::RecoveryCode));
+        judge(&recovery, ErrorCode::CodeRejected);
     }
 
     /// The second key is dated ten minutes after the sign-in it proves: the

@@ -311,10 +311,12 @@ async fn check_that_an_address_is_verified_once(app: &App, scope: RealmScope, pe
         Ok(false),
         "another address than the one the person has"
     );
-    assert_eq!(
-        work.mark_email_verified(person, "ada@example.org").await,
-        Ok(true)
-    );
+    for (enabled, proven) in [(false, Ok(false)), (true, Ok(true))] {
+        let was = work.set_person_enabled(person, enabled).await;
+        assert_eq!(was, Ok(Some(!enabled)));
+        let marked = work.mark_email_verified(person, "ada@example.org").await;
+        assert_eq!(marked, proven, "an account open: {enabled}");
+    }
     assert_eq!(
         work.mark_email_verified(person, "ada@example.org").await,
         Ok(false),

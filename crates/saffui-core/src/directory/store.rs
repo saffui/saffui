@@ -72,6 +72,14 @@ pub trait PersonStore {
         username: &str,
     ) -> Result<Option<Person>, StorageError>;
 
+    /// Opens or closes the account of a person, taken until the commit even
+    /// when that changes nothing. Answers whether it was open, if there is one.
+    async fn set_person_enabled(
+        &mut self,
+        person: Uuid,
+        enabled: bool,
+    ) -> Result<Option<bool>, StorageError>;
+
     /// The people of the realm in the order asked for, within the window.
     async fn list_persons(
         &mut self,
@@ -136,8 +144,8 @@ pub trait PersonStore {
         now: OffsetDateTime,
     ) -> Result<bool, StorageError>;
 
-    /// Says the address of a person verified, while it is `address` and is
-    /// not said so. Answers whether it was. One operation.
+    /// Says the address of a person verified, while it is `address`, is not
+    /// said so and their account is open. Answers whether it was. One operation.
     async fn mark_email_verified(
         &mut self,
         person: Uuid,

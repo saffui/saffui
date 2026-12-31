@@ -22,8 +22,10 @@ JavaScript to use it.
 A request takes three links, a minute apart, and only the last one sent works.
 The page answers the same whether the address belongs to an account or not,
 within the limit said [below](#how-many-are-sent), and mail leaves only for an
-enabled person whose address is verified. A session a link opened says `amr`
-`["email"]` and `acr` `"1"`.
+enabled person whose address is verified. No link is mailed for a request made
+once the account is closed. One mailed before, and not tried meanwhile, works
+again if the account reopens before it expires. A session a link opened says
+`amr` `["email"]` and `acr` `"1"`.
 
 ## Who can sign in with a link
 

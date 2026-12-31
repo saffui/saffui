@@ -20,6 +20,7 @@ use crate::app::App;
 use crate::audit::canonical::canonicalize;
 use crate::audit::verify::{ChainVerdict, verify_chain};
 use crate::clients::subject::{SubjectType, WantedSubject};
+use crate::directory::Person;
 use crate::ids::mint_id;
 use crate::ports::storage::StorageError;
 use crate::tenancy::{Realm, RealmId, RealmName, RealmScope, Tenant, TenantId};
@@ -1450,7 +1451,6 @@ pub async fn check_clients_contract(app: &App) {
 pub async fn check_persons_contract(app: &App) {
     use crate::clients::store::ListDirection::{Ascending, Descending};
     use crate::clients::store::ListWindow;
-    use crate::directory::Person;
     use crate::directory::store::PersonOrder;
     use crate::testkit::fixtures::create_realm;
 
@@ -1548,6 +1548,42 @@ pub async fn check_persons_contract(app: &App) {
     );
     let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
     assert_eq!(elsewhere.read_password(ada.id).await, Ok(None));
+    drop((work, elsewhere));
+    check_that_an_account_closes_and_reopens(app, [scope, other], ada, bob).await;
+}
+
+/// In its realm alone, answering what it was.
+async fn check_that_an_account_closes_and_reopens(
+    app: &App,
+    [scope, other]: [RealmScope; 2],
+    ada: Person,
+    bob: Person,
+) {
+    let mut elsewhere = app.storage.begin(other).await.expect("a unit of work");
+    let reached = elsewhere.set_person_enabled(ada.id, false).await;
+    assert_eq!(reached, Ok(None), "a person of another realm");
+    elsewhere.commit().await.expect("a commit");
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    for (enabled, was) in [
+        (true, true),
+        (false, true),
+        (false, false),
+        (true, false),
+        (false, true),
+    ] {
+        let answered = work.set_person_enabled(ada.id, enabled).await;
+        assert_eq!(answered, Ok(Some(was)), "asked for {enabled}");
+    }
+    let nobody = work.set_person_enabled(Uuid::from_u128(9), false).await;
+    assert_eq!(nobody, Ok(None));
+    work.commit().await.expect("a commit");
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let closed = Person {
+        enabled: false,
+        ..ada
+    };
+    assert_eq!(work.read_person(ada.id).await, Ok(Some(closed)));
+    assert_eq!(work.read_person(bob.id).await, Ok(Some(bob)), "left open");
 }
 
 /// What every storage must answer of sessions and of the counters of the brake.
@@ -3636,7 +3672,8 @@ pub async fn check_browser_sessions_past_contract(app: &App) {
     let mut past = work
         .end_browser_sessions_past(ada.id, latest.id, 3, now)
         .await
-        .expect("the sessions past the most");
+        .expect("the sessions past the most")
+        .expect("an open account");
     past.sort_unstable();
 
     let mut oldest = vec![first.id, second.id];
@@ -3661,7 +3698,21 @@ pub async fn check_browser_sessions_past_contract(app: &App) {
     let again = work
         .end_browser_sessions_past(ada.id, latest.id, 3, now)
         .await;
-    assert_eq!(again, Ok(Vec::new()), "three kept: none more");
+    assert_eq!(again, Ok(Some(Vec::new())), "three kept: none more");
+
+    let was = work.set_person_enabled(ada.id, false).await;
+    assert_eq!(was, Ok(Some(true)));
+    for person in [ada.id, Uuid::from_u128(9)] {
+        let refused = work
+            .end_browser_sessions_past(person, latest.id, 1, now)
+            .await;
+        assert_eq!(refused, Ok(None), "closed, or nobody");
+    }
+    for session in [&third, &fourth] {
+        let read = work.read_session(session.id).await.expect("a read");
+        let state = read.map(|read| read.session.state);
+        assert_eq!(state, Some(active), "no sign-in follows: none ends");
+    }
     drop(work);
 }
 
@@ -3838,7 +3889,8 @@ pub async fn check_session_endings_contract(app: &App) {
     let mut past = work
         .end_browser_sessions_past(carol.id, Uuid::from_u128(15), 3, now)
         .await
-        .expect("the sessions past the most");
+        .expect("the sessions past the most")
+        .expect("an open account");
     past.sort_unstable();
     let mut wanted = vec![marked_one.id, oldest.id];
     wanted.sort_unstable();

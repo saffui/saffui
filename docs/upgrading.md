@@ -328,6 +328,21 @@ applications included, unless the client registered itself. Before you upgrade,
 look for it as for `audit:read` above, and take it back the same way from each
 client that should not.
 
+## Closing an account
+
+Close an account only once every node runs this version. A node of the version
+before is no longer ready once the migration is applied, and answers 404 to both
+routes. The migration changes one right and rewrites no row.
+
+`user:write` closes any account of its realm, and reopens it. Before you
+upgrade, look for it as for `audit:read` above, and take it back the same way
+from each client that should not.
+
+A webhook or a signal stream made before keeps the kinds it asked for: make
+another that also asks for `person.disabled` and `person.enabled`, then delete
+the first. Until then its receiver learns neither of an account closed nor of
+the sessions that end with it.
+
 ## How many offline grants a person keeps
 
 A person keeps a hundred offline grants (`offline_access`) at most, across all

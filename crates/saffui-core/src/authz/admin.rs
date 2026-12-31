@@ -843,6 +843,6 @@ mod tests {
                 function.name
             );
         }
-        assert_eq!(seen, 47, "the use cases of an administrator");
+        assert_eq!(seen, 49, "the use cases of an administrator");
     }
 }

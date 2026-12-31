@@ -16,7 +16,7 @@ use super::session::{
 };
 use super::steps::password::verify_password;
 use super::steps::totp::{judge_first_code, read_secret_place};
-use super::store::{PendingTotp, SecurityKey, TotpConfirmation, TotpStanding};
+use super::store::{EndedOrHeld, PendingTotp, SecurityKey, TotpConfirmation, TotpStanding};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
@@ -579,8 +579,9 @@ impl ClosedSessions {
             .collect()
     }
 
-    /// What the event of a new password says: whose it is, and what it ended.
-    pub(super) fn describe_ends(&self, person: Uuid) -> serde_json::Value {
+    /// What the event of a new password, or of an account closed or reopened,
+    /// says: whose it is, and what it ended.
+    pub(crate) fn describe_ends(&self, person: Uuid) -> serde_json::Value {
         json!({
             "person_id": person.to_string(),
             "ended_session_ids": self.name_sessions(),
@@ -594,7 +595,7 @@ impl ClosedSessions {
     }
 }
 
-/// Which sessions of its person a change of factor ends.
+/// Which sessions of a person a change of factor, or of their account, ends.
 #[derive(Clone, Copy)]
 pub(crate) enum Reach<'a> {
     /// Each the password alone, or a link alone, opened, but the one that
@@ -607,6 +608,9 @@ pub(crate) enum Reach<'a> {
     /// alone, opened, each another request holds waited for: once the person
     /// holds no factor, none is left that would answer again.
     ProvenWithOrPassword(&'a [AuthenticationMethod]),
+    /// Every one, each another request holds waited for: none is left that
+    /// would answer again once the account is open.
+    Every,
 }
 
 /// Ends the sessions of a person `reach` names, offline ones included, then
@@ -641,6 +645,12 @@ pub(crate) async fn close_sessions_of_factor_change(
             found.ended.extend(alone);
             found
         }
+        Reach::Every => EndedOrHeld {
+            ended: work
+                .end_every_session_proven_only_by(person, &AuthenticationMethod::ALL, app.now())
+                .await?,
+            held: Vec::new(),
+        },
     };
     found.held.sort_unstable_by_key(|(session, _)| *session);
     let mut ended = found.ended;

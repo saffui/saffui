@@ -46,11 +46,11 @@ use crate::oidc::connect_in;
 use crate::support;
 use crate::support::locks::{ON_A_ROW, ON_A_TABLE, wait_for_waiter};
 
-const NEXT: &str = "a horse with another battery";
+pub(super) const NEXT: &str = "a horse with another battery";
 const PERSON_ROW: &str = "SELECT 1 FROM persons WHERE username = 'ada' FOR UPDATE";
 
 /// Opens the node and the realm of a scene to new passwords.
-async fn open(mut scene: Scene) -> Scene {
+pub(super) async fn open(mut scene: Scene) -> Scene {
     scene.app.settings.password_resets = PasswordResets::Open;
     scene.app.hashing_shares = Arc::new(HashingShares::new(100));
     let wanted = PasswordReset { open: true };
@@ -67,7 +67,7 @@ fn ask(scene: &Scene, typed: &str) -> impl Future<Output = Refused<()>> + Send +
     })
 }
 
-async fn receive_link(scene: &Scene) -> String {
+pub(super) async fn receive_link(scene: &Scene) -> String {
     let mails = count(scene, "outbox_messages").await;
     // Lost while the machine is busy for 250 ms, one is asked for again.
     while count(scene, "outbox_messages").await == mails {
@@ -77,7 +77,7 @@ async fn receive_link(scene: &Scene) -> String {
 }
 
 /// Sets the password `typed` by the link of `secret`.
-fn reset(
+pub(super) fn reset(
     scene: &Scene,
     secret: &str,
     typed: &'static str,
@@ -93,7 +93,7 @@ fn reset(
 }
 
 /// Signs `ada` in by a password alone, for their session.
-fn sign_in(
+pub(super) fn sign_in(
     scene: &Scene,
     browser: &Browser,
     typed: &'static str,
@@ -115,7 +115,7 @@ fn sign_in(
     })
 }
 
-async fn answers(scene: &Scene, ticket: &SessionTicket) -> bool {
+pub(super) async fn answers(scene: &Scene, ticket: &SessionTicket) -> bool {
     let described = describe_email(&scene.app, "acme", Some(ticket)).await;
     match described.map_err(|failure| failure.code) {
         Ok(_) => true,
@@ -125,14 +125,14 @@ async fn answers(scene: &Scene, ticket: &SessionTicket) -> bool {
 }
 
 /// Runs statements as the superuser, past the triggers of the tables.
-async fn plant(scene: &Scene, statements: &str) {
+pub(super) async fn plant(scene: &Scene, statements: &str) {
     let past = "BEGIN; SET LOCAL session_replication_role = replica";
     let statements = format!("{past}; {statements}; COMMIT");
     let planted = scene.superuser.batch_execute(&statements).await;
     planted.expect("statements of the superuser");
 }
 
-async fn count(scene: &Scene, what: &str) -> i64 {
+pub(super) async fn count(scene: &Scene, what: &str) -> i64 {
     let counted = format!("SELECT count(*) FROM {what}");
     let counted = scene.superuser.query_one(&counted, &[]).await;
     counted.expect("a count").get(0)

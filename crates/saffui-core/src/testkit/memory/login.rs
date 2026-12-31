@@ -296,6 +296,21 @@ impl PersonStore for MemoryUnitOfWork {
             .cloned())
     }
 
+    async fn set_person_enabled(
+        &mut self,
+        person: Uuid,
+        enabled: bool,
+    ) -> Result<Option<bool>, StorageError> {
+        let outcome = self.refuse_in_snapshot();
+        self.record_refusal(outcome)?;
+        let persons = self.working.persons.get_mut(&self.scope.realm().as_uuid());
+        let known = persons
+            .into_iter()
+            .flatten()
+            .find(|known| known.id == person);
+        Ok(known.map(|known| std::mem::replace(&mut known.enabled, enabled)))
+    }
+
     async fn list_persons(
         &mut self,
         window: ListWindow,
@@ -435,7 +450,10 @@ impl PersonStore for MemoryUnitOfWork {
         self.record_refusal(outcome)?;
         let persons = self.working.persons.get_mut(&self.scope.realm().as_uuid());
         let unverified = persons.into_iter().flatten().find(|known| {
-            known.id == person && known.email.as_deref() == Some(address) && !known.email_verified
+            known.id == person
+                && known.email.as_deref() == Some(address)
+                && !known.email_verified
+                && known.enabled
         });
         Ok(unverified
             .map(|known| known.email_verified = true)
@@ -957,16 +975,20 @@ impl SessionStore for MemoryUnitOfWork {
         opened: Uuid,
         kept: u32,
         now: OffsetDateTime,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Option<Vec<Uuid>>, StorageError> {
         let outcome = self.refuse_in_snapshot();
         self.record_refusal(outcome)?;
         self.give_key_at_lock(person);
+        let mut persons = self.persons_of_the_realm().iter();
+        if !persons.any(|known| known.id == person && known.enabled) {
+            return Ok(None);
+        }
         let realm = self.scope.realm().as_uuid();
         let marks = self.working.session_endings.get(&realm).cloned();
         let is_marked = |session: &Session| marks.as_ref().is_some_and(|m| m.contains(&session.id));
         let opened_after = compute_oldest_live_opening(now);
         let Some(sessions) = self.working.sessions.get_mut(&realm) else {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         };
         let (mut asked, mut open): (Vec<&mut Session>, Vec<&mut Session>) = sessions
             .iter_mut()
@@ -987,7 +1009,7 @@ impl SessionStore for MemoryUnitOfWork {
             session.state = SessionState::Ended;
             ended.push(session.id);
         }
-        Ok(ended)
+        Ok(Some(ended))
     }
 
     async fn mark_session_ending(

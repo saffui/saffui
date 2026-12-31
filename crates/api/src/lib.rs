@@ -532,6 +532,25 @@ impl fmt::Debug for NewUser {
     }
 }
 
+/// What an account is reopened with: an object, without a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(
+    deny_unknown_fields,
+    try_from = "serde_json::Map<String, serde_json::Value>"
+)]
+pub struct Reopening {}
+
+// Through a map: a derived read of no member takes `[]` for an object.
+impl TryFrom<serde_json::Map<String, serde_json::Value>> for Reopening {
+    type Error = &'static str;
+
+    fn try_from(members: serde_json::Map<String, serde_json::Value>) -> Result<Self, Self::Error> {
+        let empty = members.is_empty().then_some(Self {});
+        empty.ok_or("a member this version does not know")
+    }
+}
+
 /// The verdict on the audit chain of a realm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

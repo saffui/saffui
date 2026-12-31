@@ -27,6 +27,7 @@ use crate::support::{self, database, http, node, read_json};
 use crate::webhooks::run;
 
 mod backchannel;
+mod closing;
 mod link;
 mod pairwise;
 mod policy;

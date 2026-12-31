@@ -14,13 +14,15 @@ use crate::login::session::FactorKind;
 use crate::ports::crypto::Digester;
 
 /// The kinds of the people of the realm that a stream may ask for.
-const ASKED_KINDS: [EventKind; 6] = [
+const ASKED_KINDS: [EventKind; 8] = [
     EventKind::SessionOpened,
     EventKind::SessionEnded,
     EventKind::AuthenticatorEnrolled,
     EventKind::AuthenticatorRemoved,
     EventKind::KeyCopySuspected,
     EventKind::PersonPasswordReset,
+    EventKind::PersonDisabled,
+    EventKind::PersonEnabled,
 ];
 
 /// The kinds that tell of the stream itself, which every stream asks for.
@@ -31,13 +33,16 @@ pub(super) const OWN_KINDS: [EventKind; 4] = [
     EventKind::WebhookPassed,
 ];
 
-/// CAEP 1.0, sections 3.1 and 3.3, RISC 1.0, section 2.7, and SSF 1.0,
-/// sections 8.1.4 and 8.1.5.
+/// CAEP 1.0, sections 3.1 and 3.3, RISC 1.0, sections 2.3, 2.4 and 2.7, and
+/// SSF 1.0, sections 8.1.4 and 8.1.5.
 const SESSION_REVOKED: &str = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
 const CREDENTIAL_CHANGE: &str =
     "https://schemas.openid.net/secevent/caep/event-type/credential-change";
 const CREDENTIAL_COMPROMISE: &str =
     "https://schemas.openid.net/secevent/risc/event-type/credential-compromise";
+const ACCOUNT_DISABLED: &str =
+    "https://schemas.openid.net/secevent/risc/event-type/account-disabled";
+const ACCOUNT_ENABLED: &str = "https://schemas.openid.net/secevent/risc/event-type/account-enabled";
 const VERIFICATION: &str = "https://schemas.openid.net/secevent/ssf/event-type/verification";
 const STREAM_UPDATED: &str = "https://schemas.openid.net/secevent/ssf/event-type/stream-updated";
 
@@ -88,6 +93,12 @@ enum Signal {
     CredentialCompromise {
         person: Uuid,
         credential: &'static str,
+    },
+    AccountDisabled {
+        person: Uuid,
+    },
+    AccountEnabled {
+        person: Uuid,
     },
     Verification,
     StreamUpdated,
@@ -140,9 +151,10 @@ pub(crate) fn translate_event(
     Ok(written.collect())
 }
 
-/// What an event says: the factor, then the sessions that ended, then those
-/// that were held, each as its event lists them. A stream keeps its place on
-/// that list, whose order never changes.
+/// What an event says: the factor or the account closed, then the sessions
+/// that ended, then those that were held, each as its event lists them, then
+/// the account reopened. A stream keeps its place on that list, whose order
+/// never changes.
 fn list_signals(
     stream: Uuid,
     kind: EventKind,
@@ -200,6 +212,16 @@ fn list_signals(
             };
             let why = "The person set a new password.";
             [vec![changed], list_revoked(payload, "policy", why)?].concat()
+        }
+        EventKind::PersonDisabled => {
+            let closed = Signal::AccountDisabled { person: person()? };
+            let why = "An administrator closed the account of the person.";
+            [vec![closed], list_revoked(payload, "admin", why)?].concat()
+        }
+        EventKind::PersonEnabled => {
+            let reopened = Signal::AccountEnabled { person: person()? };
+            let why = "An administrator reopened the account of the person.";
+            [list_revoked(payload, "admin", why)?, vec![reopened]].concat()
         }
         EventKind::KeyCopySuspected => vec![Signal::CredentialCompromise {
             person: person()?,
@@ -336,6 +358,13 @@ impl Signal {
                 json!({ "credential_type": credential, "event_timestamp": happened }),
                 None,
             ),
+            // No instant: RISC gives these two none, and no reason is known.
+            Self::AccountDisabled { person } => {
+                (name_person(person), ACCOUNT_DISABLED, json!({}), None)
+            }
+            Self::AccountEnabled { person } => {
+                (name_person(person), ACCOUNT_ENABLED, json!({}), None)
+            }
             Self::Verification => (name_stream(stream), VERIFICATION, json!({}), None),
             Self::StreamUpdated => {
                 let enabled = json!({ "status": "enabled" });
@@ -674,6 +703,49 @@ mod tests {
         assert_eq!(told, expected);
     }
 
+    /// As many sessions as a person may have, one of them held: closed, the
+    /// account is told first, and reopened, last, wherever it is taken up.
+    #[test]
+    fn an_account_is_told_closed_before_its_sessions_and_reopened_after_them() {
+        let sessions: Vec<String> = (1..=150)
+            .map(|rank| Uuid::from_u128(rank).to_string())
+            .collect();
+        let payload = json!({
+            "actor": { "client_id": "T0KEN" },
+            "person_id": PERSON,
+            "ended_session_ids": sessions[..149],
+            "held_session_ids": sessions[149..],
+        });
+        let person = json!({ "format": "iss_sub", "iss": ISSUER, "sub": PERSON });
+        let (closed, reopened) = (EventKind::PersonDisabled, EventKind::PersonEnabled);
+        for (kind, uri, at, done) in [
+            (closed, "account-disabled", 0, "closed"),
+            (reopened, "account-enabled", 150, "reopened"),
+        ] {
+            let why = format!("An administrator {done} the account of the person.");
+            let revoked = json!({ super::SESSION_REVOKED: {
+                "event_timestamp": HAPPENED,
+                "initiating_entity": "admin",
+                "reason_admin": { "en": why },
+            } });
+            let of_session = |session: &String| (name_session(session), revoked.clone());
+            let mut expected: Vec<(Value, Value)> = sessions.iter().map(of_session).collect();
+            let uri = format!("https://schemas.openid.net/secevent/risc/event-type/{uri}");
+            expected.insert(at, (person.clone(), json!({ uri: {} })));
+
+            let event = write(EVENT, kind.name(), &payload);
+            let whole = tell(STREAM, &event).expect("signals");
+
+            let read = |said: &Value| (said["sub_id"].clone(), said["events"].clone());
+            let told: Vec<(Value, Value)> = whole.iter().map(read).collect();
+            assert_eq!(told, expected, "{}", kind.name());
+            for (first, taken) in [(0, 0..10), (1, 1..11), (145, 145..151)] {
+                let taken_up = tell_from(STREAM, &event, first, 10).expect("signals");
+                assert_eq!(taken_up, whole[taken], "{} from {first}", kind.name());
+            }
+        }
+    }
+
     /// The sessions held are named by the events of some versions alone, and
     /// most sessions open without ending one.
     #[test]
@@ -682,6 +754,8 @@ mod tests {
             (EventKind::AuthenticatorEnrolled, "totp", 1),
             (EventKind::AuthenticatorRemoved, "security_key", 1),
             (EventKind::PersonPasswordReset, "none", 1),
+            (EventKind::PersonDisabled, "none", 1),
+            (EventKind::PersonEnabled, "none", 1),
             (EventKind::SessionOpened, "none", 0),
         ] {
             let bare = json!({ "kind": factor, "person_id": PERSON, "sessions_ended": 3 });
@@ -740,8 +814,8 @@ mod tests {
                 assert_eq!(told, Err(Untranslated::UnknownKind), "{}", kind.name());
             }
         }
-        let what = "sessions, factors, passwords, and the stream itself";
-        assert_eq!(translated, 10, "{what}");
+        let what = "sessions, factors, passwords, accounts, and the stream itself";
+        assert_eq!(translated, 12, "{what}");
         assert_eq!(
             tell(STREAM, &write(EVENT, "session.of_tomorrow", &payload)),
             Err(Untranslated::UnknownKind)

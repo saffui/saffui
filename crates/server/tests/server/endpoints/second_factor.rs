@@ -1200,10 +1200,11 @@ async fn the_note_of_the_key_page_reads_as_an_error_only_when_it_refuses() {
 }
 
 #[actix_web::test]
-async fn an_account_with_two_security_keys_is_told_how_many_it_holds() {
+async fn an_account_with_two_security_keys_is_told_how_many_and_when_each_was_set_up() {
     let started = start().await;
     add_key(&started, "k1").await;
     let proven = sign_in_with_key(&started, "k1", 1).await;
+    started.clock.advance(Duration::from_secs(3_723));
     add_key_in(&started, &proven, "k2").await;
 
     let page = get(
@@ -1214,12 +1215,24 @@ async fn an_account_with_two_security_keys_is_told_how_many_it_holds() {
     .await;
 
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
-    assert!(
-        page.body
-            .contains("<p>2 security keys are set up for this account.</p>"),
-        "{}",
-        page.body
-    );
+    let told = "<p>2 security keys are set up for this account.</p>\
+                <p>Set up on 2026-01-01 at 12:00:00 UTC.</p>\
+                <p>Set up on 2026-01-01 at 13:02:03 UTC.</p>";
+    assert!(page.body.contains(told), "{}", page.body);
+}
+
+#[actix_web::test]
+async fn the_page_of_the_application_says_when_it_was_set_up_the_day_after_too() {
+    let started = start().await;
+    let secret = enroll(&started).await;
+    started.clock.advance(Duration::from_hours(24));
+    let session = sign_in_with_code(&started, &secret).await;
+
+    let cookie = [(COOKIE.as_str(), session.as_str())];
+    let page = get(&started.product, AUTHENTICATOR, &cookie).await;
+
+    let told = "<p>Set up on 2026-01-01 at 12:00:00 UTC.</p>";
+    assert!(page.body.contains(told), "{}", page.body);
 }
 
 /// A key set up for `ada` after her password was read, as her sign-in locks

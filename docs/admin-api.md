@@ -1464,7 +1464,8 @@ recovery codes on the page `/realms/{realm}/account/recovery-codes`, from a
 session that proved two factors, giving their password again: a wrong one is
 refused as at a sign-in. Ten codes are drawn at once and shown once; drawing
 again voids every code drawn before. A page sent again, or a draw from another
-page meanwhile, draws nothing.
+page meanwhile, draws nothing. The pages `/realms/{realm}/account/authenticator`
+and `/realms/{realm}/account/security-key` tell them when each factor was set up.
 
 At sign-in, after the password, a code answers the second step once, as a code
 of the application or a key would. The session it opens is proven by `pwd` and

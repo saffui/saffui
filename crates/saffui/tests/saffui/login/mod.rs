@@ -24,6 +24,7 @@ use time::{Duration, OffsetDateTime};
 use crate::support::http::{read_cookie, read_header, read_parameter, read_shown};
 use crate::support::jws::decode_part;
 use crate::support::{self, database, http, node, read_json};
+use crate::webhooks::run;
 
 mod backchannel;
 mod link;
@@ -727,12 +728,38 @@ fn set_up_authenticator_from(node: &node::Node, origin: &str, session: &str) -> 
     (secret, enrolled_at)
 }
 
+const APPLICATION_DATE: (&str, &str) = ("totp_authenticators", "confirmed_at");
+const KEY_DATE: (&str, &str) = ("security_keys", "created_at");
+
+/// Moves the date of a factor back by hand: its page then says the one kept.
+fn assert_page_says_what_is_kept(
+    (database, node): (&TestDatabase, &node::Node),
+    (page, session): (&str, &str),
+    (table, column): (&str, &str),
+) {
+    let moved = format!(
+        "UPDATE {table} SET {column} = {column} - interval '3 days'
+         RETURNING to_char({column} AT TIME ZONE 'UTC', 'YYYY-MM-DD \"at\" HH24:MI:SS \"UTC\"')"
+    );
+    let kept: String = run(async {
+        let owner = hold_chain_of_acme(database).await;
+        let moved = owner.query_one(&moved, &[]).await.expect("one factor");
+        owner.batch_execute("COMMIT").await.expect("a commit");
+        moved.get(0)
+    });
+    let shown = http::send_request(node.data, "GET", page, &[("Cookie", session)], "");
+    let shown = shown.expect("an answer").body;
+    assert!(shown.contains(&format!("Set up on {kept}.")), "{shown}");
+}
+
 #[test]
 fn a_person_sets_up_an_authenticator_owes_its_codes_and_what_it_proved_answers_while_it_is_held() {
     let database = database::create_database(EMBEDDED);
     let node = prepare_realm(&database, support::saffui_command());
-    let (secret, enrolled_at, _) = set_up_authenticator(&node);
+    let (secret, enrolled_at, session) = set_up_authenticator(&node);
     let first_code = compute_code(&secret, enrolled_at);
+    let page = ("/realms/acme/account/authenticator", session.as_str());
+    assert_page_says_what_is_kept((&database, &node), page, APPLICATION_DATE);
 
     // Signing in now takes the password, then a code. The code that
     // confirmed is spent: whoever read it over a shoulder gets nothing.
@@ -1033,8 +1060,7 @@ fn read_methods(node: &node::Node, signed_in: &http::Answer) -> Value {
 fn a_person_adds_a_security_key_owes_its_answer_and_an_administrator_takes_it_away() {
     let database = database::create_database(EMBEDDED);
     let (node, operator) = prepare_realm_with_operator(&database, support::saffui_command());
-    let (_, session) = sign_in(&node, PASSWORD);
-    let session = session.expect("a session cookie");
+    let session = sign_in(&node, PASSWORD).1.expect("a session cookie");
     let browser = [
         FORM,
         ("Cookie", session.as_str()),
@@ -1075,6 +1101,7 @@ fn a_person_adds_a_security_key_owes_its_answer_and_an_administrator_takes_it_aw
     )
     .expect("an answer");
     assert_eq!(added.status, 200, "{}", added.body);
+    assert_page_says_what_is_kept((&database, &node), (SECURITY_KEY, &session), KEY_DATE);
 
     // Signing in now takes the password, then the key. What the key signs
     // for a page that imitates ours serves nowhere.

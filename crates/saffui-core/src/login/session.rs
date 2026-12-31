@@ -1401,9 +1401,9 @@ mod tests {
         "begin_key_enrollment",
         "begin_totp_enrollment",
         "confirm_totp_enrollment",
-        "count_security_keys",
         "describe_enrollment",
         "finish_key_enrollment",
+        "list_key_dates",
     ];
 
     /// The served files where `cfg(test)` marks an item that is not a

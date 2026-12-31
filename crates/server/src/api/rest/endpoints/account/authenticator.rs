@@ -7,6 +7,7 @@ use actix_web::{HttpRequest, HttpResponse, get, post, web};
 use askama::Template;
 use saffui_core::app::App as Product;
 use saffui_core::error::{ErrorCode, Failure};
+use saffui_core::instant::write_day_and_hour;
 use saffui_core::login::device::{DeviceMark, read_device_marks};
 use saffui_core::login::enroll::{
     EnrollmentState, begin_totp_enrollment, confirm_totp_enrollment, describe_enrollment,
@@ -64,7 +65,9 @@ enum Shown<'a> {
     Refusal {
         message: &'a str,
     },
-    Enrolled,
+    Enrolled {
+        since: (String, String),
+    },
     /// The offer to set one up.
     Offer {
         realm: &'a str,
@@ -106,7 +109,10 @@ pub async fn show_authenticator(
 ) -> HttpResponse {
     let ticket = read_ticket(&product, &realm, &http);
     match describe_enrollment(&product, &realm, ticket.as_ref()).await {
-        Ok(EnrollmentState::Enrolled) => render_shown(&product, StatusCode::OK, Shown::Enrolled),
+        Ok(EnrollmentState::Enrolled { since }) => {
+            let since = write_day_and_hour(since);
+            render_shown(&product, StatusCode::OK, Shown::Enrolled { since })
+        }
         Ok(EnrollmentState::NotEnrolled | EnrollmentState::Pending) if is_realm_label(&realm) => {
             render_shown(&product, StatusCode::OK, Shown::Offer { realm: &realm })
         }
@@ -215,8 +221,10 @@ mod tests {
     #[test]
     fn every_text_the_authenticator_page_shows_is_written_as_text() {
         let (product, _storage) = MemoryStorage::wire();
+        let hostile = (HOSTILE.to_owned(), HOSTILE.to_owned());
         let pages = [
             (Shown::Refusal { message: HOSTILE }, 1),
+            (Shown::Enrolled { since: hostile }, 2),
             (Shown::Offer { realm: HOSTILE }, 1),
             (
                 Shown::Secret {

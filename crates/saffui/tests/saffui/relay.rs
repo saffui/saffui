@@ -27,6 +27,8 @@ use crate::support::{self, database, http, node};
 use crate::tenancy::run_as;
 
 const PATIENCE: Duration = Duration::from_secs(10);
+/// Nothing listens here: no listener is given this port unasked.
+const NOBODY: &str = "127.0.0.1:1";
 const AS_NOTICES: &str = "UPDATE outbox_messages SET purpose = 'security_notice'";
 
 /// Starts `serve` with these settings, and returns its exit code and what
@@ -456,9 +458,7 @@ fn a_node_with_no_mail_relay_or_one_that_is_down_leaves_the_message_waiting() {
     assert_eq!(count_waiting(&database), 1, "nothing is claimed");
     run_as(&database, "postgres", AS_NOTICES);
 
-    let gone = TcpListener::bind("127.0.0.1:0").expect("a port");
-    let nobody = gone.local_addr().expect("an address");
-    drop(gone);
+    let nobody = NOBODY.parse().expect("an address");
     let node = start_relaying(&database, nobody);
     let waits = ["WARN", "waits for another attempt", "share=Notices"];
     let said = node
@@ -548,9 +548,7 @@ fn wait_for_empty_outbox(database: &TestDatabase) {
 fn every_message_leaves_while_the_mail_relay_of_one_node_of_two_is_down() {
     let database = database::create_database(EMBEDDED);
     let (app, scope) = prepare_outbox(&database);
-    let gone = TcpListener::bind("127.0.0.1:0").expect("a port");
-    let nobody = gone.local_addr().expect("an address");
-    drop(gone);
+    let nobody = NOBODY.parse().expect("an address");
     enqueue(&app, scope);
     let unable = start_relaying(&database, nobody);
     assert!(

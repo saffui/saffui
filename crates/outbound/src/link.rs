@@ -159,10 +159,9 @@ mod tests {
         }
     }
 
-    /// An address nothing listens at.
+    /// An address nothing listens at: no listener is given this port unasked.
     fn find_closed_port() -> SocketAddr {
-        let gone = TcpListener::bind("127.0.0.1:0").expect("a port");
-        gone.local_addr().expect("an address")
+        "127.0.0.1:1".parse().expect("an address")
     }
 
     const LONG: Duration = Duration::from_mins(1);

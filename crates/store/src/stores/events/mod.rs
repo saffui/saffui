@@ -4,7 +4,7 @@ pub(crate) mod webhooks;
 
 use async_trait::async_trait;
 use saffui_core::events::store::OutboxStore;
-use saffui_core::events::{NoticeSource, OutboxMessage};
+use saffui_core::events::{MailPurpose, NoticeSource, OutboxMessage};
 use saffui_core::ports::storage::StorageError;
 use uuid::Uuid;
 
@@ -24,6 +24,10 @@ impl OutboxStore for PgUnitOfWork {
         let channels: Vec<&str> = messages
             .iter()
             .map(|message| message.channel.name())
+            .collect();
+        let purposes: Vec<Option<&str>> = messages
+            .iter()
+            .map(|message| message.purpose.map(MailPurpose::name))
             .collect();
         let recipients = messages.iter().map(|message| message.recipient.as_ref());
         let clients: Vec<Option<&str>> = recipients
@@ -55,14 +59,15 @@ impl OutboxStore for PgUnitOfWork {
         self.execute_raw(
             "INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel, client_id,
                                           self_registered, sealed_content, expires_at,
-                                          deferred)
+                                          deferred, purpose)
              SELECT $1, $2, message.id, message.channel, message.client_id,
                     message.self_registered, message.content,
-                    now() + make_interval(secs => message.lifetime), message.deferred
+                    now() + make_interval(secs => message.lifetime), message.deferred,
+                    message.purpose
              FROM unnest($3::uuid[], $4::text[], $5::text[], $6::bool[], $7::bytea[],
-                         $8::float8[], $9::bool[])
+                         $8::float8[], $9::bool[], $10::text[])
                  AS message (id, channel, client_id, self_registered, content, lifetime,
-                             deferred)",
+                             deferred, purpose)",
             &[
                 &tenant,
                 &realm,
@@ -73,6 +78,7 @@ impl OutboxStore for PgUnitOfWork {
                 &contents,
                 &lifetimes,
                 &deferred,
+                &purposes,
             ],
         )
         .await

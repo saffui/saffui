@@ -958,6 +958,13 @@ async fn a_rule_set_on_a_served_table_is_checked_apart_from_the_lock_that_sets_i
         ),
         ("0134_head_signing_keys", &["signing_keys_algorithm_check"]),
         ("0139_password_capability", &["clients_capabilities_known"]),
+        (
+            "0141_purposes_of_mail",
+            &[
+                "outbox_messages_purpose_known",
+                "outbox_messages_life_bounded",
+            ],
+        ),
     ] {
         let set_at = EMBEDDED
             .iter()

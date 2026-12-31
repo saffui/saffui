@@ -3,6 +3,7 @@
 //! Beside them, the one that writes a password without a link.
 
 use saffui_core::claims::store::MailLocales;
+use saffui_core::events::MailPurpose;
 use saffui_core::login::store::{NewResetLink, ResetKept, ResetRecipient};
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
@@ -49,9 +50,10 @@ const KEEP_RESET_LINK: &str = "
         RETURNING 1),
     mail AS (
         INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel, client_id,
-                                     self_registered, sealed_content, expires_at, deferred)
+                                     self_registered, sealed_content, expires_at, deferred,
+                                     purpose)
         SELECT $1, $2, $11::uuid, $12::text, NULL, NULL, $13::bytea,
-               now() + make_interval(secs => $14::float8), false
+               now() + make_interval(secs => $14::float8), false, $15::text
         FROM link)
     SELECT EXISTS (SELECT 1 FROM recipient), EXISTS (SELECT 1 FROM budget)";
 
@@ -162,6 +164,7 @@ pub(super) async fn keep_reset_link(
                 &link.mail.channel.name(),
                 &link.mail.sealed_content,
                 &link.mail.lifetime.as_seconds_f64(),
+                &link.mail.purpose.map(MailPurpose::name),
             ],
         )
         .await?;

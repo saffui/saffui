@@ -169,7 +169,8 @@ async fn of_two_resets_at_once_one_sets_a_password_and_retention_waits_for_none(
         let told = "audit_events WHERE kind = 'person.password_reset'";
         assert_eq!(count(&scene, told).await, 1);
         let written = "outbox_messages WHERE encode(sealed_content, 'escape')
-                       ~ 'Your password was changed' AND expires_at > now() + interval '59 minutes'";
+                       ~ 'Your password was changed' AND purpose = 'security_notice'
+                       AND expires_at > now() + interval '23 hours'";
         assert_eq!(count(&scene, written).await, 1, "the table takes the mail");
     }
 }
@@ -551,7 +552,8 @@ async fn a_count_held_too_long_loses_the_link_and_never_the_answer() {
     }
 
     assert_eq!(asking.await.expect("an answer"), Ok(()));
-    assert_eq!(count(&scene, "outbox_messages").await, 1, "that of ada");
+    let links = "outbox_messages WHERE purpose = 'password_reset_link'";
+    assert_eq!(count(&scene, links).await, 1, "that of ada");
 }
 
 #[tokio::test]

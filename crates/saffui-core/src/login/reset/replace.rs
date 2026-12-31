@@ -15,6 +15,7 @@ use crate::directory::create::translate_hashing_failure;
 use crate::directory::email::find_mailbox;
 use crate::directory::mail::render_password_replaced;
 use crate::error::{ErrorCode, Failure};
+use crate::events::MailPurpose;
 use crate::events::outbox::seal_rendered_mail;
 use crate::login::enroll::{Reach, close_sessions_of_factor_change, settle_ended_sessions};
 use crate::login::fairness::HashingShare;
@@ -30,7 +31,7 @@ use crate::tenancy::{RealmName, RealmScope};
 
 /// How long the mail that tells of a new password waits to be sent: as long
 /// as any may.
-pub(crate) const NOTICE_LIFETIME: Duration = Duration::HOUR;
+pub(crate) const NOTICE_LIFETIME: Duration = Duration::DAY;
 
 /// A new password a live link was given with, and the share it is hashed
 /// under. Neither copied nor shown: it is finished once.
@@ -117,9 +118,9 @@ pub async fn finish_password_reset(app: &App, admitted: AdmittedReset) -> Result
     let phc = hashing.map_err(translate_hashing_failure)?;
     let (now, origin) = (app.now(), &app.settings.public_origin);
     let notice = render_password_replaced(&recipient.locales, origin, now);
-    let notice = (&admitted.mailbox, &notice);
+    let (notice, purpose) = ((&admitted.mailbox, &notice), MailPurpose::SecurityNotice);
     let data_key = recipient.data_key.as_ref();
-    let notice = seal_rendered_mail(app, scope, data_key, notice, NOTICE_LIFETIME)?;
+    let notice = seal_rendered_mail(app, scope, data_key, notice, purpose, NOTICE_LIFETIME)?;
 
     let person = recipient.person;
     let issuer = name_issuer(&app.settings, &admitted.realm);

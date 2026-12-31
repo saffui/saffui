@@ -13,6 +13,7 @@ use crate::directory::email::find_mailbox;
 use crate::directory::mail::render_password_reset;
 use crate::directory::normalize_email;
 use crate::error::{ErrorCode, Failure};
+use crate::events::MailPurpose;
 use crate::events::outbox::seal_rendered_mail;
 use crate::ids::mint_id;
 use crate::login::link::rules::draw_link_token;
@@ -84,7 +85,8 @@ async fn mail_reset_link(
     // Written and sealed for nobody too: only the statement leaves it out.
     let mail = render_password_reset(&recipient.locales, &app.settings.public_origin, &url, now);
     let data_key = recipient.data_key.as_ref();
-    let mail = seal_rendered_mail(app, scope, data_key, (mailbox, &mail), RESET_LIFETIME)?;
+    let (mail, purpose) = ((mailbox, &mail), MailPurpose::PasswordResetLink);
+    let mail = seal_rendered_mail(app, scope, data_key, mail, purpose, RESET_LIFETIME)?;
     let nobody = mint_id(app)?;
     let link = NewResetLink {
         person: recipient.person.map_or(nobody, |person| person.id),

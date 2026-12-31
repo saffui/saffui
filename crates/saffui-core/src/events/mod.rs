@@ -66,12 +66,38 @@ impl Channel {
     }
 }
 
+/// What a mail is for, as its row says it in the clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailPurpose {
+    VerificationCode,
+    SignInLink,
+    PasswordResetLink,
+    /// Tells a person of a change of their account. It may wait for a day, the
+    /// others for an hour, and has turns of its own.
+    SecurityNotice,
+}
+
+impl MailPurpose {
+    /// The name the outbox writes it by.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::VerificationCode => "verification_code",
+            Self::SignInLink => "sign_in_link",
+            Self::PasswordResetLink => "password_reset_link",
+            Self::SecurityNotice => "security_notice",
+        }
+    }
+}
+
 /// A message as it is written in the outbox: due at once, and of no use once
 /// it lived that long. The instants are the storage's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxMessage {
     pub id: Uuid,
     pub channel: Channel,
+    /// None for a logout notice, and for a mail of a version before.
+    pub purpose: Option<MailPurpose>,
     /// The client a logout notice is for, named in the clear: the senders
     /// take the notices of clients by it. None for a mail.
     pub recipient: Option<NoticeRecipient>,

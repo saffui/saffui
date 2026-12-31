@@ -5,10 +5,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pgcore::connect::ConnectionPlan;
 use pgcore::probe::describe_driver_error;
-use saffui_core::events::Channel;
 use saffui_core::events::relay::{
-    Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement,
+    Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement, Share,
 };
+use saffui_core::events::{Channel, MailPurpose};
 use saffui_core::ports::crypto::WrappedDataKey;
 use saffui_core::ports::storage::StorageError;
 use tokio_postgres::Row;
@@ -21,20 +21,27 @@ use crate::relay_link::{RelayLink, Statement, report_failure};
 /// channels it knows and no other: one written by a later node waits for it.
 pub(crate) const MAIL_CHANNEL: &str = Channel::Email.name();
 
-/// Takes the row due longest that nobody holds, of no realm of `$4`. The
-/// rows another node is taking are passed over, not waited for, and one it
-/// took meanwhile is asked again and no longer found. What is due, held or
-/// expired is told by the clock of the database: the one every node agrees
-/// on. The expiry is written so that no index serves it, and the realm so
-/// that no statistics do: under those of another hour, or of an outbox one
-/// realm fills, the whole table would be read, then sorted, for one row.
-pub(crate) const CLAIM_MESSAGE: Statement = Statement {
-    text: "
+/// Takes the row due longest that nobody holds, of one share and of no realm
+/// of `$3`. The rows another node is taking are passed over, not waited for,
+/// and one it took meanwhile is asked again and no longer found. What is due,
+/// held or expired is told by the clock of the database: the one every node
+/// agrees on. The expiry is written so that no index serves it, and the realm
+/// so that no statistics do: under those of another hour, or of an outbox one
+/// realm fills, the whole table would be read, then sorted, for one row. The
+/// row is then found by three values, not joined to `due`: under statistics of
+/// an empty table, a join may read every key there is.
+macro_rules! claim_message {
+    ($share:literal) => {
+        concat!(
+            "
     WITH due AS MATERIALIZED (
         SELECT tenant_id, realm_id, message_id FROM public.outbox_messages
-        WHERE next_attempt_at <= now() AND expires_at - interval '0' > now() AND channel = $3
+        WHERE next_attempt_at <= now() AND expires_at - interval '0' > now()
+          AND ",
+            $share,
+            "
           AND (claimed_until IS NULL OR claimed_until <= now())
-          AND COALESCE(realm_id, tenant_id) <> ALL ($4::uuid[])
+          AND COALESCE(realm_id, tenant_id) <> ALL ($3::uuid[])
         ORDER BY next_attempt_at
         LIMIT 1
         FOR UPDATE SKIP LOCKED
@@ -42,12 +49,31 @@ pub(crate) const CLAIM_MESSAGE: Statement = Statement {
     UPDATE public.outbox_messages AS message
     SET attempts = LEAST(message.attempts, 999) + 1,
         claimed_until = now() + make_interval(secs => $1), claim_token = $2
-    FROM due
-    WHERE message.tenant_id = due.tenant_id AND message.realm_id = due.realm_id
-      AND message.message_id = due.message_id
+    WHERE message.tenant_id = (SELECT tenant_id FROM due)
+      AND message.realm_id = (SELECT realm_id FROM due)
+      AND message.message_id = (SELECT message_id FROM due)
     RETURNING message.tenant_id, message.realm_id, message.message_id, message.sealed_content,
-              message.attempts, message.created_at",
-    types: &[Type::FLOAT8, Type::UUID, Type::TEXT, Type::UUID_ARRAY],
+              message.attempts, message.created_at"
+        )
+    };
+}
+
+const CLAIM_TYPES: &[Type] = &[Type::FLOAT8, Type::UUID, Type::UUID_ARRAY];
+
+/// The channel is compared as in `outbox_codes_due`. With `=`, the indexes that
+/// lead with it could serve this claim, and it would read the notices through.
+pub(crate) const CLAIM_CODE: Statement = Statement {
+    text: claim_message!(
+        "channel IS NOT DISTINCT FROM 'email' AND purpose IS DISTINCT FROM 'security_notice'"
+    ),
+    types: CLAIM_TYPES,
+};
+
+/// The channel is not named, for the same reason: a rule of the table says
+/// that a notice is a mail.
+pub(crate) const CLAIM_SECURITY_NOTICE: Statement = Statement {
+    text: claim_message!("purpose = 'security_notice'"),
+    types: CLAIM_TYPES,
 };
 
 /// Each settles a row as long as it is held under the token of the claim.
@@ -106,7 +132,7 @@ pub(crate) const REMOVE_EXPIRED: Statement = Statement {
     DELETE FROM public.outbox_messages AS message USING expired
     WHERE message.tenant_id = expired.tenant_id AND message.realm_id = expired.realm_id
       AND message.message_id = expired.message_id
-    RETURNING message.realm_id, message.message_id",
+    RETURNING message.realm_id, message.message_id, message.purpose",
     types: &[Type::INT8, Type::TEXT],
 };
 
@@ -171,14 +197,15 @@ pub(crate) fn decode_claimed(
 
 #[async_trait]
 impl Relay for PgRelay {
-    async fn claim_message(&self, claim: &Claim) -> Result<Claimed, StorageError> {
+    async fn claim_message(&self, share: Share, claim: &Claim) -> Result<Claimed, StorageError> {
+        let statement = match share {
+            Share::Codes => &CLAIM_CODE,
+            Share::Notices => &CLAIM_SECURITY_NOTICE,
+        };
         let held_for = claim.held_for.as_seconds_f64();
         let claimed = self
             .link
-            .read_rows(
-                &CLAIM_MESSAGE,
-                &[&held_for, &claim.token, &MAIL_CHANNEL, &claim.passed_over],
-            )
+            .read_rows(statement, &[&held_for, &claim.token, &claim.passed_over])
             .await?;
         let Some(row) = claimed.first() else {
             return Ok(Claimed::Nothing);
@@ -233,7 +260,7 @@ impl Relay for PgRelay {
     async fn remove_expired_messages(
         &self,
         most: u32,
-    ) -> Result<Vec<ExpiredMessage>, StorageError> {
+    ) -> Result<Vec<(Share, ExpiredMessage)>, StorageError> {
         let most = i64::from(most);
         let removed = self
             .link
@@ -242,10 +269,14 @@ impl Relay for PgRelay {
         removed
             .iter()
             .map(|row| {
-                Ok(ExpiredMessage {
-                    realm: row.try_get(0)?,
-                    id: row.try_get(1)?,
-                })
+                let purpose: Option<&str> = row.try_get(2)?;
+                let share = if purpose == Some(MailPurpose::SecurityNotice.name()) {
+                    Share::Notices
+                } else {
+                    Share::Codes
+                };
+                let (realm, id) = (row.try_get(0)?, row.try_get(1)?);
+                Ok((share, ExpiredMessage { realm, id }))
             })
             .collect::<Result<_, tokio_postgres::Error>>()
             .map_err(|error| report_failure(&error))
@@ -268,7 +299,10 @@ mod tests {
     use tokio_postgres::types::ToSql;
     use uuid::Uuid;
 
-    use super::{CLAIM_MESSAGE, DELAY_MESSAGE, MAIL_CHANNEL, REMOVE_EXPIRED, Statement};
+    use super::{
+        CLAIM_CODE, CLAIM_SECURITY_NOTICE, DELAY_MESSAGE, MAIL_CHANNEL, MailPurpose,
+        REMOVE_EXPIRED, Statement,
+    };
     use crate::notice_relay::{
         CLAIM_NOTICE, CLAIM_NOTICE_BY_AGE, DELAY_NOTICE, NOTICE_CHANNEL, REMOVE_UNCLAIMABLE,
     };
@@ -324,6 +358,15 @@ mod tests {
         statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Vec<String> {
+        explain_with(database, "", statement, values).await
+    }
+
+    async fn explain_with(
+        database: &TestDatabase,
+        options: &str,
+        statement: &Statement,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Vec<String> {
         let relay = database
             .plan("saffui_relay")
             .connect_directly()
@@ -335,7 +378,7 @@ mod tests {
             .zip(statement.types.iter().cloned())
             .collect();
         relay
-            .query_typed(&format!("EXPLAIN {}", statement.text), &typed)
+            .query_typed(&format!("EXPLAIN {options} {}", statement.text), &typed)
             .await
             .expect("the plan of a statement")
             .iter()
@@ -361,8 +404,7 @@ mod tests {
             let (among, none_of) = (true, false);
             let crowded = vec![Uuid::from_u128(2)];
             for passed_over in [Vec::new(), full.clone(), [full, others].concat()] {
-                let mail: [&(dyn ToSql + Sync); 4] =
-                    [&held_for, &token, &MAIL_CHANNEL, &passed_over];
+                let mail: [&(dyn ToSql + Sync); 3] = [&held_for, &token, &passed_over];
                 let notices: [&(dyn ToSql + Sync); 13] = [
                     &held_for,
                     &token,
@@ -395,14 +437,19 @@ mod tests {
                 ];
                 let mut not_named = named;
                 not_named[8] = &none_of;
-                let told = explain(&database, &CLAIM_MESSAGE, &mail).await.join("\n");
-                let case = format!("{known}, {} passed over: {told}", passed_over.len());
-                assert!(told.contains("outbox_messages_due"), "{case}");
-                // Of its own channel alone, however many rows the other holds.
-                let bound = format!(
-                    "Index Cond: ((channel = '{MAIL_CHANNEL}'::text) AND (next_attempt_at <= now()))"
-                );
-                assert!(told.contains(&bound), "{case}");
+                // Each share by the index of its own rows alone.
+                for (statement, index) in [
+                    (CLAIM_CODE, "outbox_codes_due"),
+                    (CLAIM_SECURITY_NOTICE, "outbox_security_notices_due"),
+                ] {
+                    let told = explain(&database, &statement, &mail).await.join("\n");
+                    let case = format!("{known}, {} passed over: {told}", passed_over.len());
+                    assert!(told.contains(index), "{case}");
+                    assert!(told.contains("(next_attempt_at <= now())"), "{case}");
+                    for unread in ["outbox_messages_expiry", "Sort", "Seq Scan"] {
+                        assert!(!told.contains(unread), "{case}");
+                    }
+                }
                 // The notices by their own index, whose rows the mail has none of,
                 // in the order they are claimed.
                 named[8] = &among;
@@ -427,9 +474,6 @@ mod tests {
                 for unread in ["outbox_notices_due", "Sort", "Seq Scan"] {
                     assert!(!told.contains(unread), "{case}");
                 }
-                assert!(!told.contains("outbox_messages_expiry"), "{case}");
-                assert!(!told.contains("Sort"), "{case}");
-                assert!(!told.contains("Seq Scan"), "{case}");
             }
 
             // By the expiry, of this channel or of all: never by a sort of all
@@ -462,6 +506,76 @@ mod tests {
                 let told = explain(&database, &statement, values).await.join("\n");
                 assert_eq!(told.matches("outbox_messages_pkey").count(), 2, "{told}");
                 assert!(!told.contains("outbox_messages_expiry"), "{known}: {told}");
+            }
+        }
+    }
+
+    /// Mails of one purpose, due one after the other since `since`.
+    fn write_mails(messages: u32, purpose: MailPurpose, since: &str) -> String {
+        format!(
+            "INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel, purpose,
+                                          sealed_content, next_attempt_at, expires_at)
+                 SELECT '{}', '{}', gen_random_uuid(), 'email', '{}',
+                        decode(repeat('00', 1500), 'hex'),
+                        now() - interval '{since}' + number * interval '1 millisecond',
+                        now() + interval '10 minutes'
+                 FROM generate_series(1, {messages}) AS number",
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            purpose.name()
+        )
+    }
+
+    /// How many pages a claim reads of an outbox written by these `steps`.
+    async fn count_pages(steps: &[&str], claim: &Statement) -> u32 {
+        let database = TestDatabase::create(EMBEDDED).await;
+        let superuser = database.plan("postgres").connect_directly().await;
+        let superuser = superuser.expect("a connection");
+        let prepared = "ALTER TABLE outbox_messages SET (autovacuum_enabled = off);
+                        SET session_replication_role = replica";
+        for step in std::iter::once(&prepared).chain(steps) {
+            superuser.batch_execute(step).await.expect("an outbox");
+        }
+        let (held_for, token, none) = (180_f64, Uuid::from_u128(3), Vec::<Uuid>::new());
+        let options = "(ANALYZE, BUFFERS)";
+        let told = explain_with(&database, options, claim, &[&held_for, &token, &none]).await;
+        // The first line of pages is the one of the whole statement.
+        let pages = told.iter().find(|line| line.contains("Buffers: shared"));
+        let pages = pages.expect("the pages read").split_whitespace();
+        pages
+            .filter_map(|part| part.strip_prefix("hit=").or(part.strip_prefix("read=")))
+            .map(|count| count.parse::<u32>().expect("a number"))
+            .sum()
+    }
+
+    /// However many mails wait of one share, whatever the statistics say and
+    /// whatever pages the rows that are gone left.
+    #[tokio::test]
+    async fn a_claim_of_a_share_reads_few_pages_whatever_waits_of_the_other() {
+        let (link, notice) = (MailPurpose::SignInLink, MailPurpose::SecurityNotice);
+        let codes = write_mails(1_000, link, "1 hour");
+        let (codes, gone) = (codes.as_str(), "DELETE FROM outbox_messages");
+        let analyzed = "ANALYZE outbox_messages";
+        let rebuilt = "REINDEX INDEX outbox_messages_due";
+        let [notices_wait, links_wait] = [(notice, link), (link, notice)].map(|(many, one)| {
+            [
+                write_mails(3_000, many, "1 hour"),
+                write_mails(1, one, "1 minute"),
+            ]
+        });
+        for (state, worlds) in [
+            (&[][..], &[&notices_wait, &links_wait][..]),
+            (&[analyzed], &[&notices_wait, &links_wait]),
+            (&[codes, gone, analyzed], &[&notices_wait, &links_wait]),
+            // A claim of a code sorts its own share there.
+            (&[codes, analyzed, gone, rebuilt], &[&notices_wait]),
+        ] {
+            for rows in worlds {
+                let steps = [state, &rows.each_ref().map(String::as_str)].concat();
+                for (share, claim) in [("codes", CLAIM_CODE), ("notices", CLAIM_SECURITY_NOTICE)] {
+                    let pages = count_pages(&steps, &claim).await;
+                    assert!(pages < 700, "{share}: {pages} pages after {steps:?}");
+                }
             }
         }
     }

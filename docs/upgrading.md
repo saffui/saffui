@@ -495,6 +495,23 @@ forgotten password](password-reset.md)). Before going back to an earlier
 version, close it: a session that a new password silenced without ending it
 could answer again there.
 
+## Notices that wait for a day
+
+Just before you migrate, set `SAFFUI_RELAY=off` on every node of the version
+before, and restart it. Its relay sends a notice as it sends a code, in the
+order they were written, and gives it up after four attempts. The switch stops
+the logout tokens and the webhooks too. The webhooks wait; a code, a link or a
+logout token past its life is not sent. Go on at once: run
+`VACUUM outbox_messages` as the role that migrates, then `migrate`, then start
+the nodes of this version without that switch.
+
+The first of the two migrations holds the outbox while it builds two indexes. A
+node that serves meanwhile waits to write a message for five seconds at most,
+then answers 503. The migration reads the whole file of the table, the room of
+rows that are gone included: for 1.1 GB of them it took up to 15 s, and 0.03 s
+after the `VACUUM`, unless a message waits at the end of the file. It gives up
+after a second when another transaction holds the table: run it again.
+
 ## Removing a signing key
 
 Only a retired key is removed: `DELETE .../keys/{kid}` refuses an active one

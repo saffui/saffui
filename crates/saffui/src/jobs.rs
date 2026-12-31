@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use actix_rt::task::JoinHandle;
 use saffui_core::app::App;
 use saffui_core::directory::email::EMAIL_CODE_LIFETIME;
-use saffui_core::events::relay::{Parts, PassBounds, PassEnd, Relay, RelayReport, run_relay_pass};
+use saffui_core::events::relay::{PassBounds, PassEnd, Relay, RelayReport, Turns, run_relay_pass};
 use saffui_core::ports::clock::Clock;
 use saffui_core::ports::delivery::Mailer;
 use saffui_core::ports::random::Random;
@@ -131,12 +131,12 @@ fn start_relay_resting(
 ) -> JoinHandle<()> {
     let random = Arc::clone(&app.random);
     actix_rt::spawn(async move {
-        let mut parts = Parts::default();
+        let mut turns = Turns::default();
         let mut outages = Outages::default();
         while !stopping.load(Ordering::Relaxed) {
             let (app, outbox, mailer) = (app.clone(), Arc::clone(&outbox), mailer.clone());
             let raised = Arc::clone(&stopping);
-            let mut lent = std::mem::take(&mut parts);
+            let mut lent = std::mem::take(&mut turns);
             let pass = actix_rt::spawn(async move {
                 let bounds = PassBounds {
                     budget: RELAY_BUDGET,
@@ -148,7 +148,7 @@ fn start_relay_resting(
             });
             // A pass that panicked takes what each realm had of its part along.
             let passed = pass.await.map(|(passed, lent)| {
-                parts = lent;
+                turns = lent;
                 passed
             });
             match &passed {
@@ -328,7 +328,7 @@ mod tests {
     use saffui_core::events::outbox::enqueue_mail;
     use saffui_core::events::relay::{
         Claim, Claimed, ClaimedMessage, ExpiredMessage, PassEnd, Relay, RelayReport, Settled,
-        Settlement,
+        Settlement, Share,
     };
     use saffui_core::events::{Channel, MailContent, OutboxMessage};
     use saffui_core::ports::crypto::WrappedDataKey;
@@ -393,7 +393,11 @@ mod tests {
 
     #[async_trait]
     impl Relay for Passes {
-        async fn claim_message(&self, _claim: &Claim) -> Result<Claimed, StorageError> {
+        async fn claim_message(
+            &self,
+            _share: Share,
+            _claim: &Claim,
+        ) -> Result<Claimed, StorageError> {
             unreachable!("without a mailer nothing is claimed")
         }
 
@@ -408,7 +412,7 @@ mod tests {
         async fn remove_expired_messages(
             &self,
             _most: u32,
-        ) -> Result<Vec<ExpiredMessage>, StorageError> {
+        ) -> Result<Vec<(Share, ExpiredMessage)>, StorageError> {
             self.run().await;
             Ok(Vec::new())
         }
@@ -501,6 +505,7 @@ mod tests {
         work.insert_outbox_message(&OutboxMessage {
             id: Uuid::from_u128(1),
             channel: Channel::Email,
+            purpose: None,
             recipient: None,
             sealed_content: b"not sealed".to_vec(),
             lifetime,
@@ -716,10 +721,14 @@ mod tests {
 
     #[async_trait]
     impl Relay for Counted {
-        async fn claim_message(&self, claim: &Claim) -> Result<Claimed, StorageError> {
+        async fn claim_message(
+            &self,
+            share: Share,
+            claim: &Claim,
+        ) -> Result<Claimed, StorageError> {
             // As a database does, it leaves the thread to the others.
             actix_rt::task::yield_now().await;
-            self.outbox.claim_message(claim).await
+            self.outbox.claim_message(share, claim).await
         }
 
         async fn settle_message(
@@ -736,7 +745,7 @@ mod tests {
         async fn remove_expired_messages(
             &self,
             most: u32,
-        ) -> Result<Vec<ExpiredMessage>, StorageError> {
+        ) -> Result<Vec<(Share, ExpiredMessage)>, StorageError> {
             let pass = {
                 let mut starts = self.starts.lock().expect("the starts");
                 starts.push(Instant::now());

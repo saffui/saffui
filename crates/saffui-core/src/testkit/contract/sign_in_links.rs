@@ -2,7 +2,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::app::App;
-use crate::events::{Channel, OutboxMessage};
+use crate::events::{Channel, MailPurpose, OutboxMessage};
 use crate::ids::mint_id;
 use crate::login::policy::{SecondFactorRule, SignInPolicy};
 use crate::login::session::{
@@ -69,6 +69,7 @@ pub fn describe_link(
         mail: OutboxMessage {
             id: mint_id(app).expect("an identifier"),
             channel: Channel::Email,
+            purpose: Some(MailPurpose::SignInLink),
             recipient: None,
             sealed_content: b"sealed".to_vec(),
             lifetime: Duration::minutes(5),

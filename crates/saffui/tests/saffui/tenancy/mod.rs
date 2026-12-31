@@ -28,7 +28,7 @@ fn bootstrap(database: &TestDatabase, tenant: &str, realm: &str) -> Output {
 }
 
 /// Runs `sql` as `role`, from a test that has no runtime.
-fn run_as(database: &TestDatabase, role: &str, sql: &str) {
+pub(crate) fn run_as(database: &TestDatabase, role: &str, sql: &str) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

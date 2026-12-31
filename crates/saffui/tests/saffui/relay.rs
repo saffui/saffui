@@ -24,8 +24,10 @@ use crate::support::mail::{
 };
 use crate::support::product::{create_realm, wire_app};
 use crate::support::{self, database, http, node};
+use crate::tenancy::run_as;
 
 const PATIENCE: Duration = Duration::from_secs(10);
+const AS_NOTICES: &str = "UPDATE outbox_messages SET purpose = 'security_notice'";
 
 /// Starts `serve` with these settings, and returns its exit code and what
 /// it wrote, for a node that refuses before it serves.
@@ -410,8 +412,9 @@ fn a_message_given_up_leaves_the_outbox_and_the_journal_says_which_and_not_to_wh
     let node = start_relaying(&database, relay);
 
     let realm = format!("realm={}", scope.realm().as_uuid());
+    let given_up = ["WARN", "given up", "share=Codes", &realm, "message_id="];
     let said = node
-        .wait_for_journal_line(&["WARN", "given up", &realm, "message_id="], PATIENCE)
+        .wait_for_journal_line(&given_up, PATIENCE)
         .expect("the message given up is said");
     assert!(said.contains("RCPT TO was refused with 550"), "{said}");
     for kept in [
@@ -451,13 +454,15 @@ fn a_node_with_no_mail_relay_or_one_that_is_down_leaves_the_message_waiting() {
     assert_eq!(unnamed.count_journal_lines(&["relay pass"]), 0);
     drop(unnamed);
     assert_eq!(count_waiting(&database), 1, "nothing is claimed");
+    run_as(&database, "postgres", AS_NOTICES);
 
     let gone = TcpListener::bind("127.0.0.1:0").expect("a port");
     let nobody = gone.local_addr().expect("an address");
     drop(gone);
     let node = start_relaying(&database, nobody);
+    let waits = ["WARN", "waits for another attempt", "share=Notices"];
     let said = node
-        .wait_for_journal_line(&["WARN", "waits for another attempt"], PATIENCE)
+        .wait_for_journal_line(&waits, PATIENCE)
         .expect("an attempt that failed is said");
     assert!(said.contains("the link failed at the connection"), "{said}");
     assert!(
@@ -682,15 +687,16 @@ fn a_message_that_would_expire_before_its_next_attempt_is_given_up_and_the_journ
     enqueue_for(&app, scope, time::Duration::seconds(25));
     // This one expired before it was claimed: it is counted apart.
     enqueue_for(&app, scope, time::Duration::milliseconds(1));
+    run_as(&database, "postgres", AS_NOTICES);
     let (relay, _mails) = start_mail_relay(Recipients::PutOff);
 
     let node = start_relaying(&database, relay);
 
     let put_off = "it would expire before its next attempt: RCPT TO was put off with 451";
     for reason in [put_off, "reason=it expired"] {
+        let given_up = ["WARN", "given up", "share=Notices", "message_id=", reason];
         assert!(
-            node.wait_for_journal_line(&["WARN", "given up", "message_id=", reason], PATIENCE)
-                .is_some(),
+            node.wait_for_journal_line(&given_up, PATIENCE).is_some(),
             "{reason}"
         );
     }

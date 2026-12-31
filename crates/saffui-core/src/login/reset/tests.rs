@@ -16,8 +16,8 @@ use crate::error::ErrorCode::{
     self, HashingBusy, PasswordMismatch, PasswordResetLinkDead, PasswordResetNotOffered,
     PasswordResetsTooFrequent, PasswordUnacceptable,
 };
-use crate::events::Channel;
 use crate::events::backchannel::deferred::write_deferred_notices;
+use crate::events::{Channel, MailPurpose};
 use crate::login::enroll::tests::{
     Proven, answers, is_revoked, open_muted_session, read_last_event, use_session,
 };
@@ -585,8 +585,16 @@ fn the_digest_of_a_link_is_kept_and_never_its_secret() {
     let app = &scene.scenario.app;
     scene.ask(ADA).expect("a link asked for");
     let waiting = scene.scenario.storage.list_outbox(Channel::Email);
-    let lives: Vec<_> = waiting.iter().map(|(mail, _)| mail.lifetime).collect();
-    assert_eq!(lives, [Duration::minutes(30)], "as long as its link");
+    let lives: Vec<_> = waiting
+        .iter()
+        .map(|(mail, _)| (mail.purpose, mail.lifetime))
+        .collect();
+    let link = Some(MailPurpose::PasswordResetLink);
+    assert_eq!(
+        lives,
+        [(link, Duration::minutes(30))],
+        "as long as its link"
+    );
     let secret = read_secret(&scene.relay().pop().expect("a mail"));
     let (links, ..) = scene.read_written();
     let [((_, kept), link)] = &links.iter().collect::<Vec<_>>()[..] else {

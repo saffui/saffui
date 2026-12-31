@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 use super::sign_in_links::{describe_link, write_request, write_session};
 use crate::app::App;
 use crate::directory::Person;
-use crate::events::{Channel, OutboxMessage};
+use crate::events::{Channel, MailPurpose, OutboxMessage};
 use crate::ids::mint_id;
 use crate::login::store::{NewResetLink, ResetKept};
 use crate::ports::storage::UnitOfWork;
@@ -32,6 +32,7 @@ pub fn describe_reset_link(app: &App, person: Uuid, address: &str, digest: u8) -
         mail: OutboxMessage {
             id: mint_id(app).expect("an identifier"),
             channel: Channel::Email,
+            purpose: Some(MailPurpose::PasswordResetLink),
             recipient: None,
             sealed_content: b"sealed".to_vec(),
             lifetime,

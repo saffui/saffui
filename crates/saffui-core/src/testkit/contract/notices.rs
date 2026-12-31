@@ -9,7 +9,7 @@ use crate::events::backchannel::{
     CatchUpClient, CatchUpRoom, ClaimedNotice, DeferringRealm, NoticeChoice, NoticeClaim,
     NoticeClaimed, NoticeClient, NoticeCrowds, NoticeRelay,
 };
-use crate::events::relay::{Claim, Claimed, ClaimedMessage, Relay, Settled, Settlement};
+use crate::events::relay::{Claim, Claimed, ClaimedMessage, Relay, Settled, Settlement, Share};
 use crate::events::{Channel, NoticeRecipient, NoticeSource, OutboxMessage};
 use crate::ids::mint_id;
 use crate::login::store::{ClientAllowances, DeferredPairs, Keeping};
@@ -41,6 +41,7 @@ fn describe(app: &App, channel: Channel) -> OutboxMessage {
     OutboxMessage {
         id: mint_id(app).expect("an identifier"),
         channel,
+        purpose: None,
         recipient,
         sealed_content: b"sealed".to_vec(),
         lifetime: LIFETIME,
@@ -814,12 +815,16 @@ async fn check_that_each_channel_is_taken_by_its_own_relay(
     assert_eq!(taken.id, notice.id, "the notice, and no message by mail");
     assert_eq!(claim(app, relay).await, None);
     let claim = make_claim(app);
-    let Claimed::Message(by_mail) = mail.claim_message(&claim).await.expect("an answer") else {
+    let Claimed::Message(by_mail) = mail
+        .claim_message(Share::Codes, &claim)
+        .await
+        .expect("an answer")
+    else {
         panic!("the message by mail");
     };
     assert_eq!(by_mail.id, message.id, "the message, and no notice");
     assert_eq!(
-        mail.claim_message(&make_claim(app)).await,
+        mail.claim_message(Share::Codes, &make_claim(app)).await,
         Ok(Claimed::Nothing)
     );
     assert_eq!(

@@ -15,7 +15,7 @@ use saffui_core::events::outbox::enqueue_mail;
 use saffui_core::error::Failure;
 use saffui_core::events::MailContent;
 use saffui_core::events::relay::{
-    Claim, Claimed, ClaimedMessage, Relay, RelayReport, Settled, Settlement,
+    Claim, Claimed, ClaimedMessage, Relay, RelayReport, Settled, Settlement, Share,
 };
 use saffui_core::ids::mint_id;
 use saffui_core::ports::delivery::{DeliveryFailure, Mail, Mailer};
@@ -70,7 +70,7 @@ fn make_claim(app: &App) -> Claim {
 }
 
 async fn claim(app: &App, relay: &PgRelay) -> Result<Claimed, StorageError> {
-    relay.claim_message(&make_claim(app)).await
+    relay.claim_message(Share::Codes, &make_claim(app)).await
 }
 
 /// Claims a message that is due.

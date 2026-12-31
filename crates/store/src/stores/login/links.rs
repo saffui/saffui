@@ -1,6 +1,7 @@
 //! The links mailed to sign in, in constant SQL: one statement reads where a
 //! request stands, one keeps a link and mails it, one spends it.
 
+use saffui_core::events::MailPurpose;
 use saffui_core::oidc::code::{KeptLink, LastLink, LinkCounters, LinkStanding, NewLink, SpentLink};
 use saffui_core::ports::storage::StorageError;
 use time::OffsetDateTime;
@@ -94,9 +95,10 @@ const KEEP_SIGN_IN_LINK: &str = "
         RETURNING person_id),
     mail AS (
         INSERT INTO outbox_messages (tenant_id, realm_id, message_id, channel, client_id,
-                                     self_registered, sealed_content, expires_at, deferred)
+                                     self_registered, sealed_content, expires_at, deferred,
+                                     purpose)
         SELECT $1, $2, $16::uuid, $17::text, NULL, NULL, $18::bytea,
-               now() + make_interval(secs => $19::float8), false
+               now() + make_interval(secs => $19::float8), false, $20::text
         FROM link WHERE link.person_id IS NOT NULL)
     SELECT EXISTS (SELECT 1 FROM request), (SELECT mailed::int8 FROM budget),
            EXISTS (SELECT 1 FROM link)";
@@ -194,6 +196,7 @@ pub(in crate::stores) async fn keep_sign_in_link(
                 &link.mail.channel.name(),
                 &link.mail.sealed_content,
                 &link.mail.lifetime.as_seconds_f64(),
+                &link.mail.purpose.map(MailPurpose::name),
             ],
         )
         .await?;

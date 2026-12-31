@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::app::App;
 use crate::error::Failure;
 use crate::events::mail::render_mail;
-use crate::events::relay::{Parts, PassBounds, Relay, RelayReport, run_relay_pass};
+use crate::events::relay::{PassBounds, Relay, RelayReport, Turns, run_relay_pass};
 use crate::ports::delivery::{
     CallFailure, DeliveryFailure, Mail, MailAddress, MailLanguage, Mailer, WebhookAnswer,
     WebhookCaller, WebhookRequest,
@@ -141,7 +141,7 @@ pub async fn run_unhurried_pass(
         budget: Duration::from_mins(1),
         stopping: &AtomicBool::new(false),
     };
-    run_relay_pass(app, relay, mailer, bounds, &mut Parts::default()).await
+    run_relay_pass(app, relay, mailer, bounds, &mut Turns::default()).await
 }
 
 /// Every tag the layout of a mail writes, whole: no other element, and no

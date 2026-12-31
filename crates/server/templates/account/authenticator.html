@@ -16,8 +16,9 @@
 {%- match shown -%}
     {%- when Shown::Refusal with { message } -%}
         <p class="error">{{ message }}</p>
-    {%- when Shown::Enrolled -%}
-        <p>An authenticator application is set up for this account. An administrator can remove it if you lost it.</p>
+    {%- when Shown::Enrolled with { since } -%}
+        <p>An authenticator application is set up for this account. An administrator can remove it if you lost it.</p>{# -#}
+        <p>Set up on {{ since.0 }} at {{ since.1 }}.</p>
     {%- when Shown::Offer with { realm } -%}
         <p>A code from an application on your phone will be asked each time you sign in.</p>{# -#}
         <form method="post" action="/realms/{{ realm }}/account/authenticator">{# -#}

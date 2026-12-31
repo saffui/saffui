@@ -14,6 +14,7 @@ use crate::directory::email::{digest_address, find_mailbox};
 use crate::directory::mail::render_sign_in_link;
 use crate::directory::normalize_email;
 use crate::error::{ErrorCode, Failure};
+use crate::events::MailPurpose;
 use crate::events::outbox::seal_rendered_mail;
 use crate::features::Feature;
 use crate::login::throttle::{
@@ -89,6 +90,7 @@ pub async fn send_sign_in_link(
         scope,
         recipient.data_key.as_ref(),
         (&mailbox, &mail),
+        MailPurpose::SignInLink,
         expires_at - now,
     )?;
     let kept = work

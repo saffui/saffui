@@ -3,7 +3,7 @@ use time::Duration;
 #[cfg(feature = "testkit")]
 use super::MailContent;
 use super::mail::{RenderedMail, write_rendered_mail};
-use super::{Channel, OutboxMessage, locate_content};
+use super::{Channel, MailPurpose, OutboxMessage, locate_content};
 use crate::app::App;
 use crate::error::{ErrorCode, Failure};
 use crate::ids::mint_id;
@@ -32,7 +32,7 @@ pub async fn enqueue_mail(
     let written = serde_json::to_vec(content).map_err(|_| {
         Failure::with_detail(ErrorCode::Internal, "a message that cannot be written")
     })?;
-    enqueue_sealed_document(app, work, &Secret::new(written), lifetime).await
+    enqueue_sealed_document(app, work, &Secret::new(written), None, lifetime).await
 }
 
 /// Writes a mail rendered with its markup, to `to`, in the outbox, in the
@@ -50,9 +50,11 @@ pub(crate) async fn enqueue_rendered_mail(
     work: &mut dyn UnitOfWork,
     to: &MailAddress,
     mail: &RenderedMail,
+    purpose: MailPurpose,
     lifetime: Duration,
 ) -> Result<(), Failure> {
-    enqueue_sealed_document(app, work, &write_mail_document(to, mail)?, lifetime).await
+    let written = write_mail_document(to, mail)?;
+    enqueue_sealed_document(app, work, &written, Some(purpose), lifetime).await
 }
 
 /// Seals a rendered mail as [`enqueue_rendered_mail`] does, under a data key
@@ -66,10 +68,11 @@ pub(crate) fn seal_rendered_mail(
     scope: RealmScope,
     data_key: Option<&WrappedDataKey>,
     (to, mail): (&MailAddress, &RenderedMail),
+    purpose: MailPurpose,
     lifetime: Duration,
 ) -> Result<OutboxMessage, Failure> {
     let written = write_mail_document(to, mail)?;
-    seal_outbox_document(app, scope, data_key, &written, lifetime)
+    seal_outbox_document(app, scope, data_key, &written, Some(purpose), lifetime)
 }
 
 fn write_mail_document(to: &MailAddress, mail: &RenderedMail) -> Result<Secret, Failure> {
@@ -84,10 +87,12 @@ async fn enqueue_sealed_document(
     app: &App,
     work: &mut dyn UnitOfWork,
     written: &Secret,
+    purpose: Option<MailPurpose>,
     lifetime: Duration,
 ) -> Result<(), Failure> {
     let data_key = work.read_data_key().await?;
-    let message = seal_outbox_document(app, work.scope(), data_key.as_ref(), written, lifetime)?;
+    let (scope, data_key) = (work.scope(), data_key.as_ref());
+    let message = seal_outbox_document(app, scope, data_key, written, purpose, lifetime)?;
     work.insert_outbox_message(&message).await?;
     Ok(())
 }
@@ -97,6 +102,7 @@ fn seal_outbox_document(
     scope: RealmScope,
     data_key: Option<&WrappedDataKey>,
     written: &Secret,
+    purpose: Option<MailPurpose>,
     lifetime: Duration,
 ) -> Result<OutboxMessage, Failure> {
     let unavailable = |detail: &str| Failure::with_detail(ErrorCode::CryptoUnavailable, detail);
@@ -114,6 +120,7 @@ fn seal_outbox_document(
     Ok(OutboxMessage {
         id,
         channel: Channel::Email,
+        purpose,
         recipient: None,
         sealed_content,
         lifetime,
@@ -130,7 +137,7 @@ mod tests {
     use crate::audit::EventKind;
     use crate::audit::append::record_event;
     use crate::error::{ErrorCode, Failure};
-    use crate::events::relay::{Claim, Claimed, ClaimedMessage, Relay};
+    use crate::events::relay::{Claim, Claimed, ClaimedMessage, Relay, Share};
     use crate::events::{Channel, MailContent};
     use crate::ids::mint_id;
     use crate::ports::crypto::SealPlace;
@@ -166,7 +173,8 @@ mod tests {
             held_for: Duration::minutes(3),
             passed_over: Vec::new(),
         };
-        match complete(relay.claim_message(&claim)).expect("an answer of the outbox") {
+        match complete(relay.claim_message(Share::Codes, &claim)).expect("an answer of the outbox")
+        {
             Claimed::Message(claimed) => Some(claimed),
             Claimed::Nothing | Claimed::Undecodable => None,
         }

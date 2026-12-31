@@ -33,7 +33,7 @@ differ, a link sent just after it may be refused too: the new password signs in
 at once.
 
 The person is written to at the address the link went to, with what to do if it
-was not them. That message waits an hour at most: if mail does not go out
+was not them. That message waits a day at most: if mail does not go out
 meanwhile, it is lost, and the event says what happened. It names no contact: a
 realm keeps none.
 

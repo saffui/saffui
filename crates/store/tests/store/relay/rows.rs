@@ -38,6 +38,7 @@ async fn the_role_that_serves_writes_the_outbox_of_its_realm_and_reads_none_of_i
     for statement in [
         "SELECT count(*) FROM outbox_messages",
         "SELECT message_id FROM outbox_messages",
+        "SELECT purpose FROM outbox_messages",
         "UPDATE outbox_messages SET next_attempt_at = now() + interval '1 hour'",
         "UPDATE outbox_messages SET attempts = 0",
         "DELETE FROM outbox_messages",
@@ -264,6 +265,7 @@ async fn write_row_with(
         written("realm_id", "saffui_current_realm()"),
         written("message_id", "gen_random_uuid()"),
         written("channel", "'email'"),
+        written("purpose", "NULL"),
         written("client_id", "NULL"),
         written("self_registered", "NULL"),
         written("sealed_content", "'\\x00'"),
@@ -371,6 +373,73 @@ async fn only_a_notice_is_written_by_the_catch_up() {
             "{channel} written by the catch-up: {deferred}"
         );
     }
+}
+
+/// The longer life is for the notices alone, and a purpose, of those known,
+/// for mail alone. A node of the version before says none.
+#[tokio::test]
+async fn a_notice_may_wait_for_a_day_and_any_other_message_for_an_hour() {
+    let (_app, database, scope) = prepare(0).await;
+    let owner = connect(&database, OWNER).await;
+    let life = Some("outbox_messages_life_bounded");
+    let known = Some("outbox_messages_purpose_known");
+    let (notice, a_day) = (("purpose", "'security_notice'"), "now() + interval '1 day'");
+    let past_a_day = "now() + interval '1 day 1 second'";
+    let (link, made) = (("purpose", "'sign_in_link'"), ("self_registered", "false"));
+    let (logout, client) = (
+        ("channel", "'backchannel-logout'"),
+        ("client_id", "'posted'"),
+    );
+
+    for (values, refused) in [
+        (&[notice, ("expires_at", a_day)][..], None),
+        (&[("purpose", "NULL")], None),
+        (&[notice, ("expires_at", past_a_day)], life),
+        (&[link, ("expires_at", a_day)], life),
+        (&[("purpose", "NULL"), ("expires_at", a_day)], life),
+        (&[("purpose", "'later'")], known),
+        (&[notice, logout, client, made], known),
+    ] {
+        let written = write_row_with(&owner, scope, values).await;
+        assert_eq!(written, refused.map(broken), "{values:?}");
+    }
+}
+
+/// How a relay of the version before claims: it knows no purpose.
+const CLAIM_OF_THE_VERSION_BEFORE: &str = "
+    WITH due AS MATERIALIZED (
+        SELECT tenant_id, realm_id, message_id FROM public.outbox_messages
+        WHERE next_attempt_at <= now() AND expires_at - interval '0' > now() AND channel = 'email'
+          AND (claimed_until IS NULL OR claimed_until <= now())
+        ORDER BY next_attempt_at
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    UPDATE public.outbox_messages AS message
+    SET attempts = LEAST(message.attempts, 999) + 1,
+        claimed_until = now() + interval '3 minutes', claim_token = message.message_id
+    FROM due
+    WHERE message.tenant_id = due.tenant_id AND message.realm_id = due.realm_id
+      AND message.message_id = due.message_id
+    RETURNING message.message_id";
+
+/// One left running while the nodes are replaced takes a notice in its turn,
+/// and settles it as this version does.
+#[tokio::test]
+async fn a_relay_of_the_version_before_claims_and_settles_a_notice() {
+    let (_app, database, _scope) = prepare(1).await;
+    let superuser = connect(&database, "postgres").await;
+    let as_notice = "UPDATE outbox_messages SET purpose = 'security_notice',
+                                                expires_at = created_at + interval '1 day'";
+    superuser.batch_execute(as_notice).await.expect("a notice");
+
+    let session = connect(&database, RELAY_ROLE).await;
+    let claimed = session.query_one(CLAIM_OF_THE_VERSION_BEFORE, &[]).await;
+    let claimed: uuid::Uuid = claimed.expect("the notice").get(0);
+
+    let settle = "DELETE FROM public.outbox_messages WHERE claim_token = $1";
+    let settled = session.execute(settle, &[&claimed]).await;
+    assert_eq!(settled.expect("a settlement"), 1);
 }
 
 /// Whoever writes a row, the relay reads it: no column holds what would stop

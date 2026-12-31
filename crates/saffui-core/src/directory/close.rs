@@ -17,8 +17,8 @@ use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::authz::capability::{Capability, check_capabilities_held};
 use crate::authz::roles::describe_actor;
 use crate::error::{ErrorCode, Failure};
-use crate::events::OutboxMessage;
 use crate::events::outbox::seal_rendered_mail;
+use crate::events::{MailPurpose, OutboxMessage};
 use crate::login::enroll::{Reach, close_sessions_of_factor_change, settle_ended_sessions};
 use crate::login::reset::replace::NOTICE_LIFETIME;
 use crate::login::session::AuthenticationMethod;
@@ -105,6 +105,7 @@ async fn prepare_password(
             scope,
             data_key.as_ref(),
             (&mailbox, &mail),
+            MailPurpose::SecurityNotice,
             NOTICE_LIFETIME,
         )
     });
@@ -200,7 +201,7 @@ mod tests {
         self, CapabilityMissing, HashingBusy, PasswordReplaced, PasswordUnacceptable,
         PersonAlreadyEnabled, PersonNotFound, RecoveryCodesNotFound, SignInFailed,
     };
-    use crate::events::Channel;
+    use crate::events::{Channel, MailPurpose};
     use crate::login::enroll::tests::{answers, is_revoked, read_last_event, use_session};
     use crate::login::enroll::{remove_security_keys, remove_totp};
     use crate::login::flow::{
@@ -421,8 +422,12 @@ mod tests {
             assert_eq!(before, Some(SignInFailed));
             assert!(type_password(&scenario, NEXT).is_ok());
             let waiting = storage.list_outbox(Channel::Email);
-            let lives: Vec<_> = waiting.iter().map(|(mail, _)| mail.lifetime).collect();
-            assert_eq!(lives, [time::Duration::hours(1)]);
+            let lives: Vec<_> = waiting
+                .iter()
+                .map(|(mail, _)| (mail.purpose, mail.lifetime))
+                .collect();
+            let notice = Some(MailPurpose::SecurityNotice);
+            assert_eq!(lives, [(notice, time::Duration::DAY)]);
             let mailer = RecordingMailer::default();
             let pass = run_unhurried_pass(&scenario.app, storage, Some(&mailer));
             complete(pass).expect("a pass");

@@ -57,6 +57,7 @@ pub async fn enqueue_logout_notices(
         messages.push(OutboxMessage {
             id,
             channel: Channel::BackchannelLogout,
+            purpose: None,
             recipient: Some(NoticeRecipient {
                 client_id: notice.client_id.clone(),
                 self_registered: notice.public_only,

@@ -163,6 +163,8 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(138, "0138_person_closing"),
     embed!(139, "0139_password_capability"),
     embed!(140, "0140_password_capability_checked"),
+    embed!(141, "0141_purposes_of_mail"),
+    embed!(142, "0142_purposes_of_mail_checked"),
 ];
 
 /// One numbered step of the schema, as SQL text.

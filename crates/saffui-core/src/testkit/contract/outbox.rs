@@ -4,9 +4,9 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::events::relay::{
-    Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement,
+    Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement, Share,
 };
-use crate::events::{Channel, OutboxMessage};
+use crate::events::{Channel, MailPurpose, OutboxMessage};
 use crate::ids::mint_id;
 use crate::ports::crypto::WrappedDataKey;
 use crate::tenancy::RealmScope;
@@ -36,6 +36,7 @@ fn describe(app: &App) -> OutboxMessage {
     OutboxMessage {
         id: mint_id(app).expect("an identifier"),
         channel: Channel::Email,
+        purpose: None,
         recipient: None,
         sealed_content: b"sealed".to_vec(),
         lifetime: Duration::minutes(10),
@@ -53,13 +54,14 @@ async fn write(app: &App, scope: RealmScope, messages: &[&OutboxMessage]) {
 }
 
 async fn claim(app: &App, relay: &dyn Relay) -> Option<ClaimedMessage> {
-    claim_but_of(app, relay, &[]).await
+    claim_but_of(app, relay, Share::Codes, &[]).await
 }
 
-/// Claims as a node that passes over those realms does.
+/// Claims of a share as a node that passes over those realms does.
 async fn claim_but_of(
     app: &App,
     relay: &dyn Relay,
+    share: Share,
     passed_over: &[RealmScope],
 ) -> Option<ClaimedMessage> {
     let claim = Claim {
@@ -71,7 +73,7 @@ async fn claim_but_of(
             .collect(),
     };
     let claimed = relay
-        .claim_message(&claim)
+        .claim_message(share, &claim)
         .await
         .expect("an answer of the outbox");
     match claimed {
@@ -99,7 +101,7 @@ async fn remove(relay: &dyn Relay, claimed: &ClaimedMessage) -> Settled {
     settle(relay, claimed, Settlement::Removed).await
 }
 
-async fn remove_expired(relay: &dyn Relay, most: u32) -> Vec<ExpiredMessage> {
+async fn remove_expired(relay: &dyn Relay, most: u32) -> Vec<(Share, ExpiredMessage)> {
     relay
         .remove_expired_messages(most)
         .await
@@ -122,6 +124,36 @@ pub async fn check_outbox_contract(app: &App, relay: &dyn Relay, passage: &dyn P
     check_that_a_message_given_back_stays_as_if_untried(app, relay, passage).await;
     check_that_a_claim_passes_over_the_realms_it_is_told(app, relay, passage).await;
     check_that_each_realm_is_relayed_with_the_key_of_a_generation(app, relay).await;
+    check_that_a_claim_of_a_share_finds_none_of_the_other(app, relay).await;
+}
+
+/// A code, a link and what does not say what it is for are of one share, a
+/// notice of the other.
+async fn check_that_a_claim_of_a_share_finds_none_of_the_other(app: &App, relay: &dyn Relay) {
+    let scope = create_realm(app, "contract-outbox-shares").await;
+    let messages = [
+        None,
+        Some(MailPurpose::VerificationCode),
+        Some(MailPurpose::SignInLink),
+        Some(MailPurpose::PasswordResetLink),
+        Some(MailPurpose::SecurityNotice),
+    ]
+    .map(|purpose| OutboxMessage {
+        purpose,
+        ..describe(app)
+    });
+    write(app, scope, &messages.each_ref()).await;
+    let (codes, notices) = messages.split_at(4);
+
+    for (share, of_share) in [(Share::Notices, notices), (Share::Codes, codes)] {
+        let mut taken = 0;
+        while let Some(claimed) = claim_but_of(app, relay, share, &[]).await {
+            assert_eq!(remove(relay, &claimed).await, Settled::Written);
+            assert!(of_share.iter().any(|message| message.id == claimed.id));
+            taken += 1;
+        }
+        assert_eq!(taken, of_share.len(), "{share:?}");
+    }
 }
 
 async fn check_that_a_message_waits_once_committed(
@@ -271,10 +303,12 @@ async fn check_that_an_expired_message_is_never_claimed(
     passage: &dyn Passage,
 ) {
     let scope = create_realm(app, "contract-outbox-expiry").await;
-    let held = describe(app);
+    let mut held = describe(app);
+    held.purpose = Some(MailPurpose::SecurityNotice);
     write(app, scope, &[&held]).await;
     passage.let_pass(Duration::minutes(10) - MARGIN).await;
-    let taken = claim_one(app, relay).await;
+    let taken = claim_but_of(app, relay, Share::Notices, &[]).await;
+    let taken = taken.expect("a notice that is due");
     let waiting = OutboxMessage {
         lifetime: MARGIN,
         ..describe(app)
@@ -288,13 +322,13 @@ async fn check_that_an_expired_message_is_never_claimed(
 
     passage.let_pass(MARGIN).await;
     assert_eq!(claim(app, relay).await, None, "expired");
-    let expired = |message: &OutboxMessage| ExpiredMessage {
-        realm: scope.realm().as_uuid(),
-        id: message.id,
+    let expired = |share, message: &OutboxMessage| {
+        let (realm, id) = (scope.realm().as_uuid(), message.id);
+        (share, ExpiredMessage { realm, id })
     };
     assert_eq!(
         remove_expired(relay, 10).await,
-        vec![expired(&waiting)],
+        vec![expired(Share::Codes, &waiting)],
         "a message a node holds is that node's to settle"
     );
     passage.let_pass(LEASE).await;
@@ -305,7 +339,7 @@ async fn check_that_an_expired_message_is_never_claimed(
     );
     assert_eq!(
         remove_expired(relay, 10).await,
-        vec![expired(&held)],
+        vec![expired(Share::Notices, &held)],
         "its claim ran out"
     );
     assert_eq!(remove(relay, &taken).await, Settled::ClaimLost);
@@ -372,7 +406,7 @@ async fn check_that_a_message_given_back_stays_as_if_untried(
     assert_eq!(remove_expired(relay, 10).await, Vec::new());
     passage.let_pass(MARGIN).await;
     let removed = remove_expired(relay, 10).await;
-    let removed: Vec<Uuid> = removed.iter().map(|expired| expired.id).collect();
+    let removed: Vec<Uuid> = removed.iter().map(|(_, expired)| expired.id).collect();
     assert_eq!(removed, [message.id], "only its expiry removes it");
 }
 
@@ -397,7 +431,7 @@ async fn check_that_a_claim_passes_over_the_realms_it_is_told(
     };
 
     assert_eq!(
-        claim_but_of(app, relay, &[first, then, last]).await,
+        claim_but_of(app, relay, Share::Codes, &[first, then, last]).await,
         None,
         "every realm is passed over"
     );
@@ -406,7 +440,7 @@ async fn check_that_a_claim_passes_over_the_realms_it_is_told(
         (vec![first], then),
         (vec![], first),
     ] {
-        let taken = claim_but_of(app, relay, &passed_over).await;
+        let taken = claim_but_of(app, relay, Share::Codes, &passed_over).await;
         let taken = taken.expect("a message of a realm it does not pass over");
         assert_eq!(taken.realm, found.realm().as_uuid());
         assert_eq!(remove(relay, &taken).await, Settled::Written);

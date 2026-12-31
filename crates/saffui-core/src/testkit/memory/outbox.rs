@@ -11,10 +11,10 @@ use crate::events::backchannel::{
     NoticeClaimed, NoticeClient, NoticeRelay,
 };
 use crate::events::relay::{
-    Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement,
+    Claim, Claimed, ClaimedMessage, ExpiredMessage, Relay, Settled, Settlement, Share,
 };
 use crate::events::store::OutboxStore;
-use crate::events::{Channel, NoticeSource, OutboxMessage};
+use crate::events::{Channel, MailPurpose, NoticeSource, OutboxMessage};
 use crate::ports::clock::Clock;
 use crate::ports::crypto::WrappedDataKey;
 use crate::ports::storage::StorageError;
@@ -37,6 +37,13 @@ pub(crate) struct KeptMessage {
 impl KeptMessage {
     fn is_held(&self, now: OffsetDateTime) -> bool {
         self.claim.is_some_and(|(until, _)| until > now)
+    }
+
+    fn share(&self) -> Share {
+        match self.message.purpose {
+            Some(MailPurpose::SecurityNotice) => Share::Notices,
+            _ => Share::Codes,
+        }
     }
 
     fn claim(&mut self, claim: &Claim, now: OffsetDateTime) -> Claimed {
@@ -178,7 +185,7 @@ impl MemoryStorage {
         channel: Channel,
         most: u32,
         left: Duration,
-    ) -> Result<Vec<ExpiredMessage>, StorageError> {
+    ) -> Result<Vec<(Share, ExpiredMessage)>, StorageError> {
         self.check_reachable()?;
         let now = read_clock(&self.clock);
         let most = usize::try_from(most).unwrap_or(usize::MAX);
@@ -194,10 +201,8 @@ impl MemoryStorage {
                 && !kept.is_held(now)
                 && expired.len() < most;
             if goes {
-                expired.push(ExpiredMessage {
-                    realm: kept.realm,
-                    id: kept.message.id,
-                });
+                let (realm, id) = (kept.realm, kept.message.id);
+                expired.push((kept.share(), ExpiredMessage { realm, id }));
             }
             !goes
         });
@@ -208,11 +213,11 @@ impl MemoryStorage {
 /// The relay works on what committed: the state the units of work share.
 #[async_trait]
 impl Relay for MemoryStorage {
-    async fn claim_message(&self, claim: &Claim) -> Result<Claimed, StorageError> {
+    async fn claim_message(&self, share: Share, claim: &Claim) -> Result<Claimed, StorageError> {
         self.claim_row(
             claim,
             Channel::Email,
-            |kept, now| kept.expires_at > now,
+            |kept, now| kept.expires_at > now && kept.share() == share,
             |_| true,
         )
     }
@@ -228,7 +233,7 @@ impl Relay for MemoryStorage {
     async fn remove_expired_messages(
         &self,
         most: u32,
-    ) -> Result<Vec<ExpiredMessage>, StorageError> {
+    ) -> Result<Vec<(Share, ExpiredMessage)>, StorageError> {
         self.remove_rows_ending_by(Channel::Email, most, Duration::ZERO)
     }
 
@@ -331,7 +336,8 @@ impl NoticeRelay for MemoryStorage {
         most: u32,
         left: Duration,
     ) -> Result<Vec<ExpiredMessage>, StorageError> {
-        self.remove_rows_ending_by(Channel::BackchannelLogout, most, left)
+        let removed = self.remove_rows_ending_by(Channel::BackchannelLogout, most, left)?;
+        Ok(removed.into_iter().map(|(_, expired)| expired).collect())
     }
 
     async fn read_data_key(

@@ -1590,6 +1590,7 @@ mod tests {
             work.insert_outbox_message(&OutboxMessage {
                 id: mint_id(&scene.app).expect("an identifier"),
                 channel: Channel::BackchannelLogout,
+                purpose: None,
                 recipient: Some(NoticeRecipient {
                     client_id: "unread".to_owned(),
                     self_registered: false,

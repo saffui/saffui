@@ -281,7 +281,8 @@ mod tests {
 
     /// Every statement written for the link, each once.
     const RELAY_STATEMENTS: &[Statement] = &[
-        relay::CLAIM_MESSAGE,
+        relay::CLAIM_CODE,
+        relay::CLAIM_SECURITY_NOTICE,
         relay::REMOVE_MESSAGE,
         relay::DELAY_MESSAGE,
         relay::RETURN_MESSAGE,

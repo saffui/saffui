@@ -37,8 +37,8 @@ order:
    the preference.
 
 An earlier relay left running claims such a message again at every pass and
-gives it back, for the ten minutes the message lives, and writes a line in
-its journal each time.
+gives it back, as long as the message lives, a day at most, and writes a line
+in its journal each time.
 
 Before putting an earlier relay back, stop the nodes of the new version and
 let the messages they queued be delivered or expire. Before rolling back to

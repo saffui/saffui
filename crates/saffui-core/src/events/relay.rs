@@ -6,6 +6,11 @@
 //! message that was sent and could not be settled is sent again, under the
 //! same identifier.
 //!
+//! A notice may wait for a day, where somebody waits for a code or a link: each
+//! has a share of its own. One claim in a few asks for a notice first, and a
+//! claim of a notice that fails stops no code. Slow notices take no more than a
+//! fifth of the time while a code waits, nor less while one of them does.
+//!
 //! What is due, held or expired is written and judged by the clock of the
 //! storage, never by the one of a node: no hour a node reads loses a message
 //! that is still of use, nor takes one another node sends.
@@ -40,17 +45,29 @@ use crate::ports::storage::StorageError;
 const CLAIM_MARGIN: Duration = Duration::minutes(1);
 
 /// How long after each failed attempt the next one waits. Past the last,
-/// the message is given up.
-const RETRY_WAITS: [Duration; 3] = [
+/// the message is given up. A code or a link expires within the fourth.
+const RETRY_WAITS: [Duration; 8] = [
     Duration::seconds(30),
     Duration::minutes(2),
     Duration::minutes(5),
+    Duration::minutes(30),
+    Duration::hours(1),
+    Duration::hours(2),
+    Duration::hours(4),
+    Duration::hours(8),
 ];
+
+/// One claim in as many asks for a notice first, the others for a code or a
+/// link.
+const CLAIMS_PER_NOTICE: u32 = 5;
+
+/// How far a share may be ahead in time before the other is asked first.
+const LONGEST_AHEAD: Duration = Duration::seconds(5);
 
 /// The most messages one pass claims.
 const MOST_MESSAGES_PER_PASS: u32 = 100;
 
-/// The part of a realm: as many messages, or as long spent sending them,
+/// The part of a realm in a share: as many messages, or as long sending them,
 /// whichever comes first. It is given another once no other realm waits that
 /// had not its own, however many passes that takes: neither a realm that
 /// fills the outbox nor one whose messages are slow to send holds the others
@@ -61,6 +78,16 @@ const LONGEST_SENDING_PER_REALM: std::time::Duration = std::time::Duration::from
 /// How many expired messages one statement removes. A pass goes on as long
 /// as they come back full: a claim would read what it left through.
 const EXPIRED_BATCH: u32 = 1_000;
+
+/// A share of the mail due. A claim is made of one, and each realm has a part
+/// of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    /// The codes and the links, and what does not say what it is for.
+    Codes,
+    /// What tells a person of a change of their account.
+    Notices,
+}
 
 /// How a row is taken from the outbox: for how long, under which token, and
 /// from which realms none is.
@@ -139,10 +166,10 @@ pub enum Settled {
 /// What the relay reads and writes across realms.
 #[async_trait]
 pub trait Relay: Send + Sync {
-    /// Claims the message due longest, among those that are due, did not
-    /// expire, are of no realm it passes over and that no claim still holds,
+    /// Claims the message of a share due longest, among those that are due, did
+    /// not expire, are of no realm it passes over and that no claim still holds,
     /// and counts the attempt. One operation: no two claims take one row.
-    async fn claim_message(&self, claim: &Claim) -> Result<Claimed, StorageError>;
+    async fn claim_message(&self, share: Share, claim: &Claim) -> Result<Claimed, StorageError>;
 
     /// Settles a claimed message, as long as its row is still held under
     /// the token it was claimed with.
@@ -153,9 +180,11 @@ pub trait Relay: Send + Sync {
     ) -> Result<Settled, StorageError>;
 
     /// Removes the messages that expired and that no claim still holds, at
-    /// most `most` of them.
-    async fn remove_expired_messages(&self, most: u32)
-    -> Result<Vec<ExpiredMessage>, StorageError>;
+    /// most `most` of them, and tells the share of each.
+    async fn remove_expired_messages(
+        &self,
+        most: u32,
+    ) -> Result<Vec<(Share, ExpiredMessage)>, StorageError>;
 
     /// The data key of a realm at `generation`, when it holds it.
     async fn read_data_key(
@@ -294,19 +323,89 @@ impl Parts {
     }
 }
 
+/// What a node keeps from a pass to the next: what each realm had of its part
+/// in each share, and the claims made since one asked for a notice first.
+#[derive(Default)]
+pub struct Turns {
+    codes: Parts,
+    notices: Parts,
+    claims: u32,
+    /// How much longer the notices took to send than a quarter of what the codes
+    /// did. What a share is owed is forgotten when none of its own is claimed.
+    notices_ahead: Duration,
+}
+
+impl Turns {
+    /// The shares, in the order the next claim asks them. It is counted before
+    /// it is made: one that fails does not keep its turn.
+    fn take(&mut self) -> [Share; 2] {
+        self.claims = (self.claims + 1) % CLAIMS_PER_NOTICE;
+        match self.notices_ahead {
+            ahead if ahead > LONGEST_AHEAD => [Share::Codes, Share::Notices],
+            ahead if ahead < -LONGEST_AHEAD => [Share::Notices, Share::Codes],
+            _ if self.claims == 0 => [Share::Notices, Share::Codes],
+            _ => [Share::Codes, Share::Notices],
+        }
+    }
+
+    /// Counts a message and its sending, for its realm and for its share.
+    fn record(&mut self, share: Share, realm: Uuid, sending: std::time::Duration) {
+        self.parts(share).record(realm, sending);
+        match share {
+            Share::Codes => self.notices_ahead -= sending / (CLAIMS_PER_NOTICE - 1),
+            Share::Notices => self.notices_ahead += sending,
+        }
+    }
+
+    /// Forgets what a share is owed, never what it owes.
+    fn forget_owed(&mut self, share: Share) {
+        self.notices_ahead = match share {
+            Share::Codes => self.notices_ahead.min(Duration::ZERO),
+            Share::Notices => self.notices_ahead.max(Duration::ZERO),
+        };
+    }
+
+    fn parts(&mut self, share: Share) -> &mut Parts {
+        match share {
+            Share::Codes => &mut self.codes,
+            Share::Notices => &mut self.notices,
+        }
+    }
+}
+
+/// What is not claimed for the rest of a pass: of each share, the messages of
+/// the realms this node does not open, whoever else had their part, and every
+/// notice once a claim of one failed.
+#[derive(Default)]
+struct SetAside {
+    codes: Vec<Uuid>,
+    notices: Vec<Uuid>,
+    every_notice: bool,
+}
+
+impl SetAside {
+    fn realms(&mut self, share: Share) -> &mut Vec<Uuid> {
+        match share {
+            Share::Codes => &mut self.codes,
+            Share::Notices => &mut self.notices,
+        }
+    }
+}
+
 /// Runs one pass: what expired is removed, then each message due is claimed,
-/// sent and settled, one at a time, each realm having its part of `parts`.
+/// sent and settled, one at a time, each share and each realm in its turn.
 /// Without a mailer nothing is claimed.
 ///
 /// # Errors
 ///
-/// Returns the storage failure. What was settled before it stays settled.
+/// Returns the storage failure, short of that of a claim of a notice. What was
+/// settled before it stays settled.
 pub async fn run_relay_pass(
     app: &App,
     relay: &dyn Relay,
     mailer: Option<&dyn Mailer>,
     bounds: PassBounds<'_>,
-    parts: &mut Parts,
+    turns: &mut Turns,
 ) -> Result<RelayReport, Failure> {
     let started = Instant::now();
     let mut report = RelayReport {
@@ -317,21 +416,20 @@ pub async fn run_relay_pass(
         return Ok(report);
     };
     let mut keys = DataKeys::new();
-    // The realms this node does not open: for the rest of the pass, whoever
-    // else had their part, none of their messages is claimed.
-    let mut unopened = Vec::new();
+    let mut aside = SetAside::default();
     for _ in 0..MOST_MESSAGES_PER_PASS {
         if let Some(end) = bounds.find_end(started) {
             report.end = end;
             return Ok(report);
         }
-        let claimed = match claim_in_turn(app, relay, mailer, parts, &unopened).await? {
+        let (share, claimed) = claim_in_turn(app, relay, mailer, turns, &mut aside).await?;
+        let claimed = match claimed {
             Claimed::Message(claimed) => claimed,
             Claimed::Undecodable => continue,
             Claimed::Nothing => return Ok(report),
         };
         let (attempt, sending) = attempt_message(app, relay, mailer, &mut keys, &claimed).await;
-        settle_attempt(relay, &claimed, attempt, &mut report).await?;
+        settle_attempt(relay, share, &claimed, attempt, &mut report).await?;
         match attempt {
             // The realm has no part in it: it keeps its own.
             Attempt::GivenBack(GivenBack::RelayDown(_)) => {
@@ -341,11 +439,11 @@ pub async fn run_relay_pass(
             Attempt::GivenBack(
                 GivenBack::Sealed | GivenBack::Unreadable | GivenBack::KeyUnread(_),
             ) => {
-                parts.spend(claimed.realm);
-                unopened.push(claimed.realm);
+                turns.parts(share).spend(claimed.realm);
+                aside.realms(share).push(claimed.realm);
             }
             Attempt::Sent | Attempt::Delayed(..) | Attempt::GivenUp(_) => {
-                parts.record(claimed.realm, sending);
+                turns.record(share, claimed.realm, sending);
             }
         }
     }
@@ -362,8 +460,8 @@ async fn remove_expired(
     let mut removed = 0;
     loop {
         let batch = relay.remove_expired_messages(EXPIRED_BATCH).await?;
-        for message in &batch {
-            say_given_up(message.realm, message.id, GivenUp::Expired);
+        for (share, message) in &batch {
+            say_given_up(*share, message.realm, message.id, GivenUp::Expired);
         }
         let batch = u32::try_from(batch.len()).unwrap_or(u32::MAX);
         removed += batch;
@@ -373,12 +471,50 @@ async fn remove_expired(
     }
 }
 
-/// Claims the next message, of a realm that had not its part yet and that
-/// this node opens. Once no other waits, every realm is given another part.
+/// Claims the next message, of the share whose turn it is, or of the other
+/// when nothing is due there. Once a claim of a notice failed, the notices wait
+/// for the next pass and the codes go on.
 async fn claim_in_turn(
     app: &App,
     relay: &dyn Relay,
     mailer: &dyn Mailer,
+    turns: &mut Turns,
+    aside: &mut SetAside,
+) -> Result<(Share, Claimed), Failure> {
+    for share in turns.take() {
+        if share == Share::Notices && aside.every_notice {
+            continue;
+        }
+        let (parts, unopened) = (turns.parts(share), aside.realms(share));
+        let claimed = claim_of_share(app, relay, mailer, share, parts, unopened).await;
+        // A share is not owed the time its claims fail either.
+        if matches!(claimed, Ok(Claimed::Nothing) | Err(_)) {
+            turns.forget_owed(share);
+        }
+        match (share, claimed) {
+            (_, Ok(Claimed::Nothing)) => {}
+            (_, Ok(claimed)) => return Ok((share, claimed)),
+            (Share::Codes, Err(failure)) => return Err(failure),
+            (Share::Notices, Err(failure)) => {
+                aside.every_notice = true;
+                tracing::error!(
+                    code = failure.code.slug(),
+                    "a notice could not be claimed: they wait for the next pass"
+                );
+            }
+        }
+    }
+    Ok((Share::Codes, Claimed::Nothing))
+}
+
+/// Claims the next message of a share, of a realm that had not its part yet
+/// and that this node opens. Once no other waits, every realm is given another
+/// part.
+async fn claim_of_share(
+    app: &App,
+    relay: &dyn Relay,
+    mailer: &dyn Mailer,
+    share: Share,
     parts: &mut Parts,
     unopened: &[Uuid],
 ) -> Result<Claimed, Failure> {
@@ -387,7 +523,7 @@ async fn claim_in_turn(
     let mut passed_over = spent;
     passed_over.extend(unopened);
     let claimed = relay
-        .claim_message(&Claim::make(app, mailer, passed_over)?)
+        .claim_message(share, &Claim::make(app, mailer, passed_over)?)
         .await?;
     if claimed != Claimed::Nothing {
         return Ok(claimed);
@@ -397,7 +533,7 @@ async fn claim_in_turn(
         return Ok(Claimed::Nothing);
     }
     let claim = Claim::make(app, mailer, unopened.to_vec())?;
-    Ok(relay.claim_message(&claim).await?)
+    Ok(relay.claim_message(share, &claim).await?)
 }
 
 /// Opens a claimed message and hands it over. Returns what came of it, and
@@ -487,6 +623,7 @@ fn judge_failure(attempts: u32, failure: DeliveryFailure) -> Attempt {
 /// Settles an attempt, counts it, and says what did not leave.
 async fn settle_attempt(
     relay: &dyn Relay,
+    share: Share,
     claimed: &ClaimedMessage,
     attempt: Attempt,
     report: &mut RelayReport,
@@ -507,36 +644,37 @@ async fn settle_attempt(
         }
         (Settled::NoTimeLeft, Attempt::Delayed(_, failure)) => {
             let given_up = Attempt::GivenUp(GivenUp::NoTimeLeft(failure));
-            say_attempt(claimed, given_up, report);
+            say_attempt(share, claimed, given_up, report);
         }
         (Settled::Written | Settled::NoTimeLeft, attempt) => {
-            say_attempt(claimed, attempt, report);
+            say_attempt(share, claimed, attempt, report);
         }
     }
     Ok(())
 }
 
 /// Counts an attempt once it is settled, and says what did not leave.
-fn say_attempt(claimed: &ClaimedMessage, attempt: Attempt, report: &mut RelayReport) {
+fn say_attempt(share: Share, claimed: &ClaimedMessage, attempt: Attempt, report: &mut RelayReport) {
     match attempt {
         Attempt::Sent => report.sent += 1,
         Attempt::Delayed(_, failure) => {
             report.delayed += 1;
-            say_waiting(claimed, &failure);
+            say_waiting(share, claimed, &failure);
         }
         Attempt::GivenBack(reason) => {
             report.given_back += 1;
-            say_waiting(claimed, &reason);
+            say_waiting(share, claimed, &reason);
         }
         Attempt::GivenUp(reason) => {
             report.given_up += 1;
-            say_given_up(claimed.realm, claimed.id, reason);
+            say_given_up(share, claimed.realm, claimed.id, reason);
         }
     }
 }
 
-fn say_waiting(claimed: &ClaimedMessage, cause: &dyn std::error::Error) {
+fn say_waiting(share: Share, claimed: &ClaimedMessage, cause: &dyn std::error::Error) {
     tracing::warn!(
+        ?share,
         realm = %claimed.realm,
         message_id = %claimed.id,
         attempts = claimed.attempts,
@@ -546,8 +684,9 @@ fn say_waiting(claimed: &ClaimedMessage, cause: &dyn std::error::Error) {
 }
 
 /// The realm, the identifier and the reason: never what it said, nor to whom.
-fn say_given_up(realm: Uuid, message_id: Uuid, reason: GivenUp) {
+fn say_given_up(share: Share, realm: Uuid, message_id: Uuid, reason: GivenUp) {
     tracing::warn!(
+        ?share,
         %realm,
         %message_id,
         %reason,
@@ -567,15 +706,18 @@ mod tests {
 
     use super::{
         Claim, Claimed, ClaimedMessage, ExpiredMessage, Parts, PassBounds, PassEnd, Relay,
-        RelayReport, Settled, Settlement, run_relay_pass,
+        RelayReport, Settled, Settlement, Share, Turns, run_relay_pass,
     };
     use crate::app::App;
     use crate::error::ErrorCode;
-    use crate::events::outbox::enqueue_mail;
-    use crate::events::{Channel, MailContent, OutboxMessage};
+    use crate::events::mail::render_mail;
+    use crate::events::outbox::{enqueue_mail, enqueue_rendered_mail};
+    use crate::events::{Channel, MailContent, MailPurpose, OutboxMessage};
     use crate::ids::mint_id;
     use crate::ports::crypto::{SealPlace, WrappedDataKey};
-    use crate::ports::delivery::{DeliveryFailure, DeliveryStep, Mail, Mailer};
+    use crate::ports::delivery::{
+        DeliveryFailure, DeliveryStep, Mail, MailAddress, MailLanguage, Mailer,
+    };
     use crate::ports::storage::{StorageError, StorageUnavailable};
     use crate::secret::Secret;
     use crate::tenancy::RealmScope;
@@ -651,17 +793,43 @@ mod tests {
             });
         }
 
-        /// Writes a message whose content is `sealed`, whatever it is.
-        fn plant(&self, id: Uuid, sealed_content: Vec<u8>) {
-            self.plant_in(self.scope, id, sealed_content);
+        /// Writes a notice of use for a day.
+        fn notify(&self, to: &str) {
+            self.notify_in(self.scope, to);
         }
 
-        fn plant_in(&self, scope: RealmScope, id: Uuid, sealed_content: Vec<u8>) {
+        fn notify_in(&self, scope: RealmScope, to: &str) {
+            let paragraphs = ["A", "notice", "is written"].map(str::to_owned);
+            let mail = render_mail(MailLanguage::En, "A notice", paragraphs);
+            let to = MailAddress::parse(to).expect("an address");
+            complete(async {
+                let mut work = self.app.storage.begin(scope).await.expect("a unit");
+                let (notice, day) = (MailPurpose::SecurityNotice, Duration::DAY);
+                enqueue_rendered_mail(&self.app, work.as_mut(), &to, &mail, notice, day)
+                    .await
+                    .expect("a notice");
+                work.commit().await.expect("a commit");
+            });
+        }
+
+        /// Writes a message whose content is `sealed`, whatever it is.
+        fn plant(&self, id: Uuid, sealed_content: Vec<u8>) {
+            self.plant_in(self.scope, id, None, sealed_content);
+        }
+
+        fn plant_in(
+            &self,
+            scope: RealmScope,
+            id: Uuid,
+            purpose: Option<MailPurpose>,
+            sealed_content: Vec<u8>,
+        ) {
             complete(async {
                 let mut work = self.app.storage.begin(scope).await.expect("a unit");
                 work.insert_outbox_message(&OutboxMessage {
                     id,
                     channel: Channel::Email,
+                    purpose,
                     recipient: None,
                     sealed_content,
                     lifetime: Duration::minutes(10),
@@ -685,7 +853,7 @@ mod tests {
             relay: &dyn Relay,
             mailer: &dyn Mailer,
         ) -> Result<RelayReport, ErrorCode> {
-            self.pass_after(relay, mailer, &mut Parts::default())
+            self.pass_after(relay, mailer, &mut Turns::default())
         }
 
         /// A pass that goes on from what each realm had of its part.
@@ -693,10 +861,25 @@ mod tests {
             &self,
             relay: &dyn Relay,
             mailer: &dyn Mailer,
-            parts: &mut Parts,
+            turns: &mut Turns,
         ) -> Result<RelayReport, ErrorCode> {
-            let pass = run_relay_pass(&self.app, relay, Some(mailer), self.bounds(), parts);
+            let pass = run_relay_pass(&self.app, relay, Some(mailer), self.bounds(), turns);
             complete(pass).map_err(|failure| failure.code)
+        }
+
+        /// Writes a mail for each letter, `c` a code and `n` a notice, and tells
+        /// who left by the end of a pass, in their order.
+        fn send_mails(&self, relay: Option<&dyn Relay>, turns: &mut Turns, mails: &str) -> String {
+            for mail in mails.chars() {
+                match mail {
+                    'c' => self.enqueue("c@example.org"),
+                    _ => self.notify("n@example.org"),
+                }
+            }
+            let relay = relay.unwrap_or(self.outbox.as_ref());
+            self.pass_after(relay, &self.mailer, turns).expect("a pass");
+            let handed = self.mailer.read_handed();
+            handed.iter().map(|mail| &mail.to.as_str()[..1]).collect()
         }
 
         fn advance(&self, seconds: u64) {
@@ -706,7 +889,7 @@ mod tests {
         /// Whether a node that comes long after still finds a message: one
         /// removed is told from one that only waits.
         fn holds_a_message(&self) -> bool {
-            self.advance(3_600);
+            self.advance(86_400);
             !complete(self.outbox.remove_expired_messages(10))
                 .expect("an answer")
                 .is_empty()
@@ -763,26 +946,35 @@ mod tests {
         assert!(!scene.holds_a_message());
     }
 
+    /// A code expires within the fourth wait; a notice outlives them all.
     #[test]
     fn a_message_put_off_is_tried_again_the_same_after_each_wait_then_given_up() {
+        put_off_message(Scene::enqueue, &[30, 120], 300);
+        let waits = [30, 120, 300, 1_800, 3_600, 7_200, 14_400];
+        put_off_message(Scene::notify, &waits, 28_800);
+    }
+
+    fn put_off_message(write: fn(&Scene, &str), waits: &[u64], last: u64) {
         let scene = Scene::start();
-        scene.enqueue("ada@example.org");
-        for _ in 0..4 {
+        write(&scene, "ada@example.org");
+        for _ in 0..waits.len() + 2 {
             scene.mailer.answer_next(Err(PUT_OFF));
         }
 
         assert_eq!(scene.pass(), DELAYED, "at once");
-        for wait in [30, 120] {
+        for wait in waits {
             scene.advance(wait - 1);
             assert_eq!(scene.pass(), IDLE, "not before {wait} s");
             scene.advance(1);
             assert_eq!(scene.pass(), DELAYED, "{wait} s later");
         }
-        scene.advance(300);
+        scene.advance(last - 1);
+        assert_eq!(scene.pass(), IDLE, "not before {last} s");
+        scene.advance(1);
         assert_eq!(scene.pass(), GIVEN_UP, "tried as often as it may be");
 
         let handed = scene.mailer.read_handed();
-        assert_eq!(handed.len(), 4);
+        assert_eq!(handed.len(), waits.len() + 2);
         assert!(
             handed
                 .iter()
@@ -838,14 +1030,14 @@ mod tests {
         let scene = Scene::start();
         scene.enqueue("ada@example.org");
         let pass = || {
-            let mut parts = Parts::default();
+            let mut turns = Turns::default();
             let outbox = scene.outbox.as_ref();
             complete(run_relay_pass(
                 &scene.app,
                 outbox,
                 None,
                 scene.bounds(),
-                &mut parts,
+                &mut turns,
             ))
         };
 
@@ -1065,13 +1257,13 @@ mod tests {
             budget: std::time::Duration::ZERO,
             stopping: &scene.stopping,
         };
-        let mut parts = Parts::default();
+        let mut turns = Turns::default();
         let pass = run_relay_pass(
             &scene.app,
             &relay,
             Some(&scene.mailer),
             out_of_time,
-            &mut parts,
+            &mut turns,
         );
         let report = complete(pass).expect("a pass");
         assert_eq!(
@@ -1135,10 +1327,10 @@ mod tests {
             budget: std::time::Duration::from_secs(1),
             stopping: &scene.stopping,
         };
-        let mut parts = Parts::default();
+        let mut turns = Turns::default();
 
         let outbox = scene.outbox.as_ref();
-        let pass = run_relay_pass(&scene.app, outbox, Some(&slow), bounds, &mut parts);
+        let pass = run_relay_pass(&scene.app, outbox, Some(&slow), bounds, &mut turns);
         let report = complete(pass).expect("a pass");
 
         assert_eq!(report.end, PassEnd::BudgetSpent);
@@ -1256,6 +1448,7 @@ mod tests {
             scene.plant_in(
                 scope,
                 mint_id(&scene.app).expect("an identifier"),
+                None,
                 b"not sealed".to_vec(),
             );
         });
@@ -1281,13 +1474,14 @@ mod tests {
             scene.plant_in(
                 scope,
                 mint_id(&scene.app).expect("an identifier"),
+                None,
                 b"not sealed".to_vec(),
             );
         });
-        let mut parts = Parts::default();
+        let mut turns = Turns::default();
         let outbox = scene.outbox.as_ref();
 
-        let first = scene.pass_after(outbox, &scene.mailer, &mut parts);
+        let first = scene.pass_after(outbox, &scene.mailer, &mut turns);
         assert_eq!(
             first,
             Ok(RelayReport {
@@ -1296,7 +1490,7 @@ mod tests {
                 ..IDLE
             })
         );
-        let second = scene.pass_after(outbox, &scene.mailer, &mut parts);
+        let second = scene.pass_after(outbox, &scene.mailer, &mut turns);
         let second = second.expect("a pass");
         assert_eq!(find_last(&scene), Some(0), "{second:?}");
         assert_eq!(second.sent, 1);
@@ -1311,11 +1505,11 @@ mod tests {
         fill_realms(&scene, 10, 40, |scope| {
             scene.enqueue_in(scope, "full@example.org");
         });
-        let mut parts = Parts::default();
+        let mut turns = Turns::default();
         let outbox = scene.outbox.as_ref();
 
         for _ in 0..2 {
-            let report = scene.pass_after(outbox, &scene.mailer, &mut parts);
+            let report = scene.pass_after(outbox, &scene.mailer, &mut turns);
             let full = RelayReport {
                 sent: 100,
                 end: PassEnd::MessagesSpent,
@@ -1330,6 +1524,144 @@ mod tests {
         assert_eq!(handed.len(), 200);
     }
 
+    /// What a node keeps `claims` after one that asked for a notice first, once
+    /// a message of `share` took `millis` to send.
+    fn start_turns(claims: u32, share: Share, millis: u64) -> Turns {
+        let mut turns = Turns::default();
+        let took = std::time::Duration::from_millis(millis);
+        turns.record(share, Uuid::nil(), took);
+        turns.claims = claims;
+        turns
+    }
+
+    #[test]
+    fn one_message_in_five_is_a_notice_whatever_waits_of_either_share() {
+        let mails = "n".repeat(300) + &"c".repeat(300);
+        for (claims, before) in (0..5).zip(0..) {
+            let mut turns = start_turns(claims, Share::Codes, 0);
+            let order = &"ccccn".repeat(21)[before..before + 100];
+            assert_eq!(Scene::start().send_mails(None, &mut turns, &mails), order);
+        }
+    }
+
+    #[test]
+    fn a_realm_that_fills_the_notices_holds_up_those_of_no_other() {
+        let scene = Scene::start();
+        let notify = |scope| scene.notify_in(scope, "full@example.org");
+        fill_realms(&scene, 1, 30, notify);
+        scene.notify("other@example.org");
+
+        let order = scene.send_mails(None, &mut Turns::default(), "");
+        assert_eq!(&order[..12], "lffffffffffo", "behind a code and a part");
+    }
+
+    #[test]
+    fn a_share_ahead_in_time_lets_every_message_of_the_other_go_first() {
+        for (ahead, millis, mails, order) in [
+            (Share::Notices, 6_000, "nnncccccccccccc", "ccccccccccccnnn"),
+            (Share::Codes, 30_000, "cccnnnnnnnnnnnn", "nnnnnnnnnnnnccc"),
+        ] {
+            let mut turns = start_turns(4, ahead, millis);
+            assert_eq!(Scene::start().send_mails(None, &mut turns, mails), order);
+        }
+    }
+
+    #[test]
+    fn a_share_keeps_its_turn_until_it_is_more_than_five_seconds_ahead() {
+        let first = |claims, ahead, millis| start_turns(claims, ahead, millis).take()[0];
+        assert_eq!(first(4, Share::Notices, 5_000), Share::Notices);
+        assert_eq!(first(4, Share::Notices, 5_001), Share::Codes);
+        assert_eq!(first(0, Share::Codes, 20_000), Share::Codes);
+        assert_eq!(first(0, Share::Codes, 20_001), Share::Notices);
+    }
+
+    #[test]
+    fn a_share_found_empty_loses_what_it_is_owed_and_not_what_it_owes() {
+        let left = |ahead, millis, empty| {
+            let mut turns = start_turns(0, ahead, millis);
+            turns.forget_owed(empty);
+            turns.notices_ahead.whole_milliseconds()
+        };
+        assert_eq!(left(Share::Notices, 4_500, Share::Notices), 4_500);
+        assert_eq!(left(Share::Notices, 4_500, Share::Codes), 0);
+        assert_eq!(left(Share::Codes, 18_000, Share::Codes), -4_500);
+        assert_eq!(left(Share::Codes, 18_000, Share::Notices), 0);
+    }
+
+    /// Whichever of the two is asked first.
+    #[test]
+    fn slow_notices_sent_while_no_code_waits_cost_the_next_ones_no_turn() {
+        for (claims, order) in [(0, "cccncc"), (4, "ccccnc")] {
+            let (scene, mut turns) = (Scene::start(), start_turns(claims, Share::Notices, 4_900));
+            assert_eq!(scene.send_mails(None, &mut turns, ""), "");
+            turns.notices_ahead += Duration::milliseconds(4_900);
+            assert_eq!(scene.send_mails(None, &mut turns, "cccccn"), order);
+        }
+    }
+
+    #[test]
+    fn notices_are_not_owed_the_time_none_of_them_can_be_claimed() {
+        let (scene, mut turns) = (Scene::start(), start_turns(0, Share::Codes, 30_000));
+        let relay = Steered::failing(&scene, Some(Share::Notices));
+
+        assert_eq!(scene.send_mails(Some(&relay), &mut turns, "cccn"), "ccc");
+        assert_eq!(scene.send_mails(None, &mut turns, "cccn"), "cccncccn");
+    }
+
+    /// Eight realms had their part of codes, and one its part of notices: the
+    /// code the latter asks for next comes just behind the last, asked for
+    /// before it by a realm that had no turn.
+    #[test]
+    fn a_realm_that_had_its_part_of_notices_has_the_whole_of_its_part_of_codes() {
+        let scene = Scene::start();
+        fill_realms(&scene, 8, 20, |scope| {
+            scene.enqueue_in(scope, "full@example.org");
+        });
+        let mut turns = Turns::default();
+        let first = scene.send_mails(None, &mut turns, &"n".repeat(20));
+        assert_eq!(first.len(), 100);
+        scene.advance(1);
+
+        let order = scene.send_mails(None, &mut turns, "c");
+
+        assert_eq!(order.len(), 182);
+        assert_eq!(&order[100..102], "lc");
+    }
+
+    /// Not even one of its own realm, set aside for its notices alone.
+    #[test]
+    fn a_notice_that_cannot_be_read_or_claimed_holds_up_no_code() {
+        for (claims, failing) in (0..5).flat_map(|claims| [(claims, false), (claims, true)]) {
+            let scene = Scene::start();
+            let (notice, sealed) = (Some(MailPurpose::SecurityNotice), b"not sealed".to_vec());
+            scene.plant_in(scene.scope, Uuid::from_u128(1), notice, sealed);
+            let relay = Steered::failing(&scene, failing.then_some(Share::Notices));
+            let (mut turns, codes) = (start_turns(claims, Share::Codes, 0), "c".repeat(60));
+
+            let order = scene.send_mails(Some(&relay), &mut turns, &codes);
+
+            assert_eq!(order, codes, "{claims}, {failing}");
+            let claimed = relay.claims.lock().expect("the claims");
+            let asked = claimed.iter().filter(|(share, _)| *share == Share::Notices);
+            assert!(!failing || asked.count() == 1, "one a pass: {claims}");
+        }
+    }
+
+    /// The turn of a notice comes all the same, a pass after the other.
+    #[test]
+    fn a_code_that_cannot_be_claimed_ends_the_pass() {
+        let scene = Scene::start();
+        scene.notify("ada@example.org");
+        let relay = Steered::failing(&scene, Some(Share::Codes));
+        let mut turns = start_turns(3, Share::Notices, 6_000);
+
+        for sent in [0, 1] {
+            let passed = scene.pass_after(&relay, &scene.mailer, &mut turns);
+            assert_eq!(passed, Err(ErrorCode::Internal));
+            assert_eq!(scene.mailer.read_handed().len(), sent);
+        }
+    }
+
     /// An address the relay takes long to answer holds one send up, not the
     /// part of a realm.
     #[test]
@@ -1341,23 +1673,24 @@ mod tests {
         scene.advance(1);
         let globex = complete(create_realm(&scene.app, "globex"));
         scene.enqueue_in(globex, "globex@example.org");
+        scene.notify("notice@example.org");
         let slow = Unhurried {
             takes: std::time::Duration::from_millis(20),
             stops: None,
             handed: RecordingMailer::default(),
         };
-        // It spent all but the last of its five seconds.
+        // Its part is nearly spent, and so is what the codes may be ahead by.
         let realm = scene.scope.realm().as_uuid();
-        let mut parts = Parts::default();
-        parts.record(realm, std::time::Duration::from_millis(4_990));
+        let mut turns = start_turns(0, Share::Codes, 19_999);
+        let nearly_all = std::time::Duration::from_millis(4_990);
+        turns.codes.record(realm, nearly_all);
 
-        let report = scene.pass_after(scene.outbox.as_ref(), &slow, &mut parts);
+        let report = scene.pass_after(scene.outbox.as_ref(), &slow, &mut turns);
 
-        assert_eq!(report.map(|report| report.sent), Ok(4));
+        assert_eq!(report.map(|report| report.sent), Ok(5));
         let handed = slow.handed.read_handed();
-        let handed: Vec<&str> = handed.iter().map(|mail| mail.to.as_str()).collect();
-        let slow = "slow@example.org";
-        assert_eq!(handed, [slow, "globex@example.org", slow, slow]);
+        let handed: String = handed.iter().map(|mail| &mail.to.as_str()[..1]).collect();
+        assert_eq!(handed, "sngss", "a slow code, a notice, a code of globex");
     }
 
     #[test]
@@ -1387,15 +1720,15 @@ mod tests {
     fn a_relay_that_does_not_answer_costs_no_realm_of_its_part() {
         let scene = Scene::start();
         scene.enqueue("ada@example.org");
-        let mut parts = Parts::default();
+        let mut turns = Turns::default();
         for _ in 0..20 {
             scene.mailer.answer_next(Err(DOWN));
             let outbox = scene.outbox.as_ref();
-            let report = scene.pass_after(outbox, &scene.mailer, &mut parts);
+            let report = scene.pass_after(outbox, &scene.mailer, &mut turns);
             assert_eq!(report.map(|report| report.end), Ok(PassEnd::RelayDown));
         }
 
-        assert!(parts.list_spent().is_empty());
+        assert!(turns.codes.list_spent().is_empty());
     }
 
     /// Whatever the key of one realm holds, the messages of the others leave
@@ -1440,7 +1773,7 @@ mod tests {
         let globex = complete(create_realm(&scene.app, "globex"));
         for _ in 0..5 {
             let id = mint_id(&scene.app).expect("an identifier");
-            scene.plant_in(globex, id, b"not sealed".to_vec());
+            scene.plant_in(globex, id, None, b"not sealed".to_vec());
         }
 
         let report = RelayReport {
@@ -1477,7 +1810,9 @@ mod tests {
         outbox: Arc<MemoryStorage>,
         keys: Keys,
         keys_read: AtomicUsize,
-        claims: std::sync::Mutex<Vec<Claim>>,
+        claims: std::sync::Mutex<Vec<(Share, Claim)>>,
+        /// The share whose every claim fails.
+        failing: Option<Share>,
         /// How many claims find a row that cannot be decoded, at first.
         undecodable: AtomicUsize,
         settlements: Result<Settled, StorageError>,
@@ -1492,23 +1827,39 @@ mod tests {
                 keys: Keys::Stored,
                 keys_read: AtomicUsize::new(0),
                 claims: std::sync::Mutex::default(),
+                failing: None,
                 undecodable: AtomicUsize::new(0),
                 settlements,
                 batches: std::sync::Mutex::default(),
+            }
+        }
+
+        fn failing(scene: &Scene, failing: Option<Share>) -> Self {
+            Self {
+                failing,
+                ..Self::over(scene, Ok(Settled::Written))
             }
         }
     }
 
     #[async_trait]
     impl Relay for Steered {
-        async fn claim_message(&self, claim: &Claim) -> Result<Claimed, StorageError> {
-            self.claims.lock().expect("the claims").push(claim.clone());
+        async fn claim_message(
+            &self,
+            share: Share,
+            claim: &Claim,
+        ) -> Result<Claimed, StorageError> {
+            let asked = (share, claim.clone());
+            self.claims.lock().expect("the claims").push(asked);
+            if self.failing == Some(share) {
+                return Err(StorageError::Failed);
+            }
             let undecodable = self.undecodable.load(Ordering::Relaxed);
             if undecodable > 0 {
                 self.undecodable.store(undecodable - 1, Ordering::Relaxed);
                 return Ok(Claimed::Undecodable);
             }
-            self.outbox.claim_message(claim).await
+            self.outbox.claim_message(share, claim).await
         }
 
         async fn settle_message(
@@ -1525,7 +1876,7 @@ mod tests {
         async fn remove_expired_messages(
             &self,
             most: u32,
-        ) -> Result<Vec<ExpiredMessage>, StorageError> {
+        ) -> Result<Vec<(Share, ExpiredMessage)>, StorageError> {
             let removed = self.outbox.remove_expired_messages(most).await?;
             let mut batches = self.batches.lock().expect("the batches");
             batches.push((most, removed.len()));
@@ -1562,11 +1913,12 @@ mod tests {
         assert_eq!(report, Ok(RelayReport { sent: 3, ..IDLE }));
         assert_eq!(relay.keys_read.load(Ordering::Relaxed), 1);
         let claims = relay.claims.lock().expect("the claims");
-        let mut tokens: Vec<Uuid> = claims.iter().map(|claim| claim.token).collect();
+        let mut tokens: Vec<Uuid> = claims.iter().map(|(_, claim)| claim.token).collect();
         tokens.sort_unstable();
         tokens.dedup();
-        assert_eq!(tokens.len(), 4, "a token of its own for each claim");
-        for claim in claims.iter() {
+        // Once the last is sent, each share is asked in vain.
+        assert_eq!(tokens.len(), 5, "a token of its own for each claim");
+        for (_, claim) in claims.iter() {
             assert!(
                 claim.held_for >= Duration::seconds(30) + scene.mailer.budget(),
                 "no other node takes what this one sends, nor what it settles"
@@ -1602,7 +1954,7 @@ mod tests {
         assert!(
             claims
                 .iter()
-                .all(|claim| claim.held_for > Duration::minutes(5))
+                .all(|(_, claim)| claim.held_for > Duration::minutes(5))
         );
     }
 
@@ -1665,13 +2017,13 @@ mod tests {
 
         async fn send_mail(&self, _mail: Mail) -> Result<(), DeliveryFailure> {
             self.scene.advance(181);
-            let mut parts = Parts::default();
+            let mut turns = Turns::default();
             let other = run_relay_pass(
                 &self.scene.app,
                 self.scene.outbox.as_ref(),
                 Some(&self.scene.mailer),
                 self.scene.bounds(),
-                &mut parts,
+                &mut turns,
             );
             assert_eq!(other.await, Ok(SENT), "the other node");
             Err(PUT_OFF)

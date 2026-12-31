@@ -13,6 +13,7 @@ use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::error::{ErrorCode, Failure};
+use crate::events::MailPurpose;
 use crate::events::outbox::enqueue_rendered_mail;
 use crate::login::session::{SessionTicket, find_answering_session};
 use crate::login::throttle::{RealmEmailCodes, admit_email_code, admit_realm_email_code};
@@ -303,7 +304,8 @@ pub async fn send_email_code(
     }
     let language = choose_mail_language(&work.read_mail_locales(person.id).await?);
     let mail = render_verification(language, &app.settings.public_origin, &code, now);
-    enqueue_rendered_mail(app, work.as_mut(), &mailbox, &mail, expires_at - now).await?;
+    let (purpose, lifetime) = (MailPurpose::VerificationCode, expires_at - now);
+    enqueue_rendered_mail(app, work.as_mut(), &mailbox, &mail, purpose, lifetime).await?;
     work.commit().await?;
     if codes_of_realm == RealmEmailCodes::LastSpent {
         tracing::warn!(
@@ -404,6 +406,7 @@ mod tests {
     };
     use crate::audit::EventKind;
     use crate::error::{ErrorCode, Failure};
+    use crate::events::{Channel, MailPurpose};
     use crate::login::session::{SessionTicket, open_session};
     use crate::oidc::scenario::Scenario;
     use crate::ports::crypto::{CryptoFailure, Digester};
@@ -559,6 +562,9 @@ mod tests {
             scene.mailer.read_handed().is_empty(),
             "the request sends nothing: the relay does, after"
         );
+        let (waiting, _) = scene.scenario.storage.list_outbox(Channel::Email).remove(0);
+        assert_eq!(waiting.purpose, Some(MailPurpose::VerificationCode));
+        assert_eq!(waiting.lifetime, time::Duration::minutes(10));
         let mails = scene.relay();
         let [mail] = mails.as_slice() else {
             panic!("one message: {mails:?}");

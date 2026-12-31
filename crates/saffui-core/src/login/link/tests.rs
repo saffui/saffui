@@ -17,6 +17,7 @@ use crate::error::ErrorCode::{
     self, AuthorizationRequestExpired, SignInLinkClosed, SignInLinkInvalid, SignInLinkNotEnough,
     SignInLinkTooSoon, SignInLinksSpent, SignInRequestsTooFrequent,
 };
+use crate::events::{Channel, MailPurpose};
 use crate::features::Features;
 use crate::login::enroll::tests::{answers, use_session};
 use crate::login::enroll::{describe_enrollment, remove_totp};
@@ -287,8 +288,9 @@ fn a_link_stops_ten_minutes_after_it_is_sent_or_with_its_request() {
     assert_eq!(scene.send(&browser, ADA), Ok(ten_minutes_later));
     let kept = scene.read_link(&browser).expect("the link");
     assert_eq!(kept.expires_at, ten_minutes_later, "with its request");
-    let mail_ends = scene.touch(|state| state.outbox[0].expires_at);
+    let (mail, mail_ends) = scene.scenario.storage.list_outbox(Channel::Email).remove(0);
     assert_eq!(mail_ends, ten_minutes_later, "and its mail");
+    assert_eq!(mail.purpose, Some(MailPurpose::SignInLink));
 }
 
 #[test]

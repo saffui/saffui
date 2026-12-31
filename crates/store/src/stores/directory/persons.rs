@@ -34,6 +34,16 @@ const PERSON: &[Column] = &[
 ];
 const PASSWORD: &[Column] = &[password_credentials::PHC, password_credentials::CHANGED_AT];
 
+/// Constant SQL: whether the account of the person `$3` was open, and `$4`
+/// from then on. The row is waited for, then read as its holder left it.
+const SET_PERSON_ENABLED: &str = "
+    UPDATE persons AS person SET enabled = $4
+    FROM (SELECT enabled FROM persons
+          WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          FOR NO KEY UPDATE) AS held
+    WHERE person.tenant_id = $1 AND person.realm_id = $2 AND person.person_id = $3
+    RETURNING held.enabled";
+
 /// Constant SQL: keeps the challenge of the session `$3` of the person `$4`,
 /// or replaces the one the session has, judged on its row as it is locked:
 /// unless it was sent after `$9` or is of another person. Of two at once,
@@ -216,6 +226,18 @@ impl PersonStore for PgUnitOfWork {
         Ok(self.read_one(&select).await?.as_ref().map(read_person_row))
     }
 
+    async fn set_person_enabled(
+        &mut self,
+        person: Uuid,
+        enabled: bool,
+    ) -> Result<Option<bool>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let written = self
+            .read_raw(SET_PERSON_ENABLED, &[&tenant, &realm, &person, &enabled])
+            .await?;
+        Ok(written.first().map(|row| row.get(0)))
+    }
+
     async fn list_persons(
         &mut self,
         window: ListWindow,
@@ -391,7 +413,8 @@ impl PersonStore for PgUnitOfWork {
         let unproven = Criteria::new()
             .where_equal(persons::PERSON_ID, &person)
             .where_equal(persons::EMAIL, &address)
-            .where_equal(persons::EMAIL_VERIFIED, &false);
+            .where_equal(persons::EMAIL_VERIFIED, &false)
+            .where_equal(persons::ENABLED, &true);
         let update = Update::table(
             persons::TABLE,
             vec![col(persons::EMAIL_VERIFIED, &true)],

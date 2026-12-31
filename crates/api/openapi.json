@@ -4035,6 +4035,137 @@
         ]
       }
     },
+    "/admin/v1/realms/{realm}/users/{person}/disable": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "person",
+          "in": "path",
+          "description": "The identifier of a person.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "description": "Closes the account of a person, or closes it again: they sign in by nothing, and every session of theirs ends, offline ones included.",
+        "operationId": "disable_user",
+        "responses": {
+          "204": {
+            "description": "The account is closed, and every session of the person with it."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "user:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/admin/v1/realms/{realm}/users/{person}/enable": {
+      "parameters": [
+        {
+          "name": "realm",
+          "in": "path",
+          "description": "The name of the realm.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "person",
+          "in": "path",
+          "description": "The identifier of a person.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "description": "Reopens the account of a person, or finds it open. What remained of their sessions ends first, one a request holds waited for: past five seconds the answer is 503, and the account stays closed.",
+        "operationId": "enable_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reopening"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The account is open."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/ContentTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/AnyOtherRefusal"
+          }
+        },
+        "security": [
+          {
+            "admin_token": [
+              "user:write"
+            ]
+          }
+        ]
+      }
+    },
     "/admin/v1/realms/{realm}/users/{person}/recovery-codes": {
       "parameters": [
         {
@@ -6755,6 +6886,11 @@
             "format": "date-time"
           }
         }
+      },
+      "Reopening": {
+        "type": "object",
+        "description": "What an account is reopened with: an object, without a member.",
+        "additionalProperties": false
       },
       "RoleView": {
         "type": "object",

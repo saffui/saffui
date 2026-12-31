@@ -480,12 +480,13 @@ const END_EVERY_SESSION_PROVEN_ONLY_BY: &str = "
       AND session.state = $4 AND session.ctid = taken.place
     RETURNING session.session_id, taken.kind";
 
-/// Constant SQL: the person `$3`, locked until the commit, or refused at
-/// once, busy, while another holds her: a sign-in never waits for one. What
-/// reads the person or refers to it does not take the lock; a change of her
-/// attributes or the proof of her address takes it, and waits for this one.
+/// Constant SQL: whether the account of the person `$3` is open, the person
+/// locked until the commit, or refused at once, busy, while another holds
+/// them: a sign-in never waits for one. What reads the person or refers to
+/// them does not take the lock; a change of their attributes or the proof of
+/// their address takes it, and waits for this one.
 const LOCK_PERSON_SESSIONS: &str = "
-    SELECT 1 FROM persons
+    SELECT enabled FROM persons
     WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
     FOR NO KEY UPDATE NOWAIT";
 
@@ -1161,12 +1162,16 @@ impl SessionStore for PgUnitOfWork {
         opened: Uuid,
         kept: u32,
         now: OffsetDateTime,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Option<Vec<Uuid>>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         // Its own statement: the next one reads the sessions as they are once
         // the lock is held, those another sign-in opened meanwhile included.
-        self.read_raw(LOCK_PERSON_SESSIONS, &[&tenant, &realm, &person])
+        let locked = self
+            .read_raw(LOCK_PERSON_SESSIONS, &[&tenant, &realm, &person])
             .await?;
+        if !locked.first().is_some_and(|row| row.get(0)) {
+            return Ok(None);
+        }
         let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
         let browser = SessionKind::Browser.name();
         let others = i64::from(kept.saturating_sub(1));
@@ -1188,7 +1193,7 @@ impl SessionStore for PgUnitOfWork {
                 ],
             )
             .await?;
-        Ok(rows.iter().map(|row| row.get(0)).collect())
+        Ok(Some(rows.iter().map(|row| row.get(0)).collect()))
     }
 
     async fn mark_session_ending(

@@ -16,7 +16,7 @@ use api::{
     NewAttributes, NewAuthMethod, NewClient, NewGroup, NewInitialToken, NewKey, NewMapper,
     NewPasswordReset, NewPolicy, NewRealmMail, NewRealmQuotas, NewRealmSettings, NewRelationSchema,
     NewRole, NewSignInLink, NewSignInPolicy, NewSignalStream, NewUser, NewWebhook, Page,
-    PolicyView, RealmSettingsView, RealmView, RelationSchemaView, RoleSortKey, RoleView,
+    PolicyView, RealmSettingsView, RealmView, RelationSchemaView, Reopening, RoleSortKey, RoleView,
     RotatedSecret, SessionView, SignInLinkView, SignInPolicyView, SortKey, UserSortKey, UserView,
     WebhookPass, WebhookReplay, WebhookView, WrittenRelationSchema,
 };
@@ -207,6 +207,25 @@ fn create_user() {}
     responses((status = 204, description = "The name the brake locked is given back."), NotFound)
 )]
 fn unlock_user() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/users/{person}/disable",
+    description = "Closes the account of a person, or closes it again: they sign in by nothing, and every session of theirs ends, offline ones included.",
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "The account is closed, and every session of the person with it."), NotFound)
+)]
+fn disable_user() {}
+
+#[utoipa::path(
+    post,
+    path = "/admin/v1/realms/{realm}/users/{person}/enable",
+    description = "Reopens the account of a person, or finds it open. What remained of their sessions ends first, one a request holds waited for: past five seconds the answer is 503, and the account stays closed.",
+    request_body = Reopening,
+    security(("admin_token" = ["user:write"])),
+    responses((status = 204, description = "The account is open."), NotFound)
+)]
+fn enable_user() {}
 
 #[utoipa::path(
     delete,

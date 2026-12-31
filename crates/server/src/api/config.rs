@@ -104,6 +104,8 @@ pub fn register_data_plane(
                     .service(admin::user::list_users)
                     .service(admin::user::create_user)
                     .service(admin::user::unlock_user)
+                    .service(admin::user::disable_user)
+                    .service(admin::user::enable_user)
                     .service(admin::user::remove_authenticator)
                     .service(admin::user::resume_person_codes)
                     .service(admin::user::remove_user_security_keys)

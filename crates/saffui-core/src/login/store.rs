@@ -151,8 +151,8 @@ pub struct EndedOrHeld {
 /// 8. the head of the chain, last, with the event.
 ///
 /// The turn to open an offline grant for a person, which no row keeps, comes
-/// before all of these. An exchange alone takes it, first in its unit: what
-/// waits for it holds nothing.
+/// before all of these. An exchange takes it, and what closes an account, each
+/// first in its unit: what waits for it holds nothing.
 ///
 /// A unit that waits for several of these rows takes sessions before their
 /// refresh tokens, several sessions the browser ones first, then in the order
@@ -308,14 +308,15 @@ pub trait SessionStore {
     /// asked to end is ended too, and none of them counts among `kept`. It
     /// takes first a lock of the person held until the commit, or is refused
     /// as busy while another holds it: two sign-ins at once leave `kept`
-    /// sessions at most, and those held.
+    /// sessions at most, and those held. Of a person whose account is closed,
+    /// or of nobody, it answers nothing and ends nothing.
     async fn end_browser_sessions_past(
         &mut self,
         person: Uuid,
         opened: Uuid,
         kept: u32,
         now: OffsetDateTime,
-    ) -> Result<Vec<Uuid>, StorageError>;
+    ) -> Result<Option<Vec<Uuid>>, StorageError>;
 
     /// Records, once, that `session` served `client_id`, in one statement:
     /// only while the session is active, not expired at `now` and not asked

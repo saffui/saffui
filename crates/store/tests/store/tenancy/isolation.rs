@@ -979,7 +979,6 @@ async fn the_rights_to_update_a_client_and_a_person_reach_their_columns_in_their
         "UPDATE persons SET email = 'eve@example.org'",
         "UPDATE persons SET email = 'eve@example.org', email_verified = true",
         "UPDATE persons SET username = 'eve'",
-        "UPDATE persons SET enabled = false",
     ] {
         let refused = refuse(statement.to_owned()).await;
         assert_eq!(
@@ -1008,6 +1007,10 @@ async fn the_rights_to_update_a_client_and_a_person_reach_their_columns_in_their
         .execute("UPDATE persons SET email_verified = true", &[])
         .await
         .expect("the column a proven address changes");
+    let closed = session
+        .execute("UPDATE persons SET enabled = false", &[])
+        .await
+        .expect("the column that closes an account");
     let granted = session
         .execute(
             "UPDATE clients SET capabilities = '{key:write}' WHERE client_id = 'billing'",
@@ -1043,6 +1046,7 @@ async fn the_rights_to_update_a_client_and_a_person_reach_their_columns_in_their
     session.batch_execute("ROLLBACK").await.expect("a rollback");
     assert_eq!(reached, 0, "a person of another realm");
     assert_eq!(proven, 1, "ada, and nobody of another realm");
+    assert_eq!(closed, 1, "their account, and no other");
     assert_eq!(granted, 1, "the column the operator writes");
     assert_eq!(turned_over, 1, "the column an administrator turns over");
     assert_eq!(moved, 2, "there and back");

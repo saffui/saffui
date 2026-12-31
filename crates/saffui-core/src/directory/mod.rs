@@ -1,5 +1,6 @@
 //! The people of a realm.
 
+pub mod close;
 pub mod create;
 pub mod email;
 pub mod list;

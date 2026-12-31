@@ -1020,18 +1020,27 @@ async fn an_administrator_takes_the_security_keys_away_and_the_password_is_enoug
     );
 }
 
-/// The session a factor proved is held by another request as the factor is
-/// taken away, and the call is cut while its end waits: it ends all the same.
+/// A session is held by another request as the factor that proved it is taken
+/// away, or as the account closes, and the call is cut while its end waits: it
+/// ends all the same.
 #[actix_web::test]
-async fn a_removal_whose_call_is_cut_still_ends_the_sessions_held() {
-    for path in ["authenticator", "security-keys"] {
+async fn a_removal_or_a_closing_whose_call_is_cut_still_ends_the_sessions_held() {
+    for (method, path) in [
+        (Method::DELETE, "authenticator"),
+        (Method::DELETE, "security-keys"),
+        (Method::POST, "disable"),
+    ] {
         let started = start().await;
-        let cookie = if path == "authenticator" {
-            let secret = enroll(&started).await;
-            sign_in_with_code(&started, &secret).await
-        } else {
-            add_key(&started, "k1").await;
-            sign_in_with_key(&started, "k1", 1).await
+        let cookie = match path {
+            "authenticator" => {
+                let secret = enroll(&started).await;
+                sign_in_with_code(&started, &secret).await
+            }
+            "security-keys" => {
+                add_key(&started, "k1").await;
+                sign_in_with_key(&started, "k1", 1).await
+            }
+            _ => started.session.clone(),
         };
         let (_, ticket) = cookie.split_once('=').expect("a cookie");
         let held = SessionTicket::parse(ticket).expect("a ticket").session;
@@ -1049,7 +1058,7 @@ async fn a_removal_whose_call_is_cut_still_ends_the_sessions_held() {
         storage.hold_marked_endings();
 
         let path = format!("/admin/v1/realms/acme/users/{person}/{path}");
-        let asked = call(product, Method::DELETE, &path, Some(&operator), None);
+        let asked = call(product, method, &path, Some(&operator), None);
         cut_once_held(asked, || storage.is_reached()).await;
         assert_eq!(storage.count_active_sessions(person), 1, "{path}: held");
 

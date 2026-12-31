@@ -406,6 +406,22 @@ enum Proof {
     },
 }
 
+impl Proof {
+    /// What a person whose account closed since is refused with: what a
+    /// wrong proof of the same kind is.
+    fn name_refusal(&self) -> ErrorCode {
+        match self {
+            Self::Password(_, None) => ErrorCode::SignInFailed,
+            Self::Password(
+                _,
+                Some(ServedFactor::Application { .. } | ServedFactor::RecoveryCode),
+            ) => ErrorCode::CodeRejected,
+            Self::Password(_, Some(ServedFactor::SecurityKey { .. })) => ErrorCode::KeyRejected,
+            Self::MailedLink { .. } => ErrorCode::SignInLinkInvalid,
+        }
+    }
+}
+
 /// Opens a session for a person who just proved who they are: by their
 /// password, which `password` tells from any set since, and by `served` when
 /// they owed a second factor. Past [`MOST_BROWSER_SESSIONS`] of them, the
@@ -421,7 +437,9 @@ enum Proof {
 /// password alone proved it and the person holds a factor now, set up since
 /// theirs were read, and [`ErrorCode::CodeRejected`] or
 /// [`ErrorCode::KeyRejected`] when they no longer hold the application, the
-/// recovery codes or the key that served: nothing is written. Returns
+/// recovery codes or the key that served: nothing is written. An account
+/// closed since is refused with one of these two, or with
+/// [`ErrorCode::SignInFailed`] when the password alone proved it. Returns
 /// [`ErrorCode::RandomUnavailable`] or the storage failure.
 pub async fn open_session(
     app: &App,
@@ -440,9 +458,9 @@ pub async fn open_session(
 /// # Errors
 ///
 /// Returns [`ErrorCode::SignInLinkInvalid`] when the person set a password
-/// since the link was sent, and [`ErrorCode::SecondFactorNowRequired`] when
-/// they hold a factor: a link alone opens no session of theirs. Otherwise as
-/// [`open_session`].
+/// since the link was sent or their account closed, and
+/// [`ErrorCode::SecondFactorNowRequired`] when they hold a factor: a link alone
+/// opens no session of theirs. Otherwise as [`open_session`].
 pub(crate) async fn open_session_from_mail(
     app: &App,
     work: &mut dyn UnitOfWork,
@@ -466,11 +484,13 @@ async fn open_session_proven_by(
     let now = app.now();
     let id = mint_id(app)?;
     // The person is locked before their factors and password are read
-    // again: what sets or takes one away holds them from the first statement
-    // of its unit, so it committed before this read, or finds this session.
+    // again: what sets or takes one away, or closes their account, holds them
+    // before it reads a session, so it committed before this read, or finds
+    // this session.
     let sessions = work
         .end_browser_sessions_past(person, id, MOST_BROWSER_SESSIONS, now)
-        .await?;
+        .await?
+        .ok_or_else(|| Failure::new(proof.name_refusal()))?;
     let (methods, held_since) = read_proof_again(work, person, proof).await?;
     let session = Session {
         id,
@@ -1312,6 +1332,7 @@ mod tests {
         assert_eq!(
             enders,
             [
+                closing(),
                 closing(),
                 closing(),
                 closing(),

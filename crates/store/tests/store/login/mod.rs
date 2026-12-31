@@ -1,4 +1,5 @@
 mod announced;
+mod closings;
 mod code_attempts;
 mod endings;
 mod enrollments;

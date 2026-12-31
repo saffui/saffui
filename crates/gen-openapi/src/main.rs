@@ -73,6 +73,8 @@ the repository.";
         operations::list_users,
         operations::create_user,
         operations::unlock_user,
+        operations::disable_user,
+        operations::enable_user,
         operations::remove_authenticator,
         operations::resume_person_codes,
         operations::remove_user_security_keys,

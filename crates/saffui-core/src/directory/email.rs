@@ -330,8 +330,8 @@ pub async fn send_email_code(
 /// answers for its person, [`ErrorCode::EmailMissing`] or
 /// [`ErrorCode::EmailAlreadyVerified`] when there is nothing to prove,
 /// [`ErrorCode::EmailCodeRejected`] for a code that is wrong, expired, spent,
-/// tried too often, never sent, sent to another address or asked for in
-/// another session, all alike, or the storage failure.
+/// tried too often, never sent, sent to another address, asked for in another
+/// session or of an account closed since, all alike, or the storage failure.
 pub async fn confirm_email_code(
     app: &App,
     realm: &str,
@@ -378,7 +378,8 @@ pub async fn confirm_email_code(
     if !spent.await? {
         return Err(rejected());
     }
-    // Asked of the row: the address may have changed since it was read.
+    // Asked of the row: since it was read, the address may have changed, or
+    // the account may have closed.
     if !same_address || !work.mark_email_verified(person.id, address).await? {
         work.commit().await?;
         return Err(rejected());

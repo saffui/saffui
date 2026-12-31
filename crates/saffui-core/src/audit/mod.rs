@@ -70,6 +70,8 @@ pub enum EventKind {
     ClientDisabled,
     ClientCapabilitiesRevoked,
     ClientEnabled,
+    PersonDisabled,
+    PersonEnabled,
 }
 
 impl EventKind {
@@ -132,6 +134,8 @@ impl EventKind {
             Self::ClientDisabled => "client.disabled",
             Self::ClientCapabilitiesRevoked => "client.capabilities_revoked",
             Self::ClientEnabled => "client.enabled",
+            Self::PersonDisabled => "person.disabled",
+            Self::PersonEnabled => "person.enabled",
         }
     }
 }

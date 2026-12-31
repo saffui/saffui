@@ -270,6 +270,9 @@ of a [signal stream](#signal-streams) as well.
 - `person.email_code_exhausted`: a code that proves an address has no try left.
 - `person.password_reset`: a person set a new password from a mailed link, and
   every session of theirs ended.
+- `person.disabled`: an administrator closed the account of a person, and every
+  session of theirs ended.
+- `person.enabled`: an administrator reopened it.
 - `authenticator.enrolled`: a person was given a second factor, or recovery
   codes. Codes left without a factor go as the person sets a factor up:
   `recovery_codes_voided` counts them.
@@ -546,11 +549,12 @@ A signal stream is a webhook that is pushed security event tokens (RFC 8417, as
 the Shared Signals Framework 1.0 and CAEP 1.0 write them) in place of the events
 themselves. Its receiver learns of a session that a sign-out ended, that the
 person or an administrator ended from elsewhere, or that a change of factor, a
-new password or another sign-in ended, and ends what it keeps of it. It learns
-of the change too, and of a security key that answers like a copy. Each token is
-posted alone (RFC 8935), signed in RS256 by the realm. A realm without an active
-RS256 key is refused one (`realm.key_algorithm_unavailable`), until a key of that
-algorithm is rotated in.
+new password, an account closed or another sign-in ended, and ends what it keeps
+of it. It learns of the change too, and of a security key that answers like a
+copy. Each token is posted alone (RFC 8935), signed in RS256 by the realm. A
+realm without an active RS256 key is refused one
+(`realm.key_algorithm_unavailable`), until a key of that algorithm is rotated
+in.
 
 `POST /admin/v1/realms/{realm}/signal-streams` opens one. It takes `audit:read`
 beside `egress:write`:
@@ -573,6 +577,8 @@ It asks for these kinds of what happens in the realm, and for no other:
 | `authenticator.removed` | `credential-change`, `revoke`, then `session-revoked` for each session named that it ended or that a request held then |
 | `authenticator.key_copy_suspected` | `credential-compromise` |
 | `person.password_reset` | `credential-change`, `update`, then `session-revoked` for each session named that it ended or that a request held then |
+| `person.disabled` | `account-disabled`, then `session-revoked` for each session named that it ended or that a request held then |
+| `person.enabled` | `session-revoked` for each session named that it ended, then `account-enabled` |
 
 Those of the stream itself are added: `webhook.created`, `webhook.enabled`,
 `webhook.replayed` and `webhook.passed`. `audience` is a text of 1 to 512
@@ -675,6 +681,9 @@ with the last factor are told by the `revoke` of that factor alone.
 and is left out of the two others. A new password is told alike, by an `update`:
 `credential_type` is `password`, and `initiating_entity` is `user`.
 
+`account-disabled` and `account-enabled` (RISC 1.0) have the person alone as
+their subject too, and carry no member.
+
 A stream is pushed its own life too, its subject being its identifier: a
 `verification` event of the framework first, without a `state`, which a replay
 after its `start_rank` sends again, then a `stream-updated` that says `enabled`
@@ -708,7 +717,7 @@ event it does not use: anything else holds the signals that follow.
   a factor up from it, or since its realm asks of every sign-in the second
   factor it did not prove.
 - That an offline session ended otherwise than by a change of factor or of
-  password, or that a grant was taken back.
+  password, or as an account closed or reopened, or that a grant was taken back.
 - That the stream was stopped or deleted: the list does.
 - That the realm was disabled: its streams fall silent, while its sessions
   answer nothing.
@@ -1285,14 +1294,15 @@ opened, the removal of a second factor by an administrator, which ends every
 session it proved and, with the last one, every session a recovery code, the
 password alone or a link alone opened, the voiding of recovery codes by an
 administrator, which ends every session one of them opened, a new password set
-from a mailed link, which ends every session, and
-a sign-in past the most browser sessions a
+from a mailed link, the closing of an account and its reopening, which end every
+session, and a sign-in past the most browser sessions a
 realm keeps open for a person, fifty, and those another request holds at that
 instant, which ends the oldest of the others. The event `session.ended` says
 how many tokens were written (`backchannel_notices_queued`), kept to be
 signed after, and left untold, and by the same rules `authenticator.enrolled`,
-`authenticator.removed` and `person.password_reset` the same of the sessions
-they ended, which they count (`sessions_ended`) and name (`ended_session_ids`).
+`authenticator.removed`, `person.password_reset`, `person.disabled` and
+`person.enabled` the same of the sessions they ended, which they count
+(`sessions_ended`) and name (`ended_session_ids`).
 An end asked from another session of the person, or by an administrator,
 tells too. Its event
 `session.ended` is written as the end is accepted, before its clients are
@@ -1497,6 +1507,40 @@ away in turn. Nothing is mailed to the person: `authenticator.enrolled` and
 `authenticator.removed` of kind `recovery_codes`, and `session.opened` with its
 methods, tell a webhook.
 
+## Closing an account
+
+`POST /admin/v1/realms/{realm}/users/{person}/disable` closes the account of a
+person. It takes `user:write` and answers 204. From then on the person signs in
+by nothing, no link is mailed to them for a request made after, every session of
+theirs ends, offline ones included, and the nodes refuse the tokens these gave.
+An answer decided before is completed. A service that checks only the signature
+of an access token takes one until it expires, five minutes at most. An
+application keeps its own session when it has no back-channel address, or when
+the session it was opened from had expired: end it there. The person is not told
+by mail. The answer comes once the refresh tokens of the sessions are revoked,
+and a call cut meanwhile does not stop it.
+
+`person.disabled` says who asked (`actor`) and whether the account was open
+(`was_open`), and names each session ended (`ended_session_ids`) and each one a
+request held (`held_session_ids`), which answers nothing and ends just after.
+The account keeps its username, its address, its password, its second factors,
+its consents, its roles, its groups, its relations and its attributes, and
+counts against the quota of the realm.
+
+`POST /admin/v1/realms/{realm}/users/{person}/enable`, with the body `{}`,
+reopens it. It takes `user:write` and answers 204. It first ends what remained
+of the sessions. When a request holds one for more than five seconds, it answers
+503 and the account stays closed: ask again. The person signs in with the
+password and the second factors they had: leave closed an account someone else
+used. A password tried meanwhile counts as a wrong one, even the right one: the
+name, or a browser, may still be [locked](password-reset.md#what-it-leaves). A
+link mailed before works again if it has not expired: one that sets a password
+even if it was tried meanwhile, one that signs in only if it was not.
+
+Ask to close a closed account when you want it closed too: this ends what
+remained and writes `person.disabled` in your name. To reopen an open one
+answers 204 and writes nothing. After a 503, ask again.
+
 ## Pairwise subjects
 
 An application that signs people in is made with `subject_type` `public`,
@@ -1650,11 +1694,19 @@ capabilities. End each client registered with one of their initial access
 tokens, the `actor` of its `client.registered` (`client.initial_token_created`
 says who made it), or while they let anyone register. The people, groups, roles,
 relations, mappers, policies and settings they changed stay, and the chain names
-them: put them right, and take every role and group from each person they made
-that you do not know. A person whose second factor was taken away so
-(`authenticator.removed`) may have lost their account: have them set [a new
-password](password-reset.md), or, if no link can reach them, take every role and
-group from them too. Then take away each factor they did not set up themselves.
+them: put them right.
+
+Close the account of each person they made, closed already or not, unless
+somebody you know made it through them. For each other account they closed or
+reopened, read the first `person.disabled` or `person.enabled` of the account
+since the leak, whoever asked for it. [Reopen](#closing-an-account) it if
+`was_open` is true there, unless another client or somebody you know had it
+closed since the leak, or they took its second factor away. Otherwise leave it
+closed, or close it again. A person whose second factor they took away
+(`authenticator.removed`) may have lost their account. If it is open, have them
+set [a new password](password-reset.md) at once, or close it. If it is closed,
+leave it so and tell them: no link is mailed to it. Then take away each factor
+the person did not set up.
 
 Last, have the operator turn on again, as below, each client that is off and
 that you keep. One that signs with a key is given keys its owner just made.

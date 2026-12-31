@@ -4,7 +4,7 @@ use actix_web::http::header::{
 use actix_web::http::{Method, StatusCode};
 use actix_web::{App, test, web};
 use saffui_core::authz::capability::Capability;
-use saffui_core::testkit::fixtures::{create_administrator, create_realm};
+use saffui_core::testkit::fixtures::{create_administrator, create_person, create_realm};
 use saffui_core::testkit::memory::MemoryStorage;
 use serde_json::{Value, json};
 use server::api::config::register_data_plane;
@@ -563,6 +563,68 @@ async fn an_administrator_unlocks_a_person_by_name_and_a_reader_may_not() {
     )
     .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
+}
+
+/// The body is required at the reopening, so that what this version cannot
+/// do is refused, and never passed over by an account reopened without it.
+#[actix_web::test]
+async fn an_administrator_closes_an_account_and_reopens_it_with_an_empty_object_alone() {
+    let (product, storage) = MemoryStorage::wire();
+    let scope = create_realm(&product, "acme").await;
+    let writes = [Capability::UserRead, Capability::UserWrite];
+    let writer = create_administrator(&product, "acme", scope, "writer", &writes).await;
+    let reader = create_administrator(&product, "acme", scope, "reader", &writes[..1]).await;
+    let ada = create_person(&product, scope, "ada", "correct horse battery").await;
+    let (ada, nobody) = (ada.id.to_string(), uuid::Uuid::nil().to_string());
+    let users = "/admin/v1/realms/acme/users";
+    let ask = async |token: &str, person: &str, verb: &str, body: Option<&str>| {
+        let path = format!("{users}/{person}/{verb}");
+        let answer = call(&product, Method::POST, &path, Some(token), body).await;
+        (answer.status.as_u16(), answer.body["code"].clone())
+    };
+    let is_open = async || {
+        let listed = call(&product, Method::GET, users, Some(&writer), None).await;
+        listed.body["items"][0]["enabled"] == true
+    };
+
+    for (verb, body) in [("disable", None), ("enable", Some("{}"))] {
+        let refused = ask(&reader, &ada, verb, body).await;
+        assert_eq!(refused, (403, json!("auth.capability_missing")), "{verb}");
+        for unknown in [&nobody, "ada"] {
+            let refused = ask(&writer, unknown, verb, body).await;
+            assert_eq!(refused, (404, json!("user.not_found")), "{verb} {unknown}");
+        }
+    }
+    assert!(is_open().await, "nothing above closed it");
+    for was_open in [true, false] {
+        let closed = ask(&writer, &ada, "disable", None).await;
+        assert_eq!(closed, (204, Value::Null));
+        assert!(!is_open().await);
+        let mut chain = storage.read_audit_envelopes(scope.realm());
+        let told = chain.pop().expect("an event");
+        assert_eq!(told["kind"], "person.disabled");
+        assert_eq!(told["payload"]["was_open"], was_open);
+    }
+    for (body, status, code) in [
+        (None, 415, "platform.media_type_unsupported"),
+        (Some(""), 400, "platform.request_invalid"),
+        (Some("[]"), 400, "platform.request_invalid"),
+        (Some("null"), 400, "platform.request_invalid"),
+        (
+            Some(r#"{"password": "x"}"#),
+            400,
+            "platform.request_invalid",
+        ),
+    ] {
+        let refused = ask(&writer, &ada, "enable", body).await;
+        assert_eq!(refused, (status, json!(code)), "{body:?}");
+        assert!(!is_open().await, "{body:?} reopens nothing");
+    }
+    for _ in 0..2 {
+        let reopened = ask(&writer, &ada, "enable", Some("{}")).await;
+        assert_eq!(reopened, (204, Value::Null));
+        assert!(is_open().await);
+    }
 }
 
 #[actix_web::test]

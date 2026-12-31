@@ -260,8 +260,12 @@ pub trait SessionStore {
     /// Ends those of `sessions` still active, the browser ones first, then in
     /// the order of their identifiers, waiting for a request that holds one,
     /// and returns them: once none answers any more, what holds them is done
-    /// in an instant.
-    async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError>;
+    /// in an instant. One of another person than `person` is left as it is.
+    async fn end_sessions(
+        &mut self,
+        person: Uuid,
+        sessions: &[Uuid],
+    ) -> Result<Vec<Uuid>, StorageError>;
 
     /// Ends, in one go, every active session of a person unexpired at `now`
     /// that one of `methods` proved, waiting for none: one another request
@@ -401,8 +405,8 @@ pub trait SessionStore {
         now: OffsetDateTime,
     ) -> Result<bool, StorageError>;
 
-    /// Ends those of `sessions` that are active, unexpired at `now` and asked
-    /// to end, and returns them, in the order of their identifiers.
+    /// Ends those of `sessions` of `person` that are active, unexpired at `now`
+    /// and asked to end, and returns them, in the order of their identifiers.
     ///
     /// Ending a session from elsewhere takes no person, in three units, each in
     /// the order this trait says. The first writes the mark of the session,
@@ -412,6 +416,7 @@ pub trait SessionStore {
     /// clients. The third takes their refresh tokens.
     async fn end_marked_sessions(
         &mut self,
+        person: Uuid,
         sessions: &[Uuid],
         now: OffsetDateTime,
     ) -> Result<Vec<Uuid>, StorageError>;

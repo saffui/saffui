@@ -607,6 +607,19 @@ async fn a_sign_in_is_refused_at_once_while_another_unit_holds_the_person() {
     );
 }
 
+/// An end that waited for a session writes it where it lies, and would miss one
+/// another request wrote and left active: none writes a column but its state.
+#[tokio::test]
+async fn who_serves_writes_the_state_of_a_session_and_no_other_column() {
+    let (_, database) = support::wire_on_postgres(PoolSettings::default()).await;
+    let serving = connect(&database, APP_ROLE).await;
+    let written = "SELECT array_agg(attname::text) FROM pg_attribute
+                   WHERE attrelid = 'sessions'::regclass AND attnum > 0
+                     AND has_column_privilege(attrelid, attnum, 'UPDATE')";
+    let written = serving.query_one(written, &[]).await.expect("the rights");
+    assert_eq!(written.get::<_, Vec<String>>(0), ["state"]);
+}
+
 /// Three sessions of a person, written in the reverse order of their
 /// identifiers. Another holds the first two, and takes the third once their
 /// end waits: the end waits for the first, and holds none of them meanwhile.
@@ -640,7 +653,7 @@ async fn two_ends_of_several_sessions_of_a_person_wait_in_one_order() {
         let app = app.clone();
         tokio::spawn(async move {
             let mut work = app.storage.begin(scope).await.expect("a unit of work");
-            let ended = work.end_sessions(&ids).await;
+            let ended = work.end_sessions(kept.person, &ids).await;
             work.commit().await.expect("a commit");
             ended
         })

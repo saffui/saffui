@@ -368,23 +368,27 @@ const END_SESSION: &str = "
 /// returns each of them with its kind and whether it ended. Their rows are
 /// locked as [`END_SESSION`] locks one, but one another request holds is
 /// passed over: it did not end, and, of the kind `$9`, is asked to, as
-/// [`MARK_SESSION_ENDING`] asks it.
+/// [`MARK_SESSION_ENDING`] asks it. The wanted ones are read in the order of
+/// their index by `state`, as [`END_BROWSER_SESSIONS_PAST`] reads them by
+/// `kind`: each is there twice, once with `n` at 1. Each is then locked, and
+/// written, by its person, its state and its `ctid`.
 const END_SESSIONS_PROVEN_ONLY_BY: &str = "
     WITH wanted AS (
-        SELECT session_id, kind FROM sessions
+        SELECT ctid AS place, session_id, kind, n FROM sessions, (VALUES (1), (2)) AS twice (n)
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-          AND state = $4 AND session_id IS DISTINCT FROM $7
+          AND state BETWEEN $4 AND $4 AND session_id IS DISTINCT FROM $7
           AND methods OPERATOR(pg_catalog.<@) $6::pg_catalog.text[]
-          AND expires_at > $8),
+          AND expires_at > $8
+        ORDER BY state FETCH FIRST ROW WITH TIES),
     taken AS (
-        SELECT session_id FROM sessions
-        WHERE tenant_id = $1 AND realm_id = $2
-          AND session_id IN (SELECT session_id FROM wanted) AND state = $4
+        SELECT ctid AS place, session_id FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          AND ctid IN (SELECT place FROM wanted) AND state = $4
         FOR NO KEY UPDATE SKIP LOCKED),
     ended AS (
         UPDATE sessions SET state = $5
-        WHERE tenant_id = $1 AND realm_id = $2
-          AND session_id IN (SELECT session_id FROM taken)
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND state = $4
+          AND ctid IN (SELECT place FROM taken)
         RETURNING session_id),
     asked AS (
         INSERT INTO session_endings (tenant_id, realm_id, session_id)
@@ -393,21 +397,28 @@ const END_SESSIONS_PROVEN_ONLY_BY: &str = "
         ON CONFLICT DO NOTHING)
     SELECT wanted.session_id, wanted.kind,
            wanted.session_id IN (SELECT session_id FROM ended)
-    FROM wanted";
+    FROM wanted WHERE n = 1";
 
-/// Constant SQL: ends those of the sessions `$3` that are `$4`, and returns
-/// them. Their rows are locked the browser ones first, then in the order of
-/// their identifiers, each another request holds waited for.
+/// Constant SQL: ends those of the sessions `$6` of the person `$3` that are
+/// `$4`, and returns them. Their rows are locked the browser ones first, then
+/// in the order of their identifiers, each another request holds waited for,
+/// then written as [`END_EVERY_SESSION_PROVEN_ONLY_BY`] writes them.
 const END_SESSIONS: &str = "
-    WITH taken AS (
-        SELECT session_id FROM sessions
-        WHERE tenant_id = $1 AND realm_id = $2 AND session_id = ANY ($3) AND state = $4
+    WITH wanted AS (
+        SELECT ctid AS place FROM sessions, (VALUES (1), (2)) AS twice
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          AND state BETWEEN $4 AND $4 AND session_id = ANY ($6)
+        ORDER BY state FETCH FIRST ROW WITH TIES),
+    taken AS (
+        SELECT ctid AS place FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          AND ctid IN (SELECT place FROM wanted) AND state = $4
         ORDER BY kind, session_id
         FOR NO KEY UPDATE)
     UPDATE sessions AS session SET state = $5
     FROM taken
-    WHERE session.tenant_id = $1 AND session.realm_id = $2
-      AND session.session_id = taken.session_id
+    WHERE session.tenant_id = $1 AND session.realm_id = $2 AND session.person_id = $3
+      AND session.state = $4 AND session.ctid = taken.place
     RETURNING session.session_id";
 
 /// Constant SQL: ends the sessions of the person `$3` that are `$4`,
@@ -417,20 +428,21 @@ const END_SESSIONS: &str = "
 /// the kind `$7`, is asked to end, as [`MARK_SESSION_ENDING`] asks it.
 const END_SESSIONS_PROVEN_WITH: &str = "
     WITH wanted AS (
-        SELECT session_id, kind FROM sessions
-        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND state = $4
+        SELECT ctid AS place, session_id, kind, n FROM sessions, (VALUES (1), (2)) AS twice (n)
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND state BETWEEN $4 AND $4
           AND expires_at > $8
-          AND methods OPERATOR(pg_catalog.&&) $6::pg_catalog.text[]),
+          AND methods OPERATOR(pg_catalog.&&) $6::pg_catalog.text[]
+        ORDER BY state FETCH FIRST ROW WITH TIES),
     taken AS (
-        SELECT session_id FROM sessions
-        WHERE tenant_id = $1 AND realm_id = $2
-          AND session_id IN (SELECT session_id FROM wanted) AND state = $4
+        SELECT ctid AS place, session_id FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          AND ctid IN (SELECT place FROM wanted) AND state = $4
         ORDER BY session_id
         FOR NO KEY UPDATE SKIP LOCKED),
     ended AS (
         UPDATE sessions SET state = $5
-        WHERE tenant_id = $1 AND realm_id = $2
-          AND session_id IN (SELECT session_id FROM taken)
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3 AND state = $4
+          AND ctid IN (SELECT place FROM taken)
         RETURNING session_id),
     asked AS (
         INSERT INTO session_endings (tenant_id, realm_id, session_id)
@@ -439,25 +451,33 @@ const END_SESSIONS_PROVEN_WITH: &str = "
         ON CONFLICT DO NOTHING)
     SELECT wanted.session_id, wanted.kind,
            wanted.session_id IN (SELECT session_id FROM ended)
-    FROM wanted";
+    FROM wanted WHERE n = 1";
 
 /// Constant SQL: ends the sessions of the person `$3` that are `$4`,
 /// unexpired at `$7` and proven by none but the methods `$6`, and returns each
 /// with its kind. Their rows are locked as those of `END_SESSIONS`, each
 /// another request holds waited for: one it ended meanwhile is read again,
-/// and left out.
+/// and left out. A row written during the wait has moved, and the end by its
+/// `ctid` would miss it if it were still active: it is not, for a request
+/// writes no column of a session but its state, to end it. Nor may a migration
+/// write a session and leave it active while a node serves.
 const END_EVERY_SESSION_PROVEN_ONLY_BY: &str = "
-    WITH taken AS (
-        SELECT session_id, kind FROM sessions
+    WITH wanted AS (
+        SELECT ctid AS place FROM sessions, (VALUES (1), (2)) AS twice
         WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
-          AND state = $4 AND methods OPERATOR(pg_catalog.<@) $6::pg_catalog.text[]
+          AND state BETWEEN $4 AND $4 AND methods OPERATOR(pg_catalog.<@) $6::pg_catalog.text[]
           AND expires_at > $7
+        ORDER BY state FETCH FIRST ROW WITH TIES),
+    taken AS (
+        SELECT ctid AS place, kind FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          AND ctid IN (SELECT place FROM wanted) AND state = $4
         ORDER BY kind, session_id
         FOR NO KEY UPDATE)
     UPDATE sessions AS session SET state = $5
     FROM taken
-    WHERE session.tenant_id = $1 AND session.realm_id = $2
-      AND session.session_id = taken.session_id
+    WHERE session.tenant_id = $1 AND session.realm_id = $2 AND session.person_id = $3
+      AND session.state = $4 AND session.ctid = taken.place
     RETURNING session.session_id, taken.kind";
 
 /// Constant SQL: the person `$3`, locked until the commit, or refused at
@@ -534,22 +554,29 @@ const MARK_SESSION_ENDING: &str = "
     ON CONFLICT DO NOTHING
     RETURNING session_id";
 
-/// Constant SQL: ends those of the sessions `$3` that are `$5`, unexpired at
-/// `$6` and asked to end, and returns them. Their rows are locked in the
-/// order of their identifiers, each another request holds waited for.
+/// Constant SQL: ends those of the sessions `$6` of the person `$3` that are
+/// `$4`, unexpired at `$7` and asked to end, and returns them. Their rows are
+/// locked in the order of their identifiers, each another request holds waited
+/// for, then written as [`END_EVERY_SESSION_PROVEN_ONLY_BY`] writes them.
 const END_MARKED_SESSIONS: &str = "
-    WITH taken AS (
-        SELECT s.session_id FROM sessions AS s
-        WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.session_id = ANY ($3)
-          AND s.state = $5 AND s.expires_at > $6
-          AND EXISTS (SELECT 1 FROM session_endings AS asked
-                      WHERE asked.tenant_id = s.tenant_id AND asked.realm_id = s.realm_id
-                        AND asked.session_id = s.session_id)
+    WITH wanted AS (
+        SELECT ctid AS place FROM sessions, (VALUES (1), (2)) AS twice
+        WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+          AND state BETWEEN $4 AND $4 AND session_id = ANY ($6) AND expires_at > $7
+          AND (SELECT true FROM session_endings AS asked
+               WHERE asked.tenant_id = $1 AND asked.realm_id = $2
+                 AND asked.session_id = sessions.session_id) IS NOT NULL
+        ORDER BY state FETCH FIRST ROW WITH TIES),
+    taken AS (
+        SELECT s.ctid AS place FROM sessions AS s
+        WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.person_id = $3
+          AND s.ctid IN (SELECT place FROM wanted) AND s.state = $4
         ORDER BY s.session_id
         FOR NO KEY UPDATE)
-    UPDATE sessions AS s SET state = $4
+    UPDATE sessions AS s SET state = $5
     FROM taken
-    WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.session_id = taken.session_id
+    WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.person_id = $3
+      AND s.state = $4 AND s.ctid = taken.place
     RETURNING s.session_id";
 
 /// Constant SQL: the `$8` browser sessions of the person `$3` opened last
@@ -862,11 +889,18 @@ impl SessionStore for PgUnitOfWork {
         read_ended_or_held(&rows)
     }
 
-    async fn end_sessions(&mut self, sessions: &[Uuid]) -> Result<Vec<Uuid>, StorageError> {
+    async fn end_sessions(
+        &mut self,
+        person: Uuid,
+        sessions: &[Uuid],
+    ) -> Result<Vec<Uuid>, StorageError> {
         let (tenant, realm) = self.scope_keys();
         let (active, ended) = (SessionState::Active.name(), SessionState::Ended.name());
         let rows = self
-            .read_raw(END_SESSIONS, &[&tenant, &realm, &sessions, &active, &ended])
+            .read_raw(
+                END_SESSIONS,
+                &[&tenant, &realm, &person, &active, &ended, &sessions],
+            )
             .await?;
         Ok(rows.iter().map(|row| row.get(0)).collect())
     }
@@ -1179,6 +1213,7 @@ impl SessionStore for PgUnitOfWork {
 
     async fn end_marked_sessions(
         &mut self,
+        person: Uuid,
         sessions: &[Uuid],
         now: OffsetDateTime,
     ) -> Result<Vec<Uuid>, StorageError> {
@@ -1187,7 +1222,7 @@ impl SessionStore for PgUnitOfWork {
         let rows = self
             .read_raw(
                 END_MARKED_SESSIONS,
-                &[&tenant, &realm, &sessions, &ended, &active, &now],
+                &[&tenant, &realm, &person, &active, &ended, &sessions, &now],
             )
             .await?;
         let mut ended: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
@@ -1862,38 +1897,31 @@ mod tests {
         );
     }
 
-    /// The sessions are found by an index that leads to the open ones of the
-    /// person opened since the oldest a live one can be, fifty rows read at
-    /// most, however many ended, expired or are asked to end.
-    fn assert_open_sessions_read_alone(scans: &[Scan]) {
+    /// The sessions are found by an index or by where they lie, `most` rows
+    /// read at most by each step, however many ended.
+    fn assert_open_sessions_read_alone(scans: &[Scan], most: f64) {
         let of_sessions: Vec<&Scan> = scans
             .iter()
             .filter(|(_, table, index, _)| table == "sessions" || index.starts_with("sessions"))
             .collect();
+        assert!(!of_sessions.is_empty(), "{scans:?}");
         assert!(
             of_sessions
                 .iter()
-                .any(|(_, _, index, _)| index == "sessions_open_of_person"),
+                .all(|(kind, _, _, rows)| kind != "Seq Scan" && *rows <= most),
             "{scans:?}"
         );
-        assert!(
-            of_sessions
-                .iter()
-                .all(|(kind, _, _, rows)| kind != "Seq Scan" && *rows <= 50.0),
-            "{scans:?}"
-        );
-        assert_marks_found_by_key(scans);
     }
 
-    /// The end of the sessions past the most a person keeps, planned for the
-    /// values given or for any, reads their open ones alone, whether the
-    /// statistics tell of their realm or not.
-    async fn assert_eviction_reads_only_open_sessions(
+    /// A statement over the sessions of a person, planned for the values given
+    /// or for any, gives `told` rows, each step reading `most` at most, all of
+    /// it `within` so many pages, whether the statistics tell of the realm or not.
+    async fn assert_reads_only_open_sessions(
         app: &tokio_postgres::Client,
-        now: OffsetDateTime,
+        (statement, told, most, within): (&str, f64, f64, u64),
+        arguments: &str,
     ) {
         let (tenant, realm, person) = PLANNED;
-        let opened_after = compute_oldest_live_opening(now);
         for (realm, mode) in [realm, FILLED_AFTER]
             .into_iter()
             .flat_map(|realm| ["force_custom_plan", "force_generic_plan"].map(|mode| (realm, mode)))
@@ -1901,15 +1929,12 @@ mod tests {
             let prepared = format!(
                 "SAVEPOINT eviction;
                  SET LOCAL saffui.realm = '{realm}'; SET LOCAL plan_cache_mode = '{mode}';
-                 PREPARE eviction (uuid, uuid, uuid, text, text, bigint, timestamptz, text, uuid, timestamptz)
-                 AS {END_BROWSER_SESSIONS_PAST}"
+                 PREPARE eviction AS {statement}"
             );
             app.batch_execute(&prepared).await.expect("a statement");
             let explained = format!(
                 "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE eviction (
-                     '{tenant}', '{realm}', '{person}', 'active', 'ended', 49,
-                     '{now}', 'browser', '{}', '{opened_after}')",
-                Uuid::from_u128(u128::MAX)
+                     '{tenant}', '{realm}', '{person}', 'active', 'ended', {arguments})"
             );
             let plan = app.query_one(&explained, &[]).await.expect("a plan");
             app.batch_execute("DEALLOCATE eviction; ROLLBACK TO eviction")
@@ -1918,11 +1943,14 @@ mod tests {
             let plan = &plan.get::<_, Value>(0)[0]["Plan"];
             let mut scans = Vec::new();
             list_scans(plan, &mut scans);
-            assert_eq!(plan["Actual Rows"].as_f64(), Some(3.0), "{mode}: {plan}");
-            assert_open_sessions_read_alone(&scans);
+            assert_eq!(plan["Actual Rows"].as_f64(), Some(told), "{mode}: {plan}");
+            assert_open_sessions_read_alone(&scans, most);
+            if statement.contains("FROM session_endings") {
+                assert_marks_found_by_key(&scans);
+            }
             let pages = ["Shared Hit Blocks", "Shared Read Blocks"].map(|name| plan[name].as_u64());
             let pages: u64 = pages.into_iter().flatten().sum();
-            assert!(pages < 400, "{realm}, {mode}: {pages} pages: {plan}");
+            assert!(pages < within, "{realm}, {mode}: {pages} pages: {plan}");
         }
     }
 
@@ -1944,8 +1972,9 @@ mod tests {
     /// can be, a hundred and one at most, and of each three lines and a
     /// hundred and one at most, by the key of the lines alone: the session
     /// opened just after that instant is listed, those asked to end are not.
-    /// The end of those past the most reads the open ones alone, planned for
-    /// its values or for any; the read of a session and the record of a
+    /// Each end of several reads the active ones of the person alone, and the
+    /// date of a factor their entries in the index and no row, planned for
+    /// their values or for any; the read of a session and the record of a
     /// client it served look its mark up by its key.
     #[tokio::test]
     async fn the_statements_over_the_sessions_of_a_person_read_the_open_ones_and_find_marks_by_key()
@@ -1973,8 +2002,29 @@ mod tests {
             .query(LIST_LIVE_BROWSER_SESSIONS, &parameters)
             .await
             .expect("a list");
-        assert_eviction_reads_only_open_sessions(&app, now).await;
-        let marked = Uuid::from_u128(1);
+        let [marked, second, third, last] = [1, 2, 3, u128::MAX].map(Uuid::from_u128);
+        let factor_date = concat!("SELECT $4::text, $5::text, ", factor_date!("$6", "$3"));
+        let statements = [
+            (END_BROWSER_SESSIONS_PAST, 3.0, 50.0, 400),
+            (super::END_SESSIONS_PROVEN_ONLY_BY, 49.0, 249.0, 1_100),
+            (END_SESSIONS_PROVEN_WITH, 49.0, 249.0, 1_100),
+            (END_EVERY_SESSION_PROVEN_ONLY_BY, 49.0, 249.0, 1_100),
+            (END_MARKED_SESSIONS, 3.0, 249.0, 400),
+            (END_SESSIONS, 3.0, 249.0, 400),
+            (factor_date, 1.0, 0.0, 1_600),
+        ];
+        let arguments = [
+            format!("49, '{now}', 'browser', '{last}', '{opened_after}'"),
+            format!("'{{pwd}}', NULL, '{now}', 'browser'"),
+            format!("'{{pwd}}', 'browser', '{now}'"),
+            format!("'{{pwd}}', '{now}'"),
+            format!("'{{{marked}, {second}, {third}}}', '{now}'"),
+            format!("'{{{marked}, {second}, {third}}}'"),
+            format!("'{now}'"),
+        ];
+        for (statement, arguments) in statements.into_iter().zip(&arguments) {
+            assert_reads_only_open_sessions(&app, statement, arguments).await;
+        }
         let read = plan_scans(&app, READ_SESSION, &[&tenant, &realm, &marked]).await;
         let served = plan_scans(
             &app,

@@ -3795,21 +3795,27 @@ pub async fn check_session_endings_contract(app: &App) {
         .record_served_client(target.id, "contract-a", now)
         .await;
     assert_eq!(served, Ok(ServedRecord::SessionEnded));
-    let none = work.end_marked_sessions(&[spare.id, asker.id], now).await;
+    let none = work
+        .end_marked_sessions(ada.id, &[spare.id, asker.id], now)
+        .await;
     assert_eq!(none, Ok(Vec::new()), "a session not marked is not ended");
+    let foreign = work.end_marked_sessions(bob.id, &[target.id], now).await;
+    assert_eq!(foreign, Ok(Vec::new()), "nor that of another person");
     let later = work
-        .end_marked_sessions(&[short.id], now + Duration::minutes(2))
+        .end_marked_sessions(ada.id, &[short.id], now + Duration::minutes(2))
         .await;
     assert_eq!(
         later,
         Ok(Vec::new()),
         "a session expired since its mark is not ended"
     );
-    let taken = work.end_marked_sessions(&[target.id, short.id], now).await;
+    let taken = work
+        .end_marked_sessions(ada.id, &[target.id, short.id], now)
+        .await;
     let mut both = vec![target.id, short.id];
     both.sort_unstable();
     assert_eq!(taken, Ok(both), "in the order of their identifiers");
-    let again = work.end_marked_sessions(&[target.id], now).await;
+    let again = work.end_marked_sessions(ada.id, &[target.id], now).await;
     assert_eq!(again, Ok(Vec::new()), "ended once");
     work.commit().await.expect("a commit");
 
@@ -4123,11 +4129,12 @@ pub async fn check_ended_sessions_contract(app: &App) {
         assert_eq!(read.map(|read| read.session.state), Some(state));
     }
     assert_eq!(
-        work.end_sessions(&[opened[7].id, proven.id]).await,
+        work.end_sessions(ada.id, &[opened[7].id, proven.id, of_bob.id])
+            .await,
         Ok(vec![proven.id]),
-        "of those named, the active ones alone"
+        "of those named, the active ones of ada alone"
     );
-    assert_eq!(work.end_sessions(&[proven.id]).await, Ok(vec![]));
+    assert_eq!(work.end_sessions(ada.id, &[proven.id]).await, Ok(vec![]));
 
     // Every one, the one kept before included and one offline, in the order
     // of their identifiers; none of bob, nor one proven otherwise.

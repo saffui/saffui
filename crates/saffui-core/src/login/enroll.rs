@@ -746,7 +746,7 @@ async fn end_held_sessions(
     let ids: Vec<Uuid> = held.iter().map(|(session, _)| *session).collect();
     let end = || async {
         let mut work = app.storage.begin(scope).await?;
-        let ended = work.end_sessions(&ids).await?;
+        let ended = work.end_sessions(person, &ids).await?;
         let browsers: Vec<Uuid> = held
             .iter()
             .filter(|(session, kind)| *kind == SessionKind::Browser && ended.contains(session))

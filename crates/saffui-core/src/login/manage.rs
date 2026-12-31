@@ -332,7 +332,7 @@ async fn try_ending_marked_session(
 ) -> Result<(), Unended> {
     let mut work = app.storage.begin(asked.scope).await?;
     let ended = work
-        .end_marked_sessions(&[asked.session], app.now())
+        .end_marked_sessions(asked.person, &[asked.session], app.now())
         .await?;
     // Ended meanwhile by another request, which told its clients, or expired.
     if !ended.is_empty() {

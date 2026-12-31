@@ -227,7 +227,9 @@ async fn a_sign_in_ends_a_session_asked_to_end_once_and_its_end_then_finds_nothi
         .expect("a sign-in");
     work.commit().await.expect("a commit");
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
-    let ended = work.end_marked_sessions(&[session.id], app.now()).await;
+    let ended = work
+        .end_marked_sessions(session.person, &[session.id], app.now())
+        .await;
     work.commit().await.expect("a commit");
 
     assert_eq!(opened.sessions, vec![session.id], "the sign-in ended it");

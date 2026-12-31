@@ -11,6 +11,7 @@ use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::directory::Person;
+use crate::directory::notice::{Change, tell_person};
 use crate::error::{ErrorCode, Failure};
 use crate::keys::generations::read_sealing_key;
 use crate::login::device::{DeviceMark, find_known_browser, prove_device_marks};
@@ -128,7 +129,9 @@ pub(super) async fn record_refusal(
 ) -> Result<(), Failure> {
     brake.record_failure(work, now).await?;
     if counted == SUSPENDING_COUNT {
-        let suspended = json!({ "person_id": person.to_string() });
+        let mut suspended = json!({ "person_id": person.to_string() });
+        let notice = tell_person(app, work, person, Change::CodesSuspended).await?;
+        notice.describe_in(&mut suspended);
         record_event(app, work, EventKind::CodesSuspended, suspended).await?;
     }
     Ok(())

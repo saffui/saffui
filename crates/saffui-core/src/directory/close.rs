@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use super::check_password_bounds;
 use super::create::translate_hashing_failure;
-use super::email::find_mailbox;
 use super::mail::render_password_given;
+use super::notice::{NOTICE_LIFETIME, Notice, Withheld, judge_address};
 use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
@@ -20,10 +20,10 @@ use crate::error::{ErrorCode, Failure};
 use crate::events::outbox::seal_rendered_mail;
 use crate::events::{MailPurpose, OutboxMessage};
 use crate::login::enroll::{Reach, close_sessions_of_factor_change, settle_ended_sessions};
-use crate::login::reset::replace::NOTICE_LIFETIME;
 use crate::login::session::AuthenticationMethod;
 use crate::oidc::discovery::name_issuer;
 use crate::secret::Secret;
+use crate::settings::MailService;
 
 /// Closes the account of a person for an administrator, and ends every
 /// session of theirs, offline ones included. One another request holds is
@@ -57,11 +57,11 @@ pub async fn disable_person(app: &App, caller: &AdminCaller, person: Uuid) -> Re
 }
 
 /// Another password for a person, hashed, and the mail that tells them of it,
-/// sealed: none for who has no address a mail can be sent to, or proved none.
+/// sealed, or why they are not written to.
 struct GivenPassword {
     phc: String,
     set_at: OffsetDateTime,
-    notice: Option<OutboxMessage>,
+    notice: Result<OutboxMessage, Withheld>,
 }
 
 /// Judges another password for a person whose account is closed, then hashes
@@ -83,36 +83,41 @@ async fn prepare_password(
     if known.enabled {
         return Err(Failure::new(ErrorCode::PersonAlreadyEnabled));
     }
-    let proved = known.email.filter(|_| known.email_verified);
     // Where no mail can be sent, the account reopens all the same.
-    let mailbox = proved.and_then(|address| find_mailbox(app, &address).ok());
+    let mailbox = match app.settings.mail {
+        MailService::Served => judge_address(known.email.as_deref(), known.email_verified),
+        MailService::Off => Err(Withheld::MailOff),
+    };
     let recipient = match mailbox {
-        Some(mailbox) => {
+        Ok(mailbox) => {
             let locales = work.read_mail_locales(person).await?;
-            Some((mailbox, locales, work.read_data_key().await?))
+            Ok((mailbox, locales, work.read_data_key().await?))
         }
-        None => None,
+        Err(why) => Err(why),
     };
     work.abandon().await;
 
     let hashing = app.hasher.hash_password(password, Box::new(share)).await;
     let phc = hashing.map_err(translate_hashing_failure)?;
     let set_at = app.now();
-    let notice = recipient.map(|(mailbox, locales, data_key)| {
-        let mail = render_password_given(&locales, &app.settings.public_origin, set_at);
-        seal_rendered_mail(
-            app,
-            scope,
-            data_key.as_ref(),
-            (&mailbox, &mail),
-            MailPurpose::SecurityNotice,
-            NOTICE_LIFETIME,
-        )
-    });
+    let notice = match recipient {
+        Ok((mailbox, locales, data_key)) => {
+            let mail = render_password_given(&locales, &app.settings.public_origin, set_at);
+            Ok(seal_rendered_mail(
+                app,
+                scope,
+                data_key.as_ref(),
+                (&mailbox, &mail),
+                MailPurpose::SecurityNotice,
+                NOTICE_LIFETIME,
+            )?)
+        }
+        Err(why) => Err(why),
+    };
     Ok(GivenPassword {
         phc,
         set_at,
-        notice: notice.transpose()?,
+        notice,
     })
 }
 
@@ -161,14 +166,20 @@ pub async fn enable_person(
     let issuer = name_issuer(&app.settings, &caller.realm);
     let closed =
         close_sessions_of_factor_change(app, work.as_mut(), &issuer, person, Reach::Every).await?;
-    let notice = given.as_ref().and_then(|given| given.notice.as_ref());
-    if let Some(notice) = notice {
-        work.insert_outbox_message(notice).await?;
-    }
     let mut told = closed.describe_ends(person);
     told["actor"] = describe_actor(caller);
     told["password_replaced"] = json!(given.is_some());
-    told["notice_queued"] = json!(notice.is_some());
+    told["notice_queued"] = json!(false);
+    if let Some(given) = given {
+        let notice = match given.notice {
+            Ok(message) => {
+                work.insert_outbox_message(&message).await?;
+                Notice::digest_queued(app, message.id)
+            }
+            Err(why) => Notice::Withheld(why),
+        };
+        notice.describe_in(&mut told);
+    }
     record_event(app, work.as_mut(), EventKind::PersonEnabled, told).await?;
     commit_admin_change(work, caller).await?;
     settle_ended_sessions(app, caller.scope, person, &closed).await;
@@ -197,6 +208,7 @@ mod tests {
     use crate::consent::manage::{list_person_consents, withdraw_person_consent};
     use crate::directory::Person;
     use crate::directory::create::tests::CountingHasher;
+    use crate::directory::notice::tests::digest_mail;
     use crate::error::ErrorCode::{
         self, CapabilityMissing, HashingBusy, PasswordReplaced, PasswordUnacceptable,
         PersonAlreadyEnabled, PersonNotFound, RecoveryCodesNotFound, SignInFailed,
@@ -288,16 +300,21 @@ mod tests {
     }
 
     /// As [`describe`], of an account `operator` reopened, holding no session:
-    /// whether the password was replaced, and a mail queued.
+    /// with another password, the mail that says so, or why there is none.
     fn describe_reopening(
         person: Uuid,
         ended: &[Uuid],
         notices: usize,
-        [replaced, mailed]: [bool; 2],
+        mailed: Option<Result<Uuid, &str>>,
     ) -> Value {
         let mut told = describe("operator", person, ended, &[], notices);
-        told["password_replaced"] = json!(replaced);
-        told["notice_queued"] = json!(mailed);
+        told["password_replaced"] = json!(mailed.is_some());
+        told["notice_queued"] = json!(matches!(mailed, Some(Ok(_))));
+        match mailed {
+            Some(Ok(mail)) => told["notice_digest"] = json!(digest_mail(mail)),
+            Some(Err(why)) => told["notice_withheld"] = json!(why),
+            None => {}
+        }
         told
     }
 
@@ -354,7 +371,7 @@ mod tests {
 
         assert_eq!(enable(&scenario, &caller, ada), Ok(()));
 
-        let expected = describe_reopening(ada, &[kept.offline], 0, [false; 2]);
+        let expected = describe_reopening(ada, &[kept.offline], 0, None);
         assert_eq!(read_told(&scenario, "person.enabled"), expected);
         assert_eq!(scenario.storage.count_active_sessions(ada), 0);
         assert!(!answers(&scenario, &mut kept));
@@ -385,7 +402,7 @@ mod tests {
 
         let mut ended = [left.ticket.session, left.offline];
         ended.sort_unstable();
-        let expected = describe_reopening(ada, &ended, 1, [false; 2]);
+        let expected = describe_reopening(ada, &ended, 1, None);
         assert_eq!(read_told(&scenario, "person.enabled"), expected);
         assert_eq!(scenario.read_notices().len(), 1, "their client is told");
         let of_posted = posted.refresh_token.expect("a refresh token");
@@ -396,12 +413,12 @@ mod tests {
     #[test]
     fn a_password_set_as_an_account_reopens_replaces_the_other_and_a_mail_says_so() {
         let en = "An administrator set a new password for your account on \
-            https://id.example.test on 2026-01-01 at 12:00:00 UTC.\n\n\
+            id.example.test on 2026-01-01 at 12:00:00 UTC.\n\n\
             No session opened before works any more. The administrator gives you the new \
             password in another way than by mail.\n\n\
             If you did not expect this, tell your administrator.\n";
         let fr = "Un administrateur a choisi un nouveau mot de passe pour votre compte sur \
-            https://id.example.test le 2026-01-01 \u{e0} 12:00:00 UTC.\n\n\
+            id.example.test le 2026-01-01 \u{e0} 12:00:00 UTC.\n\n\
             Aucune session ouverte avant ne marche plus. L'administrateur vous donne le \
             nouveau mot de passe autrement que par courrier.\n\n\
             Si vous ne vous y attendiez pas, pr\u{e9}venez votre administrateur.\n";
@@ -416,8 +433,6 @@ mod tests {
 
             assert_eq!(give(&scenario, &caller, ada, NEXT), Ok(()));
 
-            let expected = describe_reopening(ada, &[], 0, [true; 2]);
-            assert_eq!(read_told(&scenario, "person.enabled"), expected);
             let before = type_password(&scenario, PASSWORD).err();
             assert_eq!(before, Some(SignInFailed));
             assert!(type_password(&scenario, NEXT).is_ok());
@@ -436,30 +451,37 @@ mod tests {
             };
             let told = (mail.to.as_str(), mail.subject.as_str(), mail.body.text());
             assert_eq!(told, ("ada@example.org", subject, text));
+            let expected = describe_reopening(ada, &[], 0, Some(Ok(mail.id)));
+            assert_eq!(read_told(&scenario, "person.enabled"), expected);
         }
     }
 
     #[test]
     fn an_account_reopens_with_another_password_when_no_mail_reaches_the_person() {
-        for case in ["unverified", "without an address", "unsupported", "no mail"] {
+        for why in [
+            "address_unverified",
+            "no_address",
+            "address_unsupported",
+            "mail_off",
+        ] {
             let (mut scenario, caller, ada) = start_mailing();
-            if case == "no mail" {
+            if why == "mail_off" {
                 scenario.app.settings.mail = MailService::Off;
             }
-            change_ada(&scenario, |ada| match case {
-                "unverified" => ada.email_verified = false,
-                "without an address" => ada.email = None,
-                "unsupported" => ada.email = Some("ad\u{e0}@example.org".to_owned()),
+            change_ada(&scenario, |ada| match why {
+                "address_unverified" => ada.email_verified = false,
+                "no_address" => ada.email = None,
+                "address_unsupported" => ada.email = Some("ad\u{e0}@example.org".to_owned()),
                 _ => {}
             });
             assert_eq!(disable(&scenario, &caller, ada), Ok(()));
 
-            assert_eq!(give(&scenario, &caller, ada, NEXT), Ok(()), "{case}");
+            assert_eq!(give(&scenario, &caller, ada, NEXT), Ok(()), "{why}");
 
-            let expected = describe_reopening(ada, &[], 0, [true, false]);
-            assert_eq!(read_told(&scenario, "person.enabled"), expected, "{case}");
+            let expected = describe_reopening(ada, &[], 0, Some(Err(why)));
+            assert_eq!(read_told(&scenario, "person.enabled"), expected);
             assert!(scenario.storage.list_outbox(Channel::Email).is_empty());
-            assert!(type_password(&scenario, NEXT).is_ok(), "{case}");
+            assert!(type_password(&scenario, NEXT).is_ok(), "{why}");
         }
     }
 

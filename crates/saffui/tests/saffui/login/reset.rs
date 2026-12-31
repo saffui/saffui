@@ -35,6 +35,8 @@ fn a_person_who_forgot_their_password_sets_another_by_mail_and_still_owes_their_
     let opened = send_json(&node, "PUT", SETTING, &bearer, &json!({ "open": true }));
     assert_eq!(opened.status, 200, "{}", opened.body);
     let (secret, enrolled_at, before) = set_up_authenticator(&node);
+    let enrolled = mails.recv_timeout(Duration::from_secs(10));
+    enrolled.expect("the mail of the application, in time");
     let (request, flow) = give_password_then_owe_a_code(&node);
     let post = |path, form: &str| {
         let head = [FORM, ("Origin", node::PUBLIC_ORIGIN)];

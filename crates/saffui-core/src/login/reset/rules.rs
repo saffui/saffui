@@ -16,6 +16,9 @@ use crate::tenancy::settings::read_settings_closed;
 
 /// How long a link works, at most: a password set meanwhile ends it.
 pub const RESET_LIFETIME: Duration = Duration::minutes(30);
+/// What the sign-in page calls the way to ask for one: the notices to a person
+/// name it.
+pub const RESET_LABEL: &str = "Forgot your password?";
 
 /// Refuses, on a node that is closed to them, whatever is asked of a link.
 ///

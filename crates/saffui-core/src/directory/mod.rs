@@ -5,6 +5,7 @@ pub mod create;
 pub mod email;
 pub mod list;
 pub(crate) mod mail;
+pub(crate) mod notice;
 pub mod store;
 
 use time::OffsetDateTime;

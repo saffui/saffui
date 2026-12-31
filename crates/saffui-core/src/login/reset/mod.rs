@@ -8,4 +8,4 @@ mod rules;
 #[cfg(test)]
 mod tests;
 
-pub use self::rules::{RESET_LIFETIME, require_open_resets, require_resets};
+pub use self::rules::{RESET_LABEL, RESET_LIFETIME, require_open_resets, require_resets};

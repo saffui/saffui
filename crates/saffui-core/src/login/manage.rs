@@ -684,13 +684,14 @@ pub(crate) mod tests {
         assert_eq!(read_state(&scenario, target), SessionState::Active);
     }
 
-    /// What the node says while it is captured, a line for each warning.
+    /// What the node says while it is captured, a line for each warning or
+    /// error.
     #[derive(Clone, Default)]
     pub(crate) struct Journal(pub(crate) Arc<Mutex<Vec<String>>>);
 
     impl tracing::Subscriber for Journal {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            *metadata.level() == tracing::Level::WARN
+            *metadata.level() <= tracing::Level::WARN
         }
 
         fn new_span(&self, _: &Attributes<'_>) -> Id {

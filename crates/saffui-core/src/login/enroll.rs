@@ -22,6 +22,7 @@ use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::authz::admin::{AdminCaller, commit_admin_change};
 use crate::directory::Person;
+use crate::directory::notice::{Change, tell_person};
 use crate::error::{ErrorCode, Failure};
 use crate::features::Features;
 use crate::oidc::discovery::name_issuer;
@@ -166,7 +167,9 @@ pub async fn begin_totp_enrollment(
 /// alone opened for a person who holds a factor, [`ErrorCode::CodeRejected`]
 /// for a wrong code, or when no secret waits for one in this session or it
 /// ended, [`ErrorCode::AuthenticatorAlreadyEnrolled`] when the person holds
-/// one already, the secret that waited removed, or the storage failure.
+/// one already, the secret that waited removed,
+/// [`ErrorCode::CryptoUnavailable`] while the mail that tells them cannot be
+/// sealed, or the storage failure.
 pub async fn confirm_totp_enrollment(
     app: &App,
     realm: &str,
@@ -221,7 +224,7 @@ pub async fn confirm_totp_enrollment(
     let reach = Reach::FreeBut(session.id);
     let closed =
         close_sessions_of_factor_change(app, work.as_mut(), &issuer, person.id, reach).await?;
-    let enrolled = json!({
+    let mut enrolled = json!({
         "kind": FactorKind::Application.name(),
         "person_id": person.id.to_string(),
         "session_id": session.id.to_string(),
@@ -234,6 +237,8 @@ pub async fn confirm_totp_enrollment(
         "backchannel_notices_deferred": closed.deferred,
         "recovery_codes_voided": codes_voided,
     });
+    let notice = tell_person(app, work.as_mut(), person.id, Change::ApplicationAdded).await?;
+    notice.describe_in(&mut enrolled);
     record_event(
         app,
         work.as_mut(),
@@ -270,6 +275,10 @@ pub async fn remove_totp(app: &App, caller: &AdminCaller, person: Uuid) -> Resul
         close_sessions_of_removal(app, work.as_mut(), caller, person, proved, &held).await?;
     let mut removed = describe_removal(caller, FactorKind::Application, person, &held, &closed);
     removed["recovery_codes_voided"] = json!(codes_voided);
+    let codes_voided = codes_voided > 0;
+    let change = Change::ApplicationRemoved { codes_voided };
+    let notice = tell_person(app, work.as_mut(), person, change).await?;
+    notice.describe_in(&mut removed);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, removed).await?;
     commit_admin_change(work, caller).await?;
     settle_ended_sessions(app, caller.scope, person, &closed).await;
@@ -389,7 +398,8 @@ pub async fn begin_key_enrollment(
 /// it expired, when the answer proves no key, when the key is enrolled
 /// already, or when the session ended meanwhile,
 /// [`ErrorCode::SecondFactorProofRequired`] when a factor was set up since
-/// it began, or the storage failure.
+/// it began, [`ErrorCode::CryptoUnavailable`] as
+/// [`confirm_totp_enrollment`], or the storage failure.
 pub async fn finish_key_enrollment(
     app: &App,
     realm: &str,
@@ -439,7 +449,7 @@ pub async fn finish_key_enrollment(
     let reach = Reach::FreeBut(session.id);
     let closed =
         close_sessions_of_factor_change(app, work.as_mut(), &issuer, person.id, reach).await?;
-    let told = json!({
+    let mut told = json!({
         "kind": FactorKind::SecurityKey.name(),
         "person_id": person.id.to_string(),
         "ended_session_ids": closed.name_sessions(),
@@ -452,6 +462,8 @@ pub async fn finish_key_enrollment(
         "backchannel_notices_deferred": closed.deferred,
         "recovery_codes_voided": codes_voided,
     });
+    let notice = tell_person(app, work.as_mut(), person.id, Change::KeyAdded).await?;
+    notice.describe_in(&mut told);
     record_event(app, work.as_mut(), EventKind::AuthenticatorEnrolled, told).await?;
     work.commit().await?;
     settle_ended_sessions(app, scope, person.id, &closed).await;
@@ -483,6 +495,10 @@ pub async fn remove_security_keys(
     let mut told = describe_removal(caller, FactorKind::SecurityKey, person, &held, &closed);
     told["keys"] = json!(removed);
     told["recovery_codes_voided"] = json!(codes_voided);
+    let codes_voided = codes_voided > 0;
+    let change = Change::KeysRemoved { codes_voided };
+    let notice = tell_person(app, work.as_mut(), person, change).await?;
+    notice.describe_in(&mut told);
     record_event(app, work.as_mut(), EventKind::AuthenticatorRemoved, told).await?;
     commit_admin_change(work, caller).await?;
     settle_ended_sessions(app, caller.scope, person, &closed).await;

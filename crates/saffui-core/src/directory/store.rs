@@ -34,6 +34,21 @@ pub struct LinkRecipient {
     pub data_key: Option<WrappedDataKey>,
 }
 
+/// A person a change of their account is told to, and what its mail is
+/// written and sealed with, read in one go.
+#[derive(Debug, PartialEq)]
+pub struct PersonToTell {
+    pub address: Option<String>,
+    /// Whether they proved it.
+    pub verified: bool,
+    pub enabled: bool,
+    pub locales: MailLocales,
+    /// The name of their realm.
+    pub realm: String,
+    /// The latest data key of the realm.
+    pub data_key: Option<WrappedDataKey>,
+}
+
 /// The password of a person, as it is kept.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredPassword {
@@ -66,6 +81,10 @@ pub trait PersonStore {
     /// statements whoever has the address: its commit is set to wait for no disk,
     /// and each statement in between to end within 250 ms, in the same operation.
     async fn read_reset_recipient(&mut self, address: &str) -> Result<LinkRecipient, StorageError>;
+
+    /// The person a change of their account is told to. It locks nothing, and
+    /// fails for a person the realm does not have.
+    async fn read_person_to_tell(&mut self, person: Uuid) -> Result<PersonToTell, StorageError>;
 
     async fn read_person_by_username(
         &mut self,

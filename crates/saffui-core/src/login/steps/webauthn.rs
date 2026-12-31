@@ -10,6 +10,7 @@ use crate::app::App;
 use crate::audit::EventKind;
 use crate::audit::append::record_event;
 use crate::directory::Person;
+use crate::directory::notice::{Change, tell_person};
 use crate::error::{ErrorCode, Failure};
 use crate::login::device::{DeviceMark, find_known_browser, prove_device_marks};
 use crate::login::session::ServedFactor;
@@ -141,7 +142,9 @@ pub(crate) async fn verify_key(
     // suspension of codes is: the key may have been copied, and whoever
     // holds the realm should look.
     if outcome == Err(KeyRefusal::CopySuspected) {
-        let suspected = json!({ "person_id": person.id.to_string() });
+        let mut suspected = json!({ "person_id": person.id.to_string() });
+        let notice = tell_person(app, work.as_mut(), person.id, Change::KeyCopySuspected).await?;
+        notice.describe_in(&mut suspected);
         record_event(app, work.as_mut(), EventKind::KeyCopySuspected, suspected).await?;
     }
     work.commit().await?;

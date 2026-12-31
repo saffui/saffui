@@ -29,7 +29,7 @@ pub(super) const LOGIN: &str = "/realms/acme/login";
 
 pub(super) struct Started {
     pub(super) product: saffui_core::app::App,
-    storage: Arc<MemoryStorage>,
+    pub(super) storage: Arc<MemoryStorage>,
     pub(super) clock: Arc<FixedClock>,
     /// The session cookie of `ada`, as her browser sends it.
     pub(super) session: String,

@@ -512,6 +512,15 @@ rows that are gone included: for 1.1 GB of them it took up to 15 s, and 0.03 s
 after the `VACUUM`, unless a message waits at the end of the file. It gives up
 after a second when another transaction holds the table: run it again.
 
+## Notices of a change of factor
+
+Finish the upgrade of every node before you count on these notices: a node of
+the version before changes a factor and writes to nobody, and its event has no
+`notice_queued`.
+
+Give every node the same mail settings: one without `SAFFUI_SMTP_URL` writes to
+nobody either, and its event says `mail_off`.
+
 ## Removing a signing key
 
 Only a retired key is removed: `DELETE .../keys/{kid}` refuses an active one

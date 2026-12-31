@@ -776,11 +776,13 @@ fn whatever_the_order_a_link_does_what_its_rules_say() {
                 }
                 7 if held => {
                     complete(remove_totp(app, &scene.operator, ids[0])).expect("taken away");
+                    scene.relay();
                     held = false;
                 }
                 7 => {
                     let ticket = scene.scenario.sign_in("openid").ticket;
                     scene.scenario.enroll_authenticator(&ticket);
+                    scene.relay();
                     (held, live[0]) = (true, 0);
                 }
                 _ => {}

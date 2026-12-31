@@ -21,10 +21,13 @@ use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
+use crate::directory::verify_address;
+use crate::relay::write_relaying_command;
 use crate::support::http::{read_cookie, read_header, read_parameter, read_shown};
 use crate::support::jws::decode_part;
+use crate::support::mail::{Recipients, start_mail_relay};
 use crate::support::{self, database, http, node, read_json};
-use crate::webhooks::run;
+use crate::webhooks::{list_written_forms, run};
 
 mod backchannel;
 mod closing;
@@ -807,6 +810,35 @@ fn a_person_sets_up_an_authenticator_owes_its_codes_and_what_it_proved_answers_w
     let (_, identity) =
         verify_with_published_keys(&node, tokens["id_token"].as_str().expect("an ID token"));
     assert_eq!(identity["amr"], json!(["pwd"]));
+}
+
+#[test]
+fn a_person_who_sets_up_an_authenticator_is_told_by_the_mail_its_event_names() {
+    let database = database::create_database(EMBEDDED);
+    let (relay, mails) = start_mail_relay(Recipients::Taken);
+    let node = prepare_realm(&database, write_relaying_command(&database, relay));
+    verify_address(&node, &mails);
+
+    set_up_authenticator(&node);
+
+    let mail = mails.recv_timeout(std::time::Duration::from_secs(10));
+    let mail = mail.expect("the message, in time");
+    assert_eq!(mail.read_header("To"), Some("<ada@example.org>"));
+    let subject = "An authenticator application was added to your account";
+    assert_eq!(mail.read_header("Subject"), Some(subject));
+    let host = node::PUBLIC_ORIGIN.split_once("://").expect("a scheme").1;
+    assert!(
+        mail.text.contains(&format!("at acme ({host}) on ")),
+        "{}",
+        mail.text
+    );
+    let told = &read_last_event(&database, "authenticator.enrolled")["payload"];
+    assert_eq!(told["notice_queued"], true, "{told}");
+    let sent = mail.read_header("Message-ID").expect("an identifier");
+    let (id, _) = sent[1..].split_once('@').expect("the host after it");
+    let digester = ProviderDigester::new(open_provider().expect("a provider"));
+    let digest = list_written_forms(&digester.sha256(id.as_bytes())).remove(0);
+    assert_eq!(told["notice_digest"], digest, "{sent}, {told}");
 }
 
 fn assert_refresh_refused(node: &node::Node, tokens: &Value) {
@@ -1817,7 +1849,7 @@ fn a_client_that_requires_consent_asks_once_and_again_once_the_person_withdraws(
         !kinds[withdrawal..].contains(&"token.revoked".to_owned()),
         "the family it ended is told in its own entry: {kinds:?}"
     );
-    let told = read_last_withdrawal(&database);
+    let told = read_last_event(&database, "consent.withdrawn");
     assert!(
         told["payload"]["refresh_families_revoked"]
             .as_u64()
@@ -1826,8 +1858,8 @@ fn a_client_that_requires_consent_asks_once_and_again_once_the_person_withdraws(
     );
 }
 
-/// The last withdrawal of a consent the chain keeps, read as maintenance.
-fn read_last_withdrawal(database: &TestDatabase) -> Value {
+/// The last event of `kind` the chain keeps, read as maintenance.
+fn read_last_event(database: &TestDatabase, kind: &str) -> Value {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1841,11 +1873,11 @@ fn read_last_withdrawal(database: &TestDatabase) -> Value {
             let envelope: String = maintenance
                 .query_one(
                     "SELECT convert_from(envelope, 'UTF8') FROM audit_events
-                     WHERE kind = 'consent.withdrawn' ORDER BY seq DESC LIMIT 1",
-                    &[],
+                     WHERE kind = $1 ORDER BY seq DESC LIMIT 1",
+                    &[&kind],
                 )
                 .await
-                .expect("the withdrawal")
+                .expect("the event")
                 .get(0);
             serde_json::from_str(&envelope).expect("an envelope of JSON")
         })

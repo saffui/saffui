@@ -120,6 +120,80 @@ impl Sealer for TransparentSealer {
     }
 }
 
+/// What a [`FaultySealer`] is asked: to seal or to open for a purpose, or to
+/// digest a typed name, whose first byte tells its kind.
+pub enum SealerCall<'a> {
+    Seal(&'a str),
+    Open(&'a str),
+    DigestName(&'a [u8]),
+}
+
+/// As [`TransparentSealer`], but each call it fails, as `0` tells.
+pub struct FaultySealer(pub fn(&SealerCall<'_>) -> bool);
+
+impl FaultySealer {
+    fn admit(&self, call: &SealerCall<'_>) -> Result<(), CryptoFailure> {
+        if self.0(call) {
+            return Err(CryptoFailure);
+        }
+        Ok(())
+    }
+}
+
+impl Sealer for FaultySealer {
+    fn make_data_key(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+        generation: u32,
+    ) -> Result<WrappedDataKey, CryptoFailure> {
+        TransparentSealer.make_data_key(tenant, realm, generation)
+    }
+
+    fn seal(
+        &self,
+        data_key: &WrappedDataKey,
+        place: &SealPlace,
+        plaintext: &Secret,
+    ) -> Result<Vec<u8>, CryptoFailure> {
+        self.admit(&SealerCall::Seal(place.purpose))?;
+        TransparentSealer.seal(data_key, place, plaintext)
+    }
+
+    fn open(
+        &self,
+        data_key: &WrappedDataKey,
+        place: &SealPlace,
+        sealed: &[u8],
+    ) -> Result<Secret, CryptoFailure> {
+        self.admit(&SealerCall::Open(place.purpose))?;
+        TransparentSealer.open(data_key, place, sealed)
+    }
+
+    fn read_generation(&self, sealed: &[u8]) -> Option<u32> {
+        TransparentSealer.read_generation(sealed)
+    }
+
+    fn digest_typed_name(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+        typed: &[u8],
+    ) -> Result<Vec<u8>, CryptoFailure> {
+        self.admit(&SealerCall::DigestName(typed))?;
+        TransparentSealer.digest_typed_name(tenant, realm, typed)
+    }
+
+    fn digest_email_proof(
+        &self,
+        tenant: Uuid,
+        realm: Uuid,
+        proof: &[u8],
+    ) -> Result<Vec<u8>, CryptoFailure> {
+        TransparentSealer.digest_email_proof(tenant, realm, proof)
+    }
+}
+
 /// A signer whose public key is a digest of its private key, and whose
 /// signature is a digest of that public key and the message: anyone can
 /// forge it. It only keeps the shape of a signature.
@@ -261,7 +335,7 @@ impl WeakSigner {
     }
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
         hex

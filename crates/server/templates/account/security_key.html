@@ -14,12 +14,15 @@
 {%- match shown -%}
     {%- when Shown::Held with { realm, held, served } -%}
         <p>
-        {%- match held -%}
+        {%- match held.len() -%}
             {%- when 0 -%}No security key is set up for this account.
             {%- when 1 -%}1 security key is set up for this account.
-            {%- else -%}{{ held }} security keys are set up for this account.
+            {%- else -%}{{ held.len() }} security keys are set up for this account.
         {%- endmatch -%}
         </p>
+        {%- for (date, hour) in held -%}
+            <p>Set up on {{ date }} at {{ hour }}.</p>
+        {%- endfor -%}
         {%- if served -%}
             <p>A security key you add will be asked each time you sign in.</p>
             {%- call password_form(realm, "") %}{% endcall -%}

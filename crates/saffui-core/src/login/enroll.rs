@@ -37,7 +37,9 @@ pub enum EnrollmentState {
     NotEnrolled,
     /// A secret was shown to this session and no code confirmed it yet.
     Pending,
-    Enrolled,
+    Enrolled {
+        since: OffsetDateTime,
+    },
 }
 
 struct SignedInPerson {
@@ -94,10 +96,11 @@ pub async fn describe_enrollment(
     let mut found = require_signed_in_person(app, realm, ticket).await?;
     let (person, session) = (found.person.id, found.session.id);
     let standing = found.work.read_totp_standing(person, session).await?;
-    Ok(match standing {
-        TotpStanding { enrolled: true, .. } => EnrollmentState::Enrolled,
-        TotpStanding { pending: true, .. } => EnrollmentState::Pending,
-        TotpStanding { .. } => EnrollmentState::NotEnrolled,
+    // Set up between the two reads, it is shown the next time.
+    Ok(match (standing, found.held.application_since) {
+        (TotpStanding { enrolled: true, .. }, Some(since)) => EnrollmentState::Enrolled { since },
+        (TotpStanding { pending: true, .. }, _) => EnrollmentState::Pending,
+        (TotpStanding { .. }, _) => EnrollmentState::NotEnrolled,
     })
 }
 
@@ -278,19 +281,20 @@ const KEY_ENROLLMENT_LIFETIME: Duration = Duration::minutes(5);
 /// How many keys a person may hold: enough for every device they own.
 const MAX_SECURITY_KEYS: usize = 10;
 
-/// Tells how many security keys the signed-in person holds.
+/// Tells when each key of the signed-in person was set up, oldest first.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorCode::SessionRequired`] without a live session, or the
 /// storage failure.
-pub async fn count_security_keys(
+pub async fn list_key_dates(
     app: &App,
     realm: &str,
     ticket: Option<&SessionTicket>,
-) -> Result<usize, Failure> {
+) -> Result<Vec<OffsetDateTime>, Failure> {
     let mut found = require_signed_in_person(app, realm, ticket).await?;
-    Ok(found.work.list_security_keys(found.person.id).await?.len())
+    let keys = found.work.list_security_keys(found.person.id).await?;
+    Ok(keys.iter().map(|key| key.created_at).collect())
 }
 
 /// Starts the enrollment of a security key for the signed-in person, who
@@ -807,7 +811,7 @@ pub(crate) mod tests {
 
     use super::{
         EnrollmentState, begin_key_enrollment, begin_totp_enrollment, confirm_totp_enrollment,
-        count_security_keys, describe_enrollment, finish_key_enrollment, remove_security_keys,
+        describe_enrollment, finish_key_enrollment, list_key_dates, remove_security_keys,
         remove_totp, require_factor_proof,
     };
     use crate::audit::EventKind;
@@ -845,6 +849,10 @@ pub(crate) mod tests {
 
     fn describe(scenario: &Scenario, ticket: &SessionTicket) -> EnrollmentState {
         ask_state(scenario, ticket).expect("a state")
+    }
+
+    fn is_enrolled(scenario: &Scenario, ticket: &SessionTicket) -> bool {
+        matches!(describe(scenario, ticket), EnrollmentState::Enrolled { .. })
     }
 
     fn ask_state(
@@ -885,7 +893,7 @@ pub(crate) mod tests {
         assert_eq!(describe(&scenario, &ticket), EnrollmentState::Pending);
         assert_eq!(confirm(&scenario, &ticket, PASSWORD, &code), Ok(()));
 
-        assert_eq!(describe(&scenario, &ticket), EnrollmentState::Enrolled);
+        assert!(is_enrolled(&scenario, &ticket));
         assert_eq!(
             scenario.read_event_kinds().last().map(String::as_str),
             Some("authenticator.enrolled")
@@ -978,9 +986,8 @@ pub(crate) mod tests {
             scenario.refresh(&refresh_token).is_err(),
             "a refresh token of the ended session gives nothing"
         );
-        assert_eq!(
-            describe(&scenario, &owner),
-            EnrollmentState::Enrolled,
+        assert!(
+            is_enrolled(&scenario, &owner),
             "the session that set it up is kept"
         );
         let enrolled = scenario
@@ -999,7 +1006,7 @@ pub(crate) mod tests {
         );
         assert_eq!(enrolled["payload"].get("refresh_tokens_revoked"), None);
         let proved = scenario.sign_in_with_code(&secret);
-        assert_eq!(describe(&scenario, &proved), EnrollmentState::Enrolled);
+        assert!(is_enrolled(&scenario, &proved));
     }
 
     #[test]
@@ -1387,7 +1394,8 @@ pub(crate) mod tests {
     }
 
     fn count_keys(scenario: &Scenario, ticket: &SessionTicket) -> usize {
-        complete(count_security_keys(&scenario.app, "acme", Some(ticket))).expect("a count")
+        let dates = complete(list_key_dates(&scenario.app, "acme", Some(ticket)));
+        dates.expect("the dates").len()
     }
 
     #[test]
@@ -1642,7 +1650,7 @@ pub(crate) mod tests {
 
         assert_eq!(remove(), Ok(()));
 
-        let counted = complete(count_security_keys(&scenario.app, "acme", Some(&ticket)));
+        let counted = complete(list_key_dates(&scenario.app, "acme", Some(&ticket)));
         assert_eq!(
             counted.map_err(|failure| failure.code),
             Err(ErrorCode::SessionRequired),
@@ -1835,7 +1843,7 @@ pub(crate) mod tests {
             Ok(()),
             "a start in another session replaced nothing"
         );
-        assert_eq!(describe(&scenario, &first), EnrollmentState::Enrolled);
+        assert!(is_enrolled(&scenario, &first));
     }
 
     /// A session the key proved was shown a secret before another set the
@@ -1853,7 +1861,7 @@ pub(crate) mod tests {
         scenario.enroll_authenticator(&second);
         let code = scenario.read_code_now(&shown.typed_secret);
 
-        assert_eq!(describe(&scenario, &first), EnrollmentState::Enrolled);
+        assert!(is_enrolled(&scenario, &first));
         assert_eq!(
             confirm(&scenario, &first, PASSWORD, &code),
             Err(ErrorCode::AuthenticatorAlreadyEnrolled)
@@ -2267,7 +2275,7 @@ pub(crate) mod tests {
     /// What each page of the account answers to the session of `ticket`.
     fn open_every_page(scenario: &Scenario, ticket: &SessionTicket) -> [Result<(), ErrorCode>; 6] {
         let app = &scenario.app;
-        let counted = complete(count_security_keys(app, "acme", Some(ticket)));
+        let counted = complete(list_key_dates(app, "acme", Some(ticket)));
         let offered = complete(begin_totp_enrollment(app, "acme", Some(ticket)));
         [
             ask_state(scenario, ticket).map(|_| ()),

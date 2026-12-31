@@ -3,33 +3,14 @@
 //! alone, and the language they are written in.
 
 use serde_json::Value;
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
 
 use super::email::VerificationCode;
 use crate::claims::store::MailLocales;
 use crate::events::mail::{RenderedMail, render_mail};
+use crate::instant::write_day_and_hour;
 use crate::ports::delivery::MailLanguage;
 use crate::settings::PublicOrigin;
-
-/// The day and the hour of an instant, as the text of a mail says them.
-fn write_ask(asked_at: OffsetDateTime) -> (String, String) {
-    let asked_at = asked_at.to_offset(UtcOffset::UTC);
-    let day = asked_at.date();
-    let time = asked_at.time();
-    let date = format!(
-        "{:04}-{:02}-{:02}",
-        day.year(),
-        u8::from(day.month()),
-        day.day()
-    );
-    let hour = format!(
-        "{:02}:{:02}:{:02} UTC",
-        time.hour(),
-        time.minute(),
-        time.second()
-    );
-    (date, hour)
-}
 
 pub(super) fn render_verification(
     language: MailLanguage,
@@ -38,7 +19,7 @@ pub(super) fn render_verification(
     asked_at: OffsetDateTime,
 ) -> RenderedMail {
     let code = code.as_str();
-    let (date, hour) = write_ask(asked_at);
+    let (date, hour) = write_day_and_hour(asked_at);
     let (subject, paragraphs) = match language {
         MailLanguage::En => (
             "Your verification code",
@@ -78,7 +59,7 @@ pub(crate) fn render_sign_in_link(
     asked_at: OffsetDateTime,
 ) -> RenderedMail {
     let language = choose_mail_language(locales);
-    let (date, hour) = write_ask(asked_at);
+    let (date, hour) = write_day_and_hour(asked_at);
     let (subject, paragraphs) = match language {
         MailLanguage::En => (
             "Your link to sign in",
@@ -113,7 +94,7 @@ pub(crate) fn render_password_reset(
     asked_at: OffsetDateTime,
 ) -> RenderedMail {
     let language = choose_mail_language(locales);
-    let (date, hour) = write_ask(asked_at);
+    let (date, hour) = write_day_and_hour(asked_at);
     let (subject, paragraphs) = match language {
         MailLanguage::En => (
             "Set a new password",
@@ -147,7 +128,7 @@ pub(crate) fn render_password_replaced(
     changed_at: OffsetDateTime,
 ) -> RenderedMail {
     let language = choose_mail_language(locales);
-    let (date, hour) = write_ask(changed_at);
+    let (date, hour) = write_day_and_hour(changed_at);
     let (subject, paragraphs) = match language {
         MailLanguage::En => (
             "Your password was changed",

@@ -6,9 +6,8 @@ use actix_web::{HttpRequest, HttpResponse, get, post, web};
 use askama::Template;
 use saffui_core::app::App as Product;
 use saffui_core::error::{ErrorCode, Failure};
-use saffui_core::login::enroll::{
-    begin_key_enrollment, count_security_keys, finish_key_enrollment,
-};
+use saffui_core::instant::write_day_and_hour;
+use saffui_core::login::enroll::{begin_key_enrollment, finish_key_enrollment, list_key_dates};
 use saffui_core::secret::Secret;
 use serde::Deserialize;
 
@@ -46,11 +45,11 @@ struct SecurityKeyPage<'a> {
 
 /// What the page shows under its heading.
 enum Shown<'a> {
-    /// How many keys the account holds, and the form that adds one where
+    /// When each key was set up, and the form that adds one where
     /// this service can use them.
     Held {
         realm: &'a str,
-        held: usize,
+        held: Vec<(String, String)>,
         served: bool,
     },
     /// The form of the password again, with why it was refused.
@@ -115,11 +114,11 @@ pub async fn show_security_keys(
     http: HttpRequest,
 ) -> HttpResponse {
     let ticket = read_ticket(&product, &realm, &http);
-    match count_security_keys(&product, &realm, ticket.as_ref()).await {
+    match list_key_dates(&product, &realm, ticket.as_ref()).await {
         Ok(held) if is_realm_label(&realm) => {
             let shown = Shown::Held {
                 realm: &realm,
-                held,
+                held: held.into_iter().map(write_day_and_hour).collect(),
                 served: product.security_keys.are_served(),
             };
             render_shown(&product, StatusCode::OK, shown)
@@ -293,10 +292,10 @@ mod tests {
             (
                 Shown::Held {
                     realm: HOSTILE,
-                    held: 2,
+                    held: vec![(HOSTILE.to_owned(), HOSTILE.to_owned()); 2],
                     served: true,
                 },
-                1,
+                5,
             ),
             (
                 Shown::PasswordForm {

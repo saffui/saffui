@@ -164,7 +164,8 @@ async fn nothing_begun_before_another_password_is_set_signs_in_after_it() {
 }
 
 /// The closing waits for the person a sign-in holds: committed meanwhile, the
-/// session is read by the closing, which ends it and names it.
+/// session is read by the closing, which names it and ends it, at once or as
+/// soon as the answer of the sign-in, which writes it again, lets it go.
 #[tokio::test]
 async fn a_session_that_opens_as_an_account_closes_ends_with_it() {
     for by_link in [false, true] {
@@ -181,8 +182,9 @@ async fn a_session_that_opens_as_an_account_closes_ends_with_it() {
         let opened = "SELECT session_id FROM sessions";
         let opened = scene.superuser.query_one(opened, &[]).await;
         let opened: uuid::Uuid = opened.expect("the one that opened").get(0);
-        let told = read_told(&scene, "person.disabled").await;
-        assert_eq!(told, [json!([opened]), json!([])], "by a link: {by_link}");
+        let mut told = read_told(&scene, "person.disabled").await;
+        told.sort_by_key(|named| named.as_array().map(Vec::len));
+        assert_eq!(told, [json!([]), json!([opened])], "by a link: {by_link}");
         assert_eq!(count(&scene, ACTIVE).await, 0, "by a link: {by_link}");
     }
 }

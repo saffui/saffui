@@ -8,12 +8,16 @@ use saffui_core::authz::capability::Capability;
 use saffui_core::directory::close::{disable_person, enable_person};
 use saffui_core::directory::email::{confirm_email_code, send_email_code};
 use saffui_core::error::ErrorCode::{
-    CodeRejected, EmailCodeRejected, PasswordResetLinkDead, SignInFailed, SignInLinkInvalid,
-    StorageUnavailable,
+    CodeRejected, EmailCodeRejected, PasswordReplaced, PasswordResetLinkDead, SignInFailed,
+    SignInLinkInvalid, StorageUnavailable,
 };
+use saffui_core::login::flow::finish_sign_in_with_code;
 use saffui_core::login::session::SessionTicket;
 use saffui_core::oidc::token::{TokenRequest, grant_token};
-use saffui_core::testkit::fixtures::{CodeFlow, allow_consented_code, create_administrator};
+use saffui_core::secret::Secret;
+use saffui_core::testkit::fixtures::{
+    CodeFlow, allow_consented_code, create_administrator, read_first_factor,
+};
 use serde_json::{Value, json};
 
 use super::enrollments::read_last_payload;
@@ -30,9 +34,9 @@ const CLOSE: &str = "UPDATE persons SET enabled = false WHERE username = 'ada'";
 /// A realm that serves every way in, and an administrator who writes people.
 async fn start() -> (Scene, AdminCaller) {
     let scene = open(Scene::start().await).await;
-    let writes = Capability::UserWrite;
-    let token = create_administrator(&scene.app, "acme", scene.scope, "closer", &[writes]).await;
-    let caller = authorize_admin_call(&scene.app, "acme", Some(&token), writes).await;
+    let writes = [Capability::UserWrite, Capability::PasswordWrite];
+    let token = create_administrator(&scene.app, "acme", scene.scope, "closer", &writes).await;
+    let caller = authorize_admin_call(&scene.app, "acme", Some(&token), writes[0]).await;
     (scene, caller.expect("an administrator"))
 }
 
@@ -51,7 +55,7 @@ async fn set_open(
     let ada = scene.find_person("ada").await;
     Box::pin(async move {
         let done = if opened {
-            enable_person(&app, &caller, ada).await
+            enable_person(&app, &caller, ada, None).await
         } else {
             disable_person(&app, &caller, ada).await
         };
@@ -119,6 +123,44 @@ async fn a_sign_in_judged_before_a_closing_opens_nothing_after_it() {
         assert_eq!(signing_in.await.expect("an answer"), Err(refusal));
         assert_eq!(count(&scene, "sessions").await, 0, "by a link: {by_link}");
     }
+}
+
+/// The account closes, and reopens with another password on a clock that
+/// does not move: what the one before began, and a link sent by a node ahead,
+/// open nothing.
+#[tokio::test]
+async fn nothing_begun_before_another_password_is_set_signs_in_after_it() {
+    let (scene, caller) = start().await;
+    let ada = scene.find_person("ada").await;
+    scene.clock.advance(Duration::from_mins(9));
+    let (browser, token) = scene.ask_link().await;
+    scene.clock.set_back(Duration::from_mins(9));
+    let (page, next_page) = (scene.ask_page().await, scene.ask_page().await);
+    let owed = read_first_factor(scene.app.storage.as_ref(), scene.scope, ada).await;
+    let holder = support::begin_as_owner(&scene.database, scene.scope).await;
+    let held = holder.batch_execute("LOCK TABLE known_browsers IN EXCLUSIVE MODE");
+    held.await.expect("the browsers");
+    let signing_in = tokio::spawn(sign_in(&scene, &page, PASSWORD));
+    assert!(wait_for_waiter(&scene.observer, ON_A_TABLE, &signing_in).await);
+
+    let closing = set_open(&scene, &caller, false, None).await;
+    assert_eq!(closing.await, Ok(()));
+    let next = Some(Secret::new(NEXT.as_bytes().to_vec()));
+    let given = enable_person(&scene.app, &caller, ada, next).await;
+
+    given.expect("reopened with another password");
+    holder.batch_execute("COMMIT").await.expect("let go");
+    let refused = signing_in.await.expect("an answer").err();
+    assert_eq!(refused, Some(PasswordReplaced));
+    let (app, scope) = (&scene.app, scene.scope);
+    let owed = finish_sign_in_with_code(app, scope, owed, "123456", None, &[]).await;
+    let owed = owed.err().map(|failure| failure.code);
+    assert_eq!(owed, Some(PasswordReplaced));
+    let by_link = scene.spend(&browser, &token).await;
+    assert_eq!(by_link, Err(SignInLinkInvalid));
+    assert_eq!(count(&scene, "sessions").await, 0);
+    let theirs = sign_in(&scene, &next_page, NEXT).await;
+    assert!(answers(&scene, &theirs.expect("a session")).await);
 }
 
 /// The closing waits for the person a sign-in holds: committed meanwhile, the
@@ -228,10 +270,17 @@ async fn reopening_waits_for_a_held_session_or_leaves_the_account_closed() {
     let holding = answer.record_served_client(left.session, "portal", scene.app.now());
     holding.await.expect("the session held");
     let written = count(&scene, "audit_events").await;
+    let mailed = count(&scene, "outbox_messages").await;
 
-    let hurried = Some(Duration::from_millis(300));
-    let hurried = set_open(&scene, &caller, true, hurried).await;
-    assert_eq!(hurried.await, Err(StorageUnavailable));
+    let patience = Duration::from_millis(300);
+    let hurried = support::wait_at_most(&scene.app, &scene.database, patience).await;
+    let ada = scene.find_person("ada").await;
+    for next in [None, Some(Secret::new(NEXT.as_bytes().to_vec()))] {
+        let refused = enable_person(&hurried, &caller, ada, next).await.err();
+        let refused = refused.map(|failure| failure.code);
+        assert_eq!(refused, Some(StorageUnavailable));
+    }
+    assert_eq!(count(&scene, "outbox_messages").await, mailed);
     let reopening = tokio::spawn(set_open(&scene, &caller, true, None).await);
     assert!(wait_for_waiter(&scene.observer, ON_A_ROW, &reopening).await);
     assert_eq!(count(&scene, OPEN).await, 0, "closed all along");
@@ -243,6 +292,7 @@ async fn reopening_waits_for_a_held_session_or_leaves_the_account_closed() {
     assert_eq!(told, [json!([left.session]), json!([])]);
     assert_eq!(count(&scene, OPEN).await, 1);
     assert_eq!(count(&scene, ACTIVE).await, 0);
+    sign_in_now(&scene).await;
 }
 
 /// A password set by a link, a factor set up and an address proven, each

@@ -902,6 +902,11 @@ pub(crate) async fn insert_checked_client(
         unread_sector,
         session_origins,
     } = checked;
+    // Every client is made here, whoever asks: one refusal holds them all.
+    let mut asked = wanted.capabilities.iter().copied();
+    if asked.any(Capability::is_given_by_operator_alone) {
+        return Err(Failure::new(ErrorCode::CapabilityFromOperator));
+    }
     // Never written on what was not read.
     if unread_sector.is_some() {
         return Err(Failure::new(ErrorCode::Internal));

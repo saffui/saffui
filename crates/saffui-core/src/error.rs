@@ -90,6 +90,7 @@ pub enum ErrorCode {
     PasswordResetLinkDead = 221,
     PasswordResetNotOffered = 222,
     PasswordMismatch = 223,
+    PersonAlreadyEnabled = 224,
     ClientAuthenticationFailed = 300,
     ClientIdentifierInvalid = 301,
     ClientIdentifierTaken = 302,
@@ -129,6 +130,7 @@ pub enum ErrorCode {
     PushesTooFrequent = 336,
     ClientIsCaller = 337,
     ClientRegisteredItself = 338,
+    CapabilityFromOperator = 339,
     AdminAuthenticationFailed = 400,
     CapabilityMissing = 401,
     SignInFailed = 402,
@@ -185,7 +187,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// Every code of the catalog, once, for a test that holds a rule of each.
     #[cfg(feature = "testkit")]
-    pub const ALL: [Self; 147] = [
+    pub const ALL: [Self; 149] = [
         Self::Internal,
         Self::StorageUnavailable,
         Self::Conflict,
@@ -333,6 +335,8 @@ impl ErrorCode {
         Self::KeyNeedsSuccessor,
         Self::ClientIsCaller,
         Self::ClientRegisteredItself,
+        Self::PersonAlreadyEnabled,
+        Self::CapabilityFromOperator,
     ];
 
     #[must_use]
@@ -397,7 +401,8 @@ impl ErrorCode {
             | Self::SignInLinksSpent
             | Self::ClientHasNoSecret
             | Self::ClientIsCaller
-            | Self::ClientRegisteredItself => ErrorKind::Conflict,
+            | Self::ClientRegisteredItself
+            | Self::PersonAlreadyEnabled => ErrorKind::Conflict,
             Self::RealmNotFound
             | Self::RouteUnknown
             | Self::ClientNotFound
@@ -432,6 +437,7 @@ impl ErrorCode {
             | Self::KeyRejected => ErrorKind::Unauthenticated,
             Self::GrantNotAllowed
             | Self::CapabilityMissing
+            | Self::CapabilityFromOperator
             | Self::TokenScopeInsufficient
             | Self::SecondFactorProofRequired
             | Self::RegistrationClosed
@@ -578,6 +584,7 @@ impl ErrorCode {
             Self::PushesTooFrequent => "client.pushes_too_frequent",
             Self::ClientIsCaller => "client.is_caller",
             Self::ClientRegisteredItself => "client.registered_itself",
+            Self::CapabilityFromOperator => "client.capability_from_operator",
             Self::TokenInvalid => "token.invalid",
             Self::GrantInvalid => "token.grant_invalid",
             Self::TokenScopeInsufficient => "token.scope_insufficient",
@@ -614,6 +621,7 @@ impl ErrorCode {
             Self::PasswordResetLinkDead => "user.password_reset_link_dead",
             Self::PasswordResetNotOffered => "user.password_reset_not_offered",
             Self::PasswordMismatch => "user.password_mismatch",
+            Self::PersonAlreadyEnabled => "user.already_enabled",
             Self::SecurityKeyNotFound => "user.security_key_not_found",
             Self::AttributesInvalid => "user.attributes_invalid",
             Self::EmailMissing => "user.email_missing",
@@ -749,6 +757,9 @@ impl ErrorCode {
                 "A new password cannot be set from here. Ask an administrator."
             }
             Self::PasswordMismatch => "The two passwords differ. Type the same one twice.",
+            Self::PersonAlreadyEnabled => {
+                "The account is open: a new password is taken only as it reopens."
+            }
             Self::ConsentPageOutdated => {
                 "The application changed since this page was shown. Read it again before you answer."
             }
@@ -889,6 +900,9 @@ impl ErrorCode {
             }
             Self::ClientIsCaller => "A client does not turn itself off.",
             Self::ClientRegisteredItself => "This client registered itself: end its registration.",
+            Self::CapabilityFromOperator => {
+                "Only the operator gives this capability, with `saffui operator grant`."
+            }
             Self::ClaimsTooLarge => "The mappers of this client write more than a token can carry.",
             Self::EmailMissing => "This account has no email address.",
             Self::EmailCodeTooSoon => {
@@ -1189,6 +1203,8 @@ mod tests {
         KeyNeedsSuccessor => 144,
         ClientIsCaller => 145,
         ClientRegisteredItself => 146,
+        PersonAlreadyEnabled => 147,
+        CapabilityFromOperator => 148,
     }
 
     /// Calls `position` for each code of `ALL`, which finds a code written

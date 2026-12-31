@@ -220,10 +220,10 @@ fn disable_user() {}
 #[utoipa::path(
     post,
     path = "/admin/v1/realms/{realm}/users/{person}/enable",
-    description = "Reopens the account of a person, or finds it open. What remained of their sessions ends first, one a request holds waited for: past five seconds the answer is 503, and the account stays closed.",
+    description = "Reopens the account of a person, or finds it open. What remained of their sessions ends first, one a request holds waited for: past five seconds the answer is 503, and the account stays closed. A `password` replaces the one the person had, and takes `password:write` beside `user:write`; for an account that is open, it is refused with 409.",
     request_body = Reopening,
     security(("admin_token" = ["user:write"])),
-    responses((status = 204, description = "The account is open."), NotFound)
+    responses((status = 204, description = "The account is open."), NotFound, Conflict)
 )]
 fn enable_user() {}
 

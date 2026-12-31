@@ -132,7 +132,7 @@ fn a_first_client_is_told_with_its_secret_once_and_only_its_digest_is_kept() {
 }
 
 #[test]
-fn an_administrator_is_given_every_capability_and_the_admin_scope() {
+fn a_first_administrator_is_given_every_capability_but_that_of_the_operator_alone() {
     let database = database::create_database(EMBEDDED);
 
     let created = support::saffui_command()
@@ -144,18 +144,30 @@ fn an_administrator_is_given_every_capability_and_the_admin_scope() {
         .expect("the saffui binary starts");
     assert_eq!(created.status.code(), Some(0));
 
-    let kept = read_as(
-        &database,
-        MAINTENANCE_ROLE,
-        "SELECT array_to_string(scopes, ',') || ' ' || array_to_string(capabilities, ',') \
-         FROM clients",
-    );
-    assert_eq!(
-        kept,
-        [
-            "admin realm:read,client:read,client:write,audit:read,user:read,user:write,role:read,role:write,policy:read,policy:write,key:read,key:write,realm:write,egress:write"
-        ]
-    );
+    let read_kept = || {
+        read_as(
+            &database,
+            MAINTENANCE_ROLE,
+            "SELECT array_to_string(scopes, ',') || ' ' || array_to_string(capabilities, ',') \
+             FROM clients",
+        )
+    };
+    let kept = "admin realm:read,client:read,client:write,audit:read,user:read,user:write,role:read,role:write,policy:read,policy:write,key:read,key:write,realm:write,egress:write";
+    assert_eq!(read_kept(), [kept]);
+    for (command, kept) in [
+        ("grant", format!("{kept},password:write")),
+        ("revoke", kept.to_owned()),
+    ] {
+        let done = support::saffui_command()
+            .args(["operator", command, "--realm", "acme"])
+            .args(["--client", "operator", "--capability", "password:write"])
+            .env("SAFFUI_DATABASE_URL", database.connection_string(APP_ROLE))
+            .env("SAFFUI_PUBLIC_ORIGIN", node::PUBLIC_ORIGIN)
+            .output()
+            .expect("the saffui binary starts");
+        assert_eq!(done.status.code(), Some(0), "{command}");
+        assert_eq!(read_kept(), [kept], "{command}");
+    }
 }
 
 #[test]

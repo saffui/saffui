@@ -405,8 +405,9 @@ async fn a_right_code_refused_as_busy_is_not_spent() {
     assert_eq!(refused, Err(ErrorCode::StorageUnavailable));
     assert_eq!(beside.count_left().await, Some(10));
     assert_eq!(beside.count_sessions_opened().await, opened);
-    drop(held);
-    assert!(beside.sign_in(&codes[0]).await.is_ok(), "the same code");
+    held.abandon().await;
+    let signed_in = beside.sign_in(&codes[0]).await.map(|_| ());
+    assert_eq!(signed_in, Ok(()), "the same code");
     assert_eq!(beside.count_left().await, Some(9));
 }
 

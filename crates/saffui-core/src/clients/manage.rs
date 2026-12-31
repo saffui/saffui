@@ -354,6 +354,7 @@ mod tests {
     use crate::authz::admin::authorize_admin_call;
     use crate::authz::capability::Capability;
     use crate::clients::ClientAuthMethod;
+    use crate::clients::disable::revoke_capabilities_as_operator;
     use crate::clients::register::{NewClient, NewServiceClient, register_service_client};
     use crate::clients::subject::WantedSubject;
     use crate::error::ErrorCode;
@@ -424,6 +425,39 @@ mod tests {
             })],
             "what it held already is not granted again, and a grant of nothing is not said"
         );
+    }
+
+    /// Whoever creates the client, and whatever they hold.
+    #[test]
+    fn the_operator_alone_gives_the_capability_to_set_a_password_and_takes_it_back() {
+        let scenario = Scenario::start();
+        let (app, given) = (&scenario.app, [Capability::PasswordWrite]);
+        let writer = scenario.name_operator(&[Capability::ClientWrite]);
+        let holder = scenario.name_administrator("holder", &Capability::ALL);
+        for (caller, refusal) in [
+            (&writer, ErrorCode::CapabilityMissing),
+            (&holder, ErrorCode::CapabilityFromOperator),
+        ] {
+            let wanted = NewClient {
+                capabilities: &given,
+                ..ask_posted("support", &[], None)
+            };
+            let refused = complete(create_client(app, caller, wanted));
+            assert_eq!(refused.err().map(|failure| failure.code), Some(refusal));
+        }
+        let made = complete(create_client(
+            app,
+            &writer,
+            ask_posted("support", &[], None),
+        ));
+        made.expect("a client that holds nothing");
+
+        let granted = complete(grant_capabilities_as_operator(
+            app, "acme", "support", &given,
+        ));
+        assert_eq!(granted.expect("a grant").capabilities, given);
+        let revoked = revoke_capabilities_as_operator(app, "acme", "support", &given);
+        assert!(complete(revoked).expect("taken back").0.is_empty());
     }
 
     /// An application that signs people in, posted at `posted` when a

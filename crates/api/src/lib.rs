@@ -16,7 +16,8 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// A page of a list that grows with use, and the window it was read in:
 /// `max` is the window applied, lower than the one asked for past 500.
@@ -310,6 +311,8 @@ pub struct NewClient {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(default = json!([])))]
     pub scopes: Vec<String>,
+    /// What it may do here: nothing its creator may not, nor `password:write`,
+    /// which the operator alone gives.
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(default = json!([])))]
     pub capabilities: Vec<String>,
@@ -532,22 +535,56 @@ impl fmt::Debug for NewUser {
     }
 }
 
-/// What an account is reopened with: an object, without a member.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What an account is reopened with: an object, empty for the password the
+/// person had, or with another one, hashed on arrival and kept nowhere else.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(
-    deny_unknown_fields,
-    try_from = "serde_json::Map<String, serde_json::Value>"
-)]
-pub struct Reopening {}
+#[serde(deny_unknown_fields)]
+pub struct Reopening {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(format = Password, write_only, nullable = false))]
+    pub password: Option<String>,
+}
 
-// Through a map: a derived read of no member takes `[]` for an object.
-impl TryFrom<serde_json::Map<String, serde_json::Value>> for Reopening {
-    type Error = &'static str;
+// Written by hand: a derived read takes `[]` for an object, and a password
+// that is null for none, which reopens the account with the one it had.
+impl<'de> Deserialize<'de> for Reopening {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ReadReopening)
+    }
+}
 
-    fn try_from(members: serde_json::Map<String, serde_json::Value>) -> Result<Self, Self::Error> {
-        let empty = members.is_empty().then_some(Self {});
-        empty.ok_or("a member this version does not know")
+struct ReadReopening;
+
+impl<'de> Visitor<'de> for ReadReopening {
+    type Value = Reopening;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Reopening, A::Error> {
+        let mut password = None;
+        while let Some(name) = members.next_key::<String>()? {
+            if name != "password" {
+                return Err(A::Error::unknown_field(&name, &["password"]));
+            }
+            if password.is_some() {
+                return Err(A::Error::duplicate_field("password"));
+            }
+            password = Some(members.next_value()?);
+        }
+        Ok(Reopening { password })
+    }
+}
+
+// Written by hand: a derived `Debug` would print the password.
+impl fmt::Debug for Reopening {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Reopening")
+            .field("password", &self.password.as_ref().map(|_| ".."))
+            .finish()
     }
 }
 
@@ -1285,8 +1322,8 @@ mod tests {
     use super::{
         AttributesView, ClientView, CreatedClient, CreatedInitialToken, CreatedWebhook,
         InitialTokenView, Items, ListParameters, NewAttributes, NewClient, NewSignalStream,
-        NewUser, NewWebhook, NoParameters, PROBLEM_TYPE_BASE, Page, Problem, RoleSortKey,
-        RotatedSecret, Sort, SortDirection, UnknownSort, WebhookView,
+        NewUser, NewWebhook, NoParameters, PROBLEM_TYPE_BASE, Page, Problem, Reopening,
+        RoleSortKey, RotatedSecret, Sort, SortDirection, UnknownSort, WebhookView,
     };
 
     #[test]
@@ -1566,5 +1603,18 @@ mod tests {
 
         assert!(printed.contains("ada"), "{printed}");
         assert!(!printed.contains("hunter2"), "{printed}");
+    }
+
+    #[test]
+    fn a_reopening_reads_a_password_or_none_and_does_not_print_it() {
+        let read = |body| serde_json::from_value::<Reopening>(body).expect("a body");
+
+        let wanted = read(json!({ "password": "hunter2" }));
+
+        assert_eq!(wanted.password.as_deref(), Some("hunter2"));
+        let printed = format!("{wanted:?}");
+        assert!(printed.contains("password"), "{printed}");
+        assert!(!printed.contains("hunter2"), "{printed}");
+        assert_eq!(read(json!({})).password, None);
     }
 }

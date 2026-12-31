@@ -151,7 +151,7 @@ pub(crate) fn translate_event(
     Ok(written.collect())
 }
 
-/// What an event says: the factor or the account closed, then the sessions
+/// What an event says: the credential or the account closed, then the sessions
 /// that ended, then those that were held, each as its event lists them, then
 /// the account reopened. A stream keeps its place on that list, whose order
 /// never changes.
@@ -219,9 +219,19 @@ fn list_signals(
             [vec![closed], list_revoked(payload, "admin", why)?].concat()
         }
         EventKind::PersonEnabled => {
-            let reopened = Signal::AccountEnabled { person: person()? };
+            let person = person()?;
+            let changed = Signal::CredentialChange {
+                person,
+                credential: "password",
+                change: "update",
+                by: Some("admin"),
+            };
+            let replaced = payload["password_replaced"] == true;
             let why = "An administrator reopened the account of the person.";
-            [list_revoked(payload, "admin", why)?, vec![reopened]].concat()
+            let revoked = list_revoked(payload, "admin", why)?;
+            let first = replaced.then_some(changed).into_iter();
+            let reopened = [Signal::AccountEnabled { person }];
+            first.chain(revoked).chain(reopened).collect()
         }
         EventKind::KeyCopySuspected => vec![Signal::CredentialCompromise {
             person: person()?,
@@ -744,6 +754,36 @@ mod tests {
                 assert_eq!(taken_up, whole[taken], "{} from {first}", kind.name());
             }
         }
+    }
+
+    /// The reopening is told last, as for an account that keeps its password.
+    #[test]
+    fn a_password_set_as_an_account_reopens_is_told_before_what_ended() {
+        let mut payload = json!({
+            "person_id": PERSON,
+            "ended_session_ids": [SESSION],
+            "password_replaced": true,
+        });
+        let changed = json!({ super::CREDENTIAL_CHANGE: {
+            "event_timestamp": HAPPENED,
+            "initiating_entity": "admin",
+            "credential_type": "password",
+            "change_type": "update",
+        } });
+        let read = |payload: &Value| -> Vec<(Value, Value)> {
+            let told = tell_kind(EventKind::PersonEnabled, payload).expect("signals");
+            let read = |said: &Value| (said["sub_id"].clone(), said["events"].clone());
+            told.iter().map(read).collect()
+        };
+
+        let told = read(&payload);
+
+        let person = json!({ "format": "iss_sub", "iss": ISSUER, "sub": PERSON });
+        assert_eq!(told[0], (person, changed));
+        assert_eq!(told[1].0, name_session(SESSION));
+        assert_eq!(told.len(), 3);
+        payload["password_replaced"] = json!(false);
+        assert_eq!(read(&payload), told[1..], "one that is kept is not told");
     }
 
     /// The sessions held are named by the events of some versions alone, and

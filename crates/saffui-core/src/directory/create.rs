@@ -125,7 +125,7 @@ pub async fn create_person(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::future::Future;
     use std::pin::pin;
     use std::sync::Arc;
@@ -148,7 +148,7 @@ mod tests {
 
     /// Hashes as [`InstantHasher`] does, and counts the passwords it hashed.
     #[derive(Default)]
-    struct CountingHasher(AtomicUsize);
+    pub(crate) struct CountingHasher(pub(crate) AtomicUsize);
 
     #[async_trait]
     impl PasswordHasher for CountingHasher {

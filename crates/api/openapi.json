@@ -4113,7 +4113,7 @@
         }
       ],
       "post": {
-        "description": "Reopens the account of a person, or finds it open. What remained of their sessions ends first, one a request holds waited for: past five seconds the answer is 503, and the account stays closed.",
+        "description": "Reopens the account of a person, or finds it open. What remained of their sessions ends first, one a request holds waited for: past five seconds the answer is 503, and the account stays closed. A `password` replaces the one the person had, and takes `password:write` beside `user:write`; for an account that is open, it is refused with 409.",
         "operationId": "enable_user",
         "requestBody": {
           "content": {
@@ -4140,6 +4140,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "413": {
             "$ref": "#/components/responses/ContentTooLarge"
@@ -5855,6 +5858,7 @@
             "items": {
               "type": "string"
             },
+            "description": "What it may do here: nothing its creator may not, nor `password:write`,\nwhich the operator alone gives.",
             "default": []
           },
           "client_id": {
@@ -6889,7 +6893,14 @@
       },
       "Reopening": {
         "type": "object",
-        "description": "What an account is reopened with: an object, without a member.",
+        "description": "What an account is reopened with: an object, empty for the password the\nperson had, or with another one, hashed on arrival and kept nowhere else.",
+        "properties": {
+          "password": {
+            "type": "string",
+            "format": "password",
+            "writeOnly": true
+          }
+        },
         "additionalProperties": false
       },
       "RoleView": {

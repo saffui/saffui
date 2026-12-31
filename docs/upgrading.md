@@ -338,6 +338,12 @@ routes. The migration changes one right and rewrites no row.
 upgrade, look for it as for `audit:read` above, and take it back the same way
 from each client that should not.
 
+No client holds `password:write` once you upgraded. Give it, by
+[`saffui operator grant`](admin-api.md#closing-an-account) alone, only once every
+node runs this version: a node of the version before cannot read a client that
+holds it. The first of its two migrations waits a second at most for the table of
+clients: run `migrate` again when it gives up. The second holds no request back.
+
 A webhook or a signal stream made before keeps the kinds it asked for: make
 another that also asks for `person.disabled` and `person.enabled`, then delete
 the first. Until then its receiver learns neither of an account closed nor of

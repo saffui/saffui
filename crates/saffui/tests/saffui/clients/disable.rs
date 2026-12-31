@@ -160,7 +160,10 @@ fn the_operator_reads_what_a_stopped_client_leaves_open_and_why_a_command_ends()
     let idle = json!({ "client_id": "idle", "scopes": ["admin"], "capabilities": held });
     make(&node, &operator, "clients", &idle);
     bootstrap_realm(&database, "globex");
-    let every = Capability::ALL.map(Capability::name).join(",");
+    let mut every = Capability::ALL.to_vec();
+    every.retain(|capability| !capability.is_given_by_operator_alone());
+    let every: Vec<_> = every.into_iter().map(Capability::name).collect();
+    let every = every.join(",");
     let others = format!("other_client operator {every}\n");
     let held = held.join(",");
     let idle = format!("client idle\nenabled false\n{others}other_client portal {held}\n");

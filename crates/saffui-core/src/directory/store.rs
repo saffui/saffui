@@ -100,6 +100,16 @@ pub trait PersonStore {
         changed_at: OffsetDateTime,
     ) -> Result<(), StorageError>;
 
+    /// Gives a person another password, or a first one, and answers when it is
+    /// dated, by the rule of `AuthenticatorStore::replace_password`. To be
+    /// called once [`Self::set_person_enabled`] holds them.
+    async fn write_password(
+        &mut self,
+        person: Uuid,
+        phc: &str,
+        now: OffsetDateTime,
+    ) -> Result<OffsetDateTime, StorageError>;
+
     async fn read_password(&mut self, person: Uuid)
     -> Result<Option<StoredPassword>, StorageError>;
 

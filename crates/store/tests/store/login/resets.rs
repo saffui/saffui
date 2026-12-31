@@ -609,9 +609,10 @@ async fn each_role_holds_on_links_and_passwords_what_its_work_takes_and_no_more(
 }
 
 /// The date of a password is weighed against every session: what writes one
-/// is what creates a password, and what replaces it past them all.
+/// is what creates a password with its person, and the two that date it past
+/// them all.
 #[test]
-fn two_statements_write_a_password_and_no_other() {
+fn three_statements_write_a_password_and_no_other() {
     fn read_sources(directory: &Path, read: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(directory).expect("the sources") {
             let path = entry.expect("an entry").path();
@@ -637,6 +638,10 @@ fn two_statements_write_a_password_and_no_other() {
     }
     assert_eq!(
         writers,
-        [("resets.rs", "UPDATE"), ("persons.rs", "::into(")]
+        [
+            ("resets.rs", "UPDATE"),
+            ("resets.rs", "INTO"),
+            ("persons.rs", "::into(")
+        ]
     );
 }

@@ -71,7 +71,8 @@ async fn write_person(
 
 /// What every storage must answer of the links to set a password: whom one is
 /// kept for, how many the day of the realm holds, whose password it
-/// sets and until when, and the date of the password it sets.
+/// sets and until when, and the date of the password it sets, or of one
+/// written without a link.
 ///
 /// # Panics
 ///
@@ -79,7 +80,9 @@ async fn write_person(
 pub async fn check_password_resets_contract(app: &App) {
     check_that_a_link_is_kept_for_who_may_use_it_and_as_many_as_the_day_holds(app).await;
     check_that_a_link_sets_the_password_it_was_sent_for(app).await;
-    check_that_a_new_password_is_dated_past_what_came_before(app).await;
+    check_that_a_new_password_is_dated_past_what_came_before(app, true).await;
+    check_that_a_new_password_is_dated_past_what_came_before(app, false).await;
+    check_that_a_password_is_written_for_whoever_has_one_or_none(app).await;
 }
 
 async fn check_that_a_link_is_kept_for_who_may_use_it_and_as_many_as_the_day_holds(app: &App) {
@@ -195,8 +198,9 @@ async fn check_that_a_link_sets_the_password_it_was_sent_for(app: &App) {
     assert_eq!(untouched.map(|stored| stored.changed_at), Some(now));
 }
 
-async fn check_that_a_new_password_is_dated_past_what_came_before(app: &App) {
-    let scope = create_realm(app, "contract-resets-date").await;
+/// Replaced `by_link`, or written without one.
+async fn check_that_a_new_password_is_dated_past_what_came_before(app: &App, by_link: bool) {
+    let scope = create_realm(app, &format!("contract-resets-date-{by_link}")).await;
     let (now, minute) = (app.now(), Duration::minutes(1));
     let just_after = |before: OffsetDateTime| before + Duration::MICROSECOND;
     let mut work = app.storage.begin(scope).await.expect("a unit of work");
@@ -223,12 +227,47 @@ async fn check_that_a_new_password_is_dated_past_what_came_before(app: &App) {
                 assert!(spent.await.is_ok_and(|spent| spent.is_some()));
             }
         }
-        let link = describe_reset_link(app, ada, ADA, 10 + digest);
-        work.keep_reset_link(&link).await.expect("a link");
-        let set = work.replace_password(&link.token_digest, ada, "$new", now);
-        let set = set.await.expect("a write").expect("a live link");
+        let set = if by_link {
+            let link = describe_reset_link(app, ada, ADA, 10 + digest);
+            work.keep_reset_link(&link).await.expect("a link");
+            let set = work.replace_password(&link.token_digest, ada, "$new", now);
+            set.await.expect("a write").expect("a live link")
+        } else {
+            let set = work.write_password(ada, "$new", now).await;
+            set.expect("a write")
+        };
         let last = if digest == 1 { before } else { ahead };
-        assert_eq!(set, just_after(last), "{what}");
+        assert_eq!(set, just_after(last), "{what}, by a link: {by_link}");
         before = set;
     }
+}
+
+async fn check_that_a_password_is_written_for_whoever_has_one_or_none(app: &App) {
+    let scope = create_realm(app, "contract-passwords-written").await;
+    let now = app.now();
+    let mut work = app.storage.begin(scope).await.expect("a unit of work");
+    let work = work.as_mut();
+    let bob = write_person(app, work, "bob", [true; 2], Some(now)).await;
+    let ada = write_person(app, work, "ada", [true; 2], Some(now)).await;
+    let link = describe_reset_link(app, ada, ADA, 1);
+    work.keep_reset_link(&link).await.expect("a link");
+    let passwordless = write_person(app, work, "none", [true; 2], None).await;
+    let later = now + Duration::minutes(1);
+    for person in [ada, passwordless] {
+        let set = work.write_password(person, "$given", later).await;
+        assert_eq!(set, Ok(later));
+        let stored = work.read_password(person).await.expect("a read");
+        let stored = stored.map(|stored| (stored.phc, stored.changed_at));
+        assert_eq!(stored, Some(("$given".to_owned(), later)));
+    }
+    let dead = work.read_reset_link(&link.token_digest, later).await;
+    assert!(dead.is_ok_and(|link| link.is_none()), "a password later");
+    let untouched = work.read_password(bob).await.expect("a read");
+    assert_eq!(
+        untouched.map(|stored| stored.phc),
+        Some("$first".to_owned())
+    );
+    let nobody = mint_id(app).expect("an identifier");
+    let written = work.write_password(nobody, "$given", now).await;
+    assert!(written.is_err(), "a password is of a person of the realm");
 }

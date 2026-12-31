@@ -2,9 +2,12 @@
 //! the tokens it holds are refused, one left without a capability reaches no
 //! route of the plane, and the operator does both without the root key.
 
+use std::process::Command;
+
 use pgcore::APP_ROLE;
 use pgcore::migrate::EMBEDDED;
 use pgcore::testkit::TestDatabase;
+use saffui_core::authz::capability::Capability;
 use saffui_core::ports::crypto::SignatureAlgorithm;
 use serde_json::{Value, json};
 
@@ -13,18 +16,29 @@ use super::client_auth::{
     sign_with_key, start_administering, write_claims,
 };
 use crate::support::{self, database, http, node, read_json};
+use crate::webhooks::bootstrap_realm;
 
 const REALM: &str = "/admin/v1/realms/acme";
 
 /// `saffui operator` with `arguments`, without the root key: its exit code
 /// and what it prints.
-fn operate(database: &TestDatabase, arguments: &str) -> (Option<i32>, String) {
-    let done = support::saffui_command()
+pub(super) fn operate(database: &TestDatabase, arguments: &str) -> (Option<i32>, String) {
+    let mut saffui = support::saffui_command();
+    saffui.env_remove("SAFFUI_ROOT_KEY");
+    operate_by(saffui, database, arguments)
+}
+
+/// As [`operate`], by the command `saffui` and what it is given.
+pub(super) fn operate_by(
+    mut saffui: Command,
+    database: &TestDatabase,
+    arguments: &str,
+) -> (Option<i32>, String) {
+    let done = saffui
         .arg("operator")
         .args(arguments.split(' '))
         .env("SAFFUI_DATABASE_URL", database.connection_string(APP_ROLE))
         .env("SAFFUI_PUBLIC_ORIGIN", node::PUBLIC_ORIGIN)
-        .env_remove("SAFFUI_ROOT_KEY")
         .output()
         .expect("the saffui binary starts");
     let told = [done.stdout, done.stderr].concat();
@@ -32,7 +46,7 @@ fn operate(database: &TestDatabase, arguments: &str) -> (Option<i32>, String) {
 }
 
 /// Has the administrator of `bearer` make something under `path` of the realm.
-fn make(node: &node::Node, bearer: &str, path: &str, wanted: &Value) -> Value {
+pub(super) fn make(node: &node::Node, bearer: &str, path: &str, wanted: &Value) -> Value {
     let made = call(
         node,
         bearer,
@@ -143,12 +157,21 @@ fn the_operator_reads_what_a_stopped_client_leaves_open_and_why_a_command_ends()
     let registered = read_json(&registered.expect("an answer").body);
     let registered = registered["client_id"].as_str().expect("an identifier");
 
+    let idle = json!({ "client_id": "idle", "scopes": ["admin"], "capabilities": held });
+    make(&node, &operator, "clients", &idle);
+    bootstrap_realm(&database, "globex");
+    let every = Capability::ALL.map(Capability::name).join(",");
+    let others = format!("other_client operator {every}\n");
+    let held = held.join(",");
+    let idle = format!("client idle\nenabled false\n{others}other_client portal {held}\n");
+
     let revoke = "revoke --realm acme --client portal --capability";
     let disable = "disable-client --realm acme --client=";
     let told = |standing| (Some(0), format!("client portal\n{standing}\n{left}"));
     let emptied = told("capabilities");
-    let disabled = told("enabled false");
+    let disabled = (Some(0), told("enabled false").1 + &others);
     for (arguments, ended) in [
+        (format!("{disable}idle"), (Some(0), idle)),
         (
             format!("{revoke} egress:write --capability key:read"),
             told("capabilities audit:read,realm:write"),

@@ -256,6 +256,7 @@ of a [signal stream](#signal-streams) as well.
 - `client.capabilities_granted`: the operator gave a client more capabilities.
 - `client.capabilities_revoked`: the operator took capabilities from a client.
 - `client.disabled`: a client was turned off.
+- `client.enabled`: the operator turned a client on again.
 - `client.secret_rotated`: a client was given another secret.
 - `client.auth_method_changed`: a client proves itself another way.
 - `client.mapper_created`: a client was given a mapper.
@@ -1631,20 +1632,31 @@ and the answer says how things stand now. A 503, or a command that ends with 1,
 may come once it is done: ask again then too.
 
 It names nothing else the client made. When what proves a client may have
-leaked, look in [the audit chain](#the-audit-chain) for what it did since as
-`actor`, then for what each client named here did in turn. Turn off each client
-it made (`client.created`) that names an address you do not know, or proves
-itself with a key and has no `jwks_uri`: `GET .../clients/{client_id}` shows
-both. Give a new secret to each other one that has a secret, and to each client
-it gave another (`client.secret_rotated`). If one holds capabilities, first have
-the operator take them all back with `saffui operator revoke`, which names its
-webhooks and initial access tokens too, and give them back with
-`saffui operator grant` five minutes after the new secret. End each client
-registered with one of its initial access tokens, the `actor` of its
-`client.registered` (`client.initial_token_created` says who made it), or while
-it let anyone register. The people, groups, roles, relations, mappers, policies
-and settings it changed stay, and the chain names them: put them right, and take
-every role and group from each person it made that you do not know.
+leaked, turn that client off, and each other one its owner gave the same key.
+One whose keys are read at a `jwks_uri` would not come back: while its owner
+holds that address, leave it on and have them take the key away from there. Five
+minutes later that key proves nothing.
+
+Then look in [the audit chain](#the-audit-chain) for what each of them did since
+the leak as `actor`, and for what each client named here did in turn. Start with
+the clients that hold a capability: the operator's command, below, names those
+that are on. Turn off at once each one you do not know, then each client that
+any of these made (`client.created`) if it names an address you do not know, or
+proves itself with a key and has no `jwks_uri`: `GET .../clients/{client_id}`
+shows both. Give a new secret to each other one that has a secret, and to each
+client they gave another (`client.secret_rotated`), but turn off one that holds
+capabilities. End each client registered with one of their initial access
+tokens, the `actor` of its `client.registered` (`client.initial_token_created`
+says who made it), or while they let anyone register. The people, groups, roles,
+relations, mappers, policies and settings they changed stay, and the chain names
+them: put them right, and take every role and group from each person they made
+that you do not know. A person whose second factor was taken away so
+(`authenticator.removed`) may have lost their account: have them set [a new
+password](password-reset.md), or, if no link can reach them, take every role and
+group from them too. Then take away each factor they did not set up themselves.
+
+Last, have the operator turn on again, as below, each client that is off and
+that you keep. One that signs with a key is given keys its owner just made.
 
 A client does not turn itself off (409, `client.is_caller`), and one that
 registered itself is ended with its registration (409,
@@ -1664,14 +1676,36 @@ saffui operator revoke --realm acme --client billing --capability user:write
 
 Both name the webhooks and the initial access tokens that remain. A client left
 with no capability still gets tokens, and every route of this page answers it
-403.
+403. `disable-client` also names each other client of the realm that is on and
+holds a capability, with what it holds (`other_client`).
 
 Keep one client that holds every capability, and use it for nothing else: a
-client that lacks one of them cannot turn it off. When no client that is on
-may delete what is left, the operator gives one the capability it lacks with
-`saffui operator grant`.
+client that lacks one of them cannot turn it off. When one you use lacks a
+capability, `saffui operator grant` gives it. When you can use none that the
+command names, have the operator turn them off until it names none, turn on the
+one whose proof leaked, then delete what is left and read the chain with it.
 
-A client turned off stays off.
+Only the operator turns a client on again, once it has been off for a quarter of
+an hour:
+
+```
+saffui operator enable-client --realm acme --client billing
+```
+
+One that keeps a secret is given a new one, shown once. One that signs with a
+key is given the public keys of the file `--jwks`, none of which it ever had;
+the command and `client.enabled` name each by its thumbprint (RFC 7638). One
+that proves nothing comes back as it was. One whose keys are read at `jwks_uri`,
+one that registered itself, and one that would have replaced over a hundred keys
+do not come back: make another. If a client is on and its secret was not shown,
+give it another by `POST .../clients/{client_id}/secret`, or turn it off and on.
+
+Its refresh tokens are revoked and the offline sessions they lived in end. Its
+webhooks and its initial access tokens are as you left them. The more it holds,
+and the more tokens the database keeps, the longer the command takes: about half
+a minute for 200 000 grants, longer on a busy database. Until it ends, whoever
+signs out of a session it was used in, or withdraws a consent to it, may be
+answered 503: nothing is done, and they can try again. Run it at a quiet hour.
 
 ## Sign-in policy
 

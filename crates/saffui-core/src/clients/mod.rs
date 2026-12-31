@@ -4,6 +4,7 @@
 pub mod assertion;
 pub mod authenticate;
 pub mod disable;
+pub mod enable;
 pub mod manage;
 pub mod metadata;
 pub mod published;
@@ -209,8 +210,8 @@ pub struct ClientStanding {
 
 /// What the realm keeps to check that a client is who it says, in the form
 /// its method needs. It is read with the client by the one statement that
-/// identifies it, and by no other: a client read for anything else carries
-/// none of it.
+/// identifies it, and by no other, but for the public keys of one that is to
+/// come back: a client read for anything else carries none of it.
 // No `Debug` and no `Clone`: it is what a client proves itself with.
 pub struct KeptProof {
     /// The digest of a secret the client presents. The secret itself is

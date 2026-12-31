@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -198,6 +199,29 @@ pub trait ClientStore {
     /// Answers whether it was enabled.
     async fn disable_client(&mut self, client_id: &str) -> Result<bool, StorageError>;
 
+    /// Every client of the realm that is on and holds a capability, in the
+    /// order of their identifiers.
+    async fn list_capability_holders(&mut self) -> Result<Vec<CapabilityHolder>, StorageError>;
+
+    /// What there is to judge of a client before it comes back: whether it has
+    /// been off for `least`, by the clock of the storage, and the keys it had.
+    async fn read_client_closing(
+        &mut self,
+        client_id: &str,
+        least: Duration,
+    ) -> Result<Option<ClientClosing>, StorageError>;
+
+    /// Turns a client that is off on again, proved by `proof` alone, by one
+    /// statement; the keys it had are kept as replaced. Fails for one turned
+    /// off too lately, one that registered itself or publishes its keys, and
+    /// for a proof or a key it had, as the table refuses them. Answers
+    /// whether the realm has that client.
+    async fn enable_client(
+        &mut self,
+        client_id: &str,
+        proof: &KeptProof,
+    ) -> Result<bool, StorageError>;
+
     /// Keeps the identifier of an assertion of a client until `kept_until`.
     /// Answers whether it was the first time: of two uses of one assertion,
     /// exactly one is first.
@@ -207,6 +231,24 @@ pub trait ClientStore {
         token_id: &str,
         kept_until: OffsetDateTime,
     ) -> Result<bool, StorageError>;
+}
+
+/// A client that is on, and what it may do on the administration plane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityHolder {
+    pub client_id: String,
+    pub capabilities: Vec<Capability>,
+}
+
+/// What the storage tells of the closing of a client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientClosing {
+    /// Whether it has been off for as long as was asked.
+    pub is_over: bool,
+    /// The public keys that proved it until it was turned off.
+    pub jwks: Option<Value>,
+    /// The number of each key that proved it before those.
+    pub replaced_keys: Vec<String>,
 }
 
 /// What registration through the protocol keeps (RFC 7591 and 7592): the

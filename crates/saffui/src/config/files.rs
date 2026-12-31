@@ -81,6 +81,12 @@ pub(crate) const CERTIFICATES: FileRule = FileRule {
     forbidden: Mode::from_bits_retain(0o022),
     most_bytes: 1024 * 1024,
 };
+/// The public keys of a client: whoever may write them proves it.
+pub(crate) const PUBLIC_KEYS: FileRule = FileRule {
+    expected: Expected::File,
+    forbidden: Mode::from_bits_retain(0o022),
+    most_bytes: 64 * 1024,
+};
 /// What configures the cryptographic library.
 pub(crate) const LIBRARY_SETTINGS: FileRule = FileRule {
     expected: Expected::File,

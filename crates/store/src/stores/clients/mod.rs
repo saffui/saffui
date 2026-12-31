@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use saffui_core::authz::capability::Capability;
-use saffui_core::clients::store::{ClientOrder, ClientStore, ListWindow};
+use saffui_core::clients::store::{
+    CapabilityHolder, ClientClosing, ClientOrder, ClientStore, ListWindow,
+};
 use saffui_core::clients::subject::{Sector, SubjectType};
 use saffui_core::clients::{
     AssertionAlgorithm, Client, ClientAuthMethod, ClientStanding, KeptProof,
@@ -27,6 +29,11 @@ use crate::schema::clients;
 use crate::stores::translate_direction;
 use crate::work::PgUnitOfWork;
 
+const LIST_HOLDERS: &str = "
+    SELECT client_id, capabilities FROM clients
+    WHERE tenant_id = $1 AND realm_id = $2 AND enabled AND capabilities <> '{}'
+    ORDER BY client_id";
+
 const WRITE_CAPABILITIES: &str = "
     UPDATE clients SET capabilities = $4
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3";
@@ -45,6 +52,20 @@ const RECORD_ASSERTION: &str = "
 const DISABLE_CLIENT: &str = "
     UPDATE clients SET enabled = false
     WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3 AND enabled";
+
+/// Constant SQL: whether a client has been off for `$4` seconds, by the clock
+/// that dated it. One without a date has not.
+const READ_CLIENT_CLOSING: &str = "
+    SELECT COALESCE(disabled_at <= now() - make_interval(secs => $4), false), jwks,
+        replaced_keys
+    FROM clients
+    WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3";
+
+/// Constant SQL: the one statement that turns a client on, judged by the
+/// trigger of the table, which keeps the keys it replaces.
+const ENABLE_CLIENT: &str = "
+    UPDATE clients SET enabled = true, secret_digest = $4, sealed_secret = $5, jwks = $6
+    WHERE tenant_id = $1 AND realm_id = $2 AND client_id = $3";
 
 /// Constant SQL: the columns a client that registered itself writes, and
 /// only while its registration lasts. Whether it is enabled is never
@@ -612,6 +633,61 @@ impl ClientStore for PgUnitOfWork {
             .execute_raw(DISABLE_CLIENT, &[&tenant, &realm, &client_id])
             .await?;
         Ok(disabled == 1)
+    }
+
+    async fn list_capability_holders(&mut self) -> Result<Vec<CapabilityHolder>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let listed = self.read_raw(LIST_HOLDERS, &[&tenant, &realm]).await?;
+        let read = |row: &Row| {
+            let names: Vec<String> = row.get(1);
+            Ok(CapabilityHolder {
+                client_id: row.get(0),
+                capabilities: names
+                    .iter()
+                    .map(|name| Capability::parse(name).ok_or(StorageError::Failed))
+                    .collect::<Result<_, _>>()?,
+            })
+        };
+        listed.iter().map(read).collect()
+    }
+
+    async fn read_client_closing(
+        &mut self,
+        client_id: &str,
+        least: Duration,
+    ) -> Result<Option<ClientClosing>, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let least = least.as_secs_f64();
+        let read = self
+            .read_raw(READ_CLIENT_CLOSING, &[&tenant, &realm, &client_id, &least])
+            .await?;
+        Ok(read.first().map(|row| ClientClosing {
+            is_over: row.get(0),
+            jwks: row.get(1),
+            replaced_keys: row.get(2),
+        }))
+    }
+
+    async fn enable_client(
+        &mut self,
+        client_id: &str,
+        proof: &KeptProof,
+    ) -> Result<bool, StorageError> {
+        let (tenant, realm) = self.scope_keys();
+        let enabled = self
+            .execute_raw(
+                ENABLE_CLIENT,
+                &[
+                    &tenant,
+                    &realm,
+                    &client_id,
+                    &proof.secret_digest,
+                    &proof.sealed_secret,
+                    &proof.jwks,
+                ],
+            )
+            .await?;
+        Ok(enabled == 1)
     }
 
     async fn record_client_assertion(

@@ -87,6 +87,9 @@ pub(crate) struct State {
     pub(crate) backchannel_moves: HashMap<(Uuid, String), OffsetDateTime>,
     /// What proves each client, by realm and client.
     pub(crate) client_proofs: HashMap<(Uuid, String), clients::HeldProof>,
+    /// When each client was turned off, and the keys it replaced, by realm
+    /// and client.
+    pub(crate) client_closings: HashMap<(Uuid, String), clients::HeldClosing>,
     /// Until when the identifier of each assertion seen is kept, by realm,
     /// client and identifier.
     pub(crate) client_assertions: HashMap<(Uuid, String, String), OffsetDateTime>,
@@ -1093,6 +1096,7 @@ mod tests {
     use crate::testkit::contract::outbox::check_outbox_contract;
     use crate::testkit::contract::password_resets::check_password_resets_contract;
     use crate::testkit::contract::recovery_codes::check_recovery_codes_contract;
+    use crate::testkit::contract::reopenings::check_reopenings_contract;
     use crate::testkit::contract::sign_in_links::check_sign_in_links_contract;
     use crate::testkit::contract::webhooks::check_webhooks_contract;
     use crate::testkit::contract::{
@@ -1293,6 +1297,12 @@ mod tests {
     fn the_double_passes_the_webhooks_contract() {
         let (app, _storage, clock) = MemoryStorage::wire_with_clock();
         complete(check_webhooks_contract(&app, clock.as_ref()));
+    }
+
+    #[test]
+    fn the_double_passes_the_reopenings_contract() {
+        let (app, _storage, clock) = MemoryStorage::wire_with_clock();
+        complete(check_reopenings_contract(&app, clock.as_ref()));
     }
 
     #[test]

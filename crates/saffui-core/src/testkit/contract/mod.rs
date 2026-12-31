@@ -8,6 +8,7 @@ pub mod notices;
 pub mod outbox;
 pub mod password_resets;
 pub mod recovery_codes;
+pub mod reopenings;
 mod session_clients;
 pub mod sign_in_links;
 pub mod subjects;
@@ -681,6 +682,7 @@ async fn check_that_no_more_keys_are_read_than_a_realm_holds(app: &App, other: R
 )]
 pub async fn check_clients_contract(app: &App) {
     use crate::authz::capability::Capability;
+    use crate::clients::store::CapabilityHolder;
     use crate::clients::store::ListDirection::{Ascending, Descending};
     use crate::clients::{AssertionAlgorithm, Client, ClientAuthMethod, KeptProof};
     use crate::oidc::response::ResponseType;
@@ -941,6 +943,15 @@ pub async fn check_clients_contract(app: &App) {
     work.insert_client(&application, &nothing())
         .await
         .expect("an application");
+    assert_eq!(work.disable_client("ledger").await, Ok(true));
+    let holds = |client_id: &str, capabilities: &[Capability]| CapabilityHolder {
+        client_id: client_id.to_owned(),
+        capabilities: capabilities.to_vec(),
+    };
+    let first = holds("audit-bot", &client.capabilities);
+    let named = vec![first, holds("billing", &held)];
+    // None that is off, that holds nothing, or that is of another realm.
+    assert_eq!(work.list_capability_holders().await, Ok(named));
     assert!(
         work.write_client_capabilities("webapp", &held)
             .await

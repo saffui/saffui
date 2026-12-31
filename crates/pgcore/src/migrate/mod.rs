@@ -159,6 +159,7 @@ pub const EMBEDDED: &[Migration] = &[
     embed!(134, "0134_head_signing_keys"),
     embed!(135, "0135_head_signing_keys_checked"),
     embed!(136, "0136_realm_statistics"),
+    embed!(137, "0137_clients_turned_on_again"),
 ];
 
 /// One numbered step of the schema, as SQL text.

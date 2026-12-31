@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::assertion::read_key_set;
+use super::assertion::{holds_key_in, read_key_set};
 use super::authenticate::CLIENT_SECRET_PURPOSE;
 use super::metadata::{WantedMetadata, check_grant_types, check_native_types};
 use super::subject::{
@@ -195,14 +195,9 @@ fn check_request_object_signing(
             if !app.signer.signs_in(signed) {
                 return Err(Failure::new(ErrorCode::AlgorithmUnknown));
             }
-            let verifies_in =
-                |key: &Value| key.get("alg").and_then(Value::as_str) == Some(signed.name());
             // Keys it publishes are judged for the algorithm as they are read.
-            let kept = wanted.jwks_uri.is_some()
-                || jwks
-                    .and_then(|jwks| jwks.get("keys"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|keys| keys.iter().any(verifies_in));
+            let kept =
+                wanted.jwks_uri.is_some() || jwks.is_some_and(|jwks| holds_key_in(jwks, algorithm));
             if kept {
                 Ok(())
             } else {
@@ -348,7 +343,7 @@ pub fn judge_merged_client(kept: &Client, wanted: &WantedMetadata) -> Result<(),
 /// itself with a key and by no other. Each key is read by the rules, then
 /// checked by the signer for its algorithm, on the share and the lane of
 /// whoever asks. Nothing is read from storage.
-async fn keep_client_keys(
+pub(super) async fn keep_client_keys(
     app: &App,
     checker: ClientChecker,
     method: ClientAuthMethod,

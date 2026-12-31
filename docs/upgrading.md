@@ -318,8 +318,10 @@ A node of the version before answers 404 on the two routes that read the chain.
 ## Turning a client off
 
 Turn a client off, by the route or by the command, only once every node runs
-this version. A node of the version before answers 404 to the route. There is
-no migration.
+this version. A node of the version before answers 404 to the route, and is no
+longer ready once you migrate: stop them all just before, and start the new ones
+after. A client that is off already may be turned on again a quarter of an hour
+after `migrate`.
 
 `client:write` turns off any client that holds no capability its holder lacks,
 applications included, unless the client registered itself. Before you upgrade,

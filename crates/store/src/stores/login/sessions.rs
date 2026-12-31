@@ -478,33 +478,40 @@ const WAIT_FOR_PERSON_SESSIONS: &str = "
 
 /// Constant SQL: ends the active browser sessions of the person `$3` but
 /// `$9`, opened after `$10` and unexpired at `$7`: each asked to end, and
-/// those past the `$6` opened last of the others. Returns them. The mark of
-/// each open session is looked up by its key, and the sessions chosen are
-/// taken by theirs.
+/// those past the `$6` opened last of the others. Returns them. The open ones
+/// are read in the order of their index, by `BETWEEN`, where `=` would leave
+/// nothing to order: all tie by their one kind, and `VALUES` doubles them, so
+/// that sorting them costs more than the first row. The mark of each is looked
+/// up by its key. Each one chosen is locked, its state asked again, then
+/// written, all by its `ctid`, so that neither step looks for it in the realm.
 const END_BROWSER_SESSIONS_PAST: &str = "
     UPDATE sessions SET state = $5
-    WHERE tenant_id = $1 AND realm_id = $2
-      AND session_id IN (
-          SELECT session_id FROM sessions
-          WHERE tenant_id = $1 AND realm_id = $2 AND state = $4
-            AND session_id = ANY (ARRAY(
-                SELECT open.session_id FROM (
-                    SELECT probed.session_id, probed.asked,
-                           row_number() OVER (PARTITION BY probed.asked
-                                              ORDER BY probed.authenticated_at DESC,
-                                                       probed.session_id DESC) AS place
-                    FROM (
-                        SELECT s.session_id, s.authenticated_at,
-                               (SELECT true FROM session_endings AS asked
-                                WHERE asked.tenant_id = s.tenant_id
-                                  AND asked.realm_id = s.realm_id
-                                  AND asked.session_id = s.session_id) IS NOT NULL AS asked
-                        FROM sessions AS s
-                        WHERE s.tenant_id = $1 AND s.realm_id = $2 AND s.person_id = $3
-                          AND s.state = $4 AND s.kind = $8 AND s.authenticated_at > $10
-                          AND s.expires_at > $7 AND s.session_id <> $9) AS probed) AS open
-                WHERE open.asked OR open.place > $6))
-          FOR NO KEY UPDATE SKIP LOCKED)
+    FROM (
+        SELECT open.ctid FROM (
+            SELECT probed.ctid, probed.asked,
+                   row_number() OVER (PARTITION BY probed.asked
+                                      ORDER BY probed.authenticated_at DESC,
+                                               probed.session_id DESC) AS place
+            FROM (
+                SELECT s.ctid, s.session_id, s.authenticated_at,
+                       (SELECT true FROM session_endings AS asked
+                        WHERE asked.tenant_id = $1 AND asked.realm_id = $2
+                          AND asked.session_id = s.session_id) IS NOT NULL AS asked
+                FROM (
+                    SELECT ctid, session_id, authenticated_at, n
+                    FROM sessions, (VALUES (1), (2)) AS twice (n)
+                    WHERE tenant_id = $1 AND realm_id = $2 AND person_id = $3
+                      AND state = $4 AND kind BETWEEN $8 AND $8 AND authenticated_at > $10
+                      AND expires_at > $7 AND session_id <> $9
+                    ORDER BY kind
+                    FETCH FIRST ROW WITH TIES) AS s
+                WHERE n = 1) AS probed) AS open
+        WHERE open.asked OR open.place > $6) AS past,
+    LATERAL (
+        SELECT ctid FROM sessions
+        WHERE tenant_id = $1 AND realm_id = $2 AND ctid = past.ctid AND state = $4
+        FOR NO KEY UPDATE SKIP LOCKED) AS taken
+    WHERE tenant_id = $1 AND realm_id = $2 AND sessions.ctid = taken.ctid
     RETURNING session_id";
 
 /// Constant SQL: marks the session `$3` of the person `$4`, of the kind `$5`,
@@ -1683,6 +1690,19 @@ mod tests {
         );
     }
 
+    /// The end of the sessions past the most ranks two opened at once by their
+    /// identifiers, asks the state of each again as it takes it, and waits for
+    /// none.
+    #[test]
+    fn the_sessions_past_the_most_are_ranked_in_one_order_and_none_is_waited_for() {
+        let words: Vec<&str> = END_BROWSER_SESSIONS_PAST.split_whitespace().collect();
+        let statement = words.join(" ");
+        let ranked = "ORDER BY probed.authenticated_at DESC, probed.session_id DESC)";
+        let taken = "ctid = past.ctid AND state = $4 FOR NO KEY UPDATE SKIP LOCKED) AS taken";
+        assert!(statement.contains(ranked), "{statement}");
+        assert!(statement.contains(taken), "{statement}");
+    }
+
     /// A sign-in takes its person without waiting for whoever holds her.
     #[test]
     fn a_sign_in_takes_its_person_without_waiting() {
@@ -1695,7 +1715,7 @@ mod tests {
 
     /// A scan of a plan: its kind, its table and its index when it names
     /// them, and the rows it read, those it gave and those its filter removed.
-    type Scan = (String, String, String, u64);
+    type Scan = (String, String, String, f64);
 
     /// Every scan of a plan.
     fn list_scans(plan: &Value, scans: &mut Vec<Scan>) {
@@ -1703,14 +1723,13 @@ mod tests {
             && kind.contains("Scan")
         {
             let named = |member: &str| plan[member].as_str().unwrap_or_default().to_owned();
-            let given = plan["Actual Rows"].as_u64().unwrap_or_default();
-            let removed = plan["Rows Removed by Filter"].as_u64().unwrap_or_default();
-            let read = given + removed;
+            let count = |member: &str| plan[member].as_f64().unwrap_or_default();
+            let each = count("Actual Rows") + count("Rows Removed by Filter");
             scans.push((
                 kind.to_owned(),
                 named("Relation Name"),
                 named("Index Name"),
-                read,
+                each * count("Actual Loops"),
             ));
         }
         for child in plan["Plans"].as_array().into_iter().flatten() {
@@ -1722,26 +1741,34 @@ mod tests {
     const PLANNED: (Uuid, Uuid, Uuid) =
         (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
 
+    /// A realm [`fill_person`] fills alike, once the tables are analyzed.
+    const FILLED_AFTER: Uuid = Uuid::from_u128(4);
+
     /// A person with forty-nine sessions open, three of them asked to end,
     /// each that served twenty clients but two that served 2 000; one opened
     /// just after the oldest a live session can be; two hundred expired and
     /// still active; ten thousand ended, two thousand of them asked to end;
     /// and two thousand other people, with three ended each. The tables are
-    /// vacuumed as they are kept.
-    async fn fill_person(database: &TestDatabase, now: OffsetDateTime) -> tokio_postgres::Client {
+    /// vacuumed as they are kept. Then the realm `after` is filled alike, and
+    /// the index of the open ones made the tallest.
+    async fn fill_person(
+        database: &TestDatabase,
+        now: OffsetDateTime,
+        after: Option<Uuid>,
+    ) -> tokio_postgres::Client {
         let (tenant, realm, person) = PLANNED;
         let owner = database
             .plan("saffui_owner")
             .connect_directly()
             .await
             .expect("a connection");
-        owner
-            .batch_execute(&format!(
+        let fill = |realm: Uuid| {
+            format!(
                 "BEGIN;
                  SELECT set_config('saffui.tenant', '{tenant}', true),
                         set_config('saffui.realm', '{realm}', true);
-                 INSERT INTO tenants VALUES ('{tenant}', 'acme', '{now}'::timestamptz);
-                 INSERT INTO realms VALUES ('{tenant}', '{realm}', 'acme', true, '{now}'::timestamptz);
+                 INSERT INTO tenants VALUES ('{tenant}', 'acme', '{now}'::timestamptz) ON CONFLICT DO NOTHING;
+                 INSERT INTO realms VALUES ('{tenant}', '{realm}', '{realm}', true, '{now}'::timestamptz);
                  INSERT INTO persons (tenant_id, realm_id, person_id, username, email_verified,
                                       enabled, created_at, attributes)
                  VALUES ('{tenant}', '{realm}', '{person}', 'ada', false, true, '{now}'::timestamptz, '{{}}');
@@ -1778,13 +1805,16 @@ mod tests {
                         'ended', '{now}'::timestamptz, '{now}'::timestamptz + interval '12 hours', '{{pwd}}', 'browser'
                  FROM persons CROSS JOIN generate_series(1, 3) AS g WHERE person_id <> '{person}';
                  COMMIT;"
-            ))
-            .await
-            .expect("the sessions of a person");
-        owner
-            .batch_execute("VACUUM (ANALYZE) sessions, session_endings, session_clients")
-            .await
-            .expect("statistics");
+            )
+        };
+        let analyzed = "VACUUM (ANALYZE) sessions, session_endings, session_clients";
+        let taller = "ALTER INDEX sessions_open_of_person SET (fillfactor = 10);
+                      REINDEX INDEX sessions_open_of_person";
+        let first = [fill(realm), analyzed.to_owned()];
+        let second = after.map(|realm| [fill(realm), taller.to_owned()]);
+        for batch in first.iter().chain(second.iter().flatten()) {
+            owner.batch_execute(batch).await.expect("a realm filled");
+        }
         let app = database
             .plan(APP_ROLE)
             .connect_directly()
@@ -1849,46 +1879,51 @@ mod tests {
         assert!(
             of_sessions
                 .iter()
-                .all(|(kind, _, _, rows)| kind != "Seq Scan" && *rows <= 50),
+                .all(|(kind, _, _, rows)| kind != "Seq Scan" && *rows <= 50.0),
             "{scans:?}"
         );
         assert_marks_found_by_key(scans);
     }
 
     /// The end of the sessions past the most a person keeps, planned for the
-    /// values given, reads her open ones alone.
+    /// values given or for any, reads their open ones alone, whether the
+    /// statistics tell of their realm or not.
     async fn assert_eviction_reads_only_open_sessions(
         app: &tokio_postgres::Client,
         now: OffsetDateTime,
     ) {
-        app.batch_execute("SAVEPOINT eviction")
-            .await
-            .expect("a savepoint");
         let (tenant, realm, person) = PLANNED;
-        let (active, ended) = ("active", "ended");
-        let (kept, browser, opened) = (49_i64, "browser", Uuid::from_u128(u128::MAX));
         let opened_after = compute_oldest_live_opening(now);
-        let scans = plan_scans(
-            app,
-            END_BROWSER_SESSIONS_PAST,
-            &[
-                &tenant,
-                &realm,
-                &person,
-                &active,
-                &ended,
-                &kept,
-                &now,
-                &browser,
-                &opened,
-                &opened_after,
-            ],
-        )
-        .await;
-        app.batch_execute("ROLLBACK TO eviction")
-            .await
-            .expect("a rollback");
-        assert_open_sessions_read_alone(&scans);
+        for (realm, mode) in [realm, FILLED_AFTER]
+            .into_iter()
+            .flat_map(|realm| ["force_custom_plan", "force_generic_plan"].map(|mode| (realm, mode)))
+        {
+            let prepared = format!(
+                "SAVEPOINT eviction;
+                 SET LOCAL saffui.realm = '{realm}'; SET LOCAL plan_cache_mode = '{mode}';
+                 PREPARE eviction (uuid, uuid, uuid, text, text, bigint, timestamptz, text, uuid, timestamptz)
+                 AS {END_BROWSER_SESSIONS_PAST}"
+            );
+            app.batch_execute(&prepared).await.expect("a statement");
+            let explained = format!(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE eviction (
+                     '{tenant}', '{realm}', '{person}', 'active', 'ended', 49,
+                     '{now}', 'browser', '{}', '{opened_after}')",
+                Uuid::from_u128(u128::MAX)
+            );
+            let plan = app.query_one(&explained, &[]).await.expect("a plan");
+            app.batch_execute("DEALLOCATE eviction; ROLLBACK TO eviction")
+                .await
+                .expect("a rollback");
+            let plan = &plan.get::<_, Value>(0)[0]["Plan"];
+            let mut scans = Vec::new();
+            list_scans(plan, &mut scans);
+            assert_eq!(plan["Actual Rows"].as_f64(), Some(3.0), "{mode}: {plan}");
+            assert_open_sessions_read_alone(&scans);
+            let pages = ["Shared Hit Blocks", "Shared Read Blocks"].map(|name| plan[name].as_u64());
+            let pages: u64 = pages.into_iter().flatten().sum();
+            assert!(pages < 400, "{realm}, {mode}: {pages} pages: {plan}");
+        }
     }
 
     /// No statistics were ever taken of the people here.
@@ -1896,7 +1931,7 @@ mod tests {
     async fn the_person_of_a_link_is_found_by_their_key_among_people_never_analyzed() {
         let database = TestDatabase::create(EMBEDDED).await;
         let (now, digest) = (OffsetDateTime::now_utc(), &[0_u8; 32][..]);
-        let app = fill_person(&database, now).await;
+        let app = fill_person(&database, now, None).await;
         let (tenant, realm, request) = PLANNED;
         let values: [&(dyn tokio_postgres::types::ToSql + Sync); 5] =
             [&tenant, &realm, &request, &digest, &now];
@@ -1917,7 +1952,7 @@ mod tests {
     {
         let database = TestDatabase::create(EMBEDDED).await;
         let now = time::OffsetDateTime::now_utc();
-        let app = fill_person(&database, now).await;
+        let app = fill_person(&database, now, Some(FILLED_AFTER)).await;
         let (tenant, realm, person) = PLANNED;
         let opened_after = compute_oldest_live_opening(now);
         let (most, first, counted_to) = (100_i64, 3_i64, 101_i64);
@@ -1939,25 +1974,6 @@ mod tests {
             .await
             .expect("a list");
         assert_eviction_reads_only_open_sessions(&app, now).await;
-        app.batch_execute(&format!(
-            "SET LOCAL plan_cache_mode = force_generic_plan;
-             PREPARE eviction (uuid, uuid, uuid, text, text, bigint, timestamptz, text, uuid, timestamptz)
-             AS {END_BROWSER_SESSIONS_PAST}"
-        )).await.expect("a statement prepared for any values");
-        let generic = plan_scans(
-            &app,
-            &format!(
-                "EXECUTE eviction ('{tenant}', '{realm}', '{person}', 'active', 'ended', 49,
-              '{now}', 'browser', '{}', '{opened_after}')",
-                Uuid::from_u128(u128::MAX)
-            ),
-            &[],
-        )
-        .await;
-        app.batch_execute("DEALLOCATE eviction; SET LOCAL plan_cache_mode = auto;")
-            .await
-            .expect("the statement closed");
-        assert_open_sessions_read_alone(&generic);
         let marked = Uuid::from_u128(1);
         let read = plan_scans(&app, READ_SESSION, &[&tenant, &realm, &marked]).await;
         let served = plan_scans(
@@ -1997,11 +2013,11 @@ mod tests {
                     ("Index Only Scan", "session_clients_pkey"),
                     "{scans:?}"
                 );
-                assert!(*read <= 101, "{scans:?}");
+                assert!(*read <= 46.0 * 101.0, "{scans:?}");
             }
             if table == "sessions" || index.starts_with("sessions") {
                 assert_eq!(index, "sessions_open_of_person", "{scans:?}");
-                assert!(*read <= 101, "{scans:?}");
+                assert!(*read <= 101.0, "{scans:?}");
             }
         }
         assert_marks_found_by_key(&scans);

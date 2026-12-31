@@ -7,7 +7,8 @@ use serde_json::{Map, Value};
 use time::{Duration, OffsetDateTime};
 
 use super::AssertionAlgorithm;
-use crate::ports::crypto::SignatureAlgorithm;
+use crate::audit::canonical::canonicalize;
+use crate::ports::crypto::{Digester, SignatureAlgorithm};
 
 /// The only type of assertion read (RFC 7523, section 2.2).
 pub const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
@@ -245,6 +246,39 @@ pub fn read_key_set(
             Some((algorithm, Value::Object(members)))
         })
         .collect()
+}
+
+/// Whether a key of `jwks` is kept to verify in `algorithm`.
+pub(super) fn holds_key_in(jwks: &Value, algorithm: AssertionAlgorithm) -> bool {
+    let keys = jwks["keys"].as_array().into_iter().flatten();
+    keys.into_iter().any(|key| key["alg"] == algorithm.name())
+}
+
+/// The number that makes each key of `jwks`, as the database picks it: `n` of
+/// an RSA key, `x` of another, whatever else is written beside it.
+pub(crate) fn list_key_numbers(jwks: &Value) -> impl Iterator<Item = Vec<u8>> {
+    let keys = jwks["keys"].as_array().into_iter().flatten();
+    keys.filter_map(|key| {
+        let number = if key["kty"] == "RSA" { "n" } else { "x" };
+        key[number].as_str().map(decode_number)
+    })
+}
+
+/// A number of a key as it compares, however it is written: decoded, without
+/// the zeros in front.
+pub(crate) fn decode_number(written: &str) -> Vec<u8> {
+    let decoded = URL_SAFE_NO_PAD.decode(written);
+    let number = decoded.unwrap_or_else(|_| written.as_bytes().to_vec());
+    number.into_iter().skip_while(|byte| *byte == 0).collect()
+}
+
+/// The thumbprint of a key: the digest of the members its type requires, and
+/// of nothing written beside them (RFC 7638, section 3).
+pub(super) fn compute_key_thumbprint(digester: &dyn Digester, key: &Value) -> Option<String> {
+    let mut key = key.as_object()?.clone();
+    key.remove("kid");
+    let members = Value::Object(reduce_published_key(&key)?);
+    Some(URL_SAFE_NO_PAD.encode(digester.sha256(&canonicalize(&members).ok()?)))
 }
 
 /// A published key reduced to what a verification reads of its type: `kid`

@@ -73,6 +73,7 @@ list_kinds! {
     52 => PersonPasswordReset,
     53 => ClientDisabled,
     54 => ClientCapabilitiesRevoked,
+    55 => ClientEnabled,
 }
 
 /// Each kind is where the list says.

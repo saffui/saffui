@@ -497,13 +497,13 @@ fn an_address_leaves_no_more_sign_ins_waiting_than_the_node_was_told() {
 }
 
 /// Spends a refresh token of `portal` for the next one.
-fn refresh(node: &node::Node, refresh_token: &str) -> http::Answer {
+pub(crate) fn refresh(node: &node::Node, refresh_token: &str) -> http::Answer {
     let form = format!("grant_type=refresh_token&client_id=portal&refresh_token={refresh_token}");
     http::send_request(node.data, "POST", TOKEN, &[FORM], &form).expect("an answer")
 }
 
 /// Signs `ada` in and exchanges the code: the tokens, and the session cookie.
-fn sign_in_for_tokens(node: &node::Node) -> (Value, String) {
+pub(crate) fn sign_in_for_tokens(node: &node::Node) -> (Value, String) {
     let (back, session) = sign_in(node, PASSWORD);
     assert_eq!(back.status, 303, "{}", back.body);
     let location = read_header(&back, "location").expect("a location");

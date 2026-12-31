@@ -2,28 +2,40 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use time::OffsetDateTime;
 
 use uuid::Uuid;
 
 use super::{HeldRegistration, MemoryUnitOfWork, orient_ordering};
 use crate::authz::capability::Capability;
+use crate::clients::assertion::list_key_numbers;
 use crate::clients::registration::InitialAccessToken;
 use crate::clients::store::{
-    ClientOrder, ClientStore, InitialTokenOrder, ListWindow, RegistrationCounts, RegistrationStore,
+    CapabilityHolder, ClientClosing, ClientOrder, ClientStore, InitialTokenOrder, ListWindow,
+    RegistrationCounts, RegistrationStore,
 };
 use crate::clients::subject::SubjectType;
 use crate::clients::{AssertionAlgorithm, Client, ClientAuthMethod, ClientStanding, KeptProof};
 use crate::oidc::session_management::SessionClient;
+use crate::ports::clock::Clock as _;
 use crate::ports::storage::StorageError;
 
 /// What proves a client, as the double holds it: its state is copied into
 /// each unit of work, which [`KeptProof`] refuses to be.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct HeldProof {
     secret_digest: Option<Vec<u8>>,
     sealed_secret: Option<Vec<u8>>,
     jwks: Option<serde_json::Value>,
+}
+
+/// The closing of a client, as the trigger of the table writes it.
+#[derive(Clone, Default)]
+pub(crate) struct HeldClosing {
+    disabled_at: Option<OffsetDateTime>,
+    replaced_keys: Vec<Vec<u8>>,
 }
 
 impl HeldProof {
@@ -310,7 +322,33 @@ impl MemoryUnitOfWork {
         };
         let was_enabled = client.enabled;
         client.enabled = false;
+        if was_enabled {
+            let key = (self.scope.realm().as_uuid(), client_id.to_owned());
+            let closing = self.working.client_closings.entry(key).or_default();
+            closing.disabled_at = Some(self.clock.now());
+        }
         Ok(was_enabled)
+    }
+
+    /// Holds of the rule of the table what the contract asks: another proof.
+    fn turn_on_client(&mut self, client_id: &str, proof: &KeptProof) -> Result<bool, StorageError> {
+        self.refuse_in_snapshot()?;
+        let Some(client) = self.find_client(client_id) else {
+            return Ok(false);
+        };
+        client.enabled = true;
+        let (client, given) = (client.clone(), HeldProof::hold(proof));
+        let key = (self.scope.realm().as_uuid(), client_id.to_owned());
+        let closing = self.working.client_closings.entry(key.clone()).or_default();
+        let held = self.working.client_proofs.entry(key).or_default();
+        if !fits_method(&client, &given) || (given == *held && !client.is_public()) {
+            return Err(StorageError::Failed);
+        }
+        let replaced = held.jwks.iter().flat_map(list_key_numbers);
+        closing.replaced_keys.extend(replaced);
+        closing.disabled_at = None;
+        *held = given;
+        Ok(true)
     }
 
     fn keep_assertion(
@@ -509,6 +547,53 @@ impl ClientStore for MemoryUnitOfWork {
 
     async fn disable_client(&mut self, client_id: &str) -> Result<bool, StorageError> {
         let outcome = self.turn_off_client(client_id);
+        self.record_refusal(outcome)
+    }
+
+    async fn list_capability_holders(&mut self) -> Result<Vec<CapabilityHolder>, StorageError> {
+        let clients = self.working.clients.get(&self.scope.realm().as_uuid());
+        let mut holders: Vec<CapabilityHolder> = clients
+            .into_iter()
+            .flatten()
+            .filter(|client| client.enabled && !client.capabilities.is_empty())
+            .map(|client| CapabilityHolder {
+                client_id: client.client_id.clone(),
+                capabilities: client.capabilities.clone(),
+            })
+            .collect();
+        holders.sort_by(|left, right| left.client_id.cmp(&right.client_id));
+        Ok(holders)
+    }
+
+    async fn read_client_closing(
+        &mut self,
+        client_id: &str,
+        least: Duration,
+    ) -> Result<Option<ClientClosing>, StorageError> {
+        if self.find_client(client_id).is_none() {
+            return Ok(None);
+        }
+        let key = (self.scope.realm().as_uuid(), client_id.to_owned());
+        let closing = self.working.client_closings.get(&key).cloned();
+        let closing = closing.unwrap_or_default();
+        let proof = self.working.client_proofs.get(&key);
+        let numbers = closing.replaced_keys.iter();
+        let is_past = |since: OffsetDateTime| since + least <= self.clock.now();
+        Ok(Some(ClientClosing {
+            is_over: closing.disabled_at.is_some_and(is_past),
+            jwks: proof.and_then(|proof| proof.jwks.clone()),
+            replaced_keys: numbers
+                .map(|number| URL_SAFE_NO_PAD.encode(number))
+                .collect(),
+        }))
+    }
+
+    async fn enable_client(
+        &mut self,
+        client_id: &str,
+        proof: &KeptProof,
+    ) -> Result<bool, StorageError> {
+        let outcome = self.turn_on_client(client_id, proof);
         self.record_refusal(outcome)
     }
 

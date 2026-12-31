@@ -410,6 +410,10 @@ pub(crate) mod clients {
     /// boolean
     pub(crate) const REQUIRE_PUSHED_AUTHORIZATION_REQUESTS: Column =
         Column("require_pushed_authorization_requests");
+    /// timestamp with time zone, nullable
+    pub(crate) const DISABLED_AT: Column = Column("disabled_at");
+    /// ARRAY
+    pub(crate) const REPLACED_KEYS: Column = Column("replaced_keys");
 
     /// In the order the table declares them.
     pub(crate) const ALL: &[Column] = &[
@@ -446,6 +450,8 @@ pub(crate) mod clients {
         INITIATE_LOGIN_URI,
         SESSION_ORIGINS,
         REQUIRE_PUSHED_AUTHORIZATION_REQUESTS,
+        DISABLED_AT,
+        REPLACED_KEYS,
     ];
 }
 
